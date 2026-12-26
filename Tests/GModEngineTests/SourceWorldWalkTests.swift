@@ -537,19 +537,27 @@ final class SourceWorldWalkTests: XCTestCase {
                 )
             )
             state = tick.state
-            if state.isOnGround,
-               abs(state.origin.z - SourceCollisionConstants.distanceEpsilon) < 0.000_1 {
+            if state.isOnGround {
+                XCTAssertEqual(commandNumber, 33)
                 break
             }
         }
 
+        // CategorizePosition sees the floor within 2 units after 33 ticks
+        // of split gravity. WalkMove returns at speeds below 1 before
+        // StayOnGround can snap the origin (5198d80 gamemovement.cpp).
         XCTAssertTrue(state.isOnGround)
-        XCTAssertEqual(
-            state.origin.z,
-            SourceCollisionConstants.distanceEpsilon,
-            accuracy: 0.000_1
-        )
+        let seconds = Float(33) * SourceGlobalVars.intervalPerTick
+        let height = Float(100) - 400 * seconds * seconds
+        XCTAssertEqual(state.origin.z, height, accuracy: 0.000_1)
         XCTAssertEqual(state.velocity.z, 0, accuracy: 0.000_1)
+        let idle = try solver.simulate(state: state, command: .init(commandNumber: 34))
+        XCTAssertFalse(idle.didSnapToGround)
+        XCTAssertEqual(idle.state.origin, state.origin)
+        let walking = try solver.simulate(state: idle.state,
+            command: .init(commandNumber: 35, forwardMove: 200))
+        XCTAssertTrue(walking.didSnapToGround)
+        XCTAssertEqual(walking.state.origin.z, SourceCollisionConstants.distanceEpsilon, accuracy: 0.000_1)
     }
 
     func testNoClipUsesDedicatedSourcePathAndPersistsCanonicalMoveType() throws {
@@ -591,8 +599,9 @@ final class SourceWorldWalkTests: XCTestCase {
         XCTAssertEqual(canonical.transform.origin.y, 18.5, accuracy: 0.000_01)
         XCTAssertEqual(canonical.transform.origin.z, 23.25, accuracy: 0.000_01)
         XCTAssertEqual(canonical.motion.linearVelocity.x, 0, accuracy: 0.000_1)
-        XCTAssertEqual(canonical.motion.linearVelocity.y, -100, accuracy: 0.000_01)
-        XCTAssertEqual(canonical.motion.linearVelocity.z, -450, accuracy: 0.000_01)
+        let basisScale: Float = 1 / (1 + Float.ulpOfOne)
+        XCTAssertEqual(canonical.motion.linearVelocity.y, -100 * basisScale, accuracy: 0.000_01)
+        XCTAssertEqual(canonical.motion.linearVelocity.z, -500 * basisScale + 50, accuracy: 0.000_01)
         XCTAssertEqual(provider.pointQueries.count, 1)
         XCTAssertEqual(provider.pointQueries[0].1, SourceMasks.all)
         XCTAssertEqual(provider.traceRays.count, 1)
@@ -612,7 +621,7 @@ final class SourceWorldWalkTests: XCTestCase {
         )
         canonical.applyPlayerWalkState(speedTick.state)
         XCTAssertEqual(canonical.moveType, .noClip)
-        XCTAssertEqual(canonical.motion.linearVelocity, SourceVector3(250, 0, 0))
+        XCTAssertEqual(canonical.motion.linearVelocity, SourceVector3(250 * basisScale, 0, 0))
         XCTAssertEqual(canonical.transform.origin.x, 13.75, accuracy: 0.000_01)
         XCTAssertEqual(provider.pointQueries.count, 2)
         XCTAssertEqual(provider.traceRays.count, 2)
@@ -863,10 +872,6 @@ final class SourceWorldWalkTests: XCTestCase {
 
         let unsupportedCommands: [(SourceUserCommand, SourceWorldWalkError)] = [
             (
-                SourceUserCommand(commandNumber: 1, buttons: [.duck, .jump]),
-                .unsupported(.duckJump)
-            ),
-            (
                 SourceUserCommand(commandNumber: 1, upMove: 1),
                 .unsupported(.verticalMove)
             ),
@@ -880,10 +885,10 @@ final class SourceWorldWalkTests: XCTestCase {
 
         XCTAssertFalse(SourceWorldWalkSolver.unsupportedFeatures.contains(.stepUp))
         XCTAssertFalse(SourceWorldWalkSolver.unsupportedFeatures.contains(.jump))
-        XCTAssertTrue(
-            SourceWorldWalkSolver.unsupportedFeatures.contains(.duckTransition)
-        )
-        XCTAssertTrue(SourceWorldWalkSolver.unsupportedFeatures.contains(.duckJump))
+        XCTAssertFalse(SourceWorldWalkSolver.unsupportedFeatures.contains(.duckTransition))
+        XCTAssertFalse(SourceWorldWalkSolver.unsupportedFeatures.contains(.duckJump))
+        XCTAssertEqual(SourceWorldWalkSolver.unsupportedFeatures.contains(.stuckRecovery),
+                       SourceNativeRuntime.revision == nil)
         XCTAssertTrue(SourceWorldWalkSolver.unsupportedFeatures.contains(.waterJump))
         XCTAssertFalse(SourceWorldWalkSolver.unsupportedFeatures.contains(.waterCurrent))
         XCTAssertTrue(
@@ -1496,9 +1501,78 @@ final class SourceWorldWalkTests: XCTestCase {
         XCTAssertTrue(tick.state.isOnGround)
     }
 
+    #if canImport(PADSourceRuntime)
+    func testShallowFloorAndWallOverlapRecoversBeforeApplyingCommand() throws {
+        let solver = makeSolver(world: floorWorld(), maximumSpeed: 200)
+        let state = SourceWorldWalkState(origin: SourceVector3(0, 0, -0.25))
+        let input = SourceUserCommand(commandNumber: 8, forwardMove: 200)
+        let tick = try solver.simulate(state: state, command: input)
+        XCTAssertEqual(tick.recoveryOffset, SourceVector3(0, 0, 1))
+        XCTAssertGreaterThan(tick.state.origin.x, 0)
+        XCTAssertTrue(tick.state.isOnGround)
+        XCTAssertEqual(tick, try solver.simulate(state: state, command: input))
+        XCTAssertEqual(state.origin.z, -0.25)
+        let wall = makeSolver(world: stairWorld(height: 128), maximumSpeed: 200)
+        let clear = try wall.simulate(state: .init(origin: SourceVector3(-13, 0, 1)),
+                                      command: .init(commandNumber: 1))
+        XCTAssertLessThan(clear.recoveryOffset.x, 0)
+        XCTAssertEqual(clear.recoveryOffset.z, 0)
+    }
+
+    #endif
+
+    func testTimedDuckReversesAndSurvivesCanonicalRoundTrip() throws {
+        let solver = makeSolver(world: floorWorld(), maximumSpeed: 200)
+        let floorZ = SourceCollisionConstants.distanceEpsilon
+        var state = SourceWorldWalkState(origin: SourceVector3(0, 0, floorZ), isOnGround: true)
+        func step(_ duck: Bool) throws {
+            let next = try solver.simulate(state: state,
+                command: .init(commandNumber: 1, buttons: duck ? [.duck] : []),
+                maximumSpeed: 200, crouchedWalkSpeed: 0.3, jumpPower: 250,
+                duckSpeed: 0.06, unDuckSpeed: 0.03).state
+            var player = SourceCanonicalEntityState.defaults(for: .player)
+            player.applyPlayerWalkState(next)
+            XCTAssertEqual(player.playerWalkState, next)
+            state = player.playerWalkState
+        }
+        try step(true)
+        XCTAssertEqual(state.viewOffset.z, 58.375, accuracy: 0.001)
+        XCTAssertFalse(state.isDucked)
+        try step(true)
+        XCTAssertEqual(state.viewOffset.z, 46, accuracy: 0.001)
+        try step(false)
+        XCTAssertEqual(state.viewOffset.z, 64)
+        XCTAssertNil(state.duckProgress)
+        for _ in 0..<4 { try step(true) }
+        XCTAssertTrue(state.isDucked)
+        XCTAssertEqual(state.viewOffset.z, 28)
+        try step(false)
+        XCTAssertEqual(state.viewOffset.z, 46, accuracy: 0.001)
+        try step(true)
+        XCTAssertLessThan(state.viewOffset.z, 46)
+        try step(true)
+        XCTAssertTrue(state.isDucked)
+        XCTAssertEqual(state.origin.z, floorZ, accuracy: 0.0001)
+    }
+
+    func testDuckJumpDoesNotAutorepeatOnLanding() throws {
+        let solver = makeSolver(world: floorWorld(), maximumSpeed: 200)
+        var state = SourceWorldWalkState(origin: SourceVector3(0, 0, 1), isOnGround: true)
+        let combo = SourceUserCommand(commandNumber: 1, buttons: [.jump, .duck])
+        state = try solver.simulate(state: state, command: combo).state
+        XCTAssertGreaterThan(state.velocity.z, 0)
+        XCTAssertTrue(state.isDucked)
+        for _ in 0..<70 { state = try solver.simulate(state: state, command: combo).state }
+        XCTAssertTrue(state.isOnGround)
+        XCTAssertEqual(state.velocity.z, 0)
+        state = try solver.simulate(state: state, command: .init(commandNumber: 72)).state
+        XCTAssertFalse(state.isDucked)
+        XCTAssertGreaterThan(try solver.simulate(state: state, command: combo).state.velocity.z, 0)
+    }
+
     func testEmbeddedAndNonFiniteInputsAreTransactionalFailures() throws {
         let solver = makeSolver(world: floorWorld(), maximumSpeed: 200)
-        let embedded = SourceWorldWalkState(origin: SourceVector3(0, 0, -1))
+        let embedded = SourceWorldWalkState(origin: SourceVector3(0, 0, -9))
         XCTAssertThrowsError(
             try solver.simulate(
                 state: embedded,
@@ -1510,7 +1584,7 @@ final class SourceWorldWalkTests: XCTestCase {
                 .embeddedInWorld(allSolid: true)
             )
         }
-        XCTAssertEqual(embedded.origin, SourceVector3(0, 0, -1))
+        XCTAssertEqual(embedded.origin, SourceVector3(0, 0, -9))
 
         var nonFinite = SourceWorldWalkState(origin: SourceVector3(0, 0, 1))
         nonFinite.velocity.x = .nan

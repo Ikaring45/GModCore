@@ -11,7 +11,20 @@ public enum SourceNativeRuntime {
         #if canImport(PADSourceRuntime)
         return PADSourceShouldCollide(first, second) != 0
         #else
-        return first == 0 && second == 0
+        // CGameRules::ShouldCollide with the Source shared group numbering.
+        let a = min(first, second), b = max(first, second)
+        guard a >= 0, b < 20 else { return false }
+        if a == 1 && b == 17 { return true }
+        if (a == 5 || a == 8) && b == 17 { return false }
+        if a == 10 || b == 10 || a == 1 || a == 2 { return false }
+        if b == 14 && a != 9 || a == 5 && b == 15 { return false }
+        if (a == 16 || b == 16) && a != 0 { return false }
+        if a == 3 && (b == 3 || b == 5 || b == 8) { return false }
+        if a == 6 && b == 6 || b == 4 && a != 0 { return false }
+        if b == 13 && (a == 11 || a == 13) { return false }
+        if b == 11 && (a == 5 || a == 7 || a == 9) { return false }
+        if a == 12 || b == 12 { return a == 7 }
+        return true
         #endif
     }
 

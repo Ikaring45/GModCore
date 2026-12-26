@@ -27,6 +27,10 @@ final class GModPlayerSurfaceCatalog {
     }
 
     private func text(_ path: String) throws -> String? {
+        try Self.readText(path, from: files)
+    }
+
+    private static func readText(_ path: String, from files: SourceSearchPathFileSystem) throws -> String? {
         guard files.fileExists(path, pathID: "GAME") else { return nil }
         let data = try files.readFile(path, pathID: "GAME")
         guard data.count <= 8 * 1_024 * 1_024, let value = String(data: data, encoding: .utf8) else {
@@ -67,7 +71,7 @@ final class GModPlayerSurfaceCatalog {
         let logical = try path(key)
         guard let source = try text(logical) else { absent.insert(key); return nil }
         let document = try SourceVMTDocument.parse(source: source, sourceName: logical,
-            resolver: SourceVMTIncludeResolver { [self] in try text(path($0)) })
+            resolver: SourceVMTIncludeResolver { [files] in try Self.readText(path($0), from: files) })
         let name = try document.string(named: "$surfaceprop") ?? "default"
         guard let value = surface(named: name) else { absent.insert(key); return nil }
         surfaces[key] = value

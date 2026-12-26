@@ -12,17 +12,17 @@ public struct SourceVGUIGeometry: Sendable, Equatable {
     public let bounds: GMLuaPanelRect
 
     init?(_ input: [SIMD4<Float>], lines: Bool, clip: GMLuaPanelRect) {
-        #if canImport(PADSourceRuntime)
         guard input.count >= (lines ? 2 : 3), input.count <= 4096,
               !lines || input.count.isMultiple(of:2),
               input.allSatisfy({ abs($0.x) < 1e9 && abs($0.y) < 1e9 && abs($0.z) < 1e9 && abs($0.w) < 1e9 })
         else { return nil }
         let l = Float(clip.x), t = Float(clip.y), r = Float(clip.x+clip.width), b = Float(clip.y+clip.height)
         guard l < r, t < b else { return nil }
+        var list = [SIMD4<Float>]()
+        #if canImport(PADSourceRuntime)
         let points = input.map { PADSurfaceVertex(m_Position:.init(x:$0.x,y:$0.y),m_TexCoord:.init(x:$0.z,y:$0.w)) }
         var output = [PADSurfaceVertex](repeating:.init(),count:lines ? 2 : 64*16)
         let capacity = Int32(output.count)
-        var list = [SIMD4<Float>]()
         func vertex(_ i: Int) -> SIMD4<Float> {
             let v = output[i]
             return .init(v.m_Position.x,v.m_Position.y,v.m_TexCoord.x,v.m_TexCoord.y)
@@ -39,6 +39,41 @@ public struct SourceVGUIGeometry: Sendable, Equatable {
                 }
             }
         }
+        #else
+        let points = input
+        // Clip2D processes top, bottom, left and right in order. Positions
+        // and UV use the same edge parameter, including on reversed lines.
+        func emit(_ polygon: ArraySlice<SIMD4<Float>>) {
+            var input = Array(polygon)
+            for (axis, edge, lower) in [(1,t,true), (1,b,false), (0,l,true), (0,r,false)] {
+                guard let last = input.last else { return }
+                func inside(_ v: SIMD4<Float>) -> Bool { lower ? v[axis] >= edge : v[axis] < edge }
+                func intersection(_ a: SIMD4<Float>, _ z: SIMD4<Float>) -> SIMD4<Float> {
+                    let s = (edge - a[axis]) / (z[axis] - a[axis])
+                    return a + (z - a) * s
+                }
+                if lines {
+                    let a = input[0], b = input[1]
+                    let keepA = inside(a), keepB = inside(b)
+                    guard keepA || keepB else { return }
+                    if keepA != keepB { input[keepA ? 1 : 0] = intersection(a, b) }
+                } else {
+                    var output = [SIMD4<Float>]()
+                    var start = last
+                    for end in input {
+                        if inside(start) != inside(end) { output.append(intersection(start, end)) }
+                        if inside(end) { output.append(end) }
+                        start = end
+                    }
+                    input = output
+                }
+            }
+            if lines { list.append(contentsOf: input) }
+            else if input.count >= 3 {
+                for i in 2..<input.count { list.append(contentsOf: [input[0], input[i-1], input[i]]) }
+            }
+        }
+        #endif
         if lines {
             for i in stride(from:0,to:points.count,by:2) { emit(points[i...i+1]) }
         } else if points.count <= 64 {
@@ -60,8 +95,5 @@ public struct SourceVGUIGeometry: Sendable, Equatable {
         self.lines = lines
         clipped = input.contains { $0.x < l || $0.x >= r || $0.y < t || $0.y >= b }
         bounds = .init(x:Double(x0),y:Double(y0),width:Double(max(1,x1-x0)),height:Double(max(1,y1-y0)))
-        #else
-        return nil
-        #endif
     }
 }
