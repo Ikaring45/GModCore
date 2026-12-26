@@ -742,6 +742,7 @@ private extension GModDynamicEntityMetalSceneBuilder {
                 bodyValue: source.resourceID.bodyValue,
                 skinFamilyIndex: source.resourceID.skinFamilyIndex
             ),
+            ambient: source.ambient,
             colorModulation: source.colorModulation,
             renderMode: source.renderMode,
             renderFX: source.renderFX
@@ -763,6 +764,7 @@ private extension GModDynamicEntityMetalSceneBuilder {
             old.identity == new.identity &&
                 old.sourceTransform == new.transform &&
                 old.resourceID == new.resourceID &&
+                old.ambient == new.ambient &&
                 old.colorModulation == new.colorModulation &&
                 old.renderMode == new.renderMode &&
                 old.renderFX == new.renderFX

@@ -10,11 +10,9 @@ public struct SourceCanonicalPlayerMovementSettings: Equatable, Sendable {
     public var walkSpeed: Float
     public var runSpeed: Float
     public var crouchedWalkSpeed: Float
-    /// Retained for original GLua round trips. The current world-walk slice
-    /// has only fully-ducked endpoints and does not invent a timed transition.
+    /// Grounded eye transition durations in seconds, authored by the Player class.
+    /// Zero selects immediate hull and eye changes.
     public var duckSpeed: Float
-    /// Retained counterpart to `duckSpeed`; likewise not consumed until the
-    /// Source duck-time interpolation contract is implemented.
     public var unDuckSpeed: Float
     public var jumpPower: Float
 
@@ -38,9 +36,7 @@ public struct SourceCanonicalPlayerMovementSettings: Equatable, Sendable {
 
     /// Preserves the movement slice's pre-Player-ABI behavior until original
     /// gamemode Lua authors the real class values through `OnPlayerSpawn`.
-    /// Duck/unduck duration does not affect that legacy immediate-endpoint
-    /// boundary, so both retained values begin at zero rather than implying a
-    /// transition curve the movement core does not implement.
+    /// Legacy callers retain instantaneous crouch transitions.
     public static let legacyWorldWalkDefaults = Self(
         slowWalkSpeed: 320,
         walkSpeed: 320,

@@ -415,6 +415,7 @@ final class GModGameSessionModel: ObservableObject {
     @Published private(set) var lastDeliveredMessages = 0
     @Published private(set) var recentLogs: [String] = []
     @Published private(set) var playerOrigin = SourceVector3.zero
+    private var playerViewOffset = SourceVector3(0, 0, 64)
     @Published private(set) var movementStatus = "Movement idle"
     @Published private(set) var viewAngles = SourceQAngle.zero
     @Published private(set) var worldHorizontalFieldOfViewDegrees =
@@ -422,6 +423,9 @@ final class GModGameSessionModel: ObservableObject {
     @Published private(set) var worldScene: GModMetalWorldScene?
     @Published private(set) var lastRendererFailure:
         GModMetalWorldRendererFailure?
+    @Published var studioError: String?
+    @Published private(set) var dynamics: SourceDynamicsFrame = .empty
+    @Published private(set) var vehicleCamera: SourceEntityTransform?
     @Published private(set) var dynamicEntityScene:
         GModMetalDynamicEntityScene?
     @Published private(set) var firstPersonViewModelScene:
@@ -618,6 +622,8 @@ final class GModGameSessionModel: ObservableObject {
     func start(
         map: GModBundledMap,
         contentPackURL: URL? = nil,
+        studioDirectory: URL? = nil,
+        loadAddons: Bool = false,
         attestedPropPhysicsManifestURL: URL? = nil,
         languageCode: String = "en",
         languagePhrases: [String: String] = [:]
@@ -636,6 +642,9 @@ final class GModGameSessionModel: ObservableObject {
         loadingMap = map
         worldScene = nil
         worldSkyVisibility = nil
+        studioError = nil
+        dynamics = .empty
+        vehicleCamera = nil
         dynamicEntityScene = nil
         firstPersonViewModelScene = nil
         lastRendererFailure = nil
@@ -674,9 +683,12 @@ final class GModGameSessionModel: ObservableObject {
                     configuration: GModPlayableSessionConfiguration(
                         map: map,
                         contentPackURL: contentPackURL,
+                        studioDirectory: studioDirectory,
+                        loadAddons: loadAddons,
                         attestedPropPhysicsManifestURL: attestedPropPhysicsManifestURL,
                         languageCode: languageCode,
-                        languagePhrases: languagePhrases
+                        languagePhrases: languagePhrases,
+                        spawnLocalPlayer: contentPackURL != nil
                     ),
                     logger: { [weak self] realm, message in
                         // Emit on the Lua worker before the MainActor hop so
@@ -702,6 +714,7 @@ final class GModGameSessionModel: ObservableObject {
                 let mapPakFileSystem = try await lane.mapPakFileSystem(
                     expectedGeneration: snapshot.generation
                 )
+                let studioReader = try await lane.installedStudioReader(expectedGeneration: snapshot.generation)
                 let permissionTransport = try await lane
                     .permissionSessionTransport(
                         expectedGeneration: snapshot.generation
@@ -713,7 +726,7 @@ final class GModGameSessionModel: ObservableObject {
                     return
                 }
                 mapPakMountToken = runtimeFactory.mountMapPak(
-                    mapPakFileSystem
+                    mapPakFileSystem, studio: studioReader
                 )
                 recordLoadingProgress(
                     .init(stage: .preparingMaterials),
@@ -728,6 +741,7 @@ final class GModGameSessionModel: ObservableObject {
                 fixedTickCount = 0
                 lastDeliveredMessages = snapshot.startup.deliveredMessages
                 playerOrigin = snapshot.playerWalkState.origin
+                playerViewOffset = snapshot.playerWalkState.viewOffset
                 movementStatus = "Movement ready"
                 viewAngles = snapshot.playerWalkState.viewAngles
                 touchLookFrameState.reset(
@@ -747,6 +761,7 @@ final class GModGameSessionModel: ObservableObject {
                         sessionGeneration: requestedGeneration,
                         mesh: snapshot.worldMesh,
                         playerOrigin: snapshot.playerWalkState.origin,
+                        playerViewOffset: snapshot.playerWalkState.viewOffset,
                         viewAngles: snapshot.playerWalkState.viewAngles,
                         worldHorizontalFieldOfViewDegrees:
                             snapshot.worldHorizontalFieldOfViewDegrees,
@@ -867,6 +882,9 @@ final class GModGameSessionModel: ObservableObject {
                 appendLog("[CONSOLE][OK] dispatched \(count) command(s)")
             } catch {
                 if requestedGeneration == sessionGeneration {
+                    if line.lowercased().hasPrefix("pad_") {
+                        studioError = String(describing: error)
+                    }
                     appendLog(
                         "[CONSOLE][ERROR] \(GMLuaRuntime.describe(error))"
                     )
@@ -1602,8 +1620,13 @@ final class GModGameSessionModel: ObservableObject {
             fixedTickCount &+= UInt64(report.fixedTicks.count)
             lastDeliveredMessages = report.deliveredMessages
             playerOrigin = report.playerWalkState.origin
+            playerViewOffset = report.playerWalkState.viewOffset
             worldHorizontalFieldOfViewDegrees =
                 report.worldHorizontalFieldOfViewDegrees
+            if let tick = report.fixedTicks.last {
+                if tick.dynamics != dynamics { dynamics = tick.dynamics }
+                if tick.vehicleCamera != vehicleCamera { vehicleCamera = tick.vehicleCamera }
+            }
             reportMovementResults(report.fixedTicks)
             publishCameraScene()
             for tick in report.fixedTicks {
@@ -1630,7 +1653,7 @@ final class GModGameSessionModel: ObservableObject {
                 laneGeneration: activeToken.generation.lane
             )
             let hasVisibleOverlayPanels = try await lane
-                .hasVisibleClientOverlayPanels(
+                .hasVisibleClientOverlayPanels(includeHUD:true,
                     expectedGeneration: activeToken.generation.lane
                 )
             scheduleClientSurfaceRefresh(
@@ -2004,6 +2027,9 @@ final class GModGameSessionModel: ObservableObject {
         pendingDynamicEntitySceneBuild = nil
         lastDynamicEntitySourceRevision = sourceRevision
         dynamicEntitySceneBuilder.reset()
+        studioError = nil
+        dynamics = .empty
+        vehicleCamera = nil
         dynamicEntityScene = nil
     }
 
@@ -2013,6 +2039,9 @@ final class GModGameSessionModel: ObservableObject {
         pendingDynamicEntitySceneBuild = nil
         lastDynamicEntitySourceRevision = nil
         dynamicEntitySceneBuilder.reset()
+        studioError = nil
+        dynamics = .empty
+        vehicleCamera = nil
         dynamicEntityScene = nil
     }
 
@@ -2252,7 +2281,7 @@ final class GModGameSessionModel: ObservableObject {
         if request.scope == .overlay {
             do {
                 hasVisibleOverlayPanels = try await lane
-                    .hasVisibleClientOverlayPanels(
+                    .hasVisibleClientOverlayPanels(includeHUD:true,
                         expectedGeneration: request.generation.lane
                     )
             } catch {
@@ -2742,15 +2771,17 @@ final class GModGameSessionModel: ObservableObject {
             viewAngles = replacement
         }
         guard let worldScene else { return }
-        let eye = Self.cameraEye(for: playerOrigin)
+        let eye = vehicleCamera.map { SIMD3<Float>($0.origin.x, $0.origin.y, $0.origin.z) }
+            ?? Self.cameraEye(for: playerOrigin, offset: playerViewOffset)
+        let presentationAngles = vehicleCamera?.angles ?? viewAngles
         let sourceEye = SourceVector3(eye.x, eye.y, eye.z)
         let skyboxVisibility = Self.metalSkyboxVisibility(
             worldSkyVisibility?.visibility(at: sourceEye) ?? .notVisible
         )
         self.worldScene = worldScene.updatingCamera(
             eye: eye,
-            forward: Self.cameraForward(for: viewAngles),
-            up: Self.cameraUp(for: viewAngles),
+            forward: Self.cameraForward(for: presentationAngles),
+            up: Self.cameraUp(for: presentationAngles),
             skyboxVisibility: skyboxVisibility,
             verticalFieldOfViewRadians:
                 GModMetalSourceFOVContract.verticalRadians(
@@ -2767,6 +2798,7 @@ final class GModGameSessionModel: ObservableObject {
         sessionGeneration: UInt64,
         mesh: GModWorldRenderMesh,
         playerOrigin: SourceVector3,
+        playerViewOffset: SourceVector3 = SourceVector3(0, 0, 64),
         viewAngles: SourceQAngle,
         worldHorizontalFieldOfViewDegrees: Float =
             GModPlayableWorldFieldOfView.defaultHorizontalDegrees,
@@ -2846,8 +2878,22 @@ final class GModGameSessionModel: ObservableObject {
             }
             return resolution
         }
+        var probeCache: [String:SourceStudioCube] = [:]
+        // Eight 256-square RGBA16F probes, including their authored mip chains.
+        var probeBudget = 32 * 1024 * 1024
+        func probe(_ patch: String?) -> SourceStudioCube? {
+            let reader = textureResolver.sourceMaterialResolver
+            guard let patch, let path = try? reader.worldProbePath(named:patch) else { return nil }
+            if let cached = probeCache[path] { return cached }
+            guard probeBudget > 0, let cube = try? reader.worldProbe(path:path) else { return nil }
+            let cost = cube.byteCount
+            guard cost <= probeBudget else { return nil }
+            probeBudget -= cost
+            probeCache[path] = cube
+            return cube
+        }
         func resolveWorldTerrainMaterial(
-            named name: String
+            named name: String, patch: String?
         ) -> GModMetalWorldTerrainMaterial? {
             guard let resolved = try? textureResolver
                 .resolveWorldTerrainMaterial(named: name) else {
@@ -2869,6 +2915,12 @@ final class GModGameSessionModel: ObservableObject {
                 )
             }
             return GModMetalWorldTerrainMaterial(
+                lighting: resolved.lighting,
+                bump: resolved.bump.map(retainTerrainResolution),
+                bump2: resolved.bump2.map(retainTerrainResolution),
+                mask: resolved.mask.map(retainTerrainResolution),
+                bumpMaskOrWarp: resolved.bumpMaskOrWarp.map(retainTerrainResolution),
+                probe: resolved.lighting?.environment == nil ? nil : probe(patch),
                 detail: detail,
                 vertexTransition: transition
             )
@@ -2887,11 +2939,16 @@ final class GModGameSessionModel: ObservableObject {
                 range.materialName.map(resolveWorldWaterMaterial(named:))
             }
             let waterMaterial = waterResolution?.material
-            let terrainMaterial = waterSurface == nil
-                ? range.materialName.flatMap(resolveWorldTerrainMaterial(named:))
+            let glass: GModMetalReflectiveGlass? = range.isReflectiveGlass ? range.materialName.flatMap { name in
+                textureResolver.resolveGlass(named:name) { retentionBudget.retain($0) }
+            } : nil
+            let terrainMaterial = waterSurface == nil && glass == nil
+                ? range.materialName.flatMap { resolveWorldTerrainMaterial(named:$0,patch:range.sourceMaterialNames.first) }
                 : nil
             let materialResolution: GModMetalWorldMaterialResolution
-            if waterSurface != nil {
+            if glass != nil {
+                materialResolution = .notApplicable
+            } else if waterSurface != nil {
                 materialResolution = waterResolution?.resolution ?? .notApplicable
             } else if let name = range.materialName {
                 materialResolution = resolveWorldMaterial(named: name)
@@ -2913,7 +2970,9 @@ final class GModGameSessionModel: ObservableObject {
                 waterMaterial: waterMaterial,
                 terrainMaterial: terrainMaterial,
                 renderLayer: renderLayer,
-                isDisplacement: range.isDisplacement
+                isDisplacement: range.isDisplacement,
+                glass: glass,
+                movingModel: range.movingModel
             )
         }
         func metalVisibility(
@@ -3033,7 +3092,8 @@ final class GModGameSessionModel: ObservableObject {
                 identifier: "\(meshIdentifier):lightmap",
                 width: $0.width,
                 height: $0.height,
-                linearRGBA16Float: $0.linearRGBA16Float
+                linearRGBA16Float: $0.linearRGBA16Float,
+                tiles: $0.tiles
             )
         }
         let lightmapAtlasStatus: GModMetalWorldLightmapAtlasStatus
@@ -3093,8 +3153,10 @@ final class GModGameSessionModel: ObservableObject {
                     mesh.diagnostics.ignoredBumpLightFaceCount,
                 clampedChannelCount: mesh.lightmapAtlas?.clampedChannelCount ?? 0
             ),
+            shadowControl: mesh.shadowControl,
             environmentLighting: environmentLighting,
             sunSprites: sunSprites,
+            worldFog: metalSky3DFog(mesh.worldFog),
             sky3D: mesh.sky3D.map {
                 GModMetalWorldSky3D(
                     sourceOrigin: SIMD3<Float>(
@@ -3110,14 +3172,10 @@ final class GModGameSessionModel: ObservableObject {
             sky3DVisibility: sky3DVisibility,
             skyboxVisibility: metalSkyboxVisibility(
                 mesh.skyVisibility?.visibility(
-                    at: SourceVector3(
-                        playerOrigin.x,
-                        playerOrigin.y,
-                        playerOrigin.z + 64
-                    )
+                    at: playerOrigin + playerViewOffset
                 ) ?? .notVisible
             ),
-            cameraEye: cameraEye(for: playerOrigin),
+            cameraEye: cameraEye(for: playerOrigin, offset: playerViewOffset),
             cameraForward: cameraForward(for: viewAngles),
             cameraUp: cameraUp(for: viewAngles),
             verticalFieldOfViewRadians:
@@ -3129,9 +3187,10 @@ final class GModGameSessionModel: ObservableObject {
     }
 
     nonisolated private static func cameraEye(
-        for origin: SourceVector3
+        for origin: SourceVector3, offset: SourceVector3
     ) -> SIMD3<Float> {
-        SIMD3<Float>(origin.x, origin.y, origin.z + 64)
+        let eye = origin + offset
+        return SIMD3<Float>(eye.x, eye.y, eye.z)
     }
 
     nonisolated private static func metalSky3DFog(

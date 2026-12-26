@@ -23,6 +23,13 @@ private final class GModSecurityScopedResourceLease: @unchecked Sendable {
         }
     }
 
+    func validatePropManifest(against source: GModContentPackAssetSource) throws {
+        let data = try GModContentPackSelection.readManifest(
+            url, maximumBytes: GModAttestedPropPhysicsManifestLoader.Budget.iPadValidated.maximumManifestBytes
+        )
+        _ = try GModAttestedPropPhysicsManifestLoader.load(independentManifestData: data, content: source)
+    }
+
     deinit {
         if didStartAccess {
             url.stopAccessingSecurityScopedResource()
@@ -143,9 +150,10 @@ private struct GModContentPackBookmarkStore {
     static let storageKey = "GarrysPAD.ContentPack.SecurityScopedBookmark.v1"
 
     let defaults: UserDefaults
+    var key = GModContentPackBookmarkStore.storageKey
 
     func resolve() throws -> (url: URL, isStale: Bool)? {
-        guard let bookmark = defaults.data(forKey: Self.storageKey) else {
+        guard let bookmark = defaults.data(forKey: key) else {
             return nil
         }
         var isStale = false
@@ -183,11 +191,11 @@ private struct GModContentPackBookmarkStore {
             includingResourceValuesForKeys: nil,
             relativeTo: nil
         )
-        defaults.set(bookmark, forKey: Self.storageKey)
+        defaults.set(bookmark, forKey: key)
     }
 
     func clear() {
-        defaults.removeObject(forKey: Self.storageKey)
+        defaults.removeObject(forKey: key)
     }
 }
 
@@ -221,6 +229,14 @@ final class GModPlaygroundContentModel: ObservableObject {
 
     private let runtimeFactory: GModAppRuntimeFactory
     private let bookmarkStore: GModContentPackBookmarkStore
+    private let propBookmarkStore: GModContentPackBookmarkStore
+    private var propScope: GModSecurityScopedResourceLease?
+    var propPhysicsManifestURL: URL? { propScope?.url }
+
+    private func clearBookmarks() {
+        bookmarkStore.clear()
+        propBookmarkStore.clear()
+    }
     private var securityScope: GModSecurityScopedResourceLease?
     private var loadGeneration: UInt64 = 0
     private var validationCancellation: GModContentValidationCancellation?
@@ -235,6 +251,9 @@ final class GModPlaygroundContentModel: ObservableObject {
         self.settingsStore = settingsStore
             ?? GModContentSettingsStore(defaults: defaults)
         bookmarkStore = GModContentPackBookmarkStore(defaults: defaults)
+        propBookmarkStore = GModContentPackBookmarkStore(
+            defaults: defaults, key: "GarrysPAD.PropPhysics.SecurityScopedBookmark.v1"
+        )
         if self.settingsStore.automaticallyReloadsLastPack {
             reloadSavedSelection()
         } else {
@@ -252,6 +271,11 @@ final class GModPlaygroundContentModel: ObservableObject {
                 return
             }
             let lease = GModSecurityScopedResourceLease(url: saved.url)
+            let prop = try propBookmarkStore.resolve()
+            let manifestLease = prop.map { GModSecurityScopedResourceLease(url: $0.url) }
+            if prop?.isStale == true, let manifestLease {
+                try propBookmarkStore.save(url: manifestLease.url)
+            }
             if saved.isStale {
                 do {
                     try bookmarkStore.save(url: lease.url)
@@ -265,11 +289,12 @@ final class GModPlaygroundContentModel: ObservableObject {
             beginCandidateLoad(
                 url: lease.url,
                 securityScope: lease,
+                propLease: manifestLease,
                 saveBookmarkOnSuccess: false,
                 clearBookmarkOnFailure: true
             )
         } catch {
-            bookmarkStore.clear()
+            clearBookmarks()
             beginFailure(
                 "The saved Files reference is no longer available. Choose the content ZIP again. " +
                     String(describing: error)
@@ -280,10 +305,19 @@ final class GModPlaygroundContentModel: ObservableObject {
     /// Mounts a document-picker URL in place. The lease stays alive for as
     /// long as the content model can issue ZIP/VPK range reads.
     func selectContentPack(url: URL) {
-        let lease = GModSecurityScopedResourceLease(url: url)
+        selectContentFiles([url])
+    }
+
+    func selectContentFiles(_ files: [URL]) {
+        let selection: GModContentPackSelection
+        do { selection = try GModContentPackSelection(files) }
+        catch { reportSelectionFailure(error); return }
+        let lease = GModSecurityScopedResourceLease(url: selection.archive)
+        let propLease = selection.propManifest.map { GModSecurityScopedResourceLease(url: $0) }
         beginCandidateLoad(
             url: lease.url,
             securityScope: lease,
+            propLease: propLease,
             saveBookmarkOnSuccess: true,
             clearBookmarkOnFailure: false
         )
@@ -299,7 +333,7 @@ final class GModPlaygroundContentModel: ObservableObject {
 
     func forgetSelection() {
         cancelCurrentValidation(preserveReadyState: false)
-        bookmarkStore.clear()
+        clearBookmarks()
         beginMissingState()
     }
 
@@ -330,6 +364,7 @@ final class GModPlaygroundContentModel: ObservableObject {
             lines.append("Archive bytes: \(metadata.archiveByteCount.map(String.init) ?? "unavailable")")
             lines.append("Manifest: \(metadata.manifestStatus)")
             lines.append("Security scope: \(metadata.securityScopeStatus.rawValue)")
+            if let url = propPhysicsManifestURL { lines.append("IVP prop manifest: \(url.lastPathComponent)") }
             lines.append("Mounted VPKs: \(metadata.mountedVPKCount)")
         } else {
             lines.append("ZIP: none")
@@ -355,6 +390,7 @@ final class GModPlaygroundContentModel: ObservableObject {
     private func beginCandidateLoad(
         url: URL,
         securityScope replacementScope: GModSecurityScopedResourceLease,
+        propLease: GModSecurityScopedResourceLease?,
         saveBookmarkOnSuccess: Bool,
         clearBookmarkOnFailure: Bool
     ) {
@@ -429,6 +465,7 @@ final class GModPlaygroundContentModel: ObservableObject {
                     }
                     if cancellation.isCancelled { throw CancellationError() }
                     let source = try runtimeFactory.prepareContentPack(pack)
+                    try propLease?.validatePropManifest(against: source)
                     if cancellation.isCancelled { throw CancellationError() }
                     let metadata = try Self.metadata(
                         pack: pack,
@@ -444,12 +481,17 @@ final class GModPlaygroundContentModel: ObservableObject {
                 if saveBookmarkOnSuccess {
                     do {
                         try bookmarkStore.save(url: replacementScope.url)
+                        if let propLease {
+                            try propBookmarkStore.save(url: propLease.url)
+                        } else {
+                            propBookmarkStore.clear()
+                        }
                         persistenceWarning = nil
                     } catch {
                         // Do not leave a bookmark for the previously mounted
                         // ZIP while reporting that the newly active candidate
                         // could not be persisted.
-                        bookmarkStore.clear()
+                        clearBookmarks()
                         persistenceWarning =
                             "The ZIP is usable now, but must be selected again after relaunch: " +
                             String(describing: error)
@@ -458,6 +500,7 @@ final class GModPlaygroundContentModel: ObservableObject {
                 runtimeFactory.activateContentPack(result.3)
                 assetSource = result.3
                 securityScope = replacementScope
+                propScope = propLease
                 metadata = result.4
                 lastError = nil
                 lastValidationDate = Date()
@@ -481,13 +524,14 @@ final class GModPlaygroundContentModel: ObservableObject {
                 validationCancellation = nil
                 validationTask = nil
                 if clearBookmarkOnFailure {
-                    bookmarkStore.clear()
+                    clearBookmarks()
                 }
                 recordContentProblem(message)
                 if !preservedReadyContent {
                     runtimeFactory.unmountContentPack()
                     assetSource = nil
                     securityScope = nil
+                    propScope = nil
                     metadata = nil
                     state = .failed(message)
                 }
@@ -501,6 +545,7 @@ final class GModPlaygroundContentModel: ObservableObject {
         loadGeneration &+= 1
         let generation = loadGeneration
         let activeScope = securityScope
+        let propLease = propScope
         let scopeStatus = metadata?.securityScopeStatus ?? .unavailable
         let runtimeFactory = self.runtimeFactory
         let cancellation = GModContentValidationCancellation()
@@ -538,6 +583,7 @@ final class GModPlaygroundContentModel: ObservableObject {
                         maximumByteCount: 4 * 1_024 * 1_024
                     )
                     let source = try runtimeFactory.prepareContentPack(pack)
+                    try propLease?.validatePropManifest(against: source)
                     if cancellation.isCancelled { throw CancellationError() }
                     let metadata = try Self.metadata(
                         pack: pack,
@@ -614,6 +660,7 @@ final class GModPlaygroundContentModel: ObservableObject {
         runtimeFactory.unmountContentPack()
         assetSource = nil
         securityScope = nil
+        propScope = nil
         metadata = nil
         persistenceWarning = nil
         state = .missing
@@ -629,6 +676,7 @@ final class GModPlaygroundContentModel: ObservableObject {
         state = .missing
         assetSource = nil
         securityScope = nil
+        propScope = nil
         metadata = nil
         isValidatingCandidate = false
         verificationState = nil
@@ -645,6 +693,7 @@ final class GModPlaygroundContentModel: ObservableObject {
         state = .failed(message)
         assetSource = nil
         securityScope = nil
+        propScope = nil
         metadata = nil
         isValidatingCandidate = false
         verificationState = nil

@@ -1,6 +1,26 @@
 import GModLua
 
 extension GMLuaRuntime {
+    static let beforePanelEvents = ["PreDrawHUD","HUDPaintBackground","HUDPaint","PostDrawHUD"]
+    static let afterPanelEvents = ["PostRenderVGUI","DrawOverlay"]
+
+    // Query the live Lua registry so hook.Add and hook.Remove during
+    // gameplay take effect without a restart or a synthetic root panel.
+    func registeredSurfaceHooks() -> Set<String> {
+        guard realm == .client, !isClosed, case let .table(hooks) = state.getGlobal("hook"),
+              let get = try? state.rawTableValue(for:.string("GetTable"),in:hooks),
+              let result = try? state.call(get), case let .table(table)? = result.first else { return [] }
+        var events = Set<String>()
+        for event in Self.beforePanelEvents + Self.afterPanelEvents {
+            guard case let .table(entries)? = try? state.rawTableValue(for:.string(LuaString(event)),in:table),
+                  let pairs = try? state.rawTablePairs(in:entries), !pairs.isEmpty else { continue }
+            events.insert(event)
+        }
+        return events
+    }
+
+    public var hasRegisteredSurfaceHooks: Bool { !registeredSurfaceHooks().isEmpty }
+
     /// Resolves the live hook dispatcher and active gamemode for every engine
     /// event. Neither value is cached: addons may replace hook.Call and the
     /// startup orchestrator may replace GAMEMODE between host frames.
@@ -8,6 +28,10 @@ extension GMLuaRuntime {
         named event: String,
         arguments: [LuaValue] = []
     ) throws {
+        _ = try callHostHook(named: event, arguments: arguments)
+    }
+
+    func callHostHook(named event: String, arguments: [LuaValue]) throws -> [LuaValue] {
         guard !isClosed else {
             throw LuaError.runtime("cannot dispatch \(event) into a closed \(realm.rawValue) runtime")
         }
@@ -22,7 +46,7 @@ extension GMLuaRuntime {
             throw LuaError.runtime("hook.Call is \(call.typeName), expected function")
         }
         let gamemode = state.getGlobal("GAMEMODE")
-        _ = try state.call(
+        return try state.call(
             call,
             arguments: [.string(LuaString(event)), gamemode] + arguments
         )

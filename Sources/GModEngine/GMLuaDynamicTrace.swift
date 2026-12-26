@@ -291,6 +291,11 @@ public enum GMLuaDynamicTraceEngine {
     ) throws -> SourceGameTrace {
         switch request.kind {
         case .line:
+            if candidate.hullCollision != nil && !candidate.studioHitboxes.contains(where: {
+                !$0.contents.intersection(request.mask).isEmpty
+            }) {
+                return try traceHull(request,candidate:candidate,tolerance:tolerance)
+            }
             return try traceLine(
                 request,
                 candidate: candidate,
@@ -362,6 +367,13 @@ public enum GMLuaDynamicTraceEngine {
             maximum: bounds.maxs
         ) else { return result }
 
+        #if canImport(PADIVP)
+        if tolerance == SourceCollisionConstants.distanceEpsilon {
+            return try SourceIVPSimulation.gameTrace(ray: request.ray,
+                shape: SourceIVPSimulation.makeSurface(hull.physicsShape), transform: hull.transform,
+                handle: candidate.identity.handle, contents: hull.contents, surface: hull.surface)
+        }
+        #endif
         for (partIndex, part) in hull.physicsShape.parts.enumerated() {
             let planes = try convexPlanes(
                 for: part,

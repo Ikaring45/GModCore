@@ -332,7 +332,7 @@ struct SourcePhysicsConstraintQuaternion: Equatable {
         )
     }
 
-    private init(
+    init(
         localX: SourceVector3,
         localY: SourceVector3,
         localZ: SourceVector3
@@ -384,7 +384,7 @@ struct SourcePhysicsConstraintQuaternion: Equatable {
         )
     }
 
-    private init(
+    init(
         x: Float,
         y: Float,
         z: Float,

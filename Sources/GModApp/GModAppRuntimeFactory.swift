@@ -13,6 +13,7 @@ private final class GModMountedContentSource: @unchecked Sendable {
     private struct MapPakMount {
         let token: GModMapPakMountToken
         let fileSystem: SourceBSPPakFileSystem
+        let studio: GModInstalledStudioReader?
     }
 
     private let lock = NSLock()
@@ -37,13 +38,13 @@ private final class GModMountedContentSource: @unchecked Sendable {
     }
 
     func mountMapPak(
-        _ replacement: SourceBSPPakFileSystem
+        _ replacement: SourceBSPPakFileSystem, studio: GModInstalledStudioReader? = nil
     ) -> GModMapPakMountToken {
         lock.lock()
         let token = GModMapPakMountToken(
             generation: advanceContentEpochLocked()
         )
-        mapPakMount = MapPakMount(token: token, fileSystem: replacement)
+        mapPakMount = MapPakMount(token: token, fileSystem: replacement, studio: studio)
         lock.unlock()
         return token
     }
@@ -74,6 +75,7 @@ private final class GModMountedContentSource: @unchecked Sendable {
         lock.lock()
         let current = source
         let currentMapPak = mapPakMount?.fileSystem
+        let studio = mapPakMount?.studio
         lock.unlock()
         if let mapData = try currentMapPak?.data(
             for: logicalPath,
@@ -81,6 +83,11 @@ private final class GModMountedContentSource: @unchecked Sendable {
             maximumCompressedByteCount: maximumByteCount
         ) {
             return mapData
+        }
+        if let studio, logicalPath.lowercased().hasPrefix("materials/"),
+           case let .data(data) = studio.read(path: logicalPath, pathID: "GAME",
+                                               maximumBytes: Int(clamping: maximumByteCount)) {
+            return data
         }
         return try current?.data(
             for: logicalPath,
@@ -286,10 +293,10 @@ public final class GModAppRuntimeFactory: @unchecked Sendable {
     /// session owns parsing and validation; the App reuses that exact index.
     @discardableResult
     func mountMapPak(
-        _ mapPakFileSystem: SourceBSPPakFileSystem
+        _ mapPakFileSystem: SourceBSPPakFileSystem, studio: GModInstalledStudioReader? = nil
     ) -> GModMapPakMountToken {
         let token = Self.processMountedContentSource.mountMapPak(
-            mapPakFileSystem
+            mapPakFileSystem, studio: studio
         )
         clearContentCaches()
         return token

@@ -468,6 +468,16 @@ public struct SourceStudioAnimationModel: Sendable {
         fraction: SourceStudioAnimationFrameFraction = .zero,
         rootTransform: SourceStudioMatrix3x4 = .identity
     ) throws -> SourceStudioAnimationPose {
+        try evaluateChannels(animationIndex: animationIndex, frame: frame, fraction: fraction,
+                             rootTransform: rootTransform, delta: false)
+    }
+
+    // Internal form for additive Studio sequences. The caller supplies the
+    // base sequence when applying the deltas. Never publish these as a pose.
+    func evaluateChannels(animationIndex: Int, frame: Int = 0,
+                          fraction: SourceStudioAnimationFrameFraction = .zero,
+                          rootTransform: SourceStudioMatrix3x4 = .identity,
+                          delta: Bool) throws -> SourceStudioAnimationPose {
         guard animations.indices.contains(animationIndex) else {
             throw SourceStudioAnimationError.invalidAnimationIndex(
                 value: animationIndex,
@@ -486,7 +496,7 @@ public struct SourceStudioAnimationModel: Sendable {
             throw SourceStudioAnimationError.fractionalFramePastEnd(animation: animationIndex, frame: frame)
         }
 
-        if animation.isDelta {
+        if animation.isDelta != delta {
             throw SourceStudioAnimationError.unsupported(
                 .deltaAnimation(animation: animationIndex)
             )
@@ -539,8 +549,8 @@ public struct SourceStudioAnimationModel: Sendable {
             )
         }
 
-        var positions = skeleton.bones.map(\.bindPosition)
-        var rotations = skeleton.bones.map(\.bindRotation)
+        var positions = delta ? Array(repeating: SourceVector3.zero, count: skeleton.bones.count) : skeleton.bones.map(\.bindPosition)
+        var rotations = delta ? Array(repeating: SourceStudioQuaternion.identity, count: skeleton.bones.count) : skeleton.bones.map(\.bindRotation)
 
         for channel in animation.boneChannels {
             if let constantRotation = channel.constantRotation {

@@ -1,5 +1,8 @@
 import Foundation
 import GModLua
+#if canImport(PADSourceRuntime)
+import PADSourceRuntime
+#endif
 
 /// Engine definition for Garry's Mod's native physgun. The definition exists
 /// in the ordinary `weapons` registry so original Sandbox `Player:Give` and
@@ -1098,18 +1101,31 @@ public final class SourceCanonicalPhysgunGameplayController {
             .transformDirectionFromLocal(body.massProperties.massCenterLocal)
         let delta = targetMassCenter - body.massProperties
             .worldMassCenter(for: body.transform)
-        let desiredLinear = clamped(
-            delta / SourcePhysicsContract.fixedTimeStepSeconds,
-            maximumLength: Self.maximumLinearSpeed
-        )
+        #if canImport(PADSourceRuntime)
+        let angularDelta = PADShadowRotationDelta(body.transform.angles.native, held.targetAngles.native)
+        // Use the original VPhysics controller on both axes. A one-tick
+        // target and dampFactor=1 match the held-object controller defaults.
+        let inverseDT = 1 / SourcePhysicsContract.fixedTimeStepSeconds
+        let desiredLinear = SourceVector3(PADShadowVelocity(
+            body.linearVelocity.native, delta.native, Self.maximumLinearSpeed,
+            2 * Self.maximumLinearSpeed, inverseDT, 1, 0))
+        let desiredAngular = SourceVector3(PADShadowVelocity(
+            body.angularVelocity.native, angularDelta, Self.maximumAngularSpeed,
+            Self.maximumAngularSpeed, inverseDT, 1, 1))
+        #else
         let angularDelta = SourcePhysicsConstraintQuaternion(body.transform.angles)
             .localAngularDisplacement(to: SourcePhysicsConstraintQuaternion(
                 held.targetAngles
             ))
+        let desiredLinear = clamped(
+            delta / SourcePhysicsContract.fixedTimeStepSeconds,
+            maximumLength: Self.maximumLinearSpeed
+        )
         let desiredAngular = clamped(
             angularDelta / SourcePhysicsContract.fixedTimeStepSeconds,
             maximumLength: Self.maximumAngularSpeed
         )
+        #endif
         for mutation in [
             SourcePhysicsBodyMutation.setMotionEnabled(true),
             .wake,

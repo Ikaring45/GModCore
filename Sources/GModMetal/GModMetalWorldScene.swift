@@ -1,4 +1,5 @@
 import Foundation
+import GModEngine
 
 /// Source's `fov_desired` is authored as a horizontal angle for a 4:3 base
 /// viewport. Metal's perspective matrix accepts a vertical angle; feeding it
@@ -13,6 +14,10 @@ public enum GModMetalSourceFOVContract {
               baseHorizontalDegrees < 180,
               baseAspectRatio.isFinite,
               baseAspectRatio > 0 else { return nil }
+        if let native = SourceNativeView.verticalFOV(
+            horizontalDegrees: baseHorizontalDegrees, aspect: baseAspectRatio) {
+            return native
+        }
         let horizontal = baseHorizontalDegrees * .pi / 180
         return 2 * atan(tan(horizontal * 0.5) / baseAspectRatio)
     }
@@ -1148,13 +1153,37 @@ public struct GModMetalWorldVertexTransitionMaterial: Sendable, Equatable {
 }
 
 public struct GModMetalWorldTerrainMaterial: Sendable, Equatable {
+    public let lighting: GMLuaSourceSurfaceLighting?
+    public let bump, bump2: GModMetalWorldMaterialResolution?
+    public let mask, bumpMaskOrWarp: GModMetalWorldMaterialResolution?
+    public let probe: SourceStudioCube?
+    public let baseUV, secondUV, bumpUV, auxiliaryUV: GModMetalWorldUVTransform
     public let detail: GModMetalWorldDetailMaterial?
     public let vertexTransition: GModMetalWorldVertexTransitionMaterial?
 
     public init(
+        lighting: GMLuaSourceSurfaceLighting? = nil,
+        bump: GModMetalWorldMaterialResolution? = nil,
+        bump2: GModMetalWorldMaterialResolution? = nil,
+        mask: GModMetalWorldMaterialResolution? = nil,
+        bumpMaskOrWarp: GModMetalWorldMaterialResolution? = nil,
+        probe: SourceStudioCube? = nil,
         detail: GModMetalWorldDetailMaterial? = nil,
         vertexTransition: GModMetalWorldVertexTransitionMaterial? = nil
     ) {
+        self.lighting = lighting
+        self.bump = bump
+        self.bump2 = bump2
+        self.mask = mask
+        self.bumpMaskOrWarp = bumpMaskOrWarp
+        self.probe = probe
+        func transform(_ matrix: SourceVMTMatrix?) -> GModMetalWorldUVTransform {
+            GModMetalSurfaceSourceMaterialResolver.makeUVTransform(matrix,scale:1) ?? .identity
+        }
+        baseUV = transform(lighting?.baseTransform)
+        secondUV = transform(lighting?.baseTransform2)
+        bumpUV = transform(lighting?.bumpTransform)
+        auxiliaryUV = transform(lighting?.auxiliaryTransform)
         self.detail = detail
         self.vertexTransition = vertexTransition
     }
@@ -1173,6 +1202,8 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
     public let terrainMaterial: GModMetalWorldTerrainMaterial?
     public let renderLayer: GModMetalWorldRenderLayer
     public let isDisplacement: Bool
+    public let glass: GModMetalReflectiveGlass?
+    public let movingModel: Int?
     /// A real BSP displacement in the normal world is the only range allowed
     /// onto the derivative terrain minification path. This excludes water and
     /// both Source sky layers even if their VMT uses a terrain-capable shader.
@@ -1200,7 +1231,9 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
         waterMaterial: GModMetalWorldWaterMaterial? = nil,
         terrainMaterial: GModMetalWorldTerrainMaterial? = nil,
         renderLayer: GModMetalWorldRenderLayer = .world,
-        isDisplacement: Bool = false
+        isDisplacement: Bool = false,
+        glass: GModMetalReflectiveGlass? = nil,
+        movingModel: Int? = nil
     ) {
         self.materialName = materialName
         self.firstIndex = firstIndex
@@ -1210,9 +1243,11 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
         self.terrainMaterial = terrainMaterial
         self.renderLayer = renderLayer
         self.isDisplacement = isDisplacement
+        self.glass = glass
+        self.movingModel = movingModel
         if let bitmap {
             materialResolution = .resolved(bitmap)
-        } else if waterSurface != nil || materialName == nil {
+        } else if waterSurface != nil || glass != nil || materialName == nil {
             materialResolution = .notApplicable
         } else {
             materialResolution = .sourceMissing
@@ -1233,7 +1268,9 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
         waterMaterial: GModMetalWorldWaterMaterial? = nil,
         terrainMaterial: GModMetalWorldTerrainMaterial? = nil,
         renderLayer: GModMetalWorldRenderLayer = .world,
-        isDisplacement: Bool = false
+        isDisplacement: Bool = false,
+        glass: GModMetalReflectiveGlass? = nil,
+        movingModel: Int? = nil
     ) {
         self.materialName = materialName
         self.firstIndex = firstIndex
@@ -1244,6 +1281,8 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
         self.terrainMaterial = terrainMaterial
         self.renderLayer = renderLayer
         self.isDisplacement = isDisplacement
+        self.glass = glass
+        self.movingModel = movingModel
         let skybox = renderLayer == .sky2D
             ? Self.skyboxBinding(for: materialName)
             : nil
@@ -1315,32 +1354,9 @@ public struct GModMetalWorldPotentialVisibility: Sendable, Equatable {
         guard clusterCount > 0,
               pvsOffsets.count == clusterCount,
               pvsOffsets.indices.contains(cluster) else { return false }
-        let rowByteCount = (clusterCount + 7) / 8
-        if row.count != rowByteCount {
-            row = [UInt8](repeating: 0, count: rowByteCount)
-        }
-        var output = 0
-        var cursor = pvsOffsets[cluster]
-        while output < rowByteCount {
-            guard encodedBytes.indices.contains(cursor) else { return false }
-            let value = encodedBytes[cursor]
-            cursor += 1
-            if value != 0 {
-                row[output] = value
-                output += 1
-                continue
-            }
-            guard encodedBytes.indices.contains(cursor) else { return false }
-            let runLength = Int(encodedBytes[cursor])
-            cursor += 1
-            guard runLength > 0,
-                  runLength <= rowByteCount - output else { return false }
-            for index in output..<(output + runLength) {
-                row[index] = 0
-            }
-            output += runLength
-        }
-        return true
+        return SourceSceneVisibility.decodeRow(
+            encodedBytes, offset: pvsOffsets[cluster], clusters: clusterCount, into: &row
+        )
     }
 
     func contains(_ cluster: Int, inDecodedRow row: [UInt8]) -> Bool {
@@ -1575,6 +1591,11 @@ final class GModMetalWorldVisibilityWorkspace {
             return failOpen(for: viewKey)
         }
 
+        // Bounds, camera and six planes must share the same coordinate system.
+        func vec(_ v: SIMD3<Float>) -> SourceVector3 { .init(v.x, v.y, v.z) }
+        let nativePlanes = SourceNativeFrustum(eye: vec(metalCameraEye), forward: vec(basis.forward),
+            right: vec(basis.right), up: vec(basis.up), verticalRadians: verticalFieldOfViewRadians,
+            aspect: aspectRatio, near: nearPlane, far: farPlane)
         var sourceIndexCount = 0
         var previousMaterialRangeIndex = -1
         var previousSpanEnd = 0
@@ -1659,7 +1680,8 @@ final class GModMetalWorldVisibilityWorkspace {
                 }
             }
             guard pvsVisible,
-                  Self.intersectsFrustum(
+                  nativePlanes?.intersects(minimum: vec(span.metalMinimum), maximum: vec(span.metalMaximum))
+                  ?? Self.intersectsFrustum(
                     minimum: span.metalMinimum,
                     maximum: span.metalMaximum,
                     eye: metalCameraEye,
@@ -1950,17 +1972,20 @@ public struct GModMetalWorldLightmapAtlas: Sendable, Equatable {
     public let height: Int
     /// Native little-endian RGBA16Float texels in Source linear-light space.
     public let linearRGBA16Float: Data
+    public let tiles: [SourceLightmapTile]
 
     public init(
         identifier: String,
         width: Int,
         height: Int,
-        linearRGBA16Float: Data
+        linearRGBA16Float: Data,
+        tiles: [SourceLightmapTile] = []
     ) {
         self.identifier = identifier
         self.width = width
         self.height = height
         self.linearRGBA16Float = linearRGBA16Float
+        self.tiles = tiles
     }
 }
 
@@ -2068,8 +2093,10 @@ public struct GModMetalWorldScene: Sendable, Equatable {
     public let materialDiagnostics: GModMetalWorldMaterialDiagnostics
     public let lightmapAtlas: GModMetalWorldLightmapAtlas?
     public let lightmapDiagnostics: GModMetalWorldLightmapDiagnostics
+    public let shadowControl: SourceShadowControl?
     public let environmentLighting: GModMetalWorldEnvironmentLighting?
     public let sunSprites: [GModMetalWorldSunSprite]
+    public let worldFog: GModMetalWorldSky3DFog?
     public let sky3D: GModMetalWorldSky3D?
     public let worldVisibility: GModMetalWorldVisibility?
     public let sky3DVisibility: GModMetalSky3DVisibility?
@@ -2109,8 +2136,10 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         materialRanges: [GModMetalWorldMaterialRange] = [],
         lightmapAtlas: GModMetalWorldLightmapAtlas? = nil,
         lightmapDiagnostics: GModMetalWorldLightmapDiagnostics = .init(),
+        shadowControl: SourceShadowControl? = nil,
         environmentLighting: GModMetalWorldEnvironmentLighting? = nil,
         sunSprites: [GModMetalWorldSunSprite] = [],
+        worldFog: GModMetalWorldSky3DFog? = nil,
         sky3D: GModMetalWorldSky3D? = nil,
         worldVisibility: GModMetalWorldVisibility? = nil,
         sky3DVisibility: GModMetalSky3DVisibility? = nil,
@@ -2142,8 +2171,10 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         self.materialDiagnostics = Self.makeMaterialDiagnostics(materialRanges)
         self.lightmapAtlas = lightmapAtlas
         self.lightmapDiagnostics = lightmapDiagnostics
+        self.shadowControl = shadowControl
         self.environmentLighting = environmentLighting
         self.sunSprites = sunSprites
+        self.worldFog = worldFog
         self.sky3D = sky3D
         self.worldVisibility = worldVisibility
         self.sky3DVisibility = sky3DVisibility
@@ -2181,8 +2212,10 @@ public struct GModMetalWorldScene: Sendable, Equatable {
             materialRanges: materialRanges,
             lightmapAtlas: lightmapAtlas,
             lightmapDiagnostics: lightmapDiagnostics,
+            shadowControl: shadowControl,
             environmentLighting: environmentLighting,
             sunSprites: sunSprites,
+            worldFog: worldFog,
             sky3D: sky3D,
             worldVisibility: worldVisibility,
             sky3DVisibility: sky3DVisibility,
@@ -2217,8 +2250,10 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         materialRanges: [GModMetalWorldMaterialRange],
         lightmapAtlas: GModMetalWorldLightmapAtlas?,
         lightmapDiagnostics: GModMetalWorldLightmapDiagnostics,
+        shadowControl: SourceShadowControl?,
         environmentLighting: GModMetalWorldEnvironmentLighting?,
         sunSprites: [GModMetalWorldSunSprite],
+        worldFog: GModMetalWorldSky3DFog?,
         sky3D: GModMetalWorldSky3D?,
         worldVisibility: GModMetalWorldVisibility?,
         sky3DVisibility: GModMetalSky3DVisibility?,
@@ -2242,8 +2277,10 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         self.materialDiagnostics = Self.makeMaterialDiagnostics(materialRanges)
         self.lightmapAtlas = lightmapAtlas
         self.lightmapDiagnostics = lightmapDiagnostics
+        self.shadowControl = shadowControl
         self.environmentLighting = environmentLighting
         self.sunSprites = sunSprites
+        self.worldFog = worldFog
         self.sky3D = sky3D
         self.worldVisibility = worldVisibility
         self.sky3DVisibility = sky3DVisibility

@@ -42,6 +42,7 @@ public final class SourceBSPDetailedWorldCollisionProvider:
 {
     private struct DisplacementGroup {
         let contents: SourceContents
+        let surface: SourceTraceSurface
         let environment: SourceDeterministicPhysicsEnvironment
     }
 
@@ -49,12 +50,15 @@ public final class SourceBSPDetailedWorldCollisionProvider:
     public let tolerance: Float
     public let worldIdentity: SourceCanonicalEntityIdentity?
 
+    private let brushState: SourceBrushState?
+    private let inlineBrushes: [SourceInlineBrush]
     private let brushWorkspace: SourceBSPTraceWorkspace
     private let displacementGroups: [DisplacementGroup]
     private var nextQuerySequence: UInt64 = 1
 
     public init(
         bsp: SourceBSP,
+        brushState: SourceBrushState? = nil,
         staticPhysicsAsset: SourceBSPAttestedStaticPhysicsAsset,
         worldIdentity: SourceCanonicalEntityIdentity? = nil,
         tolerance: Float = SourceCollisionConstants.distanceEpsilon,
@@ -78,7 +82,11 @@ public final class SourceBSPDetailedWorldCollisionProvider:
         )
         let firstDisplacementPart =
             staticPhysicsAsset.includedBrushIndices.count
-        var partsByContents: [SourceContents: [SourceDeterministicPhysicsStaticMeshPart]] = [:]
+        struct GroupKey: Hashable {
+            let contents: SourceContents
+            let textureInfoIndex: Int
+        }
+        var partsByContents: [GroupKey: [SourceDeterministicPhysicsStaticMeshPart]] = [:]
         for (offset, faceIndex) in
             staticPhysicsAsset.includedDisplacementFaceIndices.enumerated()
         {
@@ -103,16 +111,19 @@ public final class SourceBSPDetailedWorldCollisionProvider:
                 throw SourceBSPDetailedWorldCollisionProviderError
                     .assetDoesNotMatchBSP
             }
-            partsByContents[contents, default: []].append(part)
+            let key = GroupKey(contents: contents, textureInfoIndex: Int(bsp.faces[faceIndex].textureInfoIndex))
+            partsByContents[key, default: []].append(part)
         }
 
         var groups: [DisplacementGroup] = []
         groups.reserveCapacity(partsByContents.count)
-        for contents in partsByContents.keys.sorted(by: {
-            $0.rawValue < $1.rawValue
+        for key in partsByContents.keys.sorted(by: {
+            $0.contents.rawValue == $1.contents.rawValue
+                ? $0.textureInfoIndex < $1.textureInfoIndex : $0.contents.rawValue < $1.contents.rawValue
         }) {
+            let contents = key.contents
             let geometry = try SourceDeterministicPhysicsStaticGeometry(
-                parts: partsByContents[contents]!
+                parts: partsByContents[key]!
             )
             let scene = try SourceDeterministicPhysicsStaticScene(
                 bodyID: worldBodyID,
@@ -121,6 +132,11 @@ public final class SourceBSPDetailedWorldCollisionProvider:
             )
             groups.append(DisplacementGroup(
                 contents: contents,
+                surface: bsp.textureInfo.indices.contains(key.textureInfoIndex)
+                    ? SourceTraceSurface(name: bsp.textureName(forTextureDataIndex:
+                        Int(bsp.textureInfo[key.textureInfoIndex].textureDataIndex)) ?? "**empty**",
+                        flags: UInt16(truncatingIfNeeded: bsp.textureInfo[key.textureInfoIndex].flags))
+                    : SourceTraceSurface(),
                 environment: SourceDeterministicPhysicsEnvironment(
                     staticCollisionScene: scene
                 )
@@ -130,6 +146,8 @@ public final class SourceBSPDetailedWorldCollisionProvider:
         self.bsp = bsp
         self.tolerance = tolerance
         self.worldIdentity = worldIdentity
+        self.brushState = brushState
+        inlineBrushes = try SourceInlineBrush.read(bsp).filter(\.solid)
         self.brushWorkspace = brushWorkspace
         displacementGroups = groups
     }
@@ -160,9 +178,19 @@ public final class SourceBSPDetailedWorldCollisionProvider:
             ray,
             kind: ray.isRay ? .line : .hull,
             mask: mask,
-            collisionGroup: 0,
+            collisionGroup: 8,
             worldIdentity: worldIdentity
         )
+    }
+
+    /// PerformLinearPush temporarily unlinks the pusher. Exclude just this
+    /// model in this query without changing the concurrent CLIENT snapshot.
+    public func tracePush(_ ray: SourceRay, ignoring model: Int,
+                          world: SourceCanonicalEntityIdentity, frame: SourceBrushFrame) throws -> SourceGameTrace {
+        try trace(ray,kind:.hull,mask:SourceWorldWalkSolver.playerMask,collisionGroup:8,
+                  worldIdentity:world,brushOverride:inlineBrushes.filter {
+                      frame.root(of:$0.modelIndex) != frame.root(of:model)
+                  }.map(frame.placed))
     }
 
     /// Point contents deliberately remains the BSP leaf/brush result. An open
@@ -172,7 +200,7 @@ public final class SourceBSPDetailedWorldCollisionProvider:
         at point: SourceVector3,
         mask: SourceContents
     ) throws -> SourceContents {
-        try bsp.worldPointContents(at: point, mask: mask)
+        try SourceInlineBrush.walkContents(bsp,brushes:brushState?.place(inlineBrushes) ?? inlineBrushes,point:point,mask:mask)
     }
 
     private func trace(
@@ -180,14 +208,12 @@ public final class SourceBSPDetailedWorldCollisionProvider:
         kind: GMLuaTraceKind,
         mask: SourceContents,
         collisionGroup: Int32,
-        worldIdentity: SourceCanonicalEntityIdentity
+        worldIdentity: SourceCanonicalEntityIdentity,
+        brushOverride: [SourceInlineBrush]? = nil
     ) throws -> SourceGameTrace {
-        var result = try bsp.traceWorld(
-            ray,
-            mask: mask,
-            tolerance: tolerance,
-            workspace: brushWorkspace
-        )
+        var result = try SourceInlineBrush.traceMap(bsp,
+            brushes:brushOverride ?? brushState?.place(inlineBrushes) ?? inlineBrushes,ray:ray,mask:mask,
+            collisionGroup:collisionGroup,tolerance:tolerance,workspace:brushWorkspace)
         if result.didHit {
             result.entityHandle = worldIdentity.handle
         } else {
@@ -247,7 +273,8 @@ public final class SourceBSPDetailedWorldCollisionProvider:
                 hit: hit,
                 ray: ray,
                 contents: group.contents,
-                worldIdentity: worldIdentity
+                worldIdentity: worldIdentity,
+                surface: group.surface
             )
             merge(candidate, into: &result)
         }
@@ -258,7 +285,8 @@ public final class SourceBSPDetailedWorldCollisionProvider:
         hit: SourcePhysicsQueryHitSnapshot,
         ray: SourceRay,
         contents: SourceContents,
-        worldIdentity: SourceCanonicalEntityIdentity
+        worldIdentity: SourceCanonicalEntityIdentity,
+        surface: SourceTraceSurface
     ) -> SourceGameTrace {
         var trace = SourceGameTrace(ray: ray)
         trace.fraction = hit.fraction
@@ -268,6 +296,7 @@ public final class SourceBSPDetailedWorldCollisionProvider:
             distance: hit.normal.dot(hit.position)
         )
         trace.contents = contents
+        trace.surface = surface
         trace.displacementFlags = SourceDisplacementTraceFlags.surface
         trace.startSolid = hit.startedSolid
         trace.allSolid = hit.allSolid

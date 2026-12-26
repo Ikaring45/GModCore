@@ -98,6 +98,7 @@ public enum GModStudioBodyGroupResolutionError: Error, Sendable, Equatable,
 /// I/O and host-budget failures remain unavailable and are never promoted to a
 /// valid `util.IsValidModel` answer.
 public final class GModStudioModelRepository: @unchecked Sendable {
+    let studioReader: (any SourceStudioBoundedAssetReading)?
     private struct CacheKey: Hashable {
         let normalizedModelPath: String
         let requirementDiscriminator: UInt8
@@ -130,6 +131,7 @@ public final class GModStudioModelRepository: @unchecked Sendable {
         variant: GModStudioModelVTXVariant = .directX90,
         cachePolicy: GModStudioModelRepositoryCachePolicy = .initialIpadProp
     ) {
+        self.studioReader = reader
         let loader = SourceStudioModelAssetLoader(reader: reader, budget: budget)
         self.variant = variant
         self.cachePolicy = cachePolicy
@@ -164,6 +166,7 @@ public final class GModStudioModelRepository: @unchecked Sendable {
         self.variant = variant
         self.cachePolicy = cachePolicy
         self.decodeRootMesh = decodeRootMesh
+        self.studioReader = nil
         self.loadAsset = loadAsset
     }
 

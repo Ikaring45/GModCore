@@ -245,7 +245,7 @@ public enum GModStudioAnimatedRenderableModelCompiler {
     }
 }
 
-private extension GModStudioAnimatedRenderableModelCompiler {
+extension GModStudioAnimatedRenderableModelCompiler {
     static func validateIdentity(
         renderable: GModStudioRenderableModelSnapshot,
         sourceMesh: SourceStudioModelMeshSnapshot,

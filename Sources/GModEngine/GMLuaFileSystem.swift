@@ -300,14 +300,23 @@ public final class GMLuaHostDirectoryFileSystem: LuaVirtualFileSystem, @unchecke
     }
 
     public func readFile(at path: String) throws -> Data {
-        let url = try resolve(path, allowMissingLeaf: false)
+        try readFile(at:path,maximumBytes:Int.max)
+    }
+
+    func readFile(at path: String, maximumBytes: Int) throws -> Data {
+        let url = try resolve(path, allowMissingLeaf:false)
         var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+        guard FileManager.default.fileExists(atPath:url.path,isDirectory:&isDirectory),
               !isDirectory.boolValue else {
             throw GMLuaFileSystemError.fileNotFound(path)
         }
         readOnlyCache?.recordDataRead()
-        return try Data(contentsOf: url)
+        if maximumBytes == Int.max { return try Data(contentsOf:url) }
+        let file = try FileHandle(forReadingFrom:url)
+        defer { try? file.close() }
+        guard try file.seekToEnd() <= UInt64(maximumBytes) else { throw GMLuaGMAArchive.Failure.limit }
+        try file.seek(toOffset:0)
+        return try file.read(upToCount:maximumBytes) ?? Data()
     }
 
     public func writeFile(_ data: Data, at path: String) throws {

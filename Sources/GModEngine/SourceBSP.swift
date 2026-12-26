@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(PADSourceRuntime)
+import PADSourceRuntime
+#endif
 
 // Binary layout references: Valve Source SDK 2013, commit
 // c8f4c6351162fbff83bfa5a428d45d1e6eed3824, from
@@ -234,12 +237,17 @@ public struct SourceBSPRGBExponent: Sendable, Equatable {
     /// `2^exponent / 255`, so each byte mantissa becomes linear light while
     /// HDR samples can truthfully remain above one.
     public var linearColor: SourceBSPVector3 {
+        #if canImport(PADSourceRuntime)
+        let c = PADLinearLight(red, green, blue, Int32(exponent))
+        return SourceBSPVector3(x: c.x, y: c.y, z: c.z)
+        #else
         let scale = Float(pow(2.0, Double(exponent))) / 255
         return SourceBSPVector3(
             x: Float(red) * scale,
             y: Float(green) * scale,
             z: Float(blue) * scale
         )
+        #endif
     }
 }
 
@@ -468,7 +476,7 @@ public struct SourceBSPEntityText: Sendable, Equatable {
 
 /// A zero-copy typed view of one ColorRGBExp32 BSP lighting lump.
 public struct SourceBSPLighting: Sendable, Equatable {
-    private let encodedSamples: Data
+    fileprivate let encodedSamples: Data
 
     fileprivate init(encodedSamples: Data) {
         self.encodedSamples = encodedSamples
@@ -564,6 +572,41 @@ public struct SourceBSPFaceLightmap: Sendable, Equatable {
             normalizedU: (s + 0.5) / Float(width),
             normalizedV: (t + 0.5) / Float(height)
         )
+    }
+
+    /// Accumulate a single plane across every style. For SURF_BUMPLIGHT
+    /// the order within each style is base, tangent light 1, 2, 3.
+    public func basePlane(weights: [Float], bumpSample: Int = 0) -> [SourceVector3]? {
+        guard bumpSample >= 0, bumpSample < bumpSampleCount else { return nil }
+        let count = width * height
+        guard count > 0, count <= Int32.max, weights.count == styleCount,
+              (1...4).contains(styleCount), bumpSampleCount == 1 || bumpSampleCount == 4,
+              weights.allSatisfy({ $0.isFinite && $0 >= 0 }),
+              encodedByteOffset >= 0, encodedByteOffset <= lighting.byteCount,
+              count <= (lighting.byteCount - encodedByteOffset) / 4 / styleCount / bumpSampleCount
+              else { return nil }
+        #if canImport(PADSourceRuntime)
+        var output = Array(repeating: PADVec3(), count: count)
+        lighting.encodedSamples.withUnsafeBytes { bytes in
+            let start = bytes.bindMemory(to: UInt8.self).baseAddress! + encodedByteOffset + 4 * bumpSample * count
+            weights.withUnsafeBufferPointer { w in
+                output.withUnsafeMutableBufferPointer { colors in
+                    PADLightPlane(start, Int32(count), Int32(styleCount), Int32(bumpSampleCount),
+                                  w.baseAddress, colors.baseAddress)
+                }
+            }
+        }
+        return output.map { SourceVector3($0) }
+        #else
+        var result = Array(repeating: SourceVector3.zero, count: count)
+        for style in weights.indices where weights[style] > 0 {
+            for i in 0..<count {
+                guard let c = sample(style: style, bumpSample:bumpSample, x: i % width, y: i / width)?.linearColor else { return nil }
+                result[i] += SourceVector3(c.x, c.y, c.z) * weights[style]
+            }
+        }
+        return result
+        #endif
     }
 
     public func sample(
@@ -1322,9 +1365,18 @@ public struct SourceBSP: Sendable, Equatable {
             }
         }
 
+        let collisionTextureData = textureData
+        let collisionTextureNames = textureNames
         prebuiltWorldCollision = Self.makeWorldCollision(
             planes: planes,
-            textureInfo: textureInfo,
+            surfaces: textureInfo.map { info in
+                let dataIndex = Int(info.textureDataIndex)
+                let nameIndex = dataIndex >= 0 && dataIndex < collisionTextureData.count
+                    ? Int(collisionTextureData[dataIndex].nameStringTableID) : -1
+                return SourceTraceSurface(name: collisionTextureNames.indices.contains(nameIndex)
+                    ? collisionTextureNames[nameIndex] : "**empty**",
+                    flags: UInt16(truncatingIfNeeded: info.flags))
+            },
             brushes: brushes,
             brushSides: brushSides
         )
@@ -1665,7 +1717,7 @@ public struct SourceBSP: Sendable, Equatable {
 
     private static func makeWorldCollision(
         planes: [SourceBSPPlane],
-        textureInfo: [SourceBSPTextureInfo],
+        surfaces: [SourceTraceSurface],
         brushes: [SourceBSPBrush],
         brushSides: [SourceBSPBrushSide]
     ) -> SourceCollisionWorld {
@@ -1675,7 +1727,7 @@ public struct SourceBSP: Sendable, Equatable {
             primitives.append(.convexBrush(makeConvexBrush(
                 at: brushIndex,
                 planes: planes,
-                textureInfo: textureInfo,
+                surfaces: surfaces,
                 brushes: brushes,
                 brushSides: brushSides
             )))
@@ -1686,7 +1738,7 @@ public struct SourceBSP: Sendable, Equatable {
     private static func makeConvexBrush(
         at brushIndex: Int,
         planes: [SourceBSPPlane],
-        textureInfo: [SourceBSPTextureInfo],
+        surfaces: [SourceTraceSurface],
         brushes: [SourceBSPBrush],
         brushSides: [SourceBSPBrushSide]
     ) -> SourceConvexBrush {
@@ -1704,7 +1756,7 @@ public struct SourceBSP: Sendable, Equatable {
         }
         let firstSurface: SourceTraceSurface
         if let firstRealSide = sides.first(where: { $0.bevel == 0 }) {
-            firstSurface = surface(for: firstRealSide, textureInfo: textureInfo)
+            firstSurface = surface(for: firstRealSide, surfaces: surfaces)
         } else {
             firstSurface = SourceTraceSurface()
         }
@@ -1712,7 +1764,7 @@ public struct SourceBSP: Sendable, Equatable {
             // Bevels are collision-only planes; preserve the first real side's
             // metadata if one becomes the entering clip plane.
             side.bevel == 0
-                ? surface(for: side, textureInfo: textureInfo)
+                ? surface(for: side, surfaces: surfaces)
                 : firstSurface
         }
         return SourceConvexBrush(
@@ -1720,17 +1772,17 @@ public struct SourceBSP: Sendable, Equatable {
             contents: SourceContents(rawValue: UInt32(bitPattern: brush.contents)),
             surface: firstSurface,
             entityHandle: SourceBaseHandle(entryIndex: 0, serialNumber: 0),
-            planeSurfaces: planeSurfaces
+            planeSurfaces: planeSurfaces,
+            bevels: sides.map { $0.bevel != 0 }
         )
     }
 
     private static func surface(
         for side: SourceBSPBrushSide,
-        textureInfo: [SourceBSPTextureInfo]
+        surfaces: [SourceTraceSurface]
     ) -> SourceTraceSurface {
         guard side.textureInfoIndex >= 0 else { return SourceTraceSurface() }
-        let info = textureInfo[Int(side.textureInfoIndex)]
-        return SourceTraceSurface(flags: UInt16(truncatingIfNeeded: info.flags))
+        return surfaces[Int(side.textureInfoIndex)]
     }
 
     private static func vector(_ value: SourceBSPVector3) -> SourceVector3 {

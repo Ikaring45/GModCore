@@ -292,13 +292,24 @@ public struct SourceConvexBrush: Equatable, Sendable {
     /// clipper attaches the surface belonging to the exact entering plane
     /// instead of inferring it later from floating-point plane equality.
     public let planeSurfaces: [SourceTraceSurface]?
+    public let bevels: [Bool]?
+    #if canImport(PADSourceRuntime)
+    fileprivate let nativeBrush: SourceNativeBrush
+    #endif
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.planes == rhs.planes && lhs.contents == rhs.contents &&
+        lhs.surface == rhs.surface && lhs.entityHandle == rhs.entityHandle &&
+        lhs.planeSurfaces == rhs.planeSurfaces && lhs.bevels == rhs.bevels
+    }
 
     public init(
         planes: [SourcePlane],
         contents: SourceContents = .solid,
         surface: SourceTraceSurface = SourceTraceSurface(),
         entityHandle: SourceBaseHandle? = nil,
-        planeSurfaces: [SourceTraceSurface]? = nil
+        planeSurfaces: [SourceTraceSurface]? = nil,
+        bevels: [Bool]? = nil
     ) {
         precondition(!planes.isEmpty, "A Source convex brush needs at least one plane")
         precondition(
@@ -310,6 +321,11 @@ public struct SourceConvexBrush: Equatable, Sendable {
         self.surface = surface
         self.entityHandle = entityHandle
         self.planeSurfaces = planeSurfaces
+        precondition(bevels == nil || bevels?.count == planes.count)
+        self.bevels = bevels
+        #if canImport(PADSourceRuntime)
+        nativeBrush = SourceNativeBrush(planes: planes, bevels: bevels, contents: contents)
+        #endif
     }
 }
 
@@ -471,8 +487,13 @@ public struct SourceCollisionWorld: Equatable, Sendable {
         switch primitive {
         case let .axisAlignedBox(collider):
             return trace(ray, against: collider, tolerance: tolerance)
+        #if canImport(PADSourceRuntime)
+        case let .convexBrush(brush):
+            return brush.nativeBrush.trace(ray, tolerance: tolerance, brush: brush)
+        #else
         case .convexBrush:
             return traceConvexBrush(ray, against: primitive, tolerance: tolerance)
+        #endif
         }
     }
 

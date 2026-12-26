@@ -24,7 +24,7 @@ enum GMLuaVGUIResourceSchemeCheckButton {
     private static let source = """
         return function(p, c)
             p:SetDoubleClickingEnabled(false)
-            local checked = false
+            local checked = p.GetChecked and p:GetChecked() or false
             function p:GetChecked() return checked end
             function p:SetChecked(value) checked = value and true or false end
             function p:DoClick() self:SetChecked(not checked) end

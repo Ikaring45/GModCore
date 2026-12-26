@@ -434,7 +434,7 @@ public final class GMLuaVPKArchive: @unchecked Sendable {
         }
     }
 
-    private static func crc32(_ data: Data) -> UInt32 {
+    static func crc32(_ data: Data) -> UInt32 {
         var crc = UInt32.max
         for byte in data {
             crc ^= UInt32(byte)

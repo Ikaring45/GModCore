@@ -277,11 +277,13 @@ public protocol GModMetalSurfaceTextRasterizing: Sendable {
 }
 
 public struct GModMetalSurfaceSolidRectangle: Sendable, Equatable {
+    public internal(set) var geometry: SourceVGUIGeometry? = nil
     public let frame: GModMetalSurfaceRect
     public let color: GModMetalSurfaceColor
 }
 
 public struct GModMetalSurfaceTexturedRectangle: Sendable, Equatable {
+    public let geometry: SourceVGUIGeometry?
     public let frame: GModMetalSurfaceRect
     public let uv: GModMetalSurfaceRect
     public let textureName: String
@@ -297,8 +299,10 @@ public struct GModMetalSurfaceTexturedRectangle: Sendable, Equatable {
         color: GModMetalSurfaceColor,
         bitmap: GModMetalSurfaceBitmap,
         minificationFilter: GMLuaTextureFilter? = nil,
-        magnificationFilter: GMLuaTextureFilter? = nil
+        magnificationFilter: GMLuaTextureFilter? = nil,
+        geometry: SourceVGUIGeometry? = nil
     ) {
+        self.geometry = geometry
         self.frame = frame
         self.uv = uv
         self.textureName = textureName
@@ -573,10 +577,28 @@ public struct GModMetalSurfaceScene: Sendable, Equatable {
             }
         }
 
-        for (index, command) in snapshot.commands
+        for (index, incoming) in snapshot.commands
             .prefix(processedCommandCount)
             .enumerated() {
+            // Keep texture admission, filters and ordering identical for
+            // quads and VGUI geometry. The renderer uses the actual clipped
+            // vertices; the bounds only participate in visibility checks.
+            let shape: SourceVGUIGeometry?
+            let command: GMLuaSurfaceDrawCommand
+            if case let .geometry(vertices,texture,color,clip) = incoming {
+                shape = vertices
+                if let texture {
+                    command = .texturedRectangle(frame:vertices.bounds,uv:.init(x:0,y:0,width:1,height:1),
+                                                   textureName:texture,color:color,clip:clip)
+                } else {
+                    command = .rectangle(frame:vertices.bounds,color:color,clip:clip)
+                }
+            } else {
+                shape = nil
+                command = incoming
+            }
             switch command {
+            case .geometry: continue
             case let .rectangle(frame, color, clip):
                 guard let normalizedColor = Self.color(color) else {
                     unresolved.append(Self.unresolved(
@@ -602,9 +624,10 @@ public struct GModMetalSurfaceScene: Sendable, Equatable {
                 case .empty:
                     discardedCount += 1
                 case let .visible(geometry):
-                    if geometry.wasClipped { clippedCount += 1 }
+                    if geometry.wasClipped || shape?.clipped == true { clippedCount += 1 }
                     resolved.append(.solidRectangle(
                         GModMetalSurfaceSolidRectangle(
+                            geometry: shape,
                             frame: geometry.frame,
                             color: normalizedColor
                         )
@@ -690,7 +713,7 @@ public struct GModMetalSurfaceScene: Sendable, Equatable {
                         ))
                         continue
                     }
-                    if geometry.wasClipped { clippedCount += 1 }
+                    if geometry.wasClipped || shape?.clipped == true { clippedCount += 1 }
                     resolved.append(.texturedRectangle(
                         GModMetalSurfaceTexturedRectangle(
                             frame: geometry.frame,
@@ -701,7 +724,8 @@ public struct GModMetalSurfaceScene: Sendable, Equatable {
                             minificationFilter:
                                 textureFiltersByCommandIndex[index]?.minification,
                             magnificationFilter:
-                                textureFiltersByCommandIndex[index]?.magnification
+                                textureFiltersByCommandIndex[index]?.magnification,
+                            geometry:shape
                         )
                     ))
                     textureCount += 1

@@ -2106,6 +2106,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         viewportWidth: Int,
         viewportHeight: Int,
         scope: GMLuaVGUIRenderScope = .all,
+        onSurfaceHook: ((String) throws -> Void)? = nil,
         onCallbackFailure: ((Int, String, Error) -> Void)? = nil,
         onFrameProfile: ((GMLuaVGUIFrameProfile) -> Void)? = nil
     ) throws -> GMLuaSurfaceFrameSnapshot {
@@ -2153,6 +2154,20 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         )
         let paintStart = layoutStart.map { _ in DispatchTime.now().uptimeNanoseconds }
         surface.beginFrame(viewportWidth: viewportWidth, viewportHeight: viewportHeight)
+        func dispatch(_ events: [String]) throws {
+            guard let onSurfaceHook else { return }
+            let bounds = GMLuaPanelRect(x:0,y:0,width:Double(viewportWidth),height:Double(viewportHeight))
+            surface.pushPanelContext(frame:bounds,clip:bounds,alpha:255)
+            defer { surface.popPanelContext() }
+            for event in events {
+                do { try onSurfaceHook(event) }
+                catch {
+                    guard let onCallbackFailure else { throw error }
+                    onCallbackFailure(0,event,error)
+                }
+            }
+        }
+        try dispatch(GMLuaRuntime.beforePanelEvents)
         let byParent = Dictionary(grouping: tree.filter { !$0.isPopup }, by: \.parentIdentifier)
 
         func withinPanelContext<T>(
@@ -2219,6 +2234,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             for root in byParent[Self.overlayPanelIdentifier] ?? [] { try paint(root) }
         }
         for popup in tree where popup.isPopup { try paint(popup) }
+        try dispatch(GMLuaRuntime.afterPanelEvents)
         let snapshot = surface.frameSnapshot
         if let onFrameProfile, let layoutStart, let callbackStart, let treeStart, let paintStart {
             let end = DispatchTime.now().uptimeNanoseconds

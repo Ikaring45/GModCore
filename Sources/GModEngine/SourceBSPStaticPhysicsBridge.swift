@@ -387,7 +387,37 @@ public enum SourceBSPStaticPhysicsBridge {
         guard let worldModel = bsp.models.first else {
             throw SourceBSPStaticPhysicsBridgeError.missingWorldModel
         }
-        var pending = [worldModel.headNode]
+        return try brushIndices(in:bsp,root:worldModel.headNode)
+    }
+
+    // Inline models share the world brush arrays, but their plane
+    // intersections are local to their own origin. Keep each convex piece
+    // separate when creating the compound IVP surface for a moving brush.
+    static func inlineHulls(in bsp: SourceBSP, model: Int) throws -> [[SourceVector3]] {
+        guard model > 0, bsp.models.indices.contains(model) else { return [] }
+        let ids = try brushIndices(in:bsp,root:bsp.models[model].headNode)
+        let limit = SourceBSPStaticPhysicsBridgeBudget.iPadValidated.maximumBrushSides
+        var hulls = [[SourceVector3]]()
+        for id in ids {
+            let brush = bsp.brushes[id]
+            let contents = SourceContents(rawValue:UInt32(bitPattern:brush.contents))
+            guard !contents.intersection(SourceMasks.solidBrushOnly).isEmpty else { continue }
+            let start = Int(brush.firstSide), count = Int(brush.sideCount)
+            guard count <= limit else {
+                throw SourceBSPStaticPhysicsBridgeError.brushSideBudgetExceeded(brush:id,actual:count,limit:limit)
+            }
+            let sides = Array(bsp.brushSides[start..<(start+count)])
+            let hull = intersections(sides:sides,planes:bsp.planes)
+            guard hull.count >= 4 && hull.allSatisfy({ max(abs($0.x),abs($0.y),abs($0.z)) <= 65536 }) else {
+                throw SourceBSPStaticPhysicsBridgeError.brushDoesNotFormClosedVolume(id)
+            }
+            hulls.append(hull)
+        }
+        return hulls
+    }
+
+    private static func brushIndices(in bsp: SourceBSP, root: Int32) throws -> [Int] {
+        var pending = [root]
         var visitedNodes = Set<Int>()
         var visitedLeaves = Set<Int>()
         var visitedBrushes = Set<Int>()

@@ -339,6 +339,7 @@ public struct GModMetalDynamicEntityInstanceInput: Sendable, Equatable {
     public let sourceEntityRevision: UInt64
     public let transform: SourceEntityTransform
     public let resourceID: GModMetalDynamicEntityResourceID
+    public let ambient: SourceAmbientCube?
     public let colorModulation: SourceEntityRenderColor
     public let renderMode: SourceEntityRenderMode
     public let renderFX: SourceEntityRenderFX
@@ -348,6 +349,7 @@ public struct GModMetalDynamicEntityInstanceInput: Sendable, Equatable {
         sourceEntityRevision: UInt64,
         transform: SourceEntityTransform,
         resourceID: GModMetalDynamicEntityResourceID,
+        ambient: SourceAmbientCube? = nil,
         colorModulation: SourceEntityRenderColor = .white,
         renderMode: SourceEntityRenderMode = .normal,
         renderFX: SourceEntityRenderFX = .none
@@ -356,6 +358,7 @@ public struct GModMetalDynamicEntityInstanceInput: Sendable, Equatable {
         self.sourceEntityRevision = sourceEntityRevision
         self.transform = transform
         self.resourceID = resourceID
+        self.ambient = ambient
         self.colorModulation = colorModulation
         self.renderMode = renderMode
         self.renderFX = renderFX
@@ -506,6 +509,7 @@ public struct GModMetalDynamicEntityInstance: Sendable, Equatable {
     public let resourceID: GModMetalDynamicEntityResourceID
     /// Authoritative Source `color32`; conversion to linear RGB happens in
     /// the fragment shader beside the existing world color-space contract.
+    public let ambient: SourceAmbientCube?
     public let colorModulation: SourceEntityRenderColor
     public let renderMode: SourceEntityRenderMode
     /// Retained exactly. Time-varying RenderFX evaluation is intentionally not
@@ -1098,6 +1102,7 @@ private extension GModMetalDynamicEntityScene {
                 sourceTransform: source.transform,
                 metalTransform: metalTransform,
                 resourceID: source.resourceID,
+                ambient: source.ambient,
                 colorModulation: source.colorModulation,
                 renderMode: source.renderMode,
                 renderFX: source.renderFX
