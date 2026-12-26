@@ -80,6 +80,18 @@ final class SourceIVPSimulation {
     private(set) var rejectedTriangles = 0
     var worldProperties: [Int: SourceSurfacePhysicsProperties] = [:]
     var runtimeProperties: [Int: SourceSurfacePhysicsProperties] = [:]
+    var studioMaterials: [String: SourceSurfacePhysicsProperties] = [:]
+
+    func studioSurface(for id: ID) -> SourceSurfacePhysicsProperties? {
+        guard !studioMaterials.isEmpty else { return nil }
+        let model: SourceStudioRig?
+        if rig.car?.body.bodyID == id { model = rig.carModel }
+        else if rig.figure.contains(where: { $0.body.bodyID == id }) { model = rig.figureModel }
+        else { return nil }
+        guard let solids = model?.physics.blocks("solid"), solids.indices.contains(id.solidIndex) else { return nil }
+        let name = solids[id.solidIndex].strings("surfaceprop").first?.lowercased() ?? "default"
+        return studioMaterials[name] ?? studioMaterials["default"]
+    }
     var waterDensity: Float = 1000
     private var water: Surface?
     private var terrain: [(Int32, Surface)] = []
@@ -235,13 +247,14 @@ final class SourceIVPSimulation {
 
     // Translate actual oriented PHY solids. Body origins are independent
     // for a ragdoll, so every segment receives the same world-space delta.
-    func cast(_ moving: [Body], by delta: SourceVector3, against targets: [Body]) throws
+    func cast(_ moving: [Body], by delta: SourceVector3, against targets: [Body],
+              startingOffset: SourceVector3 = .zero, movingGroup: Int32? = nil) throws
         -> SourcePhysicsQueryHitSnapshot? {
         if let scene { try buildTerrain(scene) }
         var best: SourcePhysicsQueryHitSnapshot?
         for body in moving where body.isCollisionEnabled {
             let collider = try surface(for: body)
-            let start = body.transform.origin
+            let start = body.transform.origin + startingOffset
             let rotation = SourcePhysicsConstraintQuaternion(body.transform.angles).ivp
             func visit(_ target: Surface, _ pose: SourceEntityTransform, _ id: ID, _ material: Int) throws {
                 var raw = PADIVPTrace()
@@ -261,7 +274,7 @@ final class SourceIVPSimulation {
                 }
             }
             for other in targets where other.isCollisionEnabled {
-                guard SourceNativeRuntime.shouldCollide(group(of: body.bodyID), group(of: other.bodyID)) else { continue }
+                guard SourceNativeRuntime.shouldCollide(movingGroup ?? group(of: body.bodyID), group(of: other.bodyID)) else { continue }
                 try visit(surface(for: other), other.transform, other.bodyID, other.materialIndex)
                 if best?.fraction == 0 { return best }
             }
@@ -312,6 +325,11 @@ final class SourceIVPSimulation {
         description.drag = value.isDragEnabled && value.isDynamic ? 1 : 0
         guard let material = Int32(exactly: value.materialIndex) else { throw Failure.body }
         description.material = material
+        if let surface = studioSurface(for:value.bodyID) {
+            description.hasStudioSurface = 1
+            description.studioFriction = surface.friction
+            description.studioElasticity = surface.elasticity
+        }
         description.collisionGroup = group(of: value.bodyID)
         guard PADIVPAdd(env, slot, shape.handle, &description) != 0,
               PADIVPSetBuoyancy(env, slot, value.buoyancyRatio.explicitValue ?? 1) != 0 else { throw Failure.body }

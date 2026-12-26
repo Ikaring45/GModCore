@@ -541,12 +541,14 @@ public final class SourceDeterministicPhysicsEnvironment:
     package func importVerifiedWorld(
         _ lump: SourceBSPLump, solidCount: Int, totalCount: Int,
         worldMaterials: [Int: SourceSurfacePhysicsProperties],
-        runtimeMaterials: [Int: SourceSurfacePhysicsProperties], waterDensity: Float?
+        runtimeMaterials: [Int: SourceSurfacePhysicsProperties], waterDensity: Float?,
+        studioMaterials: [String:SourceSurfacePhysicsProperties] = [:]
     ) throws {
         #if canImport(PADIVP)
         try ivp?.importMap(lump.data, solidCount: solidCount, totalCount: totalCount)
         ivp?.worldProperties = worldMaterials
         ivp?.runtimeProperties = runtimeMaterials
+        ivp?.studioMaterials = studioMaterials
         if let waterDensity, waterDensity > 0 { ivp?.waterDensity = waterDensity }
         #endif
     }

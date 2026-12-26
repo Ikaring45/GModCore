@@ -577,7 +577,7 @@ public struct GModMainView: View {
 
                             VStack {
                                 HStack(spacing: CGFloat(layout.utilitySpacing)) {
-                                    if game.acceptsWorldInput && SourceDynamicsFrame.hasNativeIVP {
+                                    if game.acceptsWorldInput {
                                         GModSourceDynamicsControls(
                                             frame: game.dynamics,
                                             driving: game.vehicleCamera != nil,

@@ -263,6 +263,44 @@ public enum SourceSurfacePropertiesLoader {
         )
     }
 
+    /// CPhysicsSurfaceProps::ParseSurfaceData (vphysics/physics_material.cpp).
+    /// A later file can amend an existing surface. At each declaration Source
+    /// copies the physics of its named base, previous value, or default, in
+    /// that order. Earlier derived surfaces keep their copied values. Never
+    /// use these local names as attested runtime indices.
+    package static func mountedPhysics(
+        read: (String) throws -> Data?
+    ) throws -> [String:SourceSurfacePhysicsProperties] {
+        let path = defaultManifestPath
+        guard let data = try read(path) else { return [:] }
+        let paths = try parseManifest(source:decodeUTF8(data,path:path),manifestPath:path)
+        var table: [String:SourceSurfacePhysicsProperties] = [:]
+        for file in paths {
+            guard let bytes = try read(file) else { throw SourceFileSystemError.fileNotFound(file) }
+            let entries = try parseSurfaceFile(source:decodeUTF8(bytes,path:file),path:file,startingOrdinal:0)
+            for e in entries {
+                let inherited: SourceSurfacePhysicsProperties?
+                if let key = e.foldedBaseName {
+                    guard let base = table[key] else {
+                        throw SourceSurfacePropertiesError.missingBase(material:e.name,base:key)
+                    }
+                    inherited = base
+                } else {
+                    inherited = table[e.foldedName] ?? table["default"]
+                }
+                let p = e.explicitPhysics
+                table[e.foldedName] = try .init(
+                    density: required(p.density ?? inherited?.density,material:e.name,property:"density"),
+                    friction: required(p.friction ?? inherited?.friction,material:e.name,property:"friction"),
+                    elasticity: required(p.elasticity ?? inherited?.elasticity,material:e.name,property:"elasticity"),
+                    dampening: required(p.dampening ?? inherited?.dampening,material:e.name,property:"dampening"),
+                    thickness: p.thickness ?? inherited?.thickness)
+            }
+        }
+        guard table["default"] != nil else { throw SourceSurfacePropertiesError.missingDefaultMaterial }
+        return table
+    }
+
     private static func parseManifest(
         source: String,
         manifestPath: String

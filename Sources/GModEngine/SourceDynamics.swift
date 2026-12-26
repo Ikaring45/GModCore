@@ -35,6 +35,7 @@ public struct SourceDynamicsFrame: Equatable, Sendable {
     public let engineRPM: Float
     public internal(set) var studio: [SourceStudioRigPose] = []
     public internal(set) var shadowControl: SourceShadowControl?
+    public var flashlight: SourceFlashlight?
     public func lit(in map: SourceBSP, reflections: SourceStudioReflectionLibrary? = nil) -> Self {
         guard !pieces.isEmpty else { return self }
         if !studio.isEmpty {
@@ -239,7 +240,8 @@ struct SourceIVPRigState {
                                       shiftUpRPM: 3400, shiftDownRPM: 1200,
                                       fifthGear: 0, fastSteer: 0, slowMPH: 0, fastMPH: 0, maxMPH: 0,
                                       reverseMPH: 0, frontBrake: 0, rearBrake: 0,
-                                      autobrakeSpeedGain: 0, autobrakeSpeedFactor: 0, totalWheelMass: 0, boostMaxMPH: 0)
+                                      autobrakeSpeedGain: 0, autobrakeSpeedFactor: 0, totalWheelMass: 0, boostMaxMPH: 0,
+                                      addGravity: 0, counterTorqueFactor: 0, tiltForceHeight: 0)
             guard let id = slots[car.body.bodyID], PADIVPAttachVehicle(world, id, &params) != 0 else {
                 throw Failure.constraint
             }

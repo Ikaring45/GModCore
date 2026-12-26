@@ -7,7 +7,8 @@ extension SourceDeterministicPhysicsEnvironment {
     func loadBundledPhysics(
         from bsp: SourceBSP, actualBSPHash: String,
         properties: SourceSurfacePropertiesAttestation? = nil,
-        catalog: SourcePhysicsRuntimeMaterialCatalog? = nil
+        catalog: SourcePhysicsRuntimeMaterialCatalog? = nil,
+        installed: [String:SourceSurfacePhysicsProperties] = [:]
     ) throws -> Int {
         guard usesNativeIVP else { return 0 }
         let counts: (statics: Int, total: Int)
@@ -26,16 +27,20 @@ extension SourceDeterministicPhysicsEnvironment {
             return 0
         }
         let physics = try bsp.lump(at: 29) // LUMP_PHYSCOLLIDE
+        var named = installed
+        if let properties {
+            named = Dictionary(uniqueKeysWithValues: properties.materials.map { ($0.name.lowercased(), $0.resolvedPhysics) })
+        }
         var materials: [Int: SourceSurfacePhysicsProperties] = [:]
         for (index, name) in names.enumerated() {
-            materials[index] = properties?.material(named: name)?.resolvedPhysics
+            materials[index] = named[name]
         }
         var runtime: [Int: SourceSurfacePhysicsProperties] = [:]
         for entry in catalog?.entries ?? [] { runtime[entry.runtimeMaterialIndex] = entry.surfacePhysics }
         try importVerifiedWorld(
             physics, solidCount: counts.statics, totalCount: counts.total,
             worldMaterials: materials, runtimeMaterials: runtime,
-            waterDensity: properties?.material(named: "water")?.resolvedPhysics.density
+            waterDensity: named["water"]?.density, studioMaterials:named
         )
         return counts.statics
     }

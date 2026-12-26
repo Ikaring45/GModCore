@@ -63,7 +63,10 @@ extension SourceIVPRigState {
             frontBrake: axles[0].scalar("brakefactor"), rearBrake: axles[1].scalar("brakefactor"),
             autobrakeSpeedGain: engine.scalar("autobrakeSpeedGain",default:1),
             autobrakeSpeedFactor: engine.scalar("autobrakeSpeedFactor",default:2),
-            totalWheelMass: wheelMass, boostMaxMPH: boost.scalar("maxspeed",default:0))
+            totalWheelMass: wheelMass, boostMaxMPH: boost.scalar("maxspeed",default:0),
+            addGravity: chassis.scalar("addgravity",default:0),
+            counterTorqueFactor: chassis.scalar("counterTorqueFactor",default:0),
+            tiltForceHeight: chassis.scalar("tiltForceHeight",default:0))
         let body = try modelBody(model, 0, model.physics.blocks("solid")[0], pose, .zero, override: chassis)
         car = Segment(part: .chassis, half: .zero, body: body)
         carModel = model
@@ -174,7 +177,8 @@ extension SourceIVPRigState {
 public extension SourceDeterministicPhysicsEnvironment {
     #if canImport(PADIVP)
     private func castStudio(_ rig: SourceIVPRigState, kind: SourceStudioRig.Kind, by delta: SourceVector3,
-                            ivp: SourceIVPSimulation) throws -> SourcePhysicsQueryHitSnapshot? {
+                            ivp: SourceIVPSimulation, startingOffset: SourceVector3 = .zero) throws
+        -> SourcePhysicsQueryHitSnapshot? {
         let car = rig.car.map { [$0.body] } ?? []
         let figure = rig.figure.map { $0.body }
         let props = bodies.values.sorted {
@@ -183,7 +187,8 @@ public extension SourceDeterministicPhysicsEnvironment {
                 a.entityIdentity.handle < b.entityIdentity.handle
         }
         return try ivp.cast(kind == .vehicle ? car : figure, by: delta,
-                            against: props + (kind == .vehicle ? figure : car))
+                            against: props + (kind == .vehicle ? figure : car),
+                            startingOffset: startingOffset, movingGroup: kind == .vehicle ? 7 : nil)
     }
     #endif
 
@@ -200,7 +205,8 @@ public extension SourceDeterministicPhysicsEnvironment {
     }
 
     func spawnStudioDynamics(_ model: SourceStudioRig, at pose: SourceEntityTransform,
-                             velocity: SourceVector3 = .zero, checkPlacement: Bool = false) throws {
+                             velocity: SourceVector3 = .zero, checkPlacement: Bool = false,
+                             sweepFrom: SourceVector3? = nil) throws {
         #if canImport(PADIVP)
         guard let ivp else { throw SourceDynamicsError.nativePhysicsUnavailable }
         var staged = ivp.rig
@@ -208,9 +214,19 @@ public extension SourceDeterministicPhysicsEnvironment {
         case .vehicle: try staged.installStudioCar(model, at: pose)
         case .ragdoll: try staged.installStudioRagdoll(model, at: pose, velocity: velocity)
         }
-        if checkPlacement, try castStudio(staged, kind: model.kind, by: .zero, ivp: ivp) != nil {
-            // Reject the transaction without disturbing the running rig.
-            throw SourceDynamicsError.obstructed
+        // Keep authored solid offsets and rotations. Sweep the proposed rig
+        // from the source to the destination before committing any change.
+        // A separate stationary test also covers a blocked end at fraction 1.
+        if let start = sweepFrom, start != pose.origin {
+            let delta = pose.origin - start
+            if try castStudio(staged,kind:model.kind,by:delta,ivp:ivp,startingOffset:-delta) != nil {
+                throw SourceDynamicsError.obstructed
+            }
+        }
+        if checkPlacement || sweepFrom != nil {
+            guard try castStudio(staged,kind:model.kind,by:.zero,ivp:ivp) == nil else {
+                throw SourceDynamicsError.obstructed
+            }
         }
         ivp.discardWorld()
         ivp.rig = staged

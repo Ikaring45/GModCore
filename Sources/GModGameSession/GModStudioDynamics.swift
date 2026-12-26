@@ -35,6 +35,27 @@ public final class GModInstalledStudioReader: SourceStudioBoundedAssetReading, @
             throw error
         }
     }
+    /// Scope loose reads to surface scripts in the selected installation.
+    /// The search is independent of the Lua and content-pack mounts.
+    func physicsSurfaces() throws -> [String:SourceSurfacePhysicsProperties] {
+        let mod = try? SourceHostDirectoryProvider(rootURL:root.appendingPathComponent("garrysmod"))
+        let base = try? SourceHostDirectoryProvider(rootURL:root.appendingPathComponent("sourceengine"))
+        return try SourceSurfacePropertiesLoader.mountedPhysics { path in
+            let key = try SourceLogicalPath.normalize(path,allowEmpty:false).lowercased()
+            guard key.hasPrefix("scripts/"), key.hasSuffix(".txt") else {
+                throw SourceFileSystemError.fileNotFound(key)
+            }
+            if let mod, mod.fileExists(at:key) { return try mod.readFile(at:key) }
+            switch self.read(path:key,pathID:"GAME",maximumBytes:2_097_152) {
+            case let .data(data): return data
+            case .missing:
+                if let base, base.fileExists(at:key) { return try base.readFile(at:key) }
+                return nil
+            default: throw SourceFileSystemError.fileNotFound(key)
+            }
+        }
+    }
+
     deinit {
         #if canImport(Darwin)
         if scoped { root.stopAccessingSecurityScopedResource() }
@@ -56,6 +77,20 @@ public final class GModInstalledStudioReader: SourceStudioBoundedAssetReading, @
 extension GModStudioModelRepository {
     /// Resolve all companions before replacing any body. The general prop and
     /// Lua permission tables remain independent of the local vehicle/figure.
+    /// The depth projector uses Metal clamp-to-zero at the cookie border.
+    public func flashlightCookie() -> SourceFlashlight.Cookie? {
+        guard let reader = studioReader else { return nil }
+        for name in ["flashlight_border", "flashlight001"] {
+            guard case let .data(bytes) = reader.read(path: "materials/effects/"+name+".vtf",
+                    pathID: "GAME", maximumBytes: 8_388_608),
+                  let file = try? SourceVTFFile(data: bytes),
+                  (1...2048).contains(file.width), (1...2048).contains(file.height),
+                  let image = try? file.decodeRGBA8() else { continue }
+            return .init(image)
+        }
+        return nil
+    }
+
     func dynamicsModel(_ kind: SourceStudioRig.Kind) throws -> SourceStudioRig {
         let path = kind == .vehicle ? "models/vehicle.mdl" : "models/player/urban.mdl"
         guard let reader = studioReader else { throw SourceStudioRig.Failure.missing(path) }

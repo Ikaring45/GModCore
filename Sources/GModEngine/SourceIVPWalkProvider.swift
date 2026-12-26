@@ -51,8 +51,26 @@ public extension SourceDeterministicPhysicsEnvironment {
         #endif
     }
 
+    /// CTraceFilterSkipPlayerAndViewModel. The local player and the
+    /// viewmodel never enter this list of simulated rigid bodies.
+    static func flashlightHits(group: Int32) -> Bool { group != 1 && group != 3 }
+
+    func traceFlashlight(_ ray: SourceRay, mask: SourceContents,
+                         world: any SourceWorldWalkCollisionProvider,
+                         excludingVehicle: Bool = false) throws -> SourceGameTrace {
+        var best = try world.traceWorldWalk(ray, mask: mask)
+        guard !best.allSolid, !mask.intersection([.solid,.moveable]).isEmpty else { return best }
+        let hit = try clipDynamicBodies(ray, excludingVehicle: excludingVehicle, flashlight: true)
+        if hit.didHit { GMLuaDynamicTraceEngine.merge(hit, into: &best) }
+        return best
+    }
+
     /// The chase camera can skip its own chassis without skipping other props.
     func clipDynamicBodies(_ ray: SourceRay, excludingVehicle: Bool = false) throws -> SourceGameTrace {
+        try clipDynamicBodies(ray, excludingVehicle: excludingVehicle, flashlight: false)
+    }
+
+    private func clipDynamicBodies(_ ray: SourceRay, excludingVehicle: Bool, flashlight: Bool) throws -> SourceGameTrace {
         var best = SourceGameTrace(ray: ray)
         #if canImport(PADIVP)
         guard let ivp, !bodies.isEmpty || !ivp.rig.isEmpty else { return best }
@@ -63,7 +81,8 @@ public extension SourceDeterministicPhysicsEnvironment {
         }
         let segments = excludingVehicle ? ivp.rig.figure : ivp.rig.segments
         for body in sorted + segments.map({ $0.body }) where body.isCollisionEnabled {
-            guard SourceNativeRuntime.shouldCollide(8,ivp.group(of: body.bodyID)) else { continue }
+            let group = ivp.group(of: body.bodyID)
+            guard flashlight ? Self.flashlightHits(group: group) : SourceNativeRuntime.shouldCollide(8,group) else { continue }
             let hit = try ivp.tracePlayer(ray, against: body)
             if hit.didHit { GMLuaDynamicTraceEngine.merge(hit, into: &best) }
             if best.allSolid { break }

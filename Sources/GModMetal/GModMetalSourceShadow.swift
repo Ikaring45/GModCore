@@ -1,4 +1,34 @@
 import GModEngine
+import Foundation
+
+/// Perspective, positive forward, Metal depth [0,1]. The vertex pass uses
+/// the transpose of these rows. Receivers invert Y once for texture space.
+struct GModMetalFlashlight {
+    static let resolution = 1024
+    let x, y, z, w, originAndFar, attenuation, options: SIMD4<Float>
+
+    init(_ light: SourceFlashlight?, shadows: Bool, hasImage: Bool = true) {
+        guard let light else {
+            x = .zero; y = .zero; z = .zero; w = .zero
+            originAndFar = .zero; attenuation = .zero; options = .zero
+            return
+        }
+        let origin = light.origin
+        func row(_ v: SourceVector3) -> SIMD4<Float> { .init(-v.y,v.z,-v.x,-v.dot(origin)) }
+        let scale = 1 / tan(SourceFlashlight.fov * .pi / 360)
+        let far = SourceFlashlight.farZ
+        let depth = far / (far-light.nearZ)
+        let forward = row(light.forward)
+        x = row(light.right) * scale
+        y = row(light.up) * scale
+        z = forward * depth - SIMD4<Float>(0,0,0,light.nearZ * depth)
+        w = forward
+        originAndFar = .init(-origin.y,origin.z,-origin.x,far)
+        let a = SourceFlashlight.attenuation
+        attenuation = .init(a.x,a.y,a.z,SourceFlashlight.shadowAttenuation)
+        options = .init(1,light.cookie == nil || !hasImage ? 0 : 1,shadows ? 1 : 0,1/Float(Self.resolution))
+    }
+}
 
 /// Three rows project a Metal world position to (u,v,depth). Metal viewport
 /// Y inversion occurs only in the caster matrix, never in the sampler.

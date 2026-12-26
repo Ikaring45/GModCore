@@ -24,35 +24,43 @@ struct GModSourceDynamicsControls: View {
             Button { expanded.toggle() } label: {
                 HStack(spacing: 5) {
                     Image(systemName: expanded ? "chevron.left" : "chevron.right")
-                    Text("IVP").bold()
+                    Text(SourceDynamicsFrame.hasNativeIVP ? "IVP" : (japanese ? "照明" : "Lights")).bold()
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 44)
             }
             .accessibilityIdentifier("garryspad.ivp.toggle")
             if expanded {
-                action("car.fill", japanese ? "車両" : "Car", "pad_vehicle")
-                action("figure.stand", japanese ? "ラグドール" : "Ragdoll", "pad_ragdoll")
-                if !frame.wheels.isEmpty {
-                    action(driving ? "figure.walk" : "steeringwheel",
-                           driving ? (japanese ? "戻る" : "Exit") : (japanese ? "運転" : "Drive"),
-                           driving ? "pad_pilot 0" : "pad_pilot 1")
-                }
-                if driving {
-                    action("camera.rotate", japanese ? "視点" : "View", "pad_camera")
-                }
-                if !frame.pieces.isEmpty {
-                    action("trash", japanese ? "消去" : "Clear", "pad_clear")
+                action(frame.flashlight == nil ? "flashlight.off.fill" : "flashlight.on.fill",
+                       japanese ? "ライト" : "Light", "pad_flashlight")
+                    .foregroundColor(frame.flashlight == nil ? .white : .yellow)
+                    .accessibilityValue(frame.flashlight == nil ? "OFF" : "ON")
+                if SourceDynamicsFrame.hasNativeIVP {
+                    action("car.fill", japanese ? "車両" : "Car", "pad_vehicle")
+                    action("figure.stand", japanese ? "ラグドール" : "Ragdoll", "pad_ragdoll")
+                    if !frame.wheels.isEmpty {
+                        action(driving ? "figure.walk" : "steeringwheel",
+                               driving ? (japanese ? "戻る" : "Exit") : (japanese ? "運転" : "Drive"),
+                               driving ? "pad_pilot 0" : "pad_pilot 1")
+                    }
+                    if driving {
+                        action("camera.rotate", japanese ? "視点" : "View", "pad_camera")
+                    }
+                    if !frame.pieces.isEmpty {
+                        action("trash", japanese ? "消去" : "Clear", "pad_clear")
+                    }
                 }
             }
             if driving {
                 let v = frame.velocity
-                Text(verbatim: String(format: "D%d   %.0f km/h", frame.gear, (v.x*v.x+v.y*v.y).squareRoot() * 0.09144))
-                    .font(.system(size: 13, weight: .medium, design: .monospaced))
-                    .padding(.horizontal, 6)
-                Text(japanese ? "ジャンプで制動" : "Jump to brake")
-                    .font(.caption2)
-                    .padding(.trailing, 8)
+                VStack(spacing: 2) {
+                    Text(verbatim: String(format: "D%d   %.0f km/h", frame.gear, (v.x*v.x+v.y*v.y).squareRoot() * 0.09144))
+                        .font(.system(size: 13, weight: .medium, design: .monospaced))
+                    Text(japanese ? "ジャンプで制動" : "Jump to brake")
+                        .font(.caption2)
+                }
+                .lineLimit(1)
+                .padding(.horizontal, 6)
             }
         }
         .font(.system(size: 13, weight: .semibold))

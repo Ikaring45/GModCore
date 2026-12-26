@@ -631,6 +631,22 @@ public final class GModPlayableSession {
         try ensureOpen()
         let tokens = source.split(whereSeparator: \.isWhitespace)
         switch tokens.first?.lowercased() {
+        case "impulse" where tokens.count == 2 && tokens[1] == "100", "pad_flashlight":
+            guard tokens.count == 1 || (tokens.count == 2 &&
+                  (tokens[0].lowercased() == "impulse" || tokens[1] == "0" || tokens[1] == "1"))
+            else { throw SourceDynamicsError.invalidCommand }
+            let toggle = tokens.count == 1 || tokens[0].lowercased() == "impulse"
+            let enabled = toggle ? flashlight == nil : tokens[1] == "1"
+            if !enabled || !canUseFlashlight {
+                flashlight = nil
+            } else if flashlight == nil {
+                if !triedFlashlightCookie {
+                    flashlightCookie = studioModelRepository?.flashlightCookie()
+                    triedFlashlightCookie = true
+                }
+                flashlight = .init(cookie: flashlightCookie)
+            }
+            return 1
         case "pad_vehicle", "pad_ragdoll":
             guard tokens.count == 1, let player = sourceAdapter.canonicalSnapshot(for: playerIdentity) else {
                 throw SourceDynamicsError.invalidCommand
@@ -648,7 +664,9 @@ public final class GModPlayableSession {
             let origin = base + (vehicle ? .zero : right * 75)
             let pose = SourceEntityTransform(origin: origin + SourceVector3(0,0,vehicle ? 12 : 28),
                                              angles: .init(yaw: yaw - 90))
-            try physicsEnvironment.spawnStudioDynamics(model, at: pose, velocity: vehicle ? .zero : forward * 48, checkPlacement: true)
+            let start = player.transform.origin + SourceVector3(0,0,vehicle ? 12 : 28)
+            try physicsEnvironment.spawnStudioDynamics(model, at: pose, velocity: vehicle ? .zero : forward * 48,
+                                                         checkPlacement: true, sweepFrom: start)
             studioRigs[kind] = model
             if studioReflections == nil { studioReflections = .init(map: bsp, pak: mapPakFileSystem) }
             return 1
@@ -1293,9 +1311,19 @@ public final class GModPlayableSession {
                     useNativeIVP: true
                 )
             if loadedPhysicsEnvironment.usesNativeIVP {
+                var installed: [String:SourceSurfacePhysicsProperties] = [:]
+                if loadedSurfacePropertiesAttestation == nil,
+                   let reader = loadedStudioModelRepository?.studioReader as? GModInstalledStudioReader {
+                    do {
+                        installed = try reader.physicsSurfaces()
+                        logger(.server, "[Source] Mounted \(installed.count) physical surfaces")
+                    } catch {
+                        logger(.server, "[Source] Surface catalog unavailable, keeping IVP defaults. \(error)")
+                    }
+                }
                 let solids = try loadedPhysicsEnvironment.loadBundledPhysics(
                     from: loadedBSP, actualBSPHash: bspSHA256,
-                    properties: loadedSurfacePropertiesAttestation, catalog: loadedPhysicsMaterialCatalog
+                    properties: loadedSurfacePropertiesAttestation, catalog: loadedPhysicsMaterialCatalog, installed: installed
                 )
                 let terrain = solids == 0 ? "converted BSP geometry" : "\(solids) VPHY world solids"
                 logger(.server, "[Source] IVP 960c7228 + Havana, fixed step 15 ms, \(terrain)")
@@ -1568,6 +1596,7 @@ public final class GModPlayableSession {
                 materialProvider = GModMaterialWorldWalkProvider(base: loadedWorldWalkCollisionProvider,
                     catalog: loadedPlayerSurfaceCatalog, diagnostic: { logger(.server, "[Surface] \($0)") })
             }
+            projectorWorld = loadedWorldWalkCollisionProvider
             worldWalkSolver = SourceWorldWalkSolver(
                 collisionProvider: loadedPhysicsEnvironment.playerCollisionProvider(over: materialProvider),
                 configuration: SourceWorldWalkConfiguration(
@@ -1778,6 +1807,14 @@ public final class GModPlayableSession {
         )
     }
 
+    private let projectorWorld: any SourceWorldWalkCollisionProvider
+    private var flashlight: SourceFlashlight.Controller?
+    private var flashlightCookie: SourceFlashlight.Cookie?
+    private var triedFlashlightCookie = false
+    private var canUseFlashlight: Bool {
+        guard let player = sourceAdapter.canonicalSnapshot(for: playerIdentity) else { return false }
+        return player.combat.playerSpawnSettings?.allowsFlashlight ?? true
+    }
     private var studioReflections: SourceStudioReflectionLibrary?
     private var studioRigs: [SourceStudioRig.Kind: SourceStudioRig] = [:]
     private var piloting = false
@@ -1815,7 +1852,7 @@ public final class GModPlayableSession {
         let focus = (authored?.origin ?? car.transform.origin) + SourceVector3(0,0,authored == nil ? 18 : 32)
         let desired = focus - angles.sourceBasis.forward * (authored == nil ? 208 : 348)
         let ray = SourceRay(start: focus, end: desired, mins: .init(-4,-4,-4), maxs: .init(4,4,4))
-        let trace = try bsp.traceWorld(ray, mask: SourceMasks.playerSolidBrushOnly)
+        let trace = try projectorWorld.traceWorldWalk(ray, mask: SourceMasks.playerSolidBrushOnly)
         let props = try physicsEnvironment.clipDynamicBodies(ray, excludingVehicle: true)
         let nearest = props.fraction < trace.fraction ? props : trace
         return SourceEntityTransform(origin: nearest.endPosition, angles: angles)
@@ -1947,7 +1984,24 @@ public final class GModPlayableSession {
         if case let .advanced(tick) = movement {
             updatePlayerFootsteps(state: tick.state, surface: tick.groundSurface)
         }
-        let frame = physicsEnvironment.dynamicsFrame.lit(in: bsp, reflections: studioReflections)
+        var frame = physicsEnvironment.dynamicsFrame.lit(in: bsp, reflections: studioReflections)
+        let camera = try chaseCamera(frame)
+        if var controller = flashlight {
+            let walk = movement.state
+            if canUseFlashlight && !walk.movement.isDead {
+                frame.flashlight = try controller.update(
+                    eye: camera?.origin ?? walk.movement.origin + walk.viewOffset,
+                    angles: camera?.angles ?? walk.viewAngles,
+                    ladder: camera == nil && walk.moveType == .ladder
+                ) { ray, mask in
+                    try physicsEnvironment.traceFlashlight(ray, mask: mask, world: projectorWorld,
+                                                          excludingVehicle: camera != nil)
+                }
+                flashlight = controller
+            } else {
+                flashlight = nil
+            }
+        }
         return GModPlayableFixedTickReport(
             movement: movement,
             inputButtons: inputButtons,
@@ -1957,7 +2011,7 @@ public final class GModPlayableSession {
             server: serverReport,
             propPhysics: propPhysics,
             dynamics: frame,
-            vehicleCamera: try chaseCamera(frame),
+            vehicleCamera: camera,
             client: clientReport,
             deliveredMessages: delivery.successfulDeliveries,
             actionFailures: delivery.actionFailures
@@ -2189,6 +2243,8 @@ public final class GModPlayableSession {
         firstPersonAnimatedModelCache?.removeAll()
         firstPersonAnimatedModelCache = nil
         studioRigs.removeAll()
+        flashlight = nil
+        flashlightCookie = nil
         studioReflections = nil
         studioModelRepository?.removeAllCachedAssets()
         try sourceAdapter.close()
