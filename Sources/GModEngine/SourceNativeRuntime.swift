@@ -66,6 +66,45 @@ public struct SourceStuckProbe: Equatable, Sendable {
         lastTestTime = state.lastTest
         return result == 0 ? SourceVector3(point) : nil
     }
+    #else
+    // CGameMovement::CreateStuckTable. Preserve the repeated zero
+    // entries and the final zero-initialized slot in the 54-element table.
+    private static let recoveryOffsets: [SourceVector3] = {
+        typealias V = SourceVector3
+        let small: [Float] = [-0.125, 0, 0.125]
+        let corners: [Float] = [-0.125, 0.125]
+        var out = small.map { V(0, 0, $0) }
+        out += small.map { V(0, $0, 0) }
+        out += small.map { V($0, 0, 0) }
+        for x in corners { for y in corners { for z in corners { out.append(V(x, y, z)) } } }
+        let heights: [Float] = [0, 1, 6]
+        let sides: [Float] = [-2, 0, 2]
+        out += heights.map { V(0, 0, $0) }
+        out += sides.map { V(0, $0, 0) }
+        out += sides.map { V($0, 0, 0) }
+        for z in heights { for x in sides { for y in sides { out.append(V(x, y, z)) } } }
+        out.append(.zero)
+        return out
+    }()
+
+    mutating func probe(origin: SourceVector3, serverTime: Float?,
+                        blocked: @escaping (SourceVector3) throws -> Bool) throws -> SourceVector3? {
+        guard try blocked(origin) else { clearOffset(); return origin }
+        guard let time = serverTime else {
+            for offset in Self.recoveryOffsets {
+                let p = origin + offset
+                if try !blocked(p) { clearOffset(); return p }
+            }
+            clearOffset()
+            return nil
+        }
+        guard time.isFinite, lastTestTime < time - 0.05 else { return nil }
+        let p = origin + Self.recoveryOffsets[Int(nextOffset)]
+        let occupied = try blocked(p)
+        lastTestTime = time
+        nextOffset = occupied ? (nextOffset + 1) % Int32(Self.recoveryOffsets.count) : 0
+        return occupied ? nil : p
+    }
     #endif
 }
 

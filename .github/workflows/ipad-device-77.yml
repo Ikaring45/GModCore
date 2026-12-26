@@ -1,0 +1,44 @@
+name: Build iPad package and Metal for arm64
+on:
+  push:
+    branches: ["codex/ipad-validation-0.1.77"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ipad-device-validate-77
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the Apple package graph
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          swift package dump-package > "$RUNNER_TEMP/manifest.json"
+          python3 - "$RUNNER_TEMP/manifest.json" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          modules = {t['name'] for t in data['targets']}
+          print(sorted(modules))
+          assert not {'PADIVP', 'PADSourceRuntime', 'GModImageDecode'} & modules
+          assert {'GModApp','GModMetal','GModGameSession','GModEngine'} <= modules
+          assert all(t['type'] != 'binary' for t in data['targets'])
+          PY
+      - name: Build the host for iOS arm64
+        run: |
+          set -euo pipefail
+          xcodebuild build -project Apps/GarrysPAD/GarrysPAD.xcodeproj \
+            -scheme GarrysPAD -configuration Debug \
+            -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/ipad" \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES IPHONEOS_DEPLOYMENT_TARGET=16.0 \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+          test "$(xcrun lipo -archs "$RUNNER_TEMP/ipad/Build/Products/Debug-iphoneos/GarrysPAD.app/GarrysPAD")" = "arm64"
+      - name: Check the embedded Metal library
+        if: always()
+        run: bash Tools/iPadValidation/verify-embedded-metal.sh "$GITHUB_WORKSPACE"

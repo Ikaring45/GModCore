@@ -1,4 +1,3 @@
-#if canImport(PADIVP)
 /// Confined to the authoritative movement lane, like the BSP trace workspace.
 /// Water and world materials come from the BSP, moving solids from IVP.
 private final class SourceIVPWalkProvider: SourceWorldWalkCollisionProvider, @unchecked Sendable {
@@ -36,19 +35,16 @@ private final class SourceIVPWalkProvider: SourceWorldWalkCollisionProvider, @un
         return best
     }
 }
-#endif
 
 public extension SourceDeterministicPhysicsEnvironment {
     /// Group changes rebuild the IVP broad phase to invalidate old pairs.
     func updateCollisionGroups(_ inputs: [SourceCanonicalPropPhysicsInput]) {
-        #if canImport(PADIVP)
         guard let ivp else { return }
         var groups: [SourceCanonicalEntityIdentity:Int32] = [:]
         for entry in inputs where entry.entity.collisionGroup != 0 && entry.bodyDefinition != nil {
             groups[entry.entity.identity] = entry.entity.collisionGroup
         }
         ivp.propGroups = groups
-        #endif
     }
 
     /// CTraceFilterSkipPlayerAndViewModel. The local player and the
@@ -72,7 +68,6 @@ public extension SourceDeterministicPhysicsEnvironment {
 
     private func clipDynamicBodies(_ ray: SourceRay, excludingVehicle: Bool, flashlight: Bool) throws -> SourceGameTrace {
         var best = SourceGameTrace(ray: ray)
-        #if canImport(PADIVP)
         guard let ivp, !bodies.isEmpty || !ivp.rig.isEmpty else { return best }
         let sorted = bodies.values.sorted {
             let a = $0.bodyID, b = $1.bodyID
@@ -87,14 +82,11 @@ public extension SourceDeterministicPhysicsEnvironment {
             if hit.didHit { GMLuaDynamicTraceEngine.merge(hit, into: &best) }
             if best.allSolid { break }
         }
-        #endif
         return best
     }
 
     func playerCollisionProvider(over base: any SourceWorldWalkCollisionProvider) -> any SourceWorldWalkCollisionProvider {
-        #if canImport(PADIVP)
         if ivp != nil { return SourceIVPWalkProvider(base, self) }
-        #endif
         return base
     }
 }

@@ -10,7 +10,7 @@ extension SourceDeterministicPhysicsEnvironment {
         catalog: SourcePhysicsRuntimeMaterialCatalog? = nil,
         installed: [String:SourceSurfacePhysicsProperties] = [:]
     ) throws -> Int {
-        guard usesNativeIVP else { return 0 }
+        guard supportsStudioPhysics else { return 0 }
         let counts: (statics: Int, total: Int)
         // Exact model-zero materialtable order for the two authenticated
         // lumps. Index zero selects the default surface on the solid.
@@ -44,6 +44,6 @@ extension SourceDeterministicPhysicsEnvironment {
             waterDensity: named["water"]?.density, studioMaterials:named,
             inlineBrushes: SourceInlineBrush.read(bsp)
         )
-        return counts.statics
+        return usesNativeIVP ? counts.statics : 0
     }
 }

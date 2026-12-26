@@ -1365,7 +1365,7 @@ public final class GModPlayableSession {
                     staticCollisionScene: loadedStaticWorldPhysicsScene,
                     useNativeIVP: true
                 )
-            if loadedPhysicsEnvironment.usesNativeIVP {
+            if loadedPhysicsEnvironment.supportsStudioPhysics {
                 var installed: [String:SourceSurfacePhysicsProperties] = [:]
                 if loadedSurfacePropertiesAttestation == nil,
                    let reader = loadedStudioModelRepository?.studioReader as? GModInstalledStudioReader {
@@ -1381,7 +1381,11 @@ public final class GModPlayableSession {
                     properties: loadedSurfacePropertiesAttestation, catalog: loadedPhysicsMaterialCatalog, installed: installed
                 )
                 let terrain = solids == 0 ? "converted BSP geometry" : "\(solids) VPHY world solids"
-                logger(.server, "[Source] IVP 960c7228 + Havana, fixed step 15 ms, \(terrain)")
+                if loadedPhysicsEnvironment.usesNativeIVP {
+                    logger(.server, "[Source] IVP 960c7228 + Havana, fixed step 15 ms, \(terrain)")
+                } else {
+                    logger(.server, "[Source] Swift Studio physics, fixed step 15 ms, BSP collision")
+                }
             }
             let loadedPropPhysicsCoordinator =
                 SourceCanonicalPropPhysicsCoordinator(

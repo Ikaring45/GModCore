@@ -122,8 +122,8 @@ public enum SourceSceneVisibility {
     ) -> Bool {
         guard (1...65_536).contains(clusters), encoded.indices.contains(offset) else { return false }
         let count = (clusters + 7) >> 3
-        if row.count != count { row = Array(repeating: 0, count: count) }
         #if canImport(PADSourceRuntime)
+        if row.count != count { row = Array(repeating: 0, count: count) }
         return encoded.withUnsafeBufferPointer { source in
             row.withUnsafeMutableBufferPointer { destination in
                 PADDecompressVis(
@@ -133,6 +133,7 @@ public enum SourceSceneVisibility {
             }
         }
         #else
+        var decoded = [UInt8](repeating: 0, count: count)
         var output = 0
         var cursor = offset
         while output < count {
@@ -140,17 +141,17 @@ public enum SourceSceneVisibility {
             let value = encoded[cursor]
             cursor += 1
             if value != 0 {
-                row[output] = value
+                decoded[output] = value
                 output += 1
             } else {
                 guard encoded.indices.contains(cursor) else { return false }
                 let length = Int(encoded[cursor])
                 cursor += 1
                 guard length > 0, length <= count - output else { return false }
-                for index in output..<(output + length) { row[index] = 0 }
                 output += length
             }
         }
+        row = decoded
         return true
         #endif
     }

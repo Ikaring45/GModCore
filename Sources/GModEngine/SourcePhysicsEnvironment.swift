@@ -102,6 +102,10 @@ public struct SourcePhysicsMeshPartSnapshot: Equatable, Sendable {
     public let vertices: [SourceVector3]
     public let triangles: [SourcePhysicsIndexedTriangle]
 
+    // Adjacent triangles share an edge up to sign. Project it once per
+    // axis pair, preserving the first occurrence and its winding.
+    let uniqueEdges: [SIMD2<Int>]
+
     public init(
         vertices: [SourceVector3],
         triangles: [SourcePhysicsIndexedTriangle]
@@ -135,6 +139,17 @@ public struct SourcePhysicsMeshPartSnapshot: Equatable, Sendable {
         }
         self.vertices = vertices
         self.triangles = triangles
+        var seen = Set<SIMD2<Int>>()
+        var edges: [SIMD2<Int>] = []
+        func add(_ a: Int, _ b: Int) {
+            if seen.insert(.init(min(a,b), max(a,b))).inserted { edges.append(.init(a,b)) }
+        }
+        for triangle in triangles {
+            add(triangle.first, triangle.second)
+            add(triangle.second, triangle.third)
+            add(triangle.third, triangle.first)
+        }
+        uniqueEdges = edges
     }
 }
 
