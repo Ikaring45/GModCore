@@ -1186,6 +1186,7 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
     public let terrainMaterial: GModMetalWorldTerrainMaterial?
     public let renderLayer: GModMetalWorldRenderLayer
     public let isDisplacement: Bool
+    public let glass: GModMetalReflectiveGlass?
     /// A real BSP displacement in the normal world is the only range allowed
     /// onto the derivative terrain minification path. This excludes water and
     /// both Source sky layers even if their VMT uses a terrain-capable shader.
@@ -1213,7 +1214,8 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
         waterMaterial: GModMetalWorldWaterMaterial? = nil,
         terrainMaterial: GModMetalWorldTerrainMaterial? = nil,
         renderLayer: GModMetalWorldRenderLayer = .world,
-        isDisplacement: Bool = false
+        isDisplacement: Bool = false,
+        glass: GModMetalReflectiveGlass? = nil
     ) {
         self.materialName = materialName
         self.firstIndex = firstIndex
@@ -1223,9 +1225,10 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
         self.terrainMaterial = terrainMaterial
         self.renderLayer = renderLayer
         self.isDisplacement = isDisplacement
+        self.glass = glass
         if let bitmap {
             materialResolution = .resolved(bitmap)
-        } else if waterSurface != nil || materialName == nil {
+        } else if waterSurface != nil || glass != nil || materialName == nil {
             materialResolution = .notApplicable
         } else {
             materialResolution = .sourceMissing
@@ -1246,7 +1249,8 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
         waterMaterial: GModMetalWorldWaterMaterial? = nil,
         terrainMaterial: GModMetalWorldTerrainMaterial? = nil,
         renderLayer: GModMetalWorldRenderLayer = .world,
-        isDisplacement: Bool = false
+        isDisplacement: Bool = false,
+        glass: GModMetalReflectiveGlass? = nil
     ) {
         self.materialName = materialName
         self.firstIndex = firstIndex
@@ -1257,6 +1261,7 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
         self.terrainMaterial = terrainMaterial
         self.renderLayer = renderLayer
         self.isDisplacement = isDisplacement
+        self.glass = glass
         let skybox = renderLayer == .sky2D
             ? Self.skyboxBinding(for: materialName)
             : nil

@@ -34,6 +34,7 @@ public final class SourceBSPWorldWalkCollisionProvider:
 {
     public let bsp: SourceBSP
     public let tolerance: Float
+    private let inlineBrushes: Result<[SourceInlineBrush],Error>
     private let workspace: SourceBSPTraceWorkspace
 
     public init(
@@ -43,6 +44,7 @@ public final class SourceBSPWorldWalkCollisionProvider:
     ) {
         self.bsp = bsp
         self.tolerance = tolerance
+        inlineBrushes = Result { try SourceInlineBrush.read(bsp) }
         self.workspace = workspace
     }
 
@@ -50,19 +52,15 @@ public final class SourceBSPWorldWalkCollisionProvider:
         _ ray: SourceRay,
         mask: SourceContents
     ) throws -> SourceGameTrace {
-        try bsp.traceWorld(
-            ray,
-            mask: mask,
-            tolerance: tolerance,
-            workspace: workspace
-        )
+        try SourceInlineBrush.traceMap(bsp,brushes:inlineBrushes.get(),ray:ray,mask:mask,
+            collisionGroup:8,tolerance:tolerance,workspace:workspace)
     }
 
     public func worldWalkPointContents(
         at point: SourceVector3,
         mask: SourceContents
     ) throws -> SourceContents {
-        try bsp.worldPointContents(at: point, mask: mask)
+        try SourceInlineBrush.walkContents(bsp,brushes:inlineBrushes.get(),point:point,mask:mask)
     }
 }
 

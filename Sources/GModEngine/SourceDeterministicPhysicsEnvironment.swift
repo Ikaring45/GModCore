@@ -542,10 +542,11 @@ public final class SourceDeterministicPhysicsEnvironment:
         _ lump: SourceBSPLump, solidCount: Int, totalCount: Int,
         worldMaterials: [Int: SourceSurfacePhysicsProperties],
         runtimeMaterials: [Int: SourceSurfacePhysicsProperties], waterDensity: Float?,
-        studioMaterials: [String:SourceSurfacePhysicsProperties] = [:]
+        studioMaterials: [String:SourceSurfacePhysicsProperties] = [:],
+        inlineBrushes: [SourceInlineBrush] = []
     ) throws {
         #if canImport(PADIVP)
-        try ivp?.importMap(lump.data, solidCount: solidCount, totalCount: totalCount)
+        try ivp?.importMap(lump.data, solidCount: solidCount, totalCount: totalCount, brushes:inlineBrushes)
         ivp?.worldProperties = worldMaterials
         ivp?.runtimeProperties = runtimeMaterials
         ivp?.studioMaterials = studioMaterials

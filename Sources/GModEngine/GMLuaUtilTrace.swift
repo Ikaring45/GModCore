@@ -221,12 +221,14 @@ public final class GMLuaTraceBridge: @unchecked Sendable {
 public struct GMLuaSourceBSPTraceProvider: GMLuaTraceProvider, Sendable {
     public let bsp: SourceBSP
     public let tolerance: Float
+    private let inlineBrushes: Result<[SourceInlineBrush],Error>
 
     public init(
         bsp: SourceBSP,
         tolerance: Float = SourceCollisionConstants.distanceEpsilon
     ) {
         self.bsp = bsp
+        inlineBrushes = Result { try SourceInlineBrush.read(bsp) }
         self.tolerance = tolerance
     }
 
@@ -244,11 +246,8 @@ public struct GMLuaSourceBSPTraceProvider: GMLuaTraceProvider, Sendable {
     public var isWorldReady: Bool { true }
 
     public func traceWorld(_ request: GMLuaTraceRequest) throws -> SourceGameTrace {
-        var result = try bsp.traceWorld(
-            request.ray,
-            mask: request.mask,
-            tolerance: tolerance
-        )
+        var result = try SourceInlineBrush.traceMap(bsp,brushes:inlineBrushes.get(),ray:request.ray,
+            mask:request.mask,collisionGroup:request.collisionGroup,tolerance:tolerance)
         if result.didHit {
             result.entityHandle = request.worldIdentity.handle
         } else {

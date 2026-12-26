@@ -148,6 +148,7 @@ public struct GModMainView: View {
     @State private var showingQuitUnavailable = false
     @State private var isChoosingContentPack = false
     @State private var isChoosingStudioDirectory = false
+    @State private var studioMap: GModBundledMap = .flatgrass
     @State private var menuVolumeBeforeMute: Double
     @State private var pendingContentManagementAction:
         GModPendingContentManagementAction?
@@ -1165,8 +1166,17 @@ public struct GModMainView: View {
                     .buttonStyle(GModButtonStyle())
                     .accessibilityIdentifier("garryspad.content.choose")
                     if case .missing = content.state {
+                        Picker(localizationSelection.snapshot.code == "ja" ? "マップ" : "Map", selection: $studioMap) {
+                            Text("gm_flatgrass").tag(GModBundledMap.flatgrass)
+                            Text("gm_construct").tag(GModBundledMap.construct)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 390)
+                        .accessibilityIdentifier("garryspad.ivp.map")
+                        .disabled(game.isDisconnecting || isChoosingStudioDirectory)
                         Button(localizationSelection.snapshot.code == "ja"
-                               ? "GarrysMod フォルダを選択  /  gm_flatgrass" : "Choose GarrysMod folder  /  gm_flatgrass") {
+                               ? "GarrysMod フォルダを選択  /  \(studioMap.rawValue)"
+                               : "Choose GarrysMod folder  /  \(studioMap.rawValue)") {
                             isChoosingStudioDirectory = true
                         }
                         .fileImporter(isPresented: $isChoosingStudioDirectory,
@@ -1174,13 +1184,13 @@ public struct GModMainView: View {
                             switch result {
                             case let .success(urls):
                                 guard let root = urls.first else { return }
-                                handlePresentationEvent(.validatedMapSelected(.flatgrass), studioDirectory: root)
+                                handlePresentationEvent(.validatedMapSelected(studioMap), studioDirectory: root)
                             case let .failure(error):
                                 game.studioError = error.localizedDescription
                             }
                         }
                         .buttonStyle(GModButtonStyle())
-                        .accessibilityIdentifier("garryspad.ivp.flatgrass")
+                        .accessibilityIdentifier(studioMap == .construct ? "garryspad.ivp.construct" : "garryspad.ivp.flatgrass")
                         .disabled(game.isDisconnecting)
                     }
                 } else if let verification = content.verificationState {

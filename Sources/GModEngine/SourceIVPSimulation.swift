@@ -32,6 +32,8 @@ final class SourceIVPSimulation {
     private let gravity: SourceVector3
     private let materials: SourcePhysicsMaterialTable
     private var world: OpaquePointer?
+    // Topology changes rebuild native bodies, not the game session's stream.
+    private var randomState: PADIVPRandomState?
     var rig = SourceIVPRigState()
     var propGroups: [SourceCanonicalEntityIdentity:Int32] = [:] {
         didSet { if propGroups != oldValue { discardWorld() } }
@@ -47,8 +49,18 @@ final class SourceIVPSimulation {
     private var surfaces: [ID: (SourcePhysicsShapeSnapshot, Surface)] = [:]
     /// Source model zero consists of consecutive length-prefixed VPHY
     /// compact surfaces. The static solids precede the water volume.
-    func importMap(_ data: Data, solidCount: Int, totalCount: Int) throws {
+    private struct InlineSolid {
+        let entity: SourceInlineBrush
+        let shape: Surface
+        let material: String
+        var transform: SourceEntityTransform { .init(origin:entity.origin) }
+    }
+    private var inlineSolids: [InlineSolid] = []
+    var inlineCount: Int { inlineSolids.count }
+
+    func importMap(_ data: Data, solidCount: Int, totalCount: Int, brushes: [SourceInlineBrush]) throws {
         guard scene != nil, world == nil, terrain.isEmpty else { throw Failure.environment }
+        var placed: [InlineSolid] = []
         let all = try data.withUnsafeBytes { raw -> [Surface] in
             func field(_ i: Int) -> Int {
                 Int(Int32(littleEndian: raw.loadUnaligned(fromByteOffset: i, as: Int32.self)))
@@ -71,8 +83,41 @@ final class SourceIVPSimulation {
                 offset += size
             }
             guard offset == end else { throw Failure.rejectedShape }
+            // LUMP_PHYSCOLLIDE stores a new dphysmodel_t and KV payload for
+            // each inline model. Only verified map bytes enter this path.
+            let pending = brushes.filter(\.solid)
+            if !pending.isEmpty {
+                var byModel = Dictionary(uniqueKeysWithValues:pending.map { ($0.modelIndex,$0) })
+                let keys = field(8)
+                guard keys >= 0, keys <= raw.count-end else { throw Failure.rejectedShape }
+                var cursor = end+keys
+                while raw.count-cursor >= 16 {
+                    let model = field(cursor)
+                    if model == -1 { break }
+                    let size = field(cursor+4), keySize = field(cursor+8), count = field(cursor+12)
+                    cursor += 16
+                    guard size >= 0, size <= raw.count-cursor, keySize >= 0,
+                          keySize <= raw.count-cursor-size else { throw Failure.rejectedShape }
+                    let keyStart = cursor+size
+                    if let entity = byModel.removeValue(forKey:model) {
+                        guard count == 1, size > 4, field(cursor) == size-4, size < 8_388_608,
+                              keySize <= 131_072 else { throw Failure.rejectedShape }
+                        let data = raw[keyStart..<(keyStart+keySize)].prefix { $0 != 0 }
+                        var parser = SourceKeyValuesParser(source:String(decoding:data,as:UTF8.self))
+                        let kv = try parser.parse()
+                        let material = kv.blocks("solid").first?.strings("surfaceprop").first ?? "default"
+                        guard let handle = PADIVPLoadWorldSolid(bytes+cursor+4,Int32(size-4),Int32(model)) else {
+                            throw Failure.rejectedShape
+                        }
+                        placed.append(.init(entity:entity,shape:Surface(terrain:handle),material:material.lowercased()))
+                    }
+                    cursor = keyStart+keySize
+                }
+                guard byModel.isEmpty else { throw Failure.rejectedShape }
+            }
             return result
         }
+        inlineSolids = placed
         terrain = all.prefix(solidCount).map { (-1, $0) }
         water = totalCount > solidCount ? all.last : nil
     }
@@ -108,7 +153,10 @@ final class SourceIVPSimulation {
     deinit { if let world { PADIVPDestroy(world) } }
 
     func discardWorld() {
-        if let world { PADIVPDestroy(world) }
+        if let world {
+            randomState = PADIVPReadRandom(world)
+            PADIVPDestroy(world)
+        }
         world = nil
         previous.removeAll(keepingCapacity: true)
         jointIDs.removeAll(keepingCapacity: true)
@@ -241,6 +289,9 @@ final class SourceIVPSimulation {
             for (material, surface) in terrain {
                 try test(surface, scene.transform, scene.bodyID, Int(material))
             }
+            for solid in inlineSolids where solid.entity.blocks(query.collisionGroup) {
+                try test(solid.shape,solid.transform,scene.bodyID,-1)
+            }
         }
         return best
     }
@@ -272,6 +323,11 @@ final class SourceIVPSimulation {
                     try visit(surface, scene.transform, scene.bodyID, Int(index))
                     if best?.fraction == 0 { return best }
                 }
+                let queryGroup = movingGroup ?? group(of:body.bodyID)
+                for solid in inlineSolids where solid.entity.blocks(queryGroup) {
+                    try visit(solid.shape,solid.transform,scene.bodyID,-1)
+                    if best?.fraction == 0 { return best }
+                }
             }
             for other in targets where other.isCollisionEnabled {
                 guard SourceNativeRuntime.shouldCollide(movingGroup ?? group(of: body.bodyID), group(of: other.bodyID)) else { continue }
@@ -295,6 +351,18 @@ final class SourceIVPSimulation {
         for (key, surface) in terrain {
             body.material = key
             guard PADIVPAdd(env, 0, surface.handle, &body) != 0 else { throw Failure.body }
+        }
+        for solid in inlineSolids {
+            var local = body
+            local.pose.origin = solid.entity.origin.ivp
+            local.collisionGroup = solid.entity.group
+            local.material = -1
+            if let surface = studioMaterials[solid.material] ?? worldProperties[0] {
+                local.hasStudioSurface = 1
+                local.studioFriction = surface.friction
+                local.studioElasticity = surface.elasticity
+            }
+            guard PADIVPAdd(env,0,solid.shape.handle,&local) != 0 else { throw Failure.body }
         }
         if let water {
             // The authenticated gm_construct fluid block specifies z=-160,
@@ -355,6 +423,7 @@ final class SourceIVPSimulation {
             throw Failure.environment
         }
         world = env
+        if let randomState { PADIVPWriteRandom(env,randomState) }
         #if canImport(PADSourceRuntime)
         guard PADIVPSetGroupPolicy(env,PADSourceShouldCollide) != 0 else { throw Failure.environment }
         #endif

@@ -33,9 +33,10 @@ struct GModMetalFlashlight {
 /// Three rows project a Metal world position to (u,v,depth). Metal viewport
 /// Y inversion occurs only in the caster matrix, never in the sampler.
 struct GModMetalSourceShadow {
-    let s, t, z, fade: SIMD4<Float>
+    let s, t, z, fade, rect: SIMD4<Float>
 
-    init(_ p: SourceShadowProjection) {
+    init(_ p: SourceShadowProjection, tile: GModMetalShadowAtlas.Tile? = nil) {
+        rect = tile?.uv ?? .init(0,0,1,1)
         func row(_ axis: SourceVector3, _ extent: Float, _ offset: Float) -> SIMD4<Float> {
             let n = axis / extent
             return SIMD4<Float>(-n.y,n.z,-n.x, offset - n.dot(p.origin))
@@ -44,7 +45,7 @@ struct GModMetalSourceShadow {
         t = row(p.vertical,p.height,0.5)
         z = row(p.direction,p.reach,0)
         fade = .init(p.falloffStart/p.reach, (240.0/255) * p.reach / (p.reach-p.falloffStart),
-                     0.125/p.reach, 1/Float(p.resolution))
+                     0.125/p.reach, 1/Float(tile?.size ?? p.resolution))
     }
 
     var clipRows: [SIMD4<Float>] {

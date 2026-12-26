@@ -65,6 +65,8 @@ public struct SourceShadowProjection: Sendable, Equatable {
     public let origin, horizontal, vertical, direction: SourceVector3
     public let width, height, falloffStart, reach: Float
     public let resolution: Int
+    public let casterCenter: SourceVector3
+    public let casterRadius: Float
 
     public init?(pose: SourceStudioRigPose, control: SourceShadowControl) {
         guard control.enabled, let root = pose.palette.first else { return nil }
@@ -117,8 +119,13 @@ public struct SourceShadowProjection: Sendable, Equatable {
         }
         let backup = 0.5 * span(d)
         let w = span(x) + 4, h = span(y) + 4
-        var pixels = 32
-        while pixels < 512 && Float(pixels) < 2 * max(w,h) { pixels *= 2 }
+        // CClientShadowMgr::AllocateShadowTexture, CTextureAllocator::AllocateTexture.
+        // The size limit is derived from local shadow bounds, before projection padding.
+        casterCenter = centroid
+        casterRadius = size.length * 0.5
+        let requested = Int(min(256,2 * max(size.x,size.y,size.z)))
+        var pixels = 16
+        while pixels < requested { pixels *= 2 }
         resolution = pixels
         width = w
         height = h

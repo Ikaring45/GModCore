@@ -50,6 +50,7 @@ public final class SourceBSPDetailedWorldCollisionProvider:
     public let tolerance: Float
     public let worldIdentity: SourceCanonicalEntityIdentity?
 
+    private let inlineBrushes: [SourceInlineBrush]
     private let brushWorkspace: SourceBSPTraceWorkspace
     private let displacementGroups: [DisplacementGroup]
     private var nextQuerySequence: UInt64 = 1
@@ -143,6 +144,7 @@ public final class SourceBSPDetailedWorldCollisionProvider:
         self.bsp = bsp
         self.tolerance = tolerance
         self.worldIdentity = worldIdentity
+        inlineBrushes = try SourceInlineBrush.read(bsp).filter(\.solid)
         self.brushWorkspace = brushWorkspace
         displacementGroups = groups
     }
@@ -173,7 +175,7 @@ public final class SourceBSPDetailedWorldCollisionProvider:
             ray,
             kind: ray.isRay ? .line : .hull,
             mask: mask,
-            collisionGroup: 0,
+            collisionGroup: 8,
             worldIdentity: worldIdentity
         )
     }
@@ -185,7 +187,7 @@ public final class SourceBSPDetailedWorldCollisionProvider:
         at point: SourceVector3,
         mask: SourceContents
     ) throws -> SourceContents {
-        try bsp.worldPointContents(at: point, mask: mask)
+        try SourceInlineBrush.walkContents(bsp,brushes:inlineBrushes,point:point,mask:mask)
     }
 
     private func trace(
@@ -195,12 +197,8 @@ public final class SourceBSPDetailedWorldCollisionProvider:
         collisionGroup: Int32,
         worldIdentity: SourceCanonicalEntityIdentity
     ) throws -> SourceGameTrace {
-        var result = try bsp.traceWorld(
-            ray,
-            mask: mask,
-            tolerance: tolerance,
-            workspace: brushWorkspace
-        )
+        var result = try SourceInlineBrush.traceMap(bsp,brushes:inlineBrushes,ray:ray,mask:mask,
+            collisionGroup:collisionGroup,tolerance:tolerance,workspace:brushWorkspace)
         if result.didHit {
             result.entityHandle = worldIdentity.handle
         } else {

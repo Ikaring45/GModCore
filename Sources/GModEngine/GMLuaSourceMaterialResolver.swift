@@ -126,7 +126,7 @@ public struct GMLuaSourceWorldVertexTransitionParameters: Sendable, Equatable {
 /// engine render target or is absent from the mounted search paths.
 public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
     public let bump, bump2: String?
-    public let selfShadowed, unlit: Bool
+    public let selfShadowed, unlit, noFog: Bool
     public let alphaTest: Float?
     public let selfIllumTint: SourceVector3?
 
@@ -141,6 +141,7 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
         bump2 = bump == nil ? nil : normal("$bumpmap2")
         selfShadowed = flag("$ssbump")
         unlit = document.shader.lowercased() == "unlitgeneric"
+        noFog = flag("$nofog")
         let cutoff = (try? document.number(named:"$alphatestreference")) ?? 0
         alphaTest = flag("$alphatest") ? (cutoff > 0 ? Float(min(1,cutoff)) : 0.5) : nil
         if flag("$selfillum") {
@@ -149,7 +150,7 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
         } else {
             selfIllumTint = nil
         }
-        if bump == nil && !unlit && alphaTest == nil && selfIllumTint == nil { return nil }
+        if bump == nil && !unlit && !noFog && alphaTest == nil && selfIllumTint == nil { return nil }
     }
 }
 
@@ -517,6 +518,14 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         mipPolicy: GMLuaSourceTextureMipPolicy = .mipZeroOnly
     ) throws -> GMLuaResolvedSourceTexture? {
         try resolveSourceTexture(named: textureName, mipPolicy: mipPolicy)
+    }
+
+    /// Use the same bounded VMT loader and Patch include policy as Water.
+    public func resolveReflectiveGlass(named name: String) throws -> SourceVMTDocument? {
+        guard let path = try Self.normalizedMaterialPath(name),
+              let doc = try loadVMTDocument(logicalPath:path),
+              doc.shader.lowercased() == "lightmappedreflective" else { return nil }
+        return doc
     }
 
     public func resolveWater(

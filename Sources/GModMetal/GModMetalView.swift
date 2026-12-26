@@ -397,6 +397,8 @@ public struct GModMetalView:
         private var worldSunSpritePipeline:
             MTLRenderPipelineState?
 
+        private var glassPipeline: MTLRenderPipelineState?
+
         private var worldWaterSolidPipeline:
             MTLRenderPipelineState?
 
@@ -1271,6 +1273,7 @@ public struct GModMetalView:
                             name: "firstPersonViewModelVertexMain"
                         ),
 
+                    let glassFragmentFunction = library.makeFunction(name: "padReflectiveGlass"),
                     let worldFragmentFunction =
                         library.makeFunction(
                             name:
@@ -1452,6 +1455,13 @@ public struct GModMetalView:
                 worldTexturedLightmappedPipeline = try device.makeRenderPipelineState(
                     descriptor: worldTexturedLightmappedDescriptor
                 )
+
+                let glass = MTLRenderPipelineDescriptor()
+                glass.vertexFunction = worldVertexFunction
+                glass.fragmentFunction = glassFragmentFunction
+                glass.colorAttachments[0].pixelFormat = colorPixelFormat
+                glass.depthAttachmentPixelFormat = depthPixelFormat
+                glassPipeline = try device.makeRenderPipelineState(descriptor:glass)
 
                 let worldMissingDescriptor = MTLRenderPipelineDescriptor()
                 worldMissingDescriptor.vertexFunction = worldVertexFunction
@@ -3205,7 +3215,6 @@ public struct GModMetalView:
                       mesh.indexCount == scene.indices.count else { return nil }
                 return (scene, mesh)
             }()
-            prepareShadows(device:device, command:commandBuffer, depth:depthState, scene:worldPair?.scene)
             var worldUploadBudget = WorldUploadBudget()
             prepareFlashlight(device:device, command:commandBuffer, depth:depthState, pair:worldPair,
                               sampler:worldSamplerState, budget:&worldUploadBudget)
@@ -3234,6 +3243,80 @@ public struct GModMetalView:
                 }
             } else {
                 waterRenderTargetIssue = nil
+            }
+            // Source uses the two named water textures for glass. Encode
+            // both clipped views before the main world samples them. Water
+            // gets to reuse these attachments only after that draw ends.
+            var glassPass: (view: GModMetalGlassView, targets: CachedWaterRenderTargets)?
+            let glassView = worldPair.flatMap {
+                GModMetalGlassView.select($0.scene,aspect:Float(drawableViewport.x)/Float(max(1,drawableViewport.y)))
+            }
+            prepareShadows(device:device,command:commandBuffer,depth:depthState,scene:worldPair?.scene,
+                           viewport:drawableViewport,glass:glassView,water:waterPlan)
+            if let pair = worldPair, glassPipeline != nil, let glass = glassView {
+                do {
+                    let rt = try waterTargets ?? waterRenderTargets(
+                        device:device,width:max(1,drawableViewport.x),height:max(1,drawableViewport.y),
+                        colorPixelFormat:drawable.texture.pixelFormat,
+                        depthPixelFormat:descriptor.depthAttachment.texture?.pixelFormat ?? .depth32Float)
+                    for reflection in [true,false] {
+                        let eye = reflection ? glass.eye : pair.scene.metalCameraEye
+                        let forward = reflection ? glass.forward : pair.scene.metalCameraForward
+                        let up = reflection ? glass.up : pair.scene.metalCameraUp
+                        let pass = MTLRenderPassDescriptor()
+                        pass.colorAttachments[0].texture = reflection ? rt.reflectionColor : rt.refractionColor
+                        pass.colorAttachments[0].loadAction = .clear
+                        pass.colorAttachments[0].clearColor = descriptor.colorAttachments[0].clearColor
+                        pass.colorAttachments[0].storeAction = .store
+                        pass.depthAttachment.texture = reflection ? rt.reflectionDepth : rt.refractionDepth
+                        pass.depthAttachment.clearDepth = 1
+                        pass.depthAttachment.loadAction = .clear
+                        pass.depthAttachment.storeAction = .dontCare
+                        guard let sky = commandBuffer.makeRenderCommandEncoder(descriptor:pass) else {
+                            throw ProjectorError.allocation
+                        }
+                        sky.label = "Source glass sky"
+                        sky.setCullMode(.none)
+                        drawWorldSky(scene:pair.scene,mesh:pair.mesh,viewport:drawableViewport,
+                            metalCameraEye:eye,metalCameraForward:forward,metalCameraUp:up,
+                            draws2DSky:true,draws3DSky:true,rendersWater:false,
+                            device:device,uploadBudget:&worldUploadBudget,
+                            solidPipeline:worldPipeline,texturedPipeline:worldTexturedPipeline,
+                            lightmappedPipeline:worldLightmappedPipeline,
+                            texturedLightmappedPipeline:worldTexturedLightmappedPipeline,
+                            missingMaterialPipeline:worldMissingMaterialPipeline,
+                            skyboxPipeline:worldSkyboxPipeline,waterSolidPipeline:worldWaterSolidPipeline,
+                            waterNormalPipeline:worldWaterNormalPipeline,worldDepthState:depthState,
+                            skyboxDepthState:skyboxDepthState,waterDepthState:waterDepthState,
+                            worldSampler:worldSamplerState,lightmapSampler:worldLightmapSamplerState,
+                            skyboxSampler:skyboxSamplerState,encoder:sky)
+                        sky.endEncoding()
+                        pass.colorAttachments[0].loadAction = .load
+                        guard let viewEncoder = commandBuffer.makeRenderCommandEncoder(descriptor:pass) else {
+                            throw ProjectorError.allocation
+                        }
+                        viewEncoder.label = reflection ? "CReflectiveGlassView" : "CRefractiveGlassView"
+                        viewEncoder.setCullMode(.none)
+                        _ = drawWorld(scene:pair.scene,mesh:pair.mesh,viewport:drawableViewport,
+                            metalCameraEye:eye,metalCameraForward:forward,metalCameraUp:up,
+                            clipPlane:reflection ? glass.reflectionClip : glass.refractionClip,
+                            rendersWater:false,drawsDynamicEntities:true,usesWorldVisibility:false,
+                            recordsDiagnostics:false,device:device,uploadBudget:&worldUploadBudget,
+                            solidPipeline:worldPipeline,texturedPipeline:worldTexturedPipeline,
+                            lightmappedPipeline:worldLightmappedPipeline,
+                            texturedLightmappedPipeline:worldTexturedLightmappedPipeline,
+                            missingMaterialPipeline:worldMissingMaterialPipeline,dynamicEntityPipelines:dynamicEntityPipelines,
+                            skyboxPipeline:worldSkyboxPipeline,waterSolidPipeline:worldWaterSolidPipeline,
+                            waterNormalPipeline:worldWaterNormalPipeline,worldDepthState:depthState,
+                            skyboxDepthState:skyboxDepthState,waterDepthState:waterDepthState,
+                            worldSampler:worldSamplerState,lightmapSampler:worldLightmapSamplerState,
+                            skyboxSampler:skyboxSamplerState,encoder:viewEncoder)
+                        viewEncoder.endEncoding()
+                    }
+                    glassPass = (glass,rt)
+                } catch {
+                    waterRenderTargetIssue = "Glass render targets: " + String(describing:error)
+                }
             }
             let eyeIsBelowPlannedWater: Bool
             if let pair = worldPair, let plan = waterPlan {
@@ -3349,6 +3432,7 @@ public struct GModMetalView:
                     metalCameraForward: pair.scene.metalCameraForward,
                     metalCameraUp: pair.scene.metalCameraUp,
                     clipPlane: mainClipPlane,
+                    glassPass: glassPass,
                     rendersWater: waterTargets == nil,
                     drawsDynamicEntities: true,
                     usesWorldVisibility: true,
@@ -4223,6 +4307,7 @@ public struct GModMetalView:
             metalCameraUp: SIMD3<Float>,
             clipPlane: SIMD4<Float>,
             waterRefractionFog: GModMetalWaterRefractionFog? = nil,
+            glassPass: (view: GModMetalGlassView, targets: CachedWaterRenderTargets)? = nil,
             rendersWater: Bool,
             drawsDynamicEntities: Bool,
             usesWorldVisibility: Bool,
@@ -4402,6 +4487,23 @@ public struct GModMetalView:
                         continue
                     }
                 }
+                if range.glass != nil {
+                    // Do not sample an active render attachment or recurse.
+                    guard let pass = glassPass, let glassPipeline,
+                          pass.view.firstIndex == range.firstIndex else { continue }
+                    encoder.setRenderPipelineState(glassPipeline)
+                    var params = pass.view.material
+                    var eye = SIMD4<Float>(metalCameraEye,1)
+                    encoder.setFragmentBytes(&params,length:MemoryLayout<GModMetalReflectiveGlass>.stride,index:8)
+                    encoder.setFragmentBytes(&eye,length:MemoryLayout<SIMD4<Float>>.stride,index:9)
+                    encoder.setFragmentTexture(pass.targets.reflectionColor,index:10)
+                    encoder.setFragmentTexture(pass.targets.refractionColor,index:11)
+                    draw(range)
+                    encoder.setFragmentTexture(nil,index:10)
+                    encoder.setFragmentTexture(nil,index:11)
+                    texturedRangeCount += 1
+                    continue
+                }
                 if let bitmap = range.bitmap {
                     if let texture = worldTexture(
                         for: bitmap,
@@ -4482,12 +4584,12 @@ public struct GModMetalView:
                 if appliesWorldVisibility {
                     for span in worldVisibilityWorkspace.visibleDrawSpans {
                         let range = ranges[span.materialRangeIndex]
-                        if range.renderLayer == .world && range.waterSurface == nil {
+                        if range.renderLayer == .world && range.waterSurface == nil && range.glass == nil {
                             draw(firstIndex:span.firstIndex,indexCount:span.indexCount)
                         }
                     }
                 } else {
-                    for range in ranges where range.renderLayer == .world && range.waterSurface == nil {
+                    for range in ranges where range.renderLayer == .world && range.waterSurface == nil && range.glass == nil {
                         draw(range)
                     }
                 }
@@ -5129,7 +5231,7 @@ public struct GModMetalView:
             case prop(GModMetalDynamicEntityInstance,CachedDynamicEntityGeometry)
         }
         private var shadowPipelines: ShadowPipelines?
-        private var shadowLayers: MTLTexture?
+        private var shadowAtlas: MTLTexture?
         private var shadowProjections: [GModMetalSourceShadow] = []
         private var shadowModulation = SIMD4<Float>.zero
         private var studioLayers: [ObjectIdentifier:Int32] = [:]
@@ -5138,10 +5240,10 @@ public struct GModMetalView:
         // Bind the same projection set used for the BSP. A receiver ignores
         // its own layer even if a nearer caster changes the sorted order.
         private func bindShadows(_ encoder: MTLRenderCommandEncoder, excluding own: Int32? = nil) -> Bool {
-            guard let shadowPipelines, let layers = shadowLayers,
+            guard let shadowPipelines, let page = shadowAtlas,
                   shadowProjections.count > (own == nil ? 0 : 1) else { return false }
             encoder.setDepthStencilState(shadowPipelines.equalDepth)
-            encoder.setFragmentTexture(layers,index:7)
+            encoder.setFragmentTexture(page,index:7)
             shadowProjections.withUnsafeBytes {
                 encoder.setFragmentBytes($0.baseAddress!,length:$0.count,index:4)
             }
@@ -5254,13 +5356,15 @@ public struct GModMetalView:
         }
 
         private func prepareShadows(device: MTLDevice, command: MTLCommandBuffer,
-                                    depth: MTLDepthStencilState, scene: GModMetalWorldScene?) {
+                                    depth: MTLDepthStencilState, scene: GModMetalWorldScene?,
+                                    viewport: SIMD2<Int>, glass: GModMetalGlassView?,
+                                    water: GModMetalWaterRenderTargetPlan?) {
             shadowProjections.removeAll(keepingCapacity: true)
             studioLayers.removeAll(keepingCapacity:true)
             propLayers.removeAll(keepingCapacity:true)
             guard let scene, let pipelines = shadowPipelines,
                   let control = scene.shadowControl ?? activeDynamics.shadowControl, control.enabled else {
-                shadowLayers = nil
+                shadowAtlas = nil
                 return
             }
             var jobs: [(SourceShadowProjection,ShadowCaster)] = []
@@ -5270,19 +5374,10 @@ public struct GModMetalView:
                 if rigMeshes[key] == nil { rigMeshes[key] = RigResource(device:device, model:pose.model) }
                 if let resource = rigMeshes[key] { jobs.append((projection,.studio(pose,resource))) }
             }
-            let eye = SourceVector3(scene.cameraEye.x,scene.cameraEye.y,scene.cameraEye.z)
             if let entities = activeDynamicEntityScene {
-                let opaque = entities.instances.filter {
-                    if case .draw(.opaque,_) = GModMetalDynamicEntityRenderContract.disposition(for:$0.renderMode) {
-                        return cachedDynamicEntityGeometry[$0.resourceID] != nil
-                    }
-                    return false
-                }
-                let ordered = opaque.sorted { a,b in
-                    (a.sourceTransform.origin-eye).lengthSquared < (b.sourceTransform.origin-eye).lengthSquared
-                }
-                for prop in ordered {
-                    if jobs.count >= 8 { break }
+                for prop in entities.instances {
+                    guard case .draw(.opaque,_) = GModMetalDynamicEntityRenderContract.disposition(for:prop.renderMode)
+                        else { continue }
                     guard let geometry = cachedDynamicEntityGeometry[prop.resourceID],
                           let box = geometry.shadowBounds,
                           let p = SourceShadowProjection(transform:prop.sourceTransform,
@@ -5290,31 +5385,45 @@ public struct GModMetalView:
                     jobs.append((p,.prop(prop,geometry)))
                 }
             }
-            guard let size = jobs.map({ $0.0.resolution }).max() else {
-                shadowLayers = nil
-                return
+            typealias View = GModMetalShadowAtlas.View
+            let vertical = scene.verticalFieldOfViewRadians
+            var views = [View(eye:scene.metalCameraEye,forward:scene.metalCameraForward,
+                              up:scene.metalCameraUp,pixels:viewport,verticalFOV:vertical)]
+            if let glass {
+                views.append(View(eye:glass.eye,forward:glass.forward,up:glass.up,pixels:viewport,verticalFOV:vertical))
             }
-            if shadowLayers?.width != size || (shadowLayers?.arrayLength ?? 0) < jobs.count {
+            if let water, water.requiresReflection, water.drawsReflectedDynamicEntities {
+                let reflected = GModMetalWaterReflectionContract.reflectedCamera(
+                    eye:scene.metalCameraEye,forward:scene.metalCameraForward,up:scene.metalCameraUp,
+                    sourceSurfaceZ:water.sourceSurfaceZ)
+                views.append(View(eye:reflected.eye,forward:reflected.forward,up:reflected.up,
+                                  pixels:viewport,verticalFOV:vertical))
+            }
+            let layout = GModMetalShadowAtlas.layout(jobs.map { $0.0 },views:views)
+            guard !layout.isEmpty else { return }
+            if shadowAtlas == nil {
+                let size = GModMetalShadowAtlas.width
                 let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat:.depth32Float,
                     width:size,height:size,mipmapped:false)
-                d.textureType = .type2DArray
-                d.arrayLength = jobs.count
                 d.storageMode = .private
                 d.usage = [.renderTarget,.shaderRead]
-                shadowLayers = device.makeTexture(descriptor:d)
-                shadowLayers?.label = "Source projected caster depths"
+                shadowAtlas = device.makeTexture(descriptor:d)
+                shadowAtlas?.label = "Source shadow atlas"
             }
-            guard let layers = shadowLayers else { return }
-            for (projection,job) in jobs {
-                let pass = MTLRenderPassDescriptor()
-                pass.depthAttachment.texture = layers
-                pass.depthAttachment.slice = shadowProjections.count
-                pass.depthAttachment.loadAction = .clear
-                pass.depthAttachment.storeAction = .store
-                pass.depthAttachment.clearDepth = 1
-                guard let encoder = command.makeRenderCommandEncoder(descriptor:pass) else { break }
-                encoder.label = "Source shadow depth"
-                let parameters = GModMetalSourceShadow(projection)
+            guard let page = shadowAtlas else { return }
+            let pass = MTLRenderPassDescriptor()
+            pass.depthAttachment.texture = page
+            pass.depthAttachment.loadAction = .clear
+            pass.depthAttachment.storeAction = .store
+            pass.depthAttachment.clearDepth = 1
+            guard let encoder = command.makeRenderCommandEncoder(descriptor:pass) else { return }
+            encoder.label = "Source render-to-texture shadows"
+            for (i,tile) in layout {
+                let (projection,job) = jobs[i]
+                encoder.setViewport(MTLViewport(originX:Double(tile.x),originY:Double(tile.y),
+                    width:Double(tile.size),height:Double(tile.size),znear:0,zfar:1))
+                encoder.setScissorRect(MTLScissorRect(x:tile.x,y:tile.y,width:tile.size,height:tile.size))
+                let parameters = GModMetalSourceShadow(projection,tile:tile)
                 let r = parameters.clipRows
                 let matrix = simd_float4x4(columns:(r[0],r[1],r[2],r[3])).transpose
                 var uniforms = WorldUniforms(viewProjection:matrix,lightDirection:.zero,directLinearRGB:.zero,
@@ -5323,9 +5432,9 @@ public struct GModMetalView:
                 encoder.setDepthStencilState(depth)
                 encoder.setCullMode(.none)
                 encodeCaster(job, layer:Int32(shadowProjections.count), pipelines:pipelines, encoder:encoder)
-                encoder.endEncoding()
                 shadowProjections.append(parameters)
             }
+            encoder.endEncoding()
             shadowModulation = .init(control.color.x,control.color.y,control.color.z,Float(shadowProjections.count))
         }
 
@@ -6205,7 +6314,8 @@ public struct GModMetalView:
                     range.textureUsage == .displacementTerrain ? 1 : 0,
                     layer?.lighting?.alphaTest ?? -1, layer?.lighting?.unlit == true ? 1 : 0
                 ),
-                bump: .init(bump,bump2,layer?.lighting?.selfShadowed == true ? 1 : 0,0),
+                bump: .init(bump,bump2,layer?.lighting?.selfShadowed == true ? 1 : 0,
+                            layer?.lighting?.noFog == true ? 1 : 0),
                 emission: .init(emission?.x ?? 0,emission?.y ?? 0,emission?.z ?? 0,emission == nil ? 0 : 1)
             )
             withUnsafeBytes(of: &uniforms) { bytes in
@@ -7463,6 +7573,32 @@ public struct GModMetalView:
             if (sample.a < terrain.flags.z) discard_fragment();
         }
 
+        struct PADGlassMaterial {
+            float4 reflection, refraction, fresnel;
+        };
+
+        fragment float4 padReflectiveGlass(
+            WorldVertexOutput input [[stage_in]],
+            constant WorldUniforms &uniforms [[buffer(1)]],
+            constant PADGlassMaterial &glass [[buffer(8)]],
+            constant float4 &eye [[buffer(9)]],
+            texture2d<float> reflected [[texture(10)]],
+            texture2d<float> refracted [[texture(11)]])
+        {
+            gmodApplyWorldClip(input,uniforms);
+            constexpr sampler glassSampler(coord::normalized,address::clamp_to_edge,filter::linear);
+            float4 clip = uniforms.viewProjection * float4(input.worldPosition,1.0f);
+            #ifdef PAD_SOURCE_COMMON
+            float4 uv = PADGlassUV(clip);
+            float3 color = PADReflectiveGlass(reflected.sample(glassSampler,uv.xy).rgb,
+                refracted.sample(glassSampler,uv.zw).rgb,glass.reflection.rgb,glass.refraction.rgb,
+                normalize(eye.xyz-input.worldPosition),normalize(input.normal),glass.fresnel.xyz);
+            #else
+            float3 color = reflected.sample(glassSampler,0.5f-0.5f*clip.xy/clip.w).rgb;
+            #endif
+            return gmodWorldFogOutput(input,uniforms,color,1.0f);
+        }
+
         fragment float4 worldFragmentMain(
             constant PADFlashlight &projector [[buffer(7)]],
             texture2d<float> flashCookie [[texture(8)]],
@@ -7542,6 +7678,7 @@ public struct GModMetalView:
                 detailSampler,
                 litColor
             );
+            if (terrain.bump.w > 0.5f) return float4(litColor,1.0f);
             return gmodWorldFogOutput(
                 input,
                 uniforms,
@@ -7675,6 +7812,7 @@ public struct GModMetalView:
                 detailSampler,
                 litColor
             );
+            if (terrain.bump.w > 0.5f) return float4(litColor,1.0f);
             return gmodWorldFogOutput(
                 input,
                 uniforms,
@@ -7920,19 +8058,21 @@ public struct GModMetalView:
         }
 
         struct PADShadowProjection {
-            float4 s, t, z, fade;
+            float4 s, t, z, fade, rect;
         };
 
-        inline float padShadowTap(depth2d_array<float> atlas, uint layer, float2 uv, float depth)
+        inline float padShadowTap(depth2d<float> atlas, float4 rect, float2 uv, float depth)
         {
             constexpr sampler point(coord::normalized,address::clamp_to_edge,filter::nearest);
-            float caster = atlas.sample(point,uv,layer,level(0.0f));
+            // Clamp each tap in local space before applying the half-texel inset.
+            float2 pageUV = rect.xy + saturate(uv) * rect.zw;
+            float caster = atlas.sample(point,pageUV,level(0.0f));
             return depth > caster ? 1.0f : 0.0f;
         }
 
         inline float4 padShadowResponse(WorldVertexOutput input, constant WorldUniforms &uniforms,
             constant PADShadowProjection *projections, float4 colorAndCount, int exclude,
-            depth2d_array<float> atlas)
+            depth2d<float> atlas)
         {
             gmodApplyWorldClip(input,uniforms);
             float4 p = float4(input.worldPosition,1.0f);
@@ -7949,11 +8089,11 @@ public struct GModMetalView:
                 float2 j0 = float2(q.fade.w,q.fade.w);
                 float2 j1 = float2(q.fade.w,-q.fade.w);
                 float d = z-q.fade.z;
-                float s0 = padShadowTap(atlas,i,uv,d);
-                float s1 = padShadowTap(atlas,i,uv+j0,d);
-                float s2 = padShadowTap(atlas,i,uv-j0,d);
-                float s3 = padShadowTap(atlas,i,uv+j1,d);
-                float s4 = padShadowTap(atlas,i,uv-j1,d);
+                float s0 = padShadowTap(atlas,q.rect,uv,d);
+                float s1 = padShadowTap(atlas,q.rect,uv+j0,d);
+                float s2 = padShadowTap(atlas,q.rect,uv-j0,d);
+                float s3 = padShadowTap(atlas,q.rect,uv+j1,d);
+                float s4 = padShadowTap(atlas,q.rect,uv-j1,d);
                 #ifdef PAD_SOURCE_COMMON
                 result *= PADShadowBlend(s0,s1,s2,s3,s4,fade,modulation,fog);
                 #else
@@ -7970,7 +8110,7 @@ public struct GModMetalView:
             constant PADShadowProjection *projections [[buffer(4)]],
             constant float4 &colorAndCount [[buffer(5)]],
             constant int &exclude [[buffer(6)]],
-            depth2d_array<float> atlas [[texture(7)]])
+            depth2d<float> atlas [[texture(7)]])
         {
             return padShadowResponse(input,uniforms,projections,colorAndCount,exclude,atlas);
         }
@@ -7981,7 +8121,7 @@ public struct GModMetalView:
             constant PADShadowProjection *projections [[buffer(4)]],
             constant float4 &colorAndCount [[buffer(5)]],
             constant int &exclude [[buffer(6)]],
-            depth2d_array<float> atlas [[texture(7)]])
+            depth2d<float> atlas [[texture(7)]])
         {
             WorldVertexOutput input = {};
             input.worldPosition = studio.worldPosition;

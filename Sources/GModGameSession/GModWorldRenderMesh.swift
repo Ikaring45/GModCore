@@ -74,6 +74,7 @@ private struct GModWorldMaterialBucketKey: Hashable {
     /// happen to share the same Source material. Renderer texture LOD policy
     /// must follow geometry provenance, not a guessed VMT name or shader.
     let isDisplacement: Bool
+    var isReflectiveGlass: Bool = false
 }
 
 private struct GModWorldPendingVisibilitySpan {
@@ -658,6 +659,7 @@ public struct GModWorldMaterialRange: Sendable, Equatable {
     /// displacement face. Ranges are split at mesh construction so this never
     /// reclassifies ordinary brushes, water, or a sky render layer.
     public let isDisplacement: Bool
+    public let isReflectiveGlass: Bool
 
     public init(
         materialName: String?,
@@ -666,7 +668,8 @@ public struct GModWorldMaterialRange: Sendable, Equatable {
         sourceMaterialNames: [String] = [],
         waterSurface: GModWorldWaterSurface? = nil,
         renderLayer: GModWorldRenderLayer = .world,
-        isDisplacement: Bool = false
+        isDisplacement: Bool = false,
+        isReflectiveGlass: Bool = false
     ) {
         self.materialName = materialName
         self.firstIndex = firstIndex
@@ -675,6 +678,7 @@ public struct GModWorldMaterialRange: Sendable, Equatable {
         self.waterSurface = waterSurface
         self.renderLayer = renderLayer
         self.isDisplacement = isDisplacement
+        self.isReflectiveGlass = isReflectiveGlass
     }
 }
 
@@ -1045,6 +1049,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             )
         }
 
+        let inline = try visibleInlineFaces(bsp, after:endFace)
         let skyName = try bsp.worldspawnValue(forKey: "skyname")
             .flatMap(Self.normalizedSkyName)
         let potentialVisibility = Self.potentialVisibility(in: bsp)
@@ -1061,7 +1066,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
         let allocationEstimate = try Self.allocationEstimate(
             from: bsp,
             firstFace: firstFace,
-            endFace: endFace,
+            endFace: endFace, inline: inline,
             includesSkybox: skyName != nil,
             policy: allocationPolicy
         )
@@ -1117,10 +1122,11 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             -Float.greatestFiniteMagnitude
         )
 
-        for faceIndex in firstFace..<endFace {
+        let faceLimit = inline.keys.max().map { $0+1 } ?? endFace
+        for faceIndex in firstFace..<faceLimit where faceIndex < endFace || inline[faceIndex] != nil {
             let face = bsp.faces[faceIndex]
             let renderLayer: GModWorldRenderLayer =
-                sky3DContext?.faceIndices.contains(faceIndex) == true
+                faceIndex < endFace && sky3DContext?.faceIndices.contains(faceIndex) == true
                     ? .sky3D
                     : .world
             if face.displacementInfoIndex >= 0 {
@@ -1209,7 +1215,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             }
             let resolverMaterialKey = (fallbackMaterialName ?? sourceMaterialName)?
                 .lowercased() ?? ""
-            let matchedWaterSurface = Self.waterSurface(
+            let matchedWaterSurface = faceIndex >= endFace ? nil : Self.waterSurface(
                 for: basePoints,
                 textureInfoIndex: Int(face.textureInfoIndex),
                 materialInfo: material.info,
@@ -1231,7 +1237,8 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             let materialKey = GModWorldMaterialBucketKey(
                 material: bucketMaterial,
                 renderLayer: renderLayer,
-                isDisplacement: displacement != nil
+                isDisplacement: displacement != nil,
+                isReflectiveGlass: inline[faceIndex]?.kind == .mirror
             )
             if let matchedWaterSurface {
                 waterSurfaces[materialKey] = matchedWaterSurface
@@ -1399,7 +1406,10 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                 }
                 let emittedPosition = renderLayer == .sky3D
                     ? sky3DContext?.transform(position) ?? position
-                    : position
+                    : position + (inline[faceIndex]?.origin ?? .zero)
+                guard Self.isFinite(emittedPosition) else {
+                    throw GModWorldRenderMeshError.nonFinitePlane(face: faceIndex)
+                }
                 vertices.append(
                     GModWorldRenderVertex(
                         position: emittedPosition,
@@ -1582,9 +1592,17 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
         let faceClusters = Self.worldFaceClusters(
             in: bsp,
             firstFace: firstFace,
-            endFace: endFace,
+            endFace: faceLimit,
             displacementLeaves: displacementLeaves
         )
+        // Static renderables use their world-space leaf list, as in the
+        // client leaf system. Compute it once per model and share across faces.
+        var inlineClusters: [Int:[Int16]] = [:]
+        for brush in inline.values where inlineClusters[brush.modelIndex] == nil {
+            let leaves = intersectedWorldLeaves(bsp,head:world.headNode,minimum:brush.minimum,
+                                                maximum:brush.maximum)
+            inlineClusters[brush.modelIndex] = Set(leaves.map { bsp.leaves[$0].cluster }).sorted()
+        }
         var visibilitySpans: [GModWorldVisibilitySpan] = []
         visibilitySpans.reserveCapacity(
             materialVisibilitySpans.values.reduce(0) { $0 + $1.count }
@@ -1611,7 +1629,8 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                 guard faceClusters.indices.contains(localFaceIndex) else {
                     continue
                 }
-                let clusters = faceClusters[localFaceIndex]
+                let clusters = inline[pending.sourceFaceIndex].flatMap { inlineClusters[$0.modelIndex] }
+                    ?? faceClusters[localFaceIndex]
                 let clusterStartIndex = spanClusters.count
                 spanClusters.append(contentsOf: clusters)
                 spans.append(GModWorldVisibilitySpan(
@@ -1642,7 +1661,8 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                     },
                     waterSurface: waterSurfaces[key],
                     renderLayer: key.renderLayer,
-                    isDisplacement: key.isDisplacement
+                    isDisplacement: key.isDisplacement,
+                    isReflectiveGlass: key.isReflectiveGlass
                 )
             )
             if let faceClusters, waterSurfaces[key] == nil {
@@ -1752,7 +1772,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             environmentLighting: environmentLightingResult.lighting,
             sunSprites: sunSpriteResult.sprites,
             diagnostics: GModWorldRenderMeshDiagnostics(
-                sourceFaceCount: faceCount,
+                sourceFaceCount: faceCount + inline.count,
                 emittedFaceCount: emittedFaces,
                 degenerateFaceCount: degenerateFaces,
                 displacementBaseFaceCount: displacementFaces,
@@ -2134,16 +2154,36 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
         return try allocationEstimate(
             from: bsp,
             firstFace: firstFace,
-            endFace: endFace,
+            endFace: endFace, inline: try visibleInlineFaces(bsp, after:endFace),
             includesSkybox: includesSkybox,
             policy: allocationPolicy
         )
+    }
+
+    private static func visibleInlineFaces(_ bsp: SourceBSP, after worldEnd: Int) throws -> [Int:SourceInlineBrush] {
+        var result = [Int:SourceInlineBrush]()
+        for item in try SourceInlineBrush.read(bsp) where item.visible {
+            let model = bsp.models[item.modelIndex]
+            let first = Int(model.firstFace), count = Int(model.faceCount)
+            if count == 0 { continue }
+            guard first >= worldEnd, first <= bsp.faces.count, count > 0,
+                  count <= bsp.faces.count-first else {
+                throw GModWorldRenderMeshError.invalidWorldFaceRange(first:first,count:count,available:bsp.faces.count)
+            }
+            for i in first..<(first+count) {
+                guard result.updateValue(item,forKey:i) == nil else {
+                    throw GModWorldRenderMeshError.invalidWorldFaceRange(first:first,count:count,available:bsp.faces.count)
+                }
+            }
+        }
+        return result
     }
 
     private static func allocationEstimate(
         from bsp: SourceBSP,
         firstFace: Int,
         endFace: Int,
+        inline: [Int:SourceInlineBrush],
         includesSkybox: Bool,
         policy: GModMapAllocationPolicy
     ) throws -> GModWorldRenderMeshAllocationEstimate {
@@ -2152,7 +2192,8 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
         var displacementVertexCount: UInt64 = 0
         var displacementIndexCount: UInt64 = 0
 
-        for faceIndex in firstFace..<endFace {
+        let faceLimit = inline.keys.max().map { $0+1 } ?? endFace
+        for faceIndex in firstFace..<faceLimit where faceIndex < endFace || inline[faceIndex] != nil {
             let face = bsp.faces[faceIndex]
             guard face.surfaceEdgeCount >= 3 else { continue }
             let surfaceEdgeCount = UInt64(face.surfaceEdgeCount)
@@ -2750,6 +2791,32 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
     /// BSP tree with their full deformed AABB, not a corner/centroid sample
     /// (which can lie in solid or miss a cluster crossed by a large patch).
     /// This conservative render membership does not alter collision geometry.
+    /// Intersect world nodes with a world-space box, never a submodel headnode.
+    private static func intersectedWorldLeaves(_ bsp: SourceBSP, head: Int32,
+                                                minimum: SourceVector3, maximum: SourceVector3) -> [Int] {
+        let center = (minimum + maximum) * 0.5
+        let extent = (maximum - minimum) * 0.5
+        var stack = [head]
+        var visited = Set<Int32>()
+        var leaves: [Int] = []
+        while let child = stack.popLast() {
+            guard visited.insert(child).inserted else { continue }
+            if child < 0 {
+                let index = Int(-1 - Int64(child))
+                if bsp.leaves[index].cluster >= 0 { leaves.append(index) }
+                continue
+            }
+            let node = bsp.nodes[Int(child)]
+            let plane = bsp.planes[Int(node.planeIndex)]
+            let normal = SourceVector3(plane.normal.x, plane.normal.y, plane.normal.z)
+            let distance = normal.dot(center) - plane.distance
+            let radius = abs(normal.x) * extent.x + abs(normal.y) * extent.y + abs(normal.z) * extent.z
+            if distance + radius >= 0 { stack.append(node.children[0]) }
+            if distance - radius <= 0 { stack.append(node.children[1]) }
+        }
+        return leaves.sorted()
+    }
+
     private static func displacementLeafMembership(in bsp: SourceBSP) throws -> [Int: [Int]] {
         guard let world = bsp.models.first else { return [:] }
         var result: [Int: [Int]] = [:]
@@ -2766,27 +2833,8 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                 materialInfo: nil, materialData: nil, lightmap: nil,
                 displacement: displacement, bsp: bsp)
             guard let bounds = visibilityBounds(geometry.vertices[...]) else { continue }
-            let center = (bounds.minimum + bounds.maximum) * 0.5
-            let extent = (bounds.maximum - bounds.minimum) * 0.5
-            var stack = [world.headNode]
-            var visited = Set<Int32>()
-            var leaves: [Int] = []
-            while let child = stack.popLast() {
-                guard visited.insert(child).inserted else { continue }
-                if child < 0 {
-                    let index = Int(-1 - Int64(child))
-                    if bsp.leaves[index].cluster >= 0 { leaves.append(index) }
-                    continue
-                }
-                let node = bsp.nodes[Int(child)]
-                let plane = bsp.planes[Int(node.planeIndex)]
-                let normal = SourceVector3(plane.normal.x, plane.normal.y, plane.normal.z)
-                let distance = normal.dot(center) - plane.distance
-                let radius = abs(normal.x) * extent.x + abs(normal.y) * extent.y + abs(normal.z) * extent.z
-                if distance + radius >= 0 { stack.append(node.children[0]) }
-                if distance - radius <= 0 { stack.append(node.children[1]) }
-            }
-            result[faceIndex] = leaves.sorted()
+            result[faceIndex] = intersectedWorldLeaves(bsp,head:world.headNode,
+                minimum:bounds.minimum,maximum:bounds.maximum)
         }
         return result
     }

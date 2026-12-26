@@ -2920,11 +2920,18 @@ final class GModGameSessionModel: ObservableObject {
                 range.materialName.map(resolveWorldWaterMaterial(named:))
             }
             let waterMaterial = waterResolution?.material
-            let terrainMaterial = waterSurface == nil
+            let glass: GModMetalReflectiveGlass? = range.isReflectiveGlass ? range.materialName.flatMap { name in
+                guard let doc = try? textureResolver.sourceMaterialResolver.resolveReflectiveGlass(named:name)
+                    else { return nil }
+                return GModMetalReflectiveGlass(doc)
+            } : nil
+            let terrainMaterial = waterSurface == nil && glass == nil
                 ? range.materialName.flatMap(resolveWorldTerrainMaterial(named:))
                 : nil
             let materialResolution: GModMetalWorldMaterialResolution
-            if waterSurface != nil {
+            if glass != nil {
+                materialResolution = .notApplicable
+            } else if waterSurface != nil {
                 materialResolution = waterResolution?.resolution ?? .notApplicable
             } else if let name = range.materialName {
                 materialResolution = resolveWorldMaterial(named: name)
@@ -2946,7 +2953,8 @@ final class GModGameSessionModel: ObservableObject {
                 waterMaterial: waterMaterial,
                 terrainMaterial: terrainMaterial,
                 renderLayer: renderLayer,
-                isDisplacement: range.isDisplacement
+                isDisplacement: range.isDisplacement,
+                glass: glass
             )
         }
         func metalVisibility(

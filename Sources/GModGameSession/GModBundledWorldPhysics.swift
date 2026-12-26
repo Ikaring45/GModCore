@@ -40,7 +40,8 @@ extension SourceDeterministicPhysicsEnvironment {
         try importVerifiedWorld(
             physics, solidCount: counts.statics, totalCount: counts.total,
             worldMaterials: materials, runtimeMaterials: runtime,
-            waterDensity: named["water"]?.density, studioMaterials:named
+            waterDensity: named["water"]?.density, studioMaterials:named,
+            inlineBrushes: SourceInlineBrush.read(bsp)
         )
         return counts.statics
     }
