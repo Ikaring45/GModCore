@@ -536,7 +536,12 @@ public final class SourceDeterministicPhysicsEnvironment:
     #if canImport(PADIVP)
     public var ivpRejectedTerrainTriangles: Int { ivp?.rejectedTriangles ?? 0 }
     private(set) var ivp: SourceIVPSimulation?
+    #else
+    private let enableStudioPhysics: Bool
+    private(set) lazy var ivp: SourceSwiftDynamics? = enableStudioPhysics ? SourceSwiftDynamics(self) : nil
     #endif
+    public var supportsStudioPhysics: Bool { ivp != nil }
+
     public func updateBrushes(_ frame: SourceBrushFrame) {
         #if canImport(PADIVP)
         ivp?.brushFrame = frame
@@ -562,6 +567,10 @@ public final class SourceDeterministicPhysicsEnvironment:
         ivp?.runtimeProperties = runtimeMaterials
         ivp?.studioMaterials = studioMaterials
         if let waterDensity, waterDensity > 0 { ivp?.waterDensity = waterDensity }
+        #else
+        ivp?.worldProperties = worldMaterials
+        ivp?.runtimeProperties = runtimeMaterials
+        ivp?.studioMaterials = studioMaterials
         #endif
     }
     public let configuration: Configuration
@@ -627,6 +636,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         }
         #else
         self.usesNativeIVP = false
+        self.enableStudioPhysics = useNativeIVP
         #endif
         self.configuration = configuration
         self.staticCollisionScene = staticCollisionScene
@@ -811,17 +821,17 @@ public final class SourceDeterministicPhysicsEnvironment:
             )
         }
 
-        #if canImport(PADIVP)
         // A later invalid command must not leave a speculative IVP world live.
         var committed = false
         let savedRig = ivp?.rig
         defer {
             if !committed {
                 if let savedRig { ivp?.rig = savedRig }
+                #if canImport(PADIVP)
                 ivp?.discardWorld()
+                #endif
             }
         }
-        #endif
         var candidateBodies = bodies
         var candidateFixedConstraints = fixedConstraints
         var candidateLengthConstraints = lengthConstraints
@@ -1063,9 +1073,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         hasSimulated = candidateHasSimulated
         latestContacts = candidateContacts
         lastProcessedCommandSequence = finalSequence
-        #if canImport(PADIVP)
         committed = true
-        #endif
         return snapshot
     }
 
@@ -1269,6 +1277,11 @@ public final class SourceDeterministicPhysicsEnvironment:
         simulationTick: UInt64
     ) throws -> [ContactSnapshot] {
         let delta = SourcePhysicsContract.fixedTimeStepSeconds
+        #if !canImport(PADIVP)
+        // The same narrow phase and solver see Studio pieces and canonical props.
+        // Keep the temporary slots outside the replicated entity snapshot.
+        let localIDs = try ivp?.insertSegments(into: &bodies, dt: delta) ?? []
+        #endif
         let orderedIDs = bodies.keys.sorted(by: Self.bodyIDPrecedes)
         #if canImport(PADIVP)
         if let ivp {
@@ -1388,6 +1401,9 @@ public final class SourceDeterministicPhysicsEnvironment:
                 bodies: &bodies,
                 supportedBodies: &supportedBodies
             )
+            #if !canImport(PADIVP)
+            if !localIDs.isEmpty { ivp?.solveJoints(in: &bodies, dt: delta) }
+            #endif
             var contacts = detectContacts(
                 bodies: bodies,
                 excludedPairs: excludedPairs
@@ -1401,7 +1417,7 @@ public final class SourceDeterministicPhysicsEnvironment:
             }
             if iteration == 0 { firstIterationContacts = contacts }
             guard !contacts.isEmpty else {
-                if fixedConstraints.isEmpty, lengthConstraints.isEmpty { break }
+                if fixedConstraints.isEmpty, lengthConstraints.isEmpty, ivp?.rig.links.isEmpty != false { break }
                 continue
             }
             for contact in contacts {
@@ -1433,6 +1449,14 @@ public final class SourceDeterministicPhysicsEnvironment:
             bodies[bodyID] = body
         }
 
+        #if !canImport(PADIVP)
+        if !localIDs.isEmpty {
+            try ivp?.extractSegments(from: &bodies)
+            firstIterationContacts.removeAll {
+                localIDs.contains($0.firstBodyID) || localIDs.contains($0.secondBodyID)
+            }
+        }
+        #endif
         return firstIterationContacts.map {
             ContactSnapshot(
                 firstBodyID: $0.firstBodyID,
@@ -1945,6 +1969,9 @@ public final class SourceDeterministicPhysicsEnvironment:
         let narrowphasePairs = broadphase.candidatePairs.filter { pair in
             let firstID = orderedIDs[pair.firstSourceOrder]
             let secondID = orderedIDs[pair.secondSourceOrder]
+            #if !canImport(PADIVP)
+            if let ivp, !ivp.allows(firstID, secondID) { return false }
+            #endif
             return !excludedPairs.contains(BodyPair(firstID, secondID))
         }
         latestDynamicBroadphaseDiagnostics = DynamicBroadphaseDiagnostics(
@@ -2143,6 +2170,14 @@ public final class SourceDeterministicPhysicsEnvironment:
         secondMaterialIndex: Int,
         secondPart: WorldPart
     ) -> Contact? {
+        // Reject a separated face pair before allocating the cross product.
+        for part in [firstPart, secondPart] {
+            for axis in part.faceNormals where axis.lengthSquared > 1e-12 {
+                let a = project(firstPart.vertices, onto: axis)
+                let b = project(secondPart.vertices, onto: axis)
+                if a.maximum < b.minimum || b.maximum < a.minimum { return nil }
+            }
+        }
         var axes = firstPart.faceNormals + secondPart.faceNormals
         axes.reserveCapacity(
             axes.count + firstPart.edges.count * secondPart.edges.count
@@ -2173,6 +2208,13 @@ public final class SourceDeterministicPhysicsEnvironment:
         secondMaterialIndex: Int?,
         triangle: WorldTriangle
     ) -> Contact? {
+        // Reject disjoint projections before constructing all edge axes.
+        for axis in 0..<3 {
+            let a = triangle.first[axis], b = triangle.second[axis], c = triangle.third[axis]
+            if max(a, b, c) < convex.bounds.minimums[axis] || min(a, b, c) > convex.bounds.maximums[axis] {
+                return nil
+            }
+        }
         let normal = triangle.normal
         #if canImport(PADSourceRuntime)
         // Source's triangle-plane test is strict on one side. Expand the
@@ -2469,6 +2511,12 @@ public final class SourceDeterministicPhysicsEnvironment:
     private func contactMaterialCoefficients(
         for contact: Contact
     ) throws -> SourcePhysicsContactMaterialCoefficients {
+        #if !canImport(PADIVP)
+        if let ivp, materialTable == .unconfigured {
+            return try ivp.contact(contact.firstBodyID, contact.firstMaterialIndex,
+                                   contact.secondBodyID, contact.secondMaterialIndex)
+        }
+        #endif
         guard let firstMaterialIndex = contact.firstMaterialIndex else {
             throw SourcePhysicsMaterialTableError.missingContactMaterialIndex(
                 bodyID: contact.firstBodyID
@@ -2594,10 +2642,16 @@ public final class SourceDeterministicPhysicsEnvironment:
             )
         }
         let ignored = Set(query.ignoredEntities)
-        #if canImport(PADIVP)
-        let candidates = Array(bodies.values) + (ivp?.rig.segments.map { $0.body } ?? [])
-        #else
-        let candidates = bodies.values
+        var candidates = Array(bodies.values) + (ivp?.rig.segments.map { $0.body } ?? [])
+        #if !canImport(PADIVP)
+        if let ivp {
+            let mask = SourceContents(rawValue: query.contentsMask)
+            candidates.removeAll { body in
+                let contents: SourceContents = body.motionType == .staticBody ? .solid : [.solid, .moveable]
+                return mask.intersection(contents).isEmpty ||
+                    !SourceNativeRuntime.shouldCollide(query.collisionGroup, ivp.group(of: body.bodyID))
+            }
+        }
         #endif
         let eligible = candidates
             .filter {
@@ -2664,6 +2718,14 @@ public final class SourceDeterministicPhysicsEnvironment:
                 best = hit
             }
         }
+        #if !canImport(PADIVP)
+        if let ivp, let hit = best {
+            switch query.geometry {
+            case let .lineSegment(a, b), let .sweptHull(a, b, _, _):
+                best = try ivp.separatedHit(hit, start: a, delta: b - a)
+            }
+        }
+        #endif
         return SourcePhysicsQueryResultSnapshot(
             queryID: query.queryID,
             commandSequence: commandSequence,
@@ -2689,7 +2751,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         }
     }
 
-    private func lineHit(
+    func lineHit(
         start: SourceVector3,
         end: SourceVector3,
         body: BodyState
@@ -2773,7 +2835,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         )
     }
 
-    private func lineHitStaticScene(
+    func lineHitStaticScene(
         start: SourceVector3,
         end: SourceVector3,
         scene: SourceDeterministicPhysicsStaticScene
@@ -2821,7 +2883,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         )
     }
 
-    private func sweptHullHit(
+    func sweptHullHit(
         start: SourceVector3,
         end: SourceVector3,
         minimums: SourceVector3,
@@ -2840,7 +2902,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         )
     }
 
-    private func sweptHullStaticSceneHit(
+    func sweptHullStaticSceneHit(
         start: SourceVector3,
         end: SourceVector3,
         minimums: SourceVector3,
@@ -3277,9 +3339,10 @@ public final class SourceDeterministicPhysicsEnvironment:
         shape: SourcePhysicsShapeSnapshot,
         transform worldTransform: SourceEntityTransform
     ) -> WorldShape {
+        let basis = worldTransform.angles.sourceBasis
         let parts = shape.parts.map { part -> WorldPart in
             let vertices = part.vertices.map {
-                transform($0, by: worldTransform)
+                worldTransform.origin + basis.forward * $0.x + (-basis.right) * $0.y + basis.up * $0.z
             }
             let triangles = part.triangles.map { triangle in
                 WorldTriangle(
@@ -3296,7 +3359,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                 bounds: bounds(of: vertices),
                 center: center,
                 faceNormals: triangles.map(\.normal),
-                edges: triangles.flatMap(\.edges),
+                edges: part.uniqueEdges.map { vertices[$0.y] - vertices[$0.x] },
                 staticMeshTopology: shape.topology == .convexParts
                     ? .closedConvexVolume
                     : .openTriangleMesh
@@ -3387,10 +3450,12 @@ public final class SourceDeterministicPhysicsEnvironment:
     ) -> Projection {
         var minimum = vertices[0].dot(axis)
         var maximum = minimum
-        for vertex in vertices.dropFirst() {
-            let value = vertex.dot(axis)
-            minimum = min(minimum, value)
-            maximum = max(maximum, value)
+        var index = 1
+        while index < vertices.count {
+            let value = vertices[index].dot(axis)
+            if value < minimum { minimum = value }
+            if value > maximum { maximum = value }
+            index += 1
         }
         return Projection(minimum: minimum, maximum: maximum)
     }

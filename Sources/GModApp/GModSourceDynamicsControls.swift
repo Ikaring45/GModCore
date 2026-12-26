@@ -24,7 +24,7 @@ struct GModSourceDynamicsControls: View {
             Button { expanded.toggle() } label: {
                 HStack(spacing: 5) {
                     Image(systemName: expanded ? "chevron.left" : "chevron.right")
-                    Text(SourceDynamicsFrame.hasNativeIVP ? "IVP" : (japanese ? "照明" : "Lights")).bold()
+                    Text(japanese ? "物理" : "Physics").bold()
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 44)
@@ -40,20 +40,18 @@ struct GModSourceDynamicsControls: View {
                 if !frame.projectors.isEmpty {
                     action("light.min", japanese ? "照明解除" : "Remove", "pad_projector clear")
                 }
-                if SourceDynamicsFrame.hasNativeIVP {
-                    action("car.fill", japanese ? "車両" : "Car", "pad_vehicle")
-                    action("figure.stand", japanese ? "ラグドール" : "Ragdoll", "pad_ragdoll")
-                    if !frame.wheels.isEmpty {
-                        action(driving ? "figure.walk" : "steeringwheel",
-                               driving ? (japanese ? "戻る" : "Exit") : (japanese ? "運転" : "Drive"),
-                               driving ? "pad_pilot 0" : "pad_pilot 1")
-                    }
-                    if driving {
-                        action("camera.rotate", japanese ? "視点" : "View", "pad_camera")
-                    }
-                    if !frame.pieces.isEmpty {
-                        action("trash", japanese ? "消去" : "Clear", "pad_clear")
-                    }
+                action("car.fill", japanese ? "車両" : "Car", "pad_vehicle")
+                action("figure.stand", japanese ? "ラグドール" : "Ragdoll", "pad_ragdoll")
+                if !frame.wheels.isEmpty {
+                    action(driving ? "figure.walk" : "steeringwheel",
+                           driving ? (japanese ? "戻る" : "Exit") : (japanese ? "運転" : "Drive"),
+                           driving ? "pad_pilot 0" : "pad_pilot 1")
+                }
+                if driving {
+                    action("camera.rotate", japanese ? "視点" : "View", "pad_camera")
+                }
+                if !frame.pieces.isEmpty {
+                    action("trash", japanese ? "消去" : "Clear", "pad_clear")
                 }
             }
             if driving {

@@ -188,7 +188,9 @@ public final class SourceBSPDetailedWorldCollisionProvider:
     public func tracePush(_ ray: SourceRay, ignoring model: Int,
                           world: SourceCanonicalEntityIdentity, frame: SourceBrushFrame) throws -> SourceGameTrace {
         try trace(ray,kind:.hull,mask:SourceWorldWalkSolver.playerMask,collisionGroup:8,
-                  worldIdentity:world,brushOverride:inlineBrushes.filter { $0.modelIndex != model }.map(frame.placed))
+                  worldIdentity:world,brushOverride:inlineBrushes.filter {
+                      frame.root(of:$0.modelIndex) != frame.root(of:model)
+                  }.map(frame.placed))
     }
 
     /// Point contents deliberately remains the BSP leaf/brush result. An open

@@ -887,8 +887,7 @@ final class SourceWorldWalkTests: XCTestCase {
         XCTAssertFalse(SourceWorldWalkSolver.unsupportedFeatures.contains(.jump))
         XCTAssertFalse(SourceWorldWalkSolver.unsupportedFeatures.contains(.duckTransition))
         XCTAssertFalse(SourceWorldWalkSolver.unsupportedFeatures.contains(.duckJump))
-        XCTAssertEqual(SourceWorldWalkSolver.unsupportedFeatures.contains(.stuckRecovery),
-                       SourceNativeRuntime.revision == nil)
+        XCTAssertFalse(SourceWorldWalkSolver.unsupportedFeatures.contains(.stuckRecovery))
         XCTAssertTrue(SourceWorldWalkSolver.unsupportedFeatures.contains(.waterJump))
         XCTAssertFalse(SourceWorldWalkSolver.unsupportedFeatures.contains(.waterCurrent))
         XCTAssertTrue(
@@ -1501,7 +1500,6 @@ final class SourceWorldWalkTests: XCTestCase {
         XCTAssertTrue(tick.state.isOnGround)
     }
 
-    #if canImport(PADSourceRuntime)
     func testShallowFloorAndWallOverlapRecoversBeforeApplyingCommand() throws {
         let solver = makeSolver(world: floorWorld(), maximumSpeed: 200)
         let state = SourceWorldWalkState(origin: SourceVector3(0, 0, -0.25))
@@ -1519,7 +1517,6 @@ final class SourceWorldWalkTests: XCTestCase {
         XCTAssertEqual(clear.recoveryOffset.z, 0)
     }
 
-    #endif
 
     func testTimedDuckReversesAndSurvivesCanonicalRoundTrip() throws {
         let solver = makeSolver(world: floorWorld(), maximumSpeed: 200)

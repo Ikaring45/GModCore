@@ -148,6 +148,7 @@ public struct GModMainView: View {
     @State private var showingQuitUnavailable = false
     @State private var isChoosingContentPack = false
     @State private var isChoosingStudioDirectory = false
+    @State private var loadLocalAddons = false
     @State private var studioMap: GModBundledMap = .flatgrass
     @State private var menuVolumeBeforeMute: Double
     @State private var pendingContentManagementAction:
@@ -1165,6 +1166,11 @@ public struct GModMainView: View {
                     }
                     .buttonStyle(GModButtonStyle())
                     .accessibilityIdentifier("garryspad.content.choose")
+                    Toggle(localizationSelection.snapshot.code == "ja"
+                        ? "addons の Lua を実行（信頼できるファイルのみ）"
+                        : "Run Lua from addons (trusted files only)",isOn:$loadLocalAddons)
+                        .frame(maxWidth:420)
+                        .accessibilityIdentifier("garryspad.addons.enabled")
                     if case .missing = content.state {
                         Picker(localizationSelection.snapshot.code == "ja" ? "マップ" : "Map", selection: $studioMap) {
                             Text("gm_flatgrass").tag(GModBundledMap.flatgrass)
@@ -1480,6 +1486,7 @@ public struct GModMainView: View {
                     map: map,
                     contentPackURL: contentPackURL ?? activeContentPackURL,
                     studioDirectory: studioDirectory,
+                    loadAddons: loadLocalAddons,
                     attestedPropPhysicsManifestURL: contentPackURL == nil && activeContentPackURL == nil
                         ? nil : activePropManifestURL,
                     languageCode: localizationSelection.snapshot.code,

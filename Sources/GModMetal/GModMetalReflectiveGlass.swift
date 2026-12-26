@@ -84,63 +84,103 @@ extension GModMetalSurfaceSourceMaterialResolver {
 /// Metal space. Reflection and refraction use opposing 0.1-unit clip planes.
 struct GModMetalGlassView {
     typealias V = SIMD3<Float>
-    let firstIndex: Int
-    let material: GModMetalReflectiveGlass
+    struct Surface {
+        let rangeStart, firstIndex: Int
+        var indexCount: Int
+        let material: GModMetalReflectiveGlass
+    }
+    private(set) var surfaces = [Surface]()
+    private(set) var reflect = false, refract = false
     let eye, forward, up: V
     let reflectionClip, refractionClip: SIMD4<Float>
 
+    // Keep a single mirror at native resolution. Bound aggregate offscreen
+    // pixels as more planes enter the frustum, keeping the camera aspect.
+    static func viewport(_ pixels: SIMD2<Int>, planes: Int) -> SIMD2<Int> {
+        let scale = max(1, sqrt(Double(planes) / 2))
+        return .init(max(1,Int(Double(pixels.x)/scale)),max(1,Int(Double(pixels.y)/scale)))
+    }
+
     static func select(_ scene: GModMetalWorldScene, aspect: Float) -> Self? {
+        visible(scene,aspect:aspect).first
+    }
+
+    // C_ReflectiveGlass::IsReflectiveGlassInView, extended to enumerate
+    // every visible plane. Batching by material may merge unrelated faces.
+    static func visible(_ scene: GModMetalWorldScene, aspect: Float,
+                        brushes: SourceBrushFrame = .init()) -> [Self] {
         let eye = scene.metalCameraEye, forward = scene.metalCameraForward, up = scene.metalCameraUp
         let right = V(forward.y*up.z-forward.z*up.y,forward.z*up.x-forward.x*up.z,forward.x*up.y-forward.y*up.x)
         let halfY = tan(scene.verticalFieldOfViewRadians / 2), halfX = halfY*aspect
+        let sides = [forward,forward*halfX+right,forward*halfX-right,forward*halfY+up,forward*halfY-up]
         func dot(_ a: V, _ b: V) -> Float { (a*b).sum() }
+        var views = [Self]()
+        let template = brushes.mirrors.isEmpty ? nil : scene.materialRanges.lazy.compactMap(\.glass).first
         for (rangeIndex,range) in scene.materialRanges.enumerated() {
-            guard let glass = range.glass, range.indexCount >= 3, range.firstIndex >= 0,
+            let override = range.movingModel.map { brushes.mirrors.contains($0) } ?? false
+            guard let glass = range.glass ?? (override ? template : nil),
+                  range.indexCount >= 3, range.firstIndex >= 0,
                   range.firstIndex <= scene.indices.count-range.indexCount else { continue }
-            let indices = scene.indices[range.firstIndex..<(range.firstIndex+range.indexCount)]
-            let first = Int(scene.indices[range.firstIndex])
-            guard scene.metalNormals.indices.contains(first),
-                  indices.allSatisfy({ scene.metalPositions.indices.contains(Int($0)) }) else { continue }
-            let n = scene.metalNormals[first]
-            let length = dot(n,n).squareRoot()
-            guard length.isFinite, length > 0.0001 else { continue }
-            let normal = n / length
-            let d = dot(normal,scene.metalPositions[first])
-            let distance = dot(eye,normal)-d
-            guard distance > 0, distance.isFinite else { continue }
-            // Reject a face wholly outside one frustum plane, including behind the eye.
-            let sides = [forward,forward*halfX+right,forward*halfX-right,forward*halfY+up,forward*halfY-up]
-            guard sides.allSatisfy({ side in
-                indices.contains { dot(scene.metalPositions[Int($0)]-eye,side) >= 0 }
-            }) else { continue }
-            if let visibility = scene.worldVisibility, let pvs = visibility.potentialVisibility,
+            let moving = brushes.isMoving(range.movingModel)
+            var spans: [Range<Int>]?
+            if !moving, let visibility = scene.worldVisibility, let pvs = visibility.potentialVisibility,
                let camera = visibility.cameraCluster(at:scene.cameraEye), camera >= 0 {
                 var row: [UInt8] = []
                 if pvs.decodeRow(from:Int(camera),into:&row) {
-                    var tested = false, visible = false
                     for span in visibility.spans where span.materialRangeIndex == rangeIndex {
-                        guard span.clusterCount > 0, span.clusterStartIndex >= 0,
-                              span.clusterStartIndex <= visibility.spanClusters.count-span.clusterCount else {
-                            visible = true
-                            break
-                        }
-                        tested = true
-                        let first = span.clusterStartIndex
-                        if visibility.spanClusters[first..<(first+span.clusterCount)].contains(where: {
-                            $0 < 0 || Int($0) >= pvs.clusterCount || pvs.contains(Int($0),inDecodedRow:row)
-                        }) {
-                            visible = true
-                            break
+                        if spans == nil { spans = [] }
+                        let start = span.clusterStartIndex, count = span.clusterCount
+                        if count <= 0 || start < 0 || start > visibility.spanClusters.count-count ||
+                            visibility.spanClusters[start..<(start+count)].contains(where: {
+                                $0 < 0 || Int($0) >= pvs.clusterCount || pvs.contains(Int($0),inDecodedRow:row)
+                            }) {
+                            spans?.append(span.firstIndex..<(span.firstIndex+span.indexCount))
                         }
                     }
-                    if tested && !visible { continue }
                 }
             }
-            func reflect(_ v: V) -> V { v - normal * (2 * dot(v,normal)) }
-            return .init(firstIndex:range.firstIndex, material:glass, eye:eye-normal*(2*distance),
-                         forward:reflect(forward),up:reflect(up),
-                         reflectionClip:.init(normal,-d-0.1), refractionClip:.init(-normal,d-0.1))
+            if spans?.isEmpty == true { continue }
+            let matrix = GModMetalBrushTransform(brushes,model:range.movingModel)
+            func apply(_ v: V, _ w: Float) -> V {
+                let p = SIMD4<Float>(v,w)
+                return V((matrix.x*p).sum(),(matrix.y*p).sum(),(matrix.z*p).sum())
+            }
+            for first in stride(from:range.firstIndex,through:range.firstIndex+range.indexCount-3,by:3) {
+                if let spans, !spans.contains(where:{ $0.contains(first) }) { continue }
+                let a = Int(scene.indices[first]), b = Int(scene.indices[first+1]), c = Int(scene.indices[first+2])
+                guard scene.metalNormals.indices.contains(a), scene.metalPositions.indices.contains(a),
+                      scene.metalPositions.indices.contains(b), scene.metalPositions.indices.contains(c) else { continue }
+                let n = apply(scene.metalNormals[a],0)
+                let length = dot(n,n).squareRoot()
+                guard length.isFinite, length > 0.0001 else { continue }
+                let normal = n / length
+                let p = apply(scene.metalPositions[a],1)
+                let d = dot(normal,p), distance = dot(eye,normal)-d
+                guard distance > 0, distance.isFinite else { continue }
+                let q = apply(scene.metalPositions[b],1)-eye, r = apply(scene.metalPositions[c],1)-eye
+                guard sides.allSatisfy({ dot(p-eye,$0) >= 0 || dot(q,$0) >= 0 || dot(r,$0) >= 0 }) else { continue }
+                let clip = SIMD4<Float>(normal,-d-0.1)
+                let index = views.firstIndex { v in
+                    let delta = v.reflectionClip-clip
+                    return abs(delta.w) <= 0.002 && max(abs(delta.x),abs(delta.y),abs(delta.z)) <= 0.00001
+                } ?? views.count
+                if index == views.count {
+                    func reflect(_ v: V) -> V { v - normal * (2 * dot(v,normal)) }
+                    views.append(.init(eye:eye-normal*(2*distance),forward:reflect(forward),up:reflect(up),
+                                       reflectionClip:clip,refractionClip:.init(-normal,d-0.1)))
+                }
+                views[index].reflect = views[index].reflect || glass.reflection.w != 0
+                views[index].refract = views[index].refract || glass.refraction.w != 0
+                if let last = views[index].surfaces.last, last.rangeStart == range.firstIndex,
+                   last.firstIndex+last.indexCount == first {
+                    let i = views[index].surfaces.count-1
+                    views[index].surfaces[i].indexCount += 3
+                } else {
+                    views[index].surfaces.append(.init(rangeStart:range.firstIndex,firstIndex:first,
+                                                        indexCount:3,material:glass))
+                }
+            }
         }
-        return nil
+        return views
     }
 }

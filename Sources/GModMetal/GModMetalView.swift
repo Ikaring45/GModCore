@@ -398,6 +398,7 @@ public struct GModMetalView:
             MTLRenderPipelineState?
 
         private var glassPipeline, translucentGlassPipeline: MTLRenderPipelineState?
+        private var alphaWorldPipeline, alphaWorldLightmappedPipeline: MTLRenderPipelineState?
 
         private var worldWaterSolidPipeline:
             MTLRenderPipelineState?
@@ -606,6 +607,10 @@ public struct GModMetalView:
             var normal1 = SIMD4<Float>(0,1,0,0)
             var aux0 = SIMD4<Float>(1,0,0,0)
             var aux1 = SIMD4<Float>(0,1,0,0)
+            var outlineLimits = SIMD4<Float>.zero
+            var outlineColor = SIMD4<Float>.zero
+            var edge = SIMD4<Float>.zero
+            var detailTint = SIMD4<Float>(1,1,1,0)
 
             static let disabled = Self(
                 detailRow0: SIMD4<Float>(1, 0, 0, 0),
@@ -625,6 +630,12 @@ public struct GModMetalView:
             let displayRGBAndOpacity: SIMD4<Float>
             let hdrColorScale: SIMD4<Float>
         }
+
+        private struct GlassDraw {
+            let surface: GModMetalGlassView.Surface
+            let targets: CachedWaterRenderTargets
+        }
+        private var glassTargets = [Int:CachedWaterRenderTargets]()
 
         private struct CachedWaterRenderTargets {
             let width: Int
@@ -1480,6 +1491,18 @@ public struct GModMetalView:
                 worldTexturedLightmappedPipeline = try device.makeRenderPipelineState(
                     descriptor: worldTexturedLightmappedDescriptor
                 )
+
+                func blendedWorld(_ d: MTLRenderPipelineDescriptor) throws -> MTLRenderPipelineState {
+                    let c = d.colorAttachments[0]!
+                    c.isBlendingEnabled = true
+                    c.sourceRGBBlendFactor = .sourceAlpha
+                    c.destinationRGBBlendFactor = .oneMinusSourceAlpha
+                    c.sourceAlphaBlendFactor = .one
+                    c.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                    return try device.makeRenderPipelineState(descriptor:d)
+                }
+                alphaWorldPipeline = try blendedWorld(worldTexturedDescriptor)
+                alphaWorldLightmappedPipeline = try blendedWorld(worldTexturedLightmappedDescriptor)
 
                 let glass = MTLRenderPipelineDescriptor()
                 glass.vertexFunction = worldVertexFunction
@@ -2662,7 +2685,8 @@ public struct GModMetalView:
             width: Int,
             height: Int,
             colorPixelFormat: MTLPixelFormat,
-            depthPixelFormat: MTLPixelFormat
+            depthPixelFormat: MTLPixelFormat,
+            glassSlot: Int? = nil
         ) throws -> CachedWaterRenderTargets {
             guard width > 0, height > 0 else {
                 throw WaterRenderTargetError.invalidDimensions(
@@ -2670,7 +2694,8 @@ public struct GModMetalView:
                     height: height
                 )
             }
-            if let cachedWaterRenderTargets,
+            let cached = glassSlot.map { glassTargets[$0] } ?? cachedWaterRenderTargets
+            if let cachedWaterRenderTargets = cached,
                cachedWaterRenderTargets.width == width,
                cachedWaterRenderTargets.height == height,
                cachedWaterRenderTargets.colorPixelFormat == colorPixelFormat,
@@ -2720,7 +2745,8 @@ public struct GModMetalView:
                 reflectionColor: try colorTexture(label: "reflection"),
                 reflectionDepth: try depthTexture(label: "reflection")
             )
-            cachedWaterRenderTargets = targets
+            if let glassSlot { glassTargets[glassSlot] = targets }
+            else { cachedWaterRenderTargets = targets }
             return targets
         }
 
@@ -3305,20 +3331,33 @@ public struct GModMetalView:
             // Source uses the two named water textures for glass. Encode
             // both clipped views before the main world samples them. Water
             // gets to reuse these attachments only after that draw ends.
-            var glassPass: (view: GModMetalGlassView, targets: CachedWaterRenderTargets)?
-            let glassView = worldPair.flatMap {
-                GModMetalGlassView.select($0.scene,aspect:Float(drawableViewport.x)/Float(max(1,drawableViewport.y)))
-            }
+            var glassPasses = [Int:[GlassDraw]]()
+            let glassViews = worldPair.map {
+                GModMetalGlassView.visible($0.scene,aspect:Float(drawableViewport.x)/Float(max(1,drawableViewport.y)),
+                                           brushes:activeDynamics.brushes)
+            } ?? []
+            let glassSize = GModMetalGlassView.viewport(drawableViewport,planes:glassViews.count)
             prepareShadows(device:device,command:commandBuffer,depth:depthState,scene:worldPair?.scene,
-                           viewport:drawableViewport,glass:glassView,water:waterPlan)
-            if let pair = worldPair, glassPipeline != nil, let glass = glassView {
+                           viewport:drawableViewport,glass:glassViews,water:waterPlan)
+            // All planes survive until the main world pass samples them.
+            // Water runs later and can reuse slot zero when dimensions agree.
+            let reuse = waterTargets != nil && glassSize == drawableViewport
+            glassTargets = glassTargets.filter { $0.key < glassViews.count && (!reuse || $0.key != 0) }
+            for (slot,glass) in glassViews.enumerated() {
+                guard let pair = worldPair, glassPipeline != nil else { break }
                 do {
-                    let rt = try waterTargets ?? waterRenderTargets(
-                        device:device,width:max(1,drawableViewport.x),height:max(1,drawableViewport.y),
-                        colorPixelFormat:GModMetalWorldColorSpaceContract.scenePixelFormat,
-                        depthPixelFormat:descriptor.depthAttachment.texture?.pixelFormat ?? .depth32Float)
+                    let rt: CachedWaterRenderTargets
+                    if slot == 0, reuse, let waterTargets {
+                        rt = waterTargets
+                    } else {
+                        rt = try waterRenderTargets(
+                            device:device,width:glassSize.x,height:glassSize.y,
+                            colorPixelFormat:GModMetalWorldColorSpaceContract.scenePixelFormat,
+                            depthPixelFormat:descriptor.depthAttachment.texture?.pixelFormat ?? .depth32Float,
+                            glassSlot:slot)
+                    }
                     for reflection in [true,false] {
-                        if (reflection ? glass.material.reflection.w : glass.material.refraction.w) == 0 { continue }
+                        guard reflection ? glass.reflect : glass.refract else { continue }
                         let eye = reflection ? glass.eye : pair.scene.metalCameraEye
                         let forward = reflection ? glass.forward : pair.scene.metalCameraForward
                         let up = reflection ? glass.up : pair.scene.metalCameraUp
@@ -3336,7 +3375,7 @@ public struct GModMetalView:
                         }
                         sky.label = "Source glass sky"
                         sky.setCullMode(.none)
-                        drawWorldSky(scene:pair.scene,mesh:pair.mesh,viewport:drawableViewport,
+                        drawWorldSky(scene:pair.scene,mesh:pair.mesh,viewport:glassSize,
                             metalCameraEye:eye,metalCameraForward:forward,metalCameraUp:up,
                             draws2DSky:true,draws3DSky:true,rendersWater:false,
                             device:device,uploadBudget:&worldUploadBudget,
@@ -3356,7 +3395,7 @@ public struct GModMetalView:
                         }
                         viewEncoder.label = reflection ? "CReflectiveGlassView" : "CRefractiveGlassView"
                         viewEncoder.setCullMode(.none)
-                        _ = drawWorld(scene:pair.scene,mesh:pair.mesh,viewport:drawableViewport,
+                        _ = drawWorld(scene:pair.scene,mesh:pair.mesh,viewport:glassSize,
                             metalCameraEye:eye,metalCameraForward:forward,metalCameraUp:up,
                             clipPlane:reflection ? glass.reflectionClip : glass.refractionClip,
                             rendersWater:false,drawsDynamicEntities:true,usesWorldVisibility:false,
@@ -3372,7 +3411,9 @@ public struct GModMetalView:
                             skyboxSampler:skyboxSamplerState,encoder:viewEncoder)
                         viewEncoder.endEncoding()
                     }
-                    glassPass = (glass,rt)
+                    for surface in glass.surfaces {
+                        glassPasses[surface.rangeStart,default:[]].append(.init(surface:surface,targets:rt))
+                    }
                 } catch {
                     waterRenderTargetIssue = "Glass render targets: " + String(describing:error)
                 }
@@ -3501,7 +3542,7 @@ public struct GModMetalView:
                     metalCameraForward: pair.scene.metalCameraForward,
                     metalCameraUp: pair.scene.metalCameraUp,
                     clipPlane: mainClipPlane,
-                    glassPass: glassPass,
+                    glassPasses: glassPasses,
                     rendersWater: waterTargets == nil,
                     drawsDynamicEntities: true,
                     usesWorldVisibility: true,
@@ -4385,7 +4426,7 @@ public struct GModMetalView:
             metalCameraUp: SIMD3<Float>,
             clipPlane: SIMD4<Float>,
             waterRefractionFog: GModMetalWaterRefractionFog? = nil,
-            glassPass: (view: GModMetalGlassView, targets: CachedWaterRenderTargets)? = nil,
+            glassPasses: [Int:[GlassDraw]] = [:],
             rendersWater: Bool,
             drawsDynamicEntities: Bool,
             usesWorldVisibility: Bool,
@@ -4542,6 +4583,44 @@ public struct GModMetalView:
             var missingRangeCount = 0
             var pendingRangeCount = 0
             var lightmappedRangeCount = 0
+            func drawGlass(_ pass: GlassDraw) {
+                guard let glassPipeline else { return }
+                let material = pass.surface.material
+                encoder.setRenderPipelineState(material.translucent ? (translucentGlassPipeline ?? glassPipeline) : glassPipeline)
+                var params = material.uniforms
+                var eye = SIMD4<Float>(metalCameraEye,lightmapTexture == nil ? 0 : 1)
+                encoder.setFragmentBytes(&params,length:MemoryLayout<GModMetalReflectiveGlass.Uniforms>.stride,index:8)
+                encoder.setFragmentTexture(lightmapTexture ?? pass.targets.reflectionColor,index:1)
+                encoder.setFragmentSamplerState(lightmapSampler,index:1)
+                for (index,bitmap) in [material.bump,material.base,material.mask].enumerated() {
+                    let texture = bitmap.flatMap {
+                        worldTexture(for:$0,device:device,uploadBudget:&uploadBudget,isSRGB:index == 1)
+                    }
+                    encoder.setFragmentTexture(texture ?? pass.targets.reflectionColor,index:2+index)
+                }
+                encoder.setFragmentBytes(&eye,length:MemoryLayout<SIMD4<Float>>.stride,index:9)
+                encoder.setFragmentTexture(pass.targets.reflectionColor,index:10)
+                encoder.setFragmentTexture(pass.targets.refractionColor,index:11)
+                draw(firstIndex:pass.surface.firstIndex,indexCount:pass.surface.indexCount)
+                encoder.setFragmentTexture(lightmapTexture,index:1)
+                bindFlashlight(encoder,enabled:true)
+            }
+            typealias AlphaSurface = (range:GModMetalWorldMaterialRange,first:Int,count:Int,pass:GlassDraw?,depth:Float)
+            var translucent = [AlphaSurface]()
+            func deferSurface(_ range: GModMetalWorldMaterialRange, _ first: Int, _ count: Int, _ pass: GlassDraw?) {
+                guard count > 0, first >= 0, first <= scene.indices.count-count else { return }
+                let matrix = GModMetalBrushTransform(activeDynamics.brushes,model:range.movingModel)
+                var center = SIMD3<Float>.zero
+                for i in first..<(first+count) { center += scene.metalPositions[Int(scene.indices[i])] }
+                let p = SIMD4<Float>(center / Float(count),1)
+                let position = SIMD3<Float>((matrix.x*p).sum(),(matrix.y*p).sum(),(matrix.z*p).sum())
+                let depth = ((position-metalCameraEye)*metalCameraForward).sum()
+                translucent.append((range,first,count,pass,depth))
+            }
+            let overrideGlass = !activeDynamics.brushes.mirrors.isEmpty && ranges.contains { $0.glass != nil }
+            func isGlass(_ range: GModMetalWorldMaterialRange) -> Bool {
+                range.glass != nil || (overrideGlass && activeDynamics.brushes.mirrors.contains(range.movingModel ?? -1))
+            }
             var visibleDrawSpanCursor = 0
             for (materialRangeIndex, range) in ranges.enumerated() where
                 range.renderLayer == .world && range.waterSurface == nil {
@@ -4570,30 +4649,29 @@ public struct GModMetalView:
                         continue
                     }
                 }
-                if range.glass != nil {
-                    // Do not sample an active render attachment or recurse.
-                    guard let pass = glassPass, let glassPipeline,
-                          pass.view.firstIndex == range.firstIndex else { continue }
-                    let material = pass.view.material
-                    encoder.setRenderPipelineState(material.translucent ? (translucentGlassPipeline ?? glassPipeline) : glassPipeline)
-                    var params = material.uniforms
-                    var eye = SIMD4<Float>(metalCameraEye,lightmapTexture == nil ? 0 : 1)
-                    encoder.setFragmentBytes(&params,length:MemoryLayout<GModMetalReflectiveGlass.Uniforms>.stride,index:8)
-                    encoder.setFragmentTexture(lightmapTexture ?? pass.targets.reflectionColor,index:1)
-                    encoder.setFragmentSamplerState(lightmapSampler,index:1)
-                    for (index,bitmap) in [material.bump,material.base,material.mask].enumerated() {
-                        let texture = bitmap.flatMap {
-                            worldTexture(for:$0,device:device,uploadBudget:&uploadBudget,isSRGB:index == 1)
+                if isGlass(range) {
+                    // Auxiliary passes omit mirrors to avoid texture feedback.
+                    guard let passes = glassPasses[range.firstIndex] else { continue }
+                    for pass in passes {
+                        let face = pass.surface
+                        if face.material.translucent {
+                            deferSurface(range,face.firstIndex,face.indexCount,pass)
+                        } else {
+                            drawGlass(pass)
                         }
-                        encoder.setFragmentTexture(texture ?? pass.targets.reflectionColor,index:2+index)
                     }
-                    encoder.setFragmentBytes(&eye,length:MemoryLayout<SIMD4<Float>>.stride,index:9)
-                    encoder.setFragmentTexture(pass.targets.reflectionColor,index:10)
-                    encoder.setFragmentTexture(pass.targets.refractionColor,index:11)
-                    draw(range)
-                    encoder.setFragmentTexture(lightmapTexture,index:1)
-                    bindFlashlight(encoder,enabled:true)
                     texturedRangeCount += 1
+                    continue
+                }
+                if range.terrainMaterial?.lighting?.translucent == true, range.bitmap != nil {
+                    if appliesWorldVisibility && !moving {
+                        for index in firstVisibleDrawSpan..<visibleDrawSpanCursor {
+                            let span = worldVisibilityWorkspace.visibleDrawSpans[index]
+                            deferSurface(range,span.firstIndex,span.indexCount,nil)
+                        }
+                    } else {
+                        deferSurface(range,range.firstIndex,range.indexCount,nil)
+                    }
                     continue
                 }
                 if let bitmap = range.bitmap {
@@ -4674,7 +4752,7 @@ public struct GModMetalView:
             if drawsDynamicEntities, let shadowPipelines, bindShadows(encoder) {
                 encoder.setRenderPipelineState(shadowPipelines.receiver)
                 for range in ranges where activeDynamics.brushes.isMoving(range.movingModel) && range.renderLayer == .world &&
-                    range.waterSurface == nil && range.glass == nil {
+                    range.waterSurface == nil && !isGlass(range) && range.terrainMaterial?.lighting?.translucent != true {
                     bindBrush(encoder,model:range.movingModel)
                     draw(range)
                     bindBrush(encoder)
@@ -4682,12 +4760,12 @@ public struct GModMetalView:
                 if appliesWorldVisibility {
                     for span in worldVisibilityWorkspace.visibleDrawSpans {
                         let range = ranges[span.materialRangeIndex]
-                        if !activeDynamics.brushes.isMoving(range.movingModel) && range.renderLayer == .world && range.waterSurface == nil && range.glass == nil {
+                        if !activeDynamics.brushes.isMoving(range.movingModel) && range.renderLayer == .world && range.waterSurface == nil && !isGlass(range) && range.terrainMaterial?.lighting?.translucent != true {
                             draw(firstIndex:span.firstIndex,indexCount:span.indexCount)
                         }
                     }
                 } else {
-                    for range in ranges where !activeDynamics.brushes.isMoving(range.movingModel) && range.renderLayer == .world && range.waterSurface == nil && range.glass == nil {
+                    for range in ranges where !activeDynamics.brushes.isMoving(range.movingModel) && range.renderLayer == .world && range.waterSurface == nil && !isGlass(range) && range.terrainMaterial?.lighting?.translucent != true {
                         draw(range)
                     }
                 }
@@ -4719,6 +4797,43 @@ public struct GModMetalView:
                 lastDynamicEntityInstanceDrawCount = 0
                 lastDynamicEntityRangeDrawCount = 0
                 lastDynamicEntityCheckerRangeCount = 0
+            }
+
+            // Source translucent brush pass. Restore the BSP bindings after
+            // Studio rendering and only test depth. Sort in this view's space.
+            if !translucent.isEmpty {
+                setUniforms(eye:metalCameraEye)
+                bindFlashlight(encoder,enabled:true)
+                encoder.setDepthStencilState(waterDepthState)
+                encoder.setFragmentTexture(lightmapTexture,index:1)
+                encoder.setFragmentSamplerState(lightmapSampler,index:1)
+                for item in translucent.sorted(by:{ $0.depth > $1.depth }) {
+                    let range = item.range
+                    bindBrush(encoder,model:range.movingModel)
+                    if let pass = item.pass {
+                        drawGlass(pass)
+                        continue
+                    }
+                    guard let pipeline = lightmapTexture == nil ? alphaWorldPipeline : alphaWorldLightmappedPipeline,
+                          let image = range.bitmap,
+                          let texture = worldTexture(for:image,device:device,uploadBudget:&uploadBudget) else {
+                        pendingRangeCount += 1
+                        continue
+                    }
+                    encoder.setRenderPipelineState(pipeline)
+                    encoder.setFragmentTexture(texture,index:0)
+                    let baseSampler = range.samplerConfiguration.flatMap {
+                        samplerStateForWorldTexture(for:$0,device:device)
+                    } ?? worldSampler
+                    encoder.setFragmentSamplerState(baseSampler,index:0)
+                    bindWorldTerrainMaterial(range:range,fallbackTexture:texture,device:device,
+                        uploadBudget:&uploadBudget,defaultSampler:worldSampler,encoder:encoder)
+                    draw(firstIndex:item.first,indexCount:item.count)
+                    texturedRangeCount += 1
+                    if lightmapTexture != nil { lightmappedRangeCount += 1 }
+                }
+                bindBrush(encoder)
+                encoder.setDepthStencilState(worldDepthState)
             }
 
             var waterRenderedRangeCount = 0
@@ -5450,6 +5565,8 @@ public struct GModMetalView:
                 draw(0,mesh.indexCount)
             }
             for range in pair.scene.materialRanges where range.renderLayer == .world && range.waterSurface == nil {
+                if range.terrainMaterial?.lighting?.translucent == true &&
+                    range.terrainMaterial?.lighting?.alphaTest == nil { continue }
                 if range.terrainMaterial?.lighting?.alphaTest != nil, let bitmap = range.bitmap,
                    let texture = worldTexture(for:bitmap,device:device,uploadBudget:&budget) {
                     encoder.setRenderPipelineState(pipelines.masked)
@@ -5487,7 +5604,7 @@ public struct GModMetalView:
 
         private func prepareShadows(device: MTLDevice, command: MTLCommandBuffer,
                                     depth: MTLDepthStencilState, scene: GModMetalWorldScene?,
-                                    viewport: SIMD2<Int>, glass: GModMetalGlassView?,
+                                    viewport: SIMD2<Int>, glass: [GModMetalGlassView],
                                     water: GModMetalWaterRenderTargetPlan?) {
             shadowProjections.removeAll(keepingCapacity: true)
             studioLayers.removeAll(keepingCapacity:true)
@@ -5519,7 +5636,7 @@ public struct GModMetalView:
             let vertical = scene.verticalFieldOfViewRadians
             var views = [View(eye:scene.metalCameraEye,forward:scene.metalCameraForward,
                               up:scene.metalCameraUp,pixels:viewport,verticalFOV:vertical)]
-            if let glass {
+            for glass in glass where glass.reflect {
                 views.append(View(eye:glass.eye,forward:glass.forward,up:glass.up,pixels:viewport,verticalFOV:vertical))
             }
             if let water, water.requiresReflection, water.drawsReflectedDynamicEntities {
@@ -6492,6 +6609,10 @@ public struct GModMetalView:
                 emission: .init(emission?.x ?? 0,emission?.y ?? 0,emission?.z ?? 0,emission == nil ? 0 : 1)
             )
             if let layer, let fx = layer.lighting {
+                uniforms.outlineLimits = fx.outlineLimits
+                uniforms.outlineColor = fx.outlineColor
+                uniforms.edge = fx.edge
+                uniforms.detailTint = .init(fx.detailTint,fx.translucent ? 1 : 0)
                 uniforms.base0 = .init(layer.baseUV.row0,0)
                 uniforms.base1 = .init(layer.baseUV.row1,0)
                 uniforms.second0 = .init(layer.secondUV.row0,0)
@@ -6560,6 +6681,7 @@ public struct GModMetalView:
                 switch command {
                 case let .solidRectangle(rectangle):
                     drawSurfaceQuad(
+                        geometry: rectangle.geometry,
                         frame: rectangle.frame,
                         uv: GModMetalSurfaceRect(
                             x: 0,
@@ -6594,6 +6716,7 @@ public struct GModMetalView:
                     }
                     encoder.setFragmentSamplerState(sampler, index: 0)
                     drawSurfaceQuad(
+                        geometry: rectangle.geometry,
                         frame: rectangle.frame,
                         uv: rectangle.uv,
                         color: rectangle.color,
@@ -6657,6 +6780,7 @@ public struct GModMetalView:
         }
 
         private func drawSurfaceQuad(
+            geometry: SourceVGUIGeometry? = nil,
             frame: GModMetalSurfaceRect,
             uv: GModMetalSurfaceRect,
             color: GModMetalSurfaceColor,
@@ -6679,6 +6803,31 @@ public struct GModMetalView:
                 color.blue,
                 color.alpha
             )
+            encoder.setRenderPipelineState(pipeline)
+            withUnsafeBytes(of: &viewport) { bytes in
+                guard let address = bytes.baseAddress else { return }
+                encoder.setVertexBytes(
+                    address,
+                    length: bytes.count,
+                    index: 1
+                )
+            }
+            encoder.setFragmentTexture(texture, index: 0)
+            if let geometry {
+                // 120 vertices fit in Metal's inline buffer limit and
+                // always end at a complete triangle or line.
+                for start in stride(from:0,to:geometry.vertices.count,by:120) {
+                    let batch = geometry.vertices[start..<min(start+120,geometry.vertices.count)].map {
+                        SurfaceGPUVertex(position:.init($0.x,$0.y),uv:.init($0.z,$0.w),color:tint)
+                    }
+                    batch.withUnsafeBytes { bytes in
+                        guard let pointer = bytes.baseAddress else { return }
+                        encoder.setVertexBytes(pointer,length:bytes.count,index:0)
+                    }
+                    encoder.drawPrimitives(type:geometry.lines ? .line : .triangle,vertexStart:0,vertexCount:batch.count)
+                }
+                return
+            }
             let vertices = [
                 SurfaceGPUVertex(
                     position: SIMD2<Float>(x0, y0),
@@ -6702,7 +6851,6 @@ public struct GModMetalView:
                 )
             ]
 
-            encoder.setRenderPipelineState(pipeline)
             vertices.withUnsafeBytes { bytes in
                 guard let address = bytes.baseAddress else { return }
                 encoder.setVertexBytes(
@@ -6711,15 +6859,6 @@ public struct GModMetalView:
                     index: 0
                 )
             }
-            withUnsafeBytes(of: &viewport) { bytes in
-                guard let address = bytes.baseAddress else { return }
-                encoder.setVertexBytes(
-                    address,
-                    length: bytes.count,
-                    index: 1
-                )
-            }
-            encoder.setFragmentTexture(texture, index: 0)
             encoder.drawPrimitives(
                 type: .triangleStrip,
                 vertexStart: 0,
@@ -7188,6 +7327,7 @@ public struct GModMetalView:
             float4 emission;
             float4 envTint, envParams, mapping;
             float4 base0, base1, second0, second1, normal0, normal1, aux0, aux1;
+            float4 outlineLimits, outlineColor, edge, detailTint;
         };
 
         struct WorldSunSpriteUniforms
@@ -7575,6 +7715,9 @@ public struct GModMetalView:
             bool usesDisplacementLOD = terrain.flags.y > 0.5;
             float4 baseColor = padMappedTexture(input,terrain.mapping.x,terrain.base0,terrain.base1,
                                                   baseTexture,baseSampler,usesDisplacementLOD);
+            #ifdef PAD_SOURCE_COMMON
+            baseColor = PADLMEdge(baseColor,terrain.outlineLimits,terrain.outlineColor,terrain.edge);
+            #endif
             if (terrain.controls.w > 0.5)
             {
                 blendFactor = saturate(input.displacementAlpha);
@@ -7614,6 +7757,9 @@ public struct GModMetalView:
                     detailUV,
                     usesDisplacementLOD
                 );
+                #ifdef PAD_SOURCE_COMMON
+                detailColor = PADLMTint(detailColor,float4(terrain.detailTint.rgb,1.0f));
+                #endif
                 baseColor = gmodApplyDetailBeforeLighting(
                     baseColor,
                     detailColor,
@@ -7654,6 +7800,7 @@ public struct GModMetalView:
             ).rgb;
             float factor = terrain.controls.x;
             #ifdef PAD_SOURCE_COMMON
+            detailColor *= terrain.detailTint.rgb;
             return TextureCombinePostLighting(litColor, float4(detailColor, 1.0f),
                                               mode, factor);
             #else
@@ -8019,13 +8166,9 @@ public struct GModMetalView:
                 detailSampler,
                 litColor
             );
-            if (terrain.bump.w > 0.5f) return float4(litColor,1.0f);
-            return gmodWorldFogOutput(
-                input,
-                uniforms,
-                litColor,
-                1.0
-            );
+            float opacity = terrain.detailTint.w > 0.5f ? sample.a : 1.0f;
+            if (terrain.bump.w > 0.5f) return float4(litColor,opacity);
+            return gmodWorldFogOutput(input,uniforms,litColor,opacity);
         }
 
         fragment float4 worldLightmappedFragmentMain(
@@ -8136,7 +8279,7 @@ public struct GModMetalView:
                 float3 detail = float3(1.0f);
                 if (terrain.controls.z > 0.5f && int(terrain.controls.y) == TCOMBINE_SSBUMP_BUMP) {
                     float2 detailUV = gmodTerrainUV(input.uv,terrain.detailRow0,terrain.detailRow1);
-                    detail = 2.0f*gmodSampleTerrainTexture(detailTexture,detailSampler,detailUV,lod).rgb;
+                    detail = 2.0f*terrain.detailTint.rgb*gmodSampleTerrainTexture(detailTexture,detailSampler,detailUV,lod).rgb;
                 }
                 bakedLight = PADBumpedLight(n,ssbump,c1,c2,c3,detail);
             }
@@ -8163,13 +8306,9 @@ public struct GModMetalView:
                 detailSampler,
                 litColor
             );
-            if (terrain.bump.w > 0.5f) return float4(litColor,1.0f);
-            return gmodWorldFogOutput(
-                input,
-                uniforms,
-                litColor,
-                1.0
-            );
+            float opacity = terrain.detailTint.w > 0.5f ? base.a : 1.0f;
+            if (terrain.bump.w > 0.5f) return float4(litColor,opacity);
+            return gmodWorldFogOutput(input,uniforms,litColor,opacity);
         }
 
         fragment float4 worldMissingMaterialFragmentMain(
@@ -8253,7 +8392,7 @@ public struct GModMetalView:
         struct PADStudioParameters
         {
             float4 eyeAndAlpha, phong, fresnel, tint, environment, rim;
-            float4 surfaceFlags, emission, glow, envControl, specular, detailParams, warps;
+            float4 surfaceFlags, emission, glow, envControl, specular, detailParams, warps, detailTint;
         };
 
         inline float3 padStudioTransform(float4 x, float4 y, float4 z, float4 value)
@@ -8319,6 +8458,7 @@ public struct GModMetalView:
             float4 detailColor = float4(1);
             if (params.detailParams.w > 0.5f) {
                 detailColor = detailMap.sample(surface,studio.uv * params.detailParams.x);
+                detailColor = PADVertexDetail(detailColor,params.detailTint.rgb);
                 base = TextureCombine(base,detailColor,int(params.detailParams.y),params.detailParams.z);
             }
             #endif
@@ -8359,7 +8499,9 @@ public struct GModMetalView:
             #endif
             float3 color = params.surfaceFlags.z > 0.5f ? diffuse : diffuse * (lightTerm + projected);
             #ifdef PAD_SOURCE_COMMON
-            if (params.emission.w > 2.5f) {
+            if (params.emission.w > 3.5f) {
+                color = PADEnvMaskEmission(color,diffuse,params.emission.rgb,envMask.sample(surface,studio.uv));
+            } else if (params.emission.w > 2.5f) {
                 color = PADSelfIllumFresnel(color,base,diffuse,normalize(studio.normal),view,
                                               params.glow,params.emission.rgb);
             } else if (params.emission.w > 0.5f) {
@@ -8378,7 +8520,7 @@ public struct GModMetalView:
                 #ifdef PAD_SOURCE_COMMON
                 if (params.warps.w > 0.5f && params.environment.w < 0.5f) {
                     m = float3(PADSkinEnvironment(base.a,specMask,params.tint.w,params.envControl.w,
-                        params.emission.w > 2.5f,params.warps.z,fresnel));
+                        params.emission.w == 3.0f,params.warps.z,fresnel));
                 }
                 #endif
                 float3 reflected = params.environment.rgb * reflection * m;

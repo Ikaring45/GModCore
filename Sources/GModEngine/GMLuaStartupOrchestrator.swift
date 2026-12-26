@@ -235,10 +235,12 @@ public final class GMLuaStartupOrchestrator {
         )
 
         activeStageStorage = .addons
+        let addonCount = runtime.engineRegistry?.configuration?.addons.filter(\.mounted).count ?? 0
         record(
             .addons,
-            outcome: .skipped,
-            detail: "loose addon merge, GMA/VPK discovery, and addon precedence are not implemented"
+            outcome: addonCount > 0 ? .completed : .skipped,
+            detail: addonCount > 0 ? "\(addonCount) addon roots merged before shared and realm autorun" :
+                "no mounted addon roots"
         )
 
         if runtime.realm == .client {

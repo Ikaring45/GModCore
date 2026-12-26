@@ -64,7 +64,8 @@ final class SourceIVPSimulation {
             // Only an explicit conversion of a stationary model changes
             // its immovable/shadow status. A normal angle update does not
             // rebuild any IVP islands.
-            guard world != nil, oldValue.rotations.keys != brushFrame.rotations.keys else { return }
+            guard world != nil, oldValue.rotations.keys != brushFrame.rotations.keys ||
+                  oldValue.linearOverrides != brushFrame.linearOverrides else { return }
             if inlineSolids.contains(where:{ solid in
                 let id = solid.entity.modelIndex
                 return !solid.entity.moves && oldValue.isMoving(id) != brushFrame.isMoving(id)

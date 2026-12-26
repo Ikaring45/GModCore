@@ -246,11 +246,15 @@ public final class GMLuaRuntime {
             throw LuaError.runtime("VGUI render surface is unavailable")
         }
         try updateRealTimeSnapshot()
+        let active = registeredSurfaceHooks()
         return try registry.renderFrame(
             surface: surface,
             viewportWidth: viewportWidth,
             viewportHeight: viewportHeight,
             scope: scope,
+            onSurfaceHook: active.isEmpty ? nil : { [self] event in
+                if active.contains(event) { try dispatchHostHook(named:event) }
+            },
             onCallbackFailure: { [self] identifier, callback, error in
                 let detail = String(Self.describe(error).prefix(2_048))
                 let message = "[\(realm.rawValue)][VGUI] panel \(identifier) " +

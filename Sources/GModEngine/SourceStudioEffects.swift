@@ -5,6 +5,8 @@ public struct SourceStudioEffects: Sendable {
     public let alphaTest: Float?
     public let opacity: Float
     public let additive, unlit, noShadow, baseAlphaEnvironment, invertPhongMask: Bool
+    public let emissionFromEnvironmentAlpha: Bool
+    public let detailTint: SourceVector3
     public let emissionTint, emissionFresnel: SourceVector3?
     public let emissionMask, detail, lightWarp, phongWarp: SourceVTFDecodedImage?
     public let envMapFresnel: Float
@@ -38,7 +40,9 @@ public struct SourceStudioEffects: Sendable {
         unlit = shader.lowercased() == "unlitgeneric"
         baseAlphaEnvironment = flag("$basealphaenvmapmask")
         invertPhongMask = flag("$invertphongmask")
-        emissionTint = flag("$selfillum") ? vector("$selfillumtint",one) : nil
+        emissionFromEnvironmentAlpha = !flag("$phong") && flag("$selfillum_envmapmask_alpha") &&
+            flags["$envmapmask"]?.isEmpty == false
+        emissionTint = flag("$selfillum") || emissionFromEnvironmentAlpha ? vector("$selfillumtint",one) : nil
         emissionFresnel = flag("$selfillumfresnel") && emissionTint != nil
             ? vector("$selfillumfresnelminmaxexp",.init(0,1,1)) : nil
         phong = !unlit && flag("$phong")
@@ -47,6 +51,11 @@ public struct SourceStudioEffects: Sendable {
         envMapFresnel = number("$envmapfresnel")
         self.emissionMask = emissionMask
         self.detail = detail
+        // VertexLitGeneric's c10 is gamma-decoded. The Skin shader samples
+        // detail without a tint (skin_ps20b.fxc lines 174-176).
+        let tint = vector("$detailtint",one)
+        func linear(_ x: Float) -> Float { x > 1 ? x : pow(max(0,x),2.2) }
+        detailTint = phong ? one : .init(linear(tint.x),linear(tint.y),linear(tint.z))
         detailScale = number("$detailscale",4)
         detailFactor = number("$detailblendfactor",1)
         detailMode = Int(number("$detailblendmode"))

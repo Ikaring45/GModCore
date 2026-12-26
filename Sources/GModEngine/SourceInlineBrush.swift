@@ -54,7 +54,7 @@ public struct SourceInlineBrush: Sendable, Equatable {
             func key(_ name: String) -> String? { item.value(forKey:name) }
             guard let kind = Kind(rawValue:key("classname")?.lowercased() ?? ""),
                   let ref = key("model"), ref.first == "*", let i = Int(ref.dropFirst()),
-                  i > 0, bsp.models.indices.contains(i), key("parentname")?.isEmpty != false else { continue }
+                  i > 0, bsp.models.indices.contains(i) else { continue }
             func vector(_ name: String) -> SourceVector3? {
                 guard let raw = key(name) else { return .zero }
                 let parts = raw.split(whereSeparator:\.isWhitespace)
@@ -63,8 +63,8 @@ public struct SourceInlineBrush: Sendable, Equatable {
                 return .init(x,y,z)
             }
             // bmodels.cpp forces vehicle clips to zero angles. Do not
-            // misplace rotated or parented movers at the map origin.
-            guard kind == .vehicleClip || kind.angular || vector("angles") == .zero,
+            // accept invalid coordinates on children or rotated solids.
+            guard kind == .vehicleClip || vector("angles") != nil,
                   let origin = vector("origin"), seen.insert(i).inserted else { continue }
             let model = bsp.models[i]
             let a = model.mins, b = model.maxs

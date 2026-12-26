@@ -99,7 +99,7 @@ extension GModMetalStudioRig {
     /// Keep SIMD lane order identical to PADStudioParameters in MSL.
     struct Parameters {
         let eyeAndAlpha, phong, fresnel, tint, environment, rim: SIMD4<Float>
-        let surfaceFlags, emission, glow, envControl, specular, detailParams, warps: SIMD4<Float>
+        let surfaceFlags, emission, glow, envControl, specular, detailParams, warps, detailTint: SIMD4<Float>
 
         init(_ m: SourceStudioRig.Material, eye: SIMD3<Float>) {
             let e = m.effects, f = m.fresnel
@@ -113,7 +113,9 @@ extension GModMetalStudioRig {
             surfaceFlags = .init(e.alphaTest ?? -1,e.opacity,e.unlit ? 1 : 0,e.tintReplacement == nil ? 0 : 1)
             let c = e.emissionTint ?? .zero
             let mode: Float = e.emissionTint == nil ? 0 : (e.emissionFresnel != nil ? 3 : (e.emissionMask != nil ? 2 : 1))
-            emission = .init(c.x,c.y,c.z,mode)
+            let maskAlpha = e.emissionFromEnvironmentAlpha && m.environmentMask != nil
+            emission = .init(c.x,c.y,c.z,maskAlpha ? 4 : mode)
+            detailTint = .init(e.detailTint.x,e.detailTint.y,e.detailTint.z,0)
             let v = e.emissionFresnel ?? .zero
             let bias = v.y == 0 ? 0 : v.x / v.y
             glow = .init(1-bias,bias,max(0,v.z),v.y)

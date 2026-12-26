@@ -1174,12 +1174,9 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                 )
             }
             let sourceNormal = bsp.planes[planeIndex].normal
-            let direction: Float = face.side == 0 ? 1 : -1
-            let normal = SourceVector3(
-                sourceNormal.x * direction,
-                sourceNormal.y * direction,
-                sourceNormal.z * direction
-            )
+            // VBSP WriteFace writes the oriented planenum AND its low bit
+            // as side. SURFDRAW_PLANEBACK is relative to the BSP node.
+            let normal = SourceVector3(sourceNormal.x,sourceNormal.y,sourceNormal.z)
             guard Self.isFinite(normal) else {
                 throw GModWorldRenderMeshError.nonFinitePlane(face: faceIndex)
             }
@@ -1249,7 +1246,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                 isReflectiveGlass: inline[faceIndex]?.kind == .mirror,
                 // Keep func_brush independently addressable if the console
                 // assigns it an angular mover later in this session.
-                movingModel: inline[faceIndex].flatMap { $0.moves || $0.kind == .brush ? $0.modelIndex : nil },
+                movingModel: inline[faceIndex].flatMap { $0.kind != .vehicleClip ? $0.modelIndex : nil },
                 probePatch: fallbackMaterialName != nil && matchedWaterSurface == nil ? sourceMaterialName?.lowercased() : nil
             )
             if let matchedWaterSurface {
@@ -2848,7 +2845,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             let n = bsp.planes[Int(face.planeIndex)].normal
             let geometry = try generateDisplacementGeometry(faceIndex: faceIndex,
                 basePoints: points,
-                faceNormal: SourceVector3(n.x, n.y, n.z) * (face.side == 0 ? 1 : -1),
+                faceNormal: SourceVector3(n.x, n.y, n.z),
                 materialInfo: nil, materialData: nil, lightmap: nil,
                 displacement: displacement, bsp: bsp)
             guard let bounds = visibilityBounds(geometry.vertices[...]) else { continue }

@@ -72,13 +72,23 @@ suffix_closing = swift_source.find('"""', suffix_opening + 3)
 if suffix_opening < 0 or suffix_closing < 0:
     raise SystemExit("Embedded Metal source has no concatenated shader suffix")
 
+source_support = (source_path.parent.parent / 'GModEngine' / 'SourceMetalCommon.swift').read_text(encoding='utf-8')
+common = re.search(r'let text = #\"\"\"\n(.*)\n\"\"\"#', source_support, re.DOTALL)
+if not common or '#define PAD_SOURCE_COMMON 1' not in common.group(1):
+    raise SystemExit('Missing Source Metal helpers in Swift runtime')
 metal = (
     swift_source[opening_index + 3 : closing_index]
+    + common.group(1)
     + contract_source[contract_opening + 3 : contract_closing]
     + swift_source[suffix_opening + 3 : suffix_closing]
 )
 expected_functions = {
     "worldVertexMain",
+    "padStudioVertexMain",
+    "padStudioFragmentMain",
+    "padShadowCutout",
+    "padShadowReceiver",
+    "padStudioShadowReceiver",
     "dynamicEntityVertexMain",
     "dynamicEntityTexturedFragmentMain",
     "dynamicEntityColorFragmentMain",

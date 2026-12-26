@@ -88,6 +88,7 @@ public struct GMLuaSurfaceTextureFilterSnapshot: Sendable, Equatable {
 }
 
 public enum GMLuaSurfaceDrawCommand: Sendable, Equatable {
+    case geometry(SourceVGUIGeometry, texture: LuaString?, color: GMLuaSurfaceColor, clip: GMLuaPanelRect)
     case rectangle(
         frame: GMLuaPanelRect,
         color: GMLuaSurfaceColor,
@@ -877,6 +878,24 @@ public final class GMLuaSurfaceCommandState: @unchecked Sendable {
         )
     }
 
+    fileprivate func appendShape(_ points: [SIMD4<Float>], lines: Bool = false,
+                                 tint: GMLuaSurfaceColor? = nil, requiresTexture: Bool = false) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let context = contexts.last else { return }
+        let texture = lines ? nil : selectedTexture.flatMap { textureNames[$0] }
+        if requiresTexture && texture == nil { return }
+        let clip = effectiveClip(context)
+        let translation = SIMD4<Float>(Float(context.originX),Float(context.originY),0,0)
+        guard let mesh = SourceVGUIGeometry(points.map { $0+translation },lines:lines,clip:clip) else { return }
+        let index = commands.count
+        let color = multipliedAlpha(tint ?? drawColor,context.alphaMultiplier)
+        if appendCommandsWithinBudget([.geometry(mesh,texture:texture,color:color,clip:clip)]), texture != nil {
+            textureFilterSnapshots.append(.init(commandIndex:index,minification:minificationFilterStack.last,
+                                                magnification:magnificationFilterStack.last))
+        }
+    }
+
     fileprivate func appendRectangle(x: Double, y: Double, width: Double, height: Double) {
         lock.lock()
         guard let context = contexts.last, width > 0, height > 0 else {
@@ -1130,6 +1149,8 @@ public final class GMLuaSurfaceCommandState: @unchecked Sendable {
         of command: GMLuaSurfaceDrawCommand
     ) -> Int {
         switch command {
+        case let .geometry(mesh,name,_,_):
+            return 160 + mesh.vertices.count*MemoryLayout<SIMD4<Float>>.stride + (name?.count ?? 0)
         case .rectangle:
             return 128
         case let .texturedRectangle(_, _, textureName, _, _):
@@ -1521,14 +1542,69 @@ public enum GMLuaSurface {
             },
             debugName: "surface.DrawTexturedRectUV"
         )
+        let drawLine = LuaNativeFunctionBox({ [commandState] args in
+            let xy = try finiteNumbers(args,count:4,function:"DrawLine").map { Float($0.rounded(.towardZero)) }
+            commandState.appendShape([.init(xy[0],xy[1],0,0),.init(xy[2],xy[3],1,1)],lines:true)
+            return []
+        },debugName:"surface.DrawLine")
+        let drawCircle = LuaNativeFunctionBox({ [commandState,unowned state] args in
+            let a = try finiteNumbers(args,count:3,function:"DrawCircle").map { Float($0.rounded(.towardZero)) }
+            guard a[2] > 0 && a[2] < 1e8 else { return [] }
+            let tint = try surfaceColor(Array(args.dropFirst(3)),state:state,function:"DrawCircle")
+            // CMatSystemSurface::DrawOutlinedCircle submits a list of
+            // individually clipped lines, never closing across a clipped arc.
+            let count = min(512,max(12,Int(ceil(2*Float.pi*a[2]))))
+            var vertices = [SIMD4<Float>]()
+            var start = SIMD4<Float>(a[0]+a[2],a[1],1,0.5)
+            for i in 1...count {
+                let angle = Float(i)*(2*Float.pi/Float(count))
+                let c = cos(angle), s = sin(angle)
+                let end = SIMD4<Float>(a[0]+a[2]*c,a[1]+a[2]*s,(c+1)*0.5,(s+1)*0.5)
+                vertices.append(start); vertices.append(end)
+                start = end
+            }
+            commandState.appendShape(vertices,lines:true,tint:tint)
+            return []
+        },debugName:"surface.DrawCircle")
+        let drawPoly = LuaNativeFunctionBox({ [commandState,unowned state] args in
+            guard let first = args.first, case let .table(list) = first else {
+                throw LuaError.runtime("surface.DrawPoly expects a vertex table")
+            }
+            var points = [SIMD4<Float>]()
+            for i in 1...4097 {
+                let value = try state.rawTableValue(for:.number(Double(i)),in:list)
+                if case .nilValue = value { break }
+                guard i <= 4096, case let .table(vertex) = value else {
+                    throw LuaError.runtime("invalid surface.DrawPoly vertex \(i)")
+                }
+                func component(_ name: String, optional: Bool = false) throws -> Float {
+                    let field = try rawField(name,data:vertex,state:state)
+                    if optional, case .nilValue = field { return 0 }
+                    guard case let .number(n) = field, Float(n).isFinite else {
+                        throw LuaError.runtime("invalid surface.DrawPoly \(name) at vertex \(i)")
+                    }
+                    return Float(n)
+                }
+                points.append(try .init(component("x"),component("y"),component("u",optional:true),
+                                        component("v",optional:true)))
+            }
+            commandState.appendShape(points)
+            return []
+        },debugName:"surface.DrawPoly")
         let drawTexturedRectRotated = LuaNativeFunctionBox(
             { [commandState] arguments in
                 let values = try finiteNumbers(arguments, count: 5, function: "DrawTexturedRectRotated")
                 let angle = values[4].truncatingRemainder(dividingBy: 360)
-                // Exact axis-aligned cases used by the original Problems
-                // group arrows. Never silently approximate arbitrary angles.
-                guard angle == 0 || abs(angle) == 180 else {
-                    throw LuaError.runtime("surface.DrawTexturedRectRotated: non-axis-aligned geometry is not supported yet")
+                if angle != 0 && abs(angle) != 180 {
+                    guard values[2] > 0 && values[3] > 0 else { return [] }
+                    let rad = angle * .pi / 180
+                    let c = cos(rad), s = sin(rad)
+                    func corner(_ u: Double, _ v: Double) -> SIMD4<Float> {
+                        let x = (u-0.5)*values[2], y = (v-0.5)*values[3]
+                        return .init(Float(values[0]+x*c+y*s),Float(values[1]-x*s+y*c),Float(u),Float(v))
+                    }
+                    commandState.appendShape([corner(0,0),corner(1,0),corner(1,1),corner(0,1)],requiresTexture:true)
+                    return []
                 }
                 let flipped = abs(angle) == 180
                 try commandState.appendTexturedRectangle(
@@ -1571,6 +1647,7 @@ public enum GMLuaSurface {
             ("SetTextPos", setTextPos),
             ("DrawText", drawText), ("DrawTexturedRect", drawTexturedRect),
             ("DrawTexturedRectUV", drawTexturedRectUV), ("SetMaterial", setMaterial),
+            ("DrawLine",drawLine), ("DrawPoly",drawPoly), ("DrawCircle",drawCircle),
             ("DrawTexturedRectRotated", drawTexturedRectRotated),
             ("DisableClipping", disableClipping)
         ] {

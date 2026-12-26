@@ -5,15 +5,6 @@ import PADIVP
 /// Immutable poses in Source inches, published after each committed physics tick.
 /// No IVP pointers or mutable objects cross the simulation lane.
 public struct SourceDynamicsFrame: Equatable, Sendable {
-    /// Swift Playgrounds builds only Swift targets. Ask the engine that owns the dependency.
-    package static var hasNativeIVP: Bool {
-        #if canImport(PADIVP)
-        return true
-        #else
-        return false
-        #endif
-    }
-
     public enum Part: Equatable, Sendable {
         case chassis, wheel, pelvis, torso, head, upperArm, forearm, thigh, shin, hand, foot
     }
@@ -67,32 +58,24 @@ public enum SourceDynamicsError: Error {
 
 public extension SourceDeterministicPhysicsEnvironment {
     var dynamicsFrame: SourceDynamicsFrame {
-        #if canImport(PADIVP)
         return ivp?.rig.frame ?? .empty
-        #else
-        return .empty
-        #endif
     }
 
     /// The vehicle origin is the centre of its chassis. Forward is local +Y.
     func spawnSourceVehicle(at transform: SourceEntityTransform) throws {
-        #if canImport(PADIVP)
         guard let ivp else { throw SourceDynamicsError.nativePhysicsUnavailable }
         try ivp.rig.installVehicle(transform)
+        #if canImport(PADIVP)
         ivp.discardWorld()
-        #else
-        throw SourceDynamicsError.nativePhysicsUnavailable
         #endif
     }
 
     /// The figure origin is the pelvis. Each child has an independent rigid body.
     func spawnSourceRagdoll(at transform: SourceEntityTransform, velocity: SourceVector3 = .zero) throws {
-        #if canImport(PADIVP)
         guard let ivp else { throw SourceDynamicsError.nativePhysicsUnavailable }
         try ivp.rig.installFigure(transform, velocity)
+        #if canImport(PADIVP)
         ivp.discardWorld()
-        #else
-        throw SourceDynamicsError.nativePhysicsUnavailable
         #endif
     }
 
@@ -100,23 +83,18 @@ public extension SourceDeterministicPhysicsEnvironment {
         guard abs(throttle) <= 1, abs(steering) <= 1, (0...1).contains(brake) else {
             throw SourceDynamicsError.invalidControl
         }
-        #if canImport(PADIVP)
         guard let ivp, ivp.rig.car != nil else { throw SourceDynamicsError.noVehicle }
         ivp.rig.controls = (throttle, steering, brake, handbrake)
-        #else
-        throw SourceDynamicsError.nativePhysicsUnavailable
-        #endif
     }
 
     func clearSourceDynamics() {
-        #if canImport(PADIVP)
         ivp?.rig = .init()
+        #if canImport(PADIVP)
         ivp?.discardWorld()
         #endif
     }
 }
 
-#if canImport(PADIVP)
 /// Local sandbox bodies use slots outside the networkable handle range. They
 /// share the scene, clock and contacts with the canonical prop coordinator,
 /// but are never replicated as Lua props or written back to its snapshots.
@@ -233,6 +211,7 @@ struct SourceIVPRigState {
         links = joints
     }
 
+    #if canImport(PADIVP)
     func attach(_ world: OpaquePointer, _ slots: [ID: Int32]) throws {
         if let car {
             func axle(_ y: Float) -> PADIVPAxle {
@@ -286,6 +265,8 @@ struct SourceIVPRigState {
         }
     }
 
+    #endif
+
     var frame: SourceDynamicsFrame {
         guard !isEmpty else { return .empty }
         var items = segments.map { SourceDynamicsFrame.Piece(part: $0.part, transform: $0.body.transform, halfSize: $0.half) }
@@ -304,4 +285,3 @@ struct SourceIVPRigState {
         }, velocity: car?.body.linearVelocity ?? .zero, gear: Int(gear), engineRPM: rpm, studio: studioPoses())
     }
 }
-#endif

@@ -4,11 +4,17 @@ This is the thin App Playground host. The game runtime remains the `GModApp`
 library product in this repository; the large user-owned game content stays in
 one local ZIP and is never committed to GitHub.
 
-## One-time setup on iPad
+## Open the app on iPad
+
+Download the [0.1.77 App Playground](https://github.com/Ikaring45/GModCore/releases/download/0.1.77/GarrysPAD-0.1.77-Playgrounds.swiftpm.zip), unzip it in Files and open the .swiftpm bundle. Swift Playgrounds fetches GModCore on first use. If you already have an app, remove GarrysPAD-Source before adding GModCore.
+
+To try the vehicle and ragdoll, select a map on the initial screen, then use **Choose GarrysMod folder** to mount the parent of your own garrysmod and sourceengine directories. Open **Physics** in the world. The models and VPKs are not included. The Swift solver differs from the original IVP simulation.
+
+## Set up an existing app with a content ZIP
 
 1. In Swift Playgrounds, create a new **App** named `GarrysPAD`.
 2. Add the Swift package `https://github.com/Ikaring45/GModCore.git` and enable its
-   `GModApp` product. Select release `0.1.76`; see the root README for known
+   `GModApp` product. Select release `0.1.77`; see the root README for known
    device issues and the release's validation boundary.
 3. Replace the generated `ContentView.swift` with the file beside this README.
 4. Keep `GarrysPAD_Content_Playable.zip` in **Files** or **iCloud Drive**. Do

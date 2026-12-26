@@ -5,15 +5,28 @@ public struct SourceBrushFrame: Equatable, Sendable {
     public var offsets: [Int:SourceVector3] = [:]
     public var rotations: [Int:SourceEntityTransform] = [:]
     public var lightStyles: [Int:Bool] = [:]
+    public internal(set) var parents: [Int:Int] = [:]
+    var linearOverrides = Set<Int>()
+    public internal(set) var mirrors: Set<Int> = []
     public init() {}
+
+    public func root(of id: Int) -> Int {
+        var current = id
+        while let p = parents[current] { current = p }
+        return current
+    }
+    func pose(_ b: SourceInlineBrush) -> SourceEntityTransform {
+        .init(origin:b.origin+(offsets[b.modelIndex] ?? .zero),
+              angles:rotations[b.modelIndex]?.angles ?? b.angles)
+    }
     public func isMoving(_ id: Int?) -> Bool {
         guard let id else { return false }
-        return rotations[id] != nil || offsets[id] != nil
+        return rotations[id] != nil || offsets[id] != nil || linearOverrides.contains(id)
     }
     public func placed(_ brush: SourceInlineBrush) -> SourceInlineBrush {
-        if let pose = rotations[brush.modelIndex] { return brush.rotated(pose.angles) }
-        guard brush.moves, let offset = offsets[brush.modelIndex] else { return brush }
-        return brush.translated(offset)
+        let b = rotations[brush.modelIndex].map { brush.rotated($0.angles) } ?? brush
+        guard let offset = offsets[brush.modelIndex] else { return b }
+        return b.translated(offset)
     }
 }
 
@@ -288,6 +301,7 @@ public struct SourceBrushController: Sendable {
     }
 
     private let brushes: [SourceInlineBrush]
+    private var hierarchy: SourceBrushHierarchy
     private var movers: [Mover] = []
     private var styles: [String:Set<Int>] = [:]
     private var initial: [Int:Bool] = [:]
@@ -299,7 +313,10 @@ public struct SourceBrushController: Sendable {
         brushes = try SourceInlineBrush.read(bsp)
         let byID = Dictionary(uniqueKeysWithValues:brushes.filter(\.moves).map { ($0.modelIndex,$0) })
         var seen = Set<Int>()
-        for e in try bsp.entities.parsedEntities() {
+        let entities = try bsp.entities.parsedEntities()
+        hierarchy = SourceBrushHierarchy(brushes,entities:entities)
+        frame = hierarchy.rest
+        for e in entities {
             let cls = e.value(forKey:"classname")?.lowercased()
             if cls == "light" || cls == "light_spot",
                let name = e.value(forKey:"targetname")?.lowercased(), !name.isEmpty,
@@ -313,6 +330,20 @@ public struct SourceBrushController: Sendable {
             movers.append(mover)
             mover.record(in:&frame)
         }
+        let raw = frame
+        for (id,name) in hierarchy.mapParents {
+            _ = hierarchy.bind([id],to:name,frame:raw,raw:raw)
+        }
+        frame = hierarchy.resolved(raw)
+    }
+
+    private func rawFrame(_ list: [Mover]) -> SourceBrushFrame {
+        var result = hierarchy.rest
+        result.lightStyles = frame.lightStyles
+        result.mirrors = frame.mirrors
+        result.linearOverrides = frame.linearOverrides
+        for m in list { m.record(in:&result) }
+        return result
     }
 
     /// Session-only console overrides for maps with stationary func_brush
@@ -321,23 +352,39 @@ public struct SourceBrushController: Sendable {
     public mutating func console(_ target: String, _ input: String, _ argument: String) -> Bool {
         let cmd = input.lowercased()
         let kind = SourceInlineBrush.Kind(rawValue:cmd)
-        guard cmd == "restore" || kind?.angular == true else { return send(target,cmd,argument) }
+        guard cmd == "restore" || cmd == "mirror" || kind == .linear || kind?.angular == true else { return send(target,cmd,argument) }
         guard target.first == "*", let id = Int(target.dropFirst()),
               let source = brushes.first(where:{ $0.modelIndex == id && $0.kind == .brush && $0.visible })
         else { return false }
-        if cmd == "restore" {
-            guard argument.isEmpty, let idx = movers.firstIndex(where:{ $0.brush.modelIndex == id }) else { return false }
-            movers.remove(at:idx)
-            frame.rotations[id] = nil
+        if cmd == "mirror" {
+            guard argument.isEmpty else { return false }
+            frame.mirrors.insert(id)
             return true
         }
-        guard let kind, frame.rotations[id] == nil, let value = Float(argument),
+        let activeIndex = movers.firstIndex { $0.brush.modelIndex == id }
+        if cmd == "restore" {
+            guard argument.isEmpty else { return false }
+            let detached = hierarchy.restore(id)
+            let mirror = frame.mirrors.remove(id)
+            guard detached || mirror != nil || activeIndex != nil else { return false }
+            if let i = activeIndex { movers.remove(at:i) }
+            frame.linearOverrides.remove(id)
+            frame = hierarchy.resolved(rawFrame(movers))
+            return true
+        }
+        guard let kind, activeIndex == nil, let value = Float(argument),
               value.isFinite, value != 0 else { return false }
         let fan = kind == .rotating
         // The native shadow takes the shortest arc per server tick.
         guard !fan || abs(value)*SourceGlobalVars.intervalPerTick < 180 else { return false }
         let flags = (value < 0 ? 2 : 0) | (kind == .rotDoor ? 16+32+256 : kind == .rotButton ? 32+1024 : 0)
-        let keys = SourceBSPParsedEntity(keyValues:[
+        // Signed distance along local X. As for a map-authored
+        // func_movelinear, Open / Close / SetPosition drive the stroke.
+        let keys = SourceBSPParsedEntity(keyValues:kind == .linear ? [
+            .init(key:"movedir",value:value < 0 ? "0 180 0" : "0 0 0"),
+            .init(key:"movedistance",value:String(abs(value))),
+            .init(key:"speed",value:"100")
+        ] : [
             .init(key:"spawnflags",value:String(flags)),
             .init(key:fan ? "maxspeed" : "distance",value:String(abs(value)))
         ])
@@ -345,14 +392,22 @@ public struct SourceBrushController: Sendable {
             maximum:source.maximum,visible:true,solid:source.solid,passableToPlayer:source.passableToPlayer,angles:.zero)
         guard var mover = Mover(active,keys) else { return false }
         if fan { _ = mover.input("start","") }
+        if kind == .linear { frame.linearOverrides.insert(id) }
         movers.append(mover)
-        mover.record(in:&frame)
+        frame = hierarchy.resolved(rawFrame(movers))
         return true
     }
 
     public mutating func send(_ target: String, _ command: String, _ argument: String = "", activator: SourceVector3? = nil) -> Bool {
         let name = target.lowercased(), cmd = command.lowercased()
         guard !name.isEmpty else { return false }
+        if cmd == "setparent" || cmd == "clearparent" {
+            let raw = rawFrame(movers), ids = hierarchy.ids(name)
+            guard hierarchy.bind(ids,to:cmd == "setparent" ? argument : nil,
+                                 frame:frame,raw:raw) else { return false }
+            frame = hierarchy.resolved(raw)
+            return true
+        }
         var accepted = false
         for i in movers.indices where movers[i].name == name || movers[i].hammer == name ||
             "*\(movers[i].brush.modelIndex)" == name {
@@ -402,12 +457,12 @@ public struct SourceBrushController: Sendable {
     /// Return unhandled entity I/O to the session (projected textures).
     @discardableResult
     public mutating func advance(seconds: Float) -> [(String,String,String)] {
-        advance(seconds:seconds) { _,_,_ in true }
+        advance(seconds:seconds) { _,_ in true }
     }
 
     /// CPhysicsPushedEntities::PerformLinearPush / PerformRotatePush.
     /// The caller sweeps against the map, displacements and other bodies
-    /// with only this pusher unlinked. A blocked mover retains its old pose
+    /// with the full pusher hierarchy unlinked. A blocked group keeps its poses
     /// and output counters and can retry on the next simulation tick.
     @discardableResult
     public mutating func advance(seconds: Float, in bsp: SourceBSP, player: inout SourceWorldWalkState,
@@ -426,35 +481,48 @@ public struct SourceBrushController: Sendable {
                 _ = send("*\(mover.brush.modelIndex)","touch",activator:player.origin)
             }
         }
-        return try advance(seconds:seconds) { brush,proposed,current in
+        return try advance(seconds:seconds) { group,current in
             let pos = player.origin
-            let angular = brush.kind.angular
+            func hull(_ end: SourceVector3) -> SourceRay { .init(start:pos,end:end,mins:lo,maxs:hi) }
+            var contact: Push?
+            var riding = false
+            for pair in group where pair.old != pair.next {
+                let brush = pair.old, proposed = pair.next
+                if player.isOnGround {
+                    let probe = hull(pos - .init(0,0,SourceWorldWalkSolver.groundProbeDistance))
+                    let support = try brush.trace(in:bsp,ray:probe,mask:mask,collisionGroup:8)
+                    if support.didHit && !support.startSolid &&
+                        support.plane.normal.z >= SourceWorldWalkSolver.walkableNormalZ {
+                        contact = pair
+                        riding = true
+                        break
+                    }
+                }
+                if contact == nil {
+                    let back = brush.transform.transformPointFromLocal(
+                        proposed.transform.inverseTransformPointToLocal(pos))
+                    let relative = try brush.trace(in:bsp,ray:hull(back),mask:mask,collisionGroup:8)
+                    if relative.didHit && !relative.startSolid { contact = pair }
+                }
+            }
+            guard let (brush,proposed) = contact else { return true }
+            let angular = brush.angles != proposed.angles
             func carried(_ v: SourceVector3) -> SourceVector3 {
                 proposed.transform.transformPointFromLocal(brush.transform.inverseTransformPointToLocal(v))-v
             }
             var delta = angular ? carried(pos) : proposed.origin-brush.origin
-            func hull(_ end: SourceVector3) -> SourceRay { .init(start:pos,end:end,mins:lo,maxs:hi) }
-            let support = try brush.trace(in:bsp,ray:hull(pos - .init(0,0,SourceWorldWalkSolver.groundProbeDistance)),
-                                          mask:mask,collisionGroup:8)
-            let riding = player.isOnGround && support.didHit && !support.startSolid &&
-                         support.plane.normal.z >= SourceWorldWalkSolver.walkableNormalZ
-            if !riding {
-                let back = angular ? brush.transform.transformPointFromLocal(
-                    proposed.transform.inverseTransformPointToLocal(pos)) : pos-delta
-                let relative = try brush.trace(in:bsp,ray:hull(back),mask:mask,collisionGroup:8)
-                if !relative.didHit || relative.startSolid { return true }
-                if angular {
-                    var corner = pos
-                    for i in 0..<3 { corner[i] += delta[i] < 0 ? hi[i] : lo[i] }
-                    delta = carried(corner)
-                }
+            if angular && !riding {
+                var corner = pos
+                for i in 0..<3 { corner[i] += delta[i] < 0 ? hi[i] : lo[i] }
+                delta = carried(corner)
             }
             let hit = try sweep(hull(pos+delta),brush.modelIndex,current)
             guard !hit.startSolid, !hit.allSolid else { return false }
             let next = hit.endPosition
-            if angular || hit.fraction < 1 {
-                let overlap = try proposed.trace(in:bsp,
-                    ray:.init(start:next,end:next,mins:lo,maxs:hi),mask:mask,collisionGroup:8)
+            // Re-link the whole hierarchy before testing for penetration.
+            let check = SourceRay(start:next,end:next,mins:lo,maxs:hi)
+            for pair in group {
+                let overlap = try pair.next.trace(in:bsp,ray:check,mask:mask,collisionGroup:8)
                 if overlap.startSolid || overlap.allSolid { return false }
             }
             if angular {
@@ -465,23 +533,51 @@ public struct SourceBrushController: Sendable {
         }
     }
 
+    private typealias Push = (old:SourceInlineBrush,next:SourceInlineBrush)
+
     private mutating func advance(seconds: Float,
-                                  accept: (SourceInlineBrush,SourceInlineBrush,SourceBrushFrame) throws -> Bool)
+                                  accept: ([Push],SourceBrushFrame) throws -> Bool)
         rethrows -> [(String,String,String)] {
         guard seconds.isFinite, seconds > 0 else { return [] }
         for i in queue.indices { queue[i].delay -= seconds }
-        for i in movers.indices {
-            var next = movers[i]
-            let events = next.step(seconds)
-            if next.brush.blocks(8) && (next.offset != movers[i].offset || next.angles != movers[i].angles) {
-                let posed = next.brush.kind.angular ? next.brush.rotated(next.angles) : next.brush.translated(next.offset)
-                guard try accept(frame.placed(next.brush),posed,frame) else { continue }
+        // CPhysicsPushedEntities::SetupAllInHierarchy. Evaluate local
+        // animation first. Commit each root's clock, events and poses once.
+        var proposed = movers
+        var events = [[Output]]()
+        var changed = Set<Int>()
+        for i in proposed.indices {
+            events.append(proposed[i].step(seconds))
+            if proposed[i].offset != movers[i].offset || proposed[i].angles != movers[i].angles {
+                changed.insert(frame.root(of:proposed[i].brush.modelIndex))
             }
-            movers[i] = next
-            for output in events where queue.count < 1024 {
+        }
+        var rejected = Set<Int>()
+        if !changed.isEmpty {
+            let target = hierarchy.resolved(rawFrame(proposed))
+            var families = [Int:[SourceInlineBrush]]()
+            for b in brushes {
+                let root = frame.root(of:b.modelIndex)
+                if changed.contains(root) { families[root,default:[]].append(b) }
+            }
+            for root in changed.sorted() {
+                let family = families[root] ?? []
+                let group: [Push] = family.filter { $0.blocks(8) }.map { (frame.placed($0),target.placed($0)) }
+                if !group.isEmpty, try !accept(group,frame) {
+                    rejected.insert(root)
+                    continue
+                }
+                for b in family {
+                    let id = b.modelIndex
+                    frame.offsets[id] = target.offsets[id]
+                    frame.rotations[id] = target.rotations[id]
+                }
+            }
+        }
+        for i in proposed.indices where !rejected.contains(frame.root(of:proposed[i].brush.modelIndex)) {
+            movers[i] = proposed[i]
+            for output in events[i] where queue.count < 1024 {
                 queue.append(Pending(output:output,delay:output.delay))
             }
-            next.record(in:&frame)
         }
         var other: [(String,String,String)] = []
         // Remove each delivery before dispatch, since an input can enqueue

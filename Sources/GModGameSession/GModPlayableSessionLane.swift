@@ -644,6 +644,7 @@ public actor GModPlayableSessionLane {
     }
 
     public func hasVisibleClientOverlayPanels(
+        includeHUD: Bool = false,
         expectedGeneration: UInt64? = nil
     ) throws -> Bool {
         dedicatedExecutor.preconditionIsCurrentWorker()
@@ -651,6 +652,7 @@ public actor GModPlayableSessionLane {
             throw GModPlayableSessionLaneError.notStarted
         }
         try validate(expectedGeneration: expectedGeneration)
+        if includeHUD && session.clientRuntime.hasRegisteredSurfaceHooks { return true }
         return try session.hasVisibleClientOverlayPanels()
     }
 

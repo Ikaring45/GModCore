@@ -375,7 +375,7 @@ public struct SourceWorldWalkSolver: Sendable {
         .surfaceProperties,
         .deadPlayer,
         .nonWalkMoveType,
-    ] + (SourceNativeRuntime.revision == nil ? [.stuckRecovery] : [])
+    ]
 
     private static let nonJumpUpwardVelocity: Float = 140
     private static let waterSinkSpeed: Float = 60
@@ -489,7 +489,6 @@ public struct SourceWorldWalkSolver: Sendable {
             probe.clearOffset()
             return result
         } catch let error as SourceWorldWalkError {
-            #if canImport(PADSourceRuntime)
             // The original SERVER cadence and CLIENT world-only search live in
             // CheckStuck. Only retry a rejected command from an actual overlap.
             guard case .embeddedInWorld = error, state.moveType == .walk else { throw error }
@@ -508,9 +507,6 @@ public struct SourceWorldWalkSolver: Sendable {
                 bumpCount: result.bumpCount, collisionCount: result.collisionCount,
                 didSnapToGround: result.didSnapToGround, stepHeight: result.stepHeight,
                 groundSurface: result.groundSurface, recoveryOffset: point - state.origin)
-            #else
-            throw error
-            #endif
         }
     }
 

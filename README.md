@@ -4,20 +4,26 @@ Garry's Mod の Lua・Sandbox・Source アセットを iPad 上の Swift と Met
 
 原版の Lua / Derma / VGUI を動かすことを目標にしています。**開発途中であり、通常の Garry's Mod と同等に遊べる完成版ではありません。**
 
-## [GModCore 0.1.76](https://github.com/Ikaring45/GModCore/releases/tag/0.1.76)
+## [GModCore 0.1.77](https://github.com/Ikaring45/GModCore/releases/tag/0.1.77)
 
-HDR環境テクスチャの読み込み、反射と屈折、ブラシの回転に対応する処理を追加しました。
+「物理」から車両やラグドールを配置できます。手元のゲームコンテンツに含まれるStudioモデルとPHY形状を読み込み、車輪の接地、サスペンション、変速、関節の動きをSwiftで計算します。
 
-[Swift Playgrounds用アプリ](https://github.com/Ikaring45/GModCore/releases/download/0.1.76/GarrysPAD-0.1.76-Playgrounds.swiftpm.zip) を展開して実行できます。最初の起動時にこのタグのSwiftパッケージを取得します。旧 `GarrysPAD-Source` と同時には追加しないでください。
+反射面ごとにカメラを分け、親子ブラシ、GLuaの描画命令、展開済みアドオンと非圧縮GMAD v3を扱います。Swiftでカメラ行列、視錐台、照明、衝突グループ、VGUIクリッピングを処理します。
 
-車両とラグドールのIVPシミュレーションはXcode版で利用できます。Swift Playgrounds版では車両とラグドールの操作を隠しています。 [Xcode版と対応範囲の詳細](RELEASE_NOTES_0.1.76.md)を参照してください。
+[Swift Playgrounds用アプリ](https://github.com/Ikaring45/GModCore/releases/download/0.1.77/GarrysPAD-0.1.77-Playgrounds.swiftpm.zip) を展開して実行できます。最初の起動時にこのタグのSwiftパッケージを取得します。旧 `GarrysPAD-Source` と同時には追加しないでください。
+
+Swift版は独自の接触ソルバーを使うため、C++のIVP/Havanaと衝突結果や挙動に差があります。 [Xcode版と対応範囲の詳細](RELEASE_NOTES_0.1.77.md)を参照してください。
 
 ## iPad / Swift Playgrounds で起動する
 
 必要なものは、iPadOS 16 以降に対応する環境、Swift Playgrounds、自分が正規に所有する Garry's Mod の PC インストール、コンテンツ ZIP を置く空き容量です。
 
+車両とラグドールを試す場合は、アプリを開いて初期画面でマップを選び、「GarrysMod フォルダを選択」から自分の `garrysmod` と `sourceengine` を含む親フォルダを指定します。マップ内の「物理」で操作できます。
+
+既存のコンテンツZIPを使う場合は次の手順です。上記のアプリZIPを展開して使う場合は手順4から進めます。
+
 1. Swift Playgrounds で新しい「App」を作成します。
-2. パッケージ `https://github.com/Ikaring45/GModCore.git` を追加し、GModApp 製品を有効にします。バージョンは 0.1.76 を選択します。
+2. パッケージ `https://github.com/Ikaring45/GModCore.git` を追加し、GModApp 製品を有効にします。バージョンは 0.1.77 を選択します。
 3. 生成された ContentView.swift を[薄いホスト用の ContentView](Apps/GarrysPADPlayground/ContentView.swift)へ置き換えます。ゲームの実装はパッケージ側にあります。
 4. 下記で作成した ZIP を「ファイル」または iCloud Drive に置きます。**解凍せず、App の Resources にも追加しません。**
 5. 実行し「Choose ZIP from Files」から ZIP を選択します。保存されたアクセス許可は次回起動にも使用します。

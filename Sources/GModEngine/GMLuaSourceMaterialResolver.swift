@@ -136,6 +136,9 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
     public let normalAlphaMask, baseAlphaMask, noEnvBase, noEnvSecond: Bool
     public let envTint: SourceVector3
     public let contrast, saturation, fresnel: Float
+    public let detailTint: SIMD3<Float>
+    public let outlineLimits, outlineColor, edge: SIMD4<Float>
+    public let translucent: Bool
 
     init?(_ document: SourceVMTDocument) {
         func flag(_ name: String) -> Bool { (try? document.boolean(named:name)) == true }
@@ -150,6 +153,18 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
         }
         let shader = document.shader.lowercased()
         let mapped = shader == "lightmappedgeneric" || shader == "worldvertextransition"
+        func color(_ name: String, _ fallback: Float) -> SIMD3<Float> {
+            guard let c = try? document.vector(named:name,componentCount:3...3),
+                  c.allSatisfy({ Float($0).isFinite }) else { return .init(repeating:fallback) }
+            return .init(Float(c[0]),Float(c[1]),Float(c[2]))
+        }
+        // lightmappedgeneric_dx9_helper.cpp registers c2, c3, c4, c8.
+        detailTint = color("$detailtint",1)
+        outlineLimits = .init(scalar("$outlinestart0",0),scalar("$outlinestart1",0),
+                              scalar("$outlineend0",0),scalar("$outlineend1",0))
+        outlineColor = .init(color("$outlinecolor",0),scalar("$outlinealpha",1))
+        edge = .init(scalar("$edgesoftnessstart",0.5),scalar("$edgesoftnessend",0.5),
+                     mapped && flag("$outline") ? 1 : 0,mapped && flag("$softedges") ? 1 : 0)
         let authored = try? document.string(named:"$envmap")
         environment = mapped && authored?.isEmpty == false ? authored : nil
         let tint = (try? document.vector(named:"$envmaptint",componentCount:3...3)) ?? [1,1,1]
@@ -193,7 +208,9 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
         } else {
             selfIllumTint = nil
         }
-        if bump == nil && !unlit && !noFog && alphaTest == nil && selfIllumTint == nil &&
+        translucent = mapped && flag("$translucent") && !baseAlphaMask && selfIllumTint == nil
+        if !translucent && edge.z == 0 && edge.w == 0 && detailTint == .init(repeating:1) &&
+            bump == nil && !unlit && !noFog && alphaTest == nil && selfIllumTint == nil &&
             seamlessScale == 0 && baseTransform == nil && baseTransform2 == nil && environment == nil && warp == nil && !maskedBlending { return nil }
     }
 }

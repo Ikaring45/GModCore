@@ -623,6 +623,7 @@ final class GModGameSessionModel: ObservableObject {
         map: GModBundledMap,
         contentPackURL: URL? = nil,
         studioDirectory: URL? = nil,
+        loadAddons: Bool = false,
         attestedPropPhysicsManifestURL: URL? = nil,
         languageCode: String = "en",
         languagePhrases: [String: String] = [:]
@@ -683,6 +684,7 @@ final class GModGameSessionModel: ObservableObject {
                         map: map,
                         contentPackURL: contentPackURL,
                         studioDirectory: studioDirectory,
+                        loadAddons: loadAddons,
                         attestedPropPhysicsManifestURL: attestedPropPhysicsManifestURL,
                         languageCode: languageCode,
                         languagePhrases: languagePhrases,
@@ -1651,7 +1653,7 @@ final class GModGameSessionModel: ObservableObject {
                 laneGeneration: activeToken.generation.lane
             )
             let hasVisibleOverlayPanels = try await lane
-                .hasVisibleClientOverlayPanels(
+                .hasVisibleClientOverlayPanels(includeHUD:true,
                     expectedGeneration: activeToken.generation.lane
                 )
             scheduleClientSurfaceRefresh(
@@ -2279,7 +2281,7 @@ final class GModGameSessionModel: ObservableObject {
         if request.scope == .overlay {
             do {
                 hasVisibleOverlayPanels = try await lane
-                    .hasVisibleClientOverlayPanels(
+                    .hasVisibleClientOverlayPanels(includeHUD:true,
                         expectedGeneration: request.generation.lane
                     )
             } catch {

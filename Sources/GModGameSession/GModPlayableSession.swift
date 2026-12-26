@@ -179,6 +179,7 @@ public struct GModPlayableSessionConfiguration: Sendable, Equatable {
     public let initialViewport: GMLuaViewportSize
     public let contentPackURL: URL?
     public let studioDirectory: URL?
+    public let loadAddons: Bool
     /// Independently trusted physics evidence for exact MDL/PHY bytes in the
     /// content pack. This deliberately remains outside the pack so game
     /// content cannot self-attest its collision geometry or mass properties.
@@ -203,6 +204,7 @@ public struct GModPlayableSessionConfiguration: Sendable, Equatable {
         initialViewport: GMLuaViewportSize = .logicalDesktopDefault,
         contentPackURL: URL? = nil,
         studioDirectory: URL? = nil,
+        loadAddons: Bool = false,
         attestedPropPhysicsManifestURL: URL? = nil,
         surfaceMaterialResponseAttestationURL: URL? = nil,
         languageCode: String = "en",
@@ -218,6 +220,7 @@ public struct GModPlayableSessionConfiguration: Sendable, Equatable {
         self.initialViewport = initialViewport
         self.contentPackURL = contentPackURL
         self.studioDirectory = studioDirectory
+        self.loadAddons = loadAddons
         self.attestedPropPhysicsManifestURL =
             attestedPropPhysicsManifestURL
         self.surfaceMaterialResponseAttestationURL =
@@ -849,6 +852,7 @@ public final class GModPlayableSession {
         let mapAllocationPolicy = GModMapAllocationPolicy.iPadValidated
         let bspData: Data
         let loadedStudioModelRepository: GModStudioModelRepository?
+        var addons: GMLuaAddonMounts?
         let loadedContentPackAssetSource: GModContentPackAssetSource?
         if let contentPackURL = configuration.contentPackURL {
             let pack = try GarrysPADContentPack(url: contentPackURL)
@@ -868,7 +872,9 @@ public final class GModPlayableSession {
                 kind: .bsp
             )
             if let directory = configuration.studioDirectory {
-                loadedStudioModelRepository = try GModStudioModelRepository(reader: GModInstalledStudioReader(directory: directory))
+                let reader = try GModInstalledStudioReader(directory:directory,loadAddons:configuration.loadAddons)
+                loadedStudioModelRepository = GModStudioModelRepository(reader:reader)
+                addons = reader.addonMounts
             } else {
                 loadedStudioModelRepository = studioModelRepositoryForTesting
             }
@@ -963,9 +969,17 @@ public final class GModPlayableSession {
         let loadedContentPackGameFileSystem = try loadedContentPackAssetSource.map {
             try GModContentPackGameFileSystem(source: $0)
         }
+        if configuration.loadAddons, let pack = loadedContentPackGameFileSystem {
+            addons = try GMLuaAddonMounts(game:pack)
+        }
+        if let addons {
+            logger(.server,"[Source] Mounted \(addons.addons.count) addons")
+            for path in addons.skipped { logger(.server,"[Source] Failed to mount \(path)") }
+        }
         let loadedSourceGameFileSystem = try Self.makeSourceGameFileSystem(
             mapPakFileSystem: loadedMapPakFileSystem,
-            contentPackFileSystem: loadedContentPackGameFileSystem
+            contentPackFileSystem: loadedContentPackGameFileSystem,
+            addonMounts: addons
         )
         let loadedSurfacePropertiesAttestation = try
             Self.loadSurfacePropertiesAttestationIfPresent(
@@ -1044,11 +1058,13 @@ public final class GModPlayableSession {
         let session = GMLuaSharedSession()
         let serverFiles = try Self.makeMountedContentFileSystem(
             mapPakFileSystem: loadedMapPakFileSystem,
-            contentPackFileSystem: loadedContentPackGameFileSystem
+            contentPackFileSystem: loadedContentPackGameFileSystem,
+            addonMounts: addons
         )
         let clientFiles = try Self.makeMountedContentFileSystem(
             mapPakFileSystem: loadedMapPakFileSystem,
-            contentPackFileSystem: loadedContentPackGameFileSystem
+            contentPackFileSystem: loadedContentPackGameFileSystem,
+            addonMounts: addons
         )
         let environment = try GMLuaGameEnvironmentConfiguration(
             maxPlayers: configuration.maxPlayers,
@@ -1058,6 +1074,7 @@ public final class GModPlayableSession {
         )
         let engine = GMLuaEngineConfiguration(
             games: [],
+            addons: addons?.addons ?? [],
             isPlayingDemo: false,
             isRecordingDemo: false
         )
@@ -1348,7 +1365,7 @@ public final class GModPlayableSession {
                     staticCollisionScene: loadedStaticWorldPhysicsScene,
                     useNativeIVP: true
                 )
-            if loadedPhysicsEnvironment.usesNativeIVP {
+            if loadedPhysicsEnvironment.supportsStudioPhysics {
                 var installed: [String:SourceSurfacePhysicsProperties] = [:]
                 if loadedSurfacePropertiesAttestation == nil,
                    let reader = loadedStudioModelRepository?.studioReader as? GModInstalledStudioReader {
@@ -1364,7 +1381,11 @@ public final class GModPlayableSession {
                     properties: loadedSurfacePropertiesAttestation, catalog: loadedPhysicsMaterialCatalog, installed: installed
                 )
                 let terrain = solids == 0 ? "converted BSP geometry" : "\(solids) VPHY world solids"
-                logger(.server, "[Source] IVP 960c7228 + Havana, fixed step 15 ms, \(terrain)")
+                if loadedPhysicsEnvironment.usesNativeIVP {
+                    logger(.server, "[Source] IVP 960c7228 + Havana, fixed step 15 ms, \(terrain)")
+                } else {
+                    logger(.server, "[Source] Swift Studio physics, fixed step 15 ms, BSP collision")
+                }
             }
             let loadedPropPhysicsCoordinator =
                 SourceCanonicalPropPhysicsCoordinator(
@@ -2426,6 +2447,7 @@ public final class GModPlayableSession {
     static func makeMountedContentFileSystem(
         mapPakFileSystem: SourceBSPPakFileSystem,
         contentPackFileSystem: GModContentPackGameFileSystem? = nil,
+        addonMounts: GMLuaAddonMounts? = nil,
         bundledFileSystemForTesting: (any LuaVirtualFileSystem)? = nil
     ) throws
         -> GMLuaMountedFileSystem
@@ -2454,6 +2476,10 @@ public final class GModPlayableSession {
                 fileSystem: mapPakFileSystem
             ),
         ]
+        if let addonMounts, !addonMounts.addons.isEmpty {
+            mounts.append(try GMLuaFileMount(name:"local-addons",priority:300,writable:false,
+                                            fileSystem:addonMounts.files))
+        }
         if let contentPackFileSystem {
             mounts.append(try GMLuaFileMount(
                 name: "content-pack-game",
@@ -2478,6 +2504,7 @@ public final class GModPlayableSession {
     static func makeSourceGameFileSystem(
         mapPakFileSystem: SourceBSPPakFileSystem,
         contentPackFileSystem: GModContentPackGameFileSystem? = nil,
+        addonMounts: GMLuaAddonMounts? = nil,
         bundledProviderForTesting: (any SourceFileProvider)? = nil
     ) throws -> SourceSearchPathFileSystem {
         let bundledProvider: any SourceFileProvider
@@ -2497,6 +2524,9 @@ public final class GModPlayableSession {
             kind: .mapPackFile,
             add: .tail
         )
+        if let addonMounts, !addonMounts.addons.isEmpty {
+            _ = try fileSystem.addSearchPath(provider:addonMounts,name:"local-addons",pathIDs:["GAME"],add:.tail)
+        }
         if let contentPackFileSystem {
             _ = try fileSystem.addSearchPath(
                 provider: GModContentPackSourceFileProvider(

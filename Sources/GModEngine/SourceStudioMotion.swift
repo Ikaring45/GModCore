@@ -1,6 +1,6 @@
 #if canImport(PADIVP)
 import PADIVP
-
+#endif
 extension SourceIVPRigState {
     typealias KV = [SourceKeyValuesParser.Entry]
     typealias M = SourceStudioMatrix3x4
@@ -172,10 +172,8 @@ extension SourceIVPRigState {
         return result
     }
 }
-#endif
 
 public extension SourceDeterministicPhysicsEnvironment {
-    #if canImport(PADIVP)
     private func castStudio(_ rig: SourceIVPRigState, kind: SourceStudioRig.Kind, by delta: SourceVector3,
                             ivp: SourceIVPSimulation, startingOffset: SourceVector3 = .zero) throws
         -> SourcePhysicsQueryHitSnapshot? {
@@ -190,24 +188,18 @@ public extension SourceDeterministicPhysicsEnvironment {
                             against: props + (kind == .vehicle ? figure : car),
                             startingOffset: startingOffset, movingGroup: kind == .vehicle ? 7 : nil)
     }
-    #endif
 
     /// Earliest blocking contact while translating a live Studio rig.
     /// The returned position is that of the first blocked solid's origin.
     func sweepStudioDynamics(_ kind: SourceStudioRig.Kind, by delta: SourceVector3) throws
         -> SourcePhysicsQueryHitSnapshot? {
-        #if canImport(PADIVP)
         guard let ivp else { throw SourceDynamicsError.nativePhysicsUnavailable }
         return try castStudio(ivp.rig, kind: kind, by: delta, ivp: ivp)
-        #else
-        throw SourceDynamicsError.nativePhysicsUnavailable
-        #endif
     }
 
     func spawnStudioDynamics(_ model: SourceStudioRig, at pose: SourceEntityTransform,
                              velocity: SourceVector3 = .zero, checkPlacement: Bool = false,
                              sweepFrom: SourceVector3? = nil) throws {
-        #if canImport(PADIVP)
         guard let ivp else { throw SourceDynamicsError.nativePhysicsUnavailable }
         var staged = ivp.rig
         switch model.kind {
@@ -228,10 +220,9 @@ public extension SourceDeterministicPhysicsEnvironment {
                 throw SourceDynamicsError.obstructed
             }
         }
+        #if canImport(PADIVP)
         ivp.discardWorld()
-        ivp.rig = staged
-        #else
-        throw SourceDynamicsError.nativePhysicsUnavailable
         #endif
+        ivp.rig = staged
     }
 }
