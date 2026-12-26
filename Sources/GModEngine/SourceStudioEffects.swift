@@ -6,14 +6,17 @@ public struct SourceStudioEffects: Sendable {
     public let opacity: Float
     public let additive, unlit, noShadow, baseAlphaEnvironment, invertPhongMask: Bool
     public let emissionTint, emissionFresnel: SourceVector3?
-    public let emissionMask, detail: SourceVTFDecodedImage?
+    public let emissionMask, detail, lightWarp, phongWarp: SourceVTFDecodedImage?
+    public let envMapFresnel: Float
+    public let phong: Bool
     public let detailScale, detailFactor, contrast, saturation: Float
     public let detailMode: Int
     public let specularTint: SourceVector3
     public let tintReplacement: Float?
 
     public init(shader: String = "VertexLitGeneric", flags: [String:String] = [:],
-                emissionMask: SourceVTFDecodedImage? = nil, detail: SourceVTFDecodedImage? = nil) {
+                emissionMask: SourceVTFDecodedImage? = nil, detail: SourceVTFDecodedImage? = nil,
+                lightWarp: SourceVTFDecodedImage? = nil, phongWarp: SourceVTFDecodedImage? = nil) {
         func number(_ key: String, _ fallback: Float = 0) -> Float {
             guard let n = flags[key].flatMap({ Float($0) }), n.isFinite else { return fallback }
             return min(65536, max(-65536,n))
@@ -38,6 +41,10 @@ public struct SourceStudioEffects: Sendable {
         emissionTint = flag("$selfillum") ? vector("$selfillumtint",one) : nil
         emissionFresnel = flag("$selfillumfresnel") && emissionTint != nil
             ? vector("$selfillumfresnelminmaxexp",.init(0,1,1)) : nil
+        phong = !unlit && flag("$phong")
+        self.lightWarp = phong ? lightWarp : nil
+        self.phongWarp = phong ? phongWarp : nil
+        envMapFresnel = number("$envmapfresnel")
         self.emissionMask = emissionMask
         self.detail = detail
         detailScale = number("$detailscale",4)

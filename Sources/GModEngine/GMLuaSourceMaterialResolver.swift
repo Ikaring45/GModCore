@@ -579,10 +579,9 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         guard let path = try Self.normalizedVTFPath(path),path.hasPrefix("materials/maps/"),
               let filename = path.split(separator:"/").last, filename.first == "c",filename.hasSuffix(".vtf")
         else { return nil }
-        let parts = filename.dropFirst().dropLast(4).split(separator:"_")
-        guard parts.count == 3, let x = Int32(parts[0]), let y = Int32(parts[1]), let z = Int32(parts[2]),
-              let bytes = try load(path), bytes.count <= 8_388_608 else { return nil }
-        return try .init(origin:.init(Float(x),Float(y),Float(z)),data:bytes)
+        let parts = filename.dropFirst().dropLast(filename.hasSuffix(".hdr.vtf") ? 8 : 4).split(separator:"_")
+        guard parts.count == 3, let x = Int32(parts[0]), let y = Int32(parts[1]), let z = Int32(parts[2]) else { return nil }
+        return try SourceStudioCube.load(origin:.init(Float(x),Float(y),Float(z)),path:path,read:load)
     }
 
     public func resolveReflectiveGlass(named name: String) throws -> SourceVMTDocument? {

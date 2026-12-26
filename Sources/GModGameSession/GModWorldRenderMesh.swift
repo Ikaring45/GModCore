@@ -1247,7 +1247,9 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                 renderLayer: renderLayer,
                 isDisplacement: displacement != nil,
                 isReflectiveGlass: inline[faceIndex]?.kind == .mirror,
-                movingModel: inline[faceIndex].flatMap { $0.moves ? $0.modelIndex : nil },
+                // Keep func_brush independently addressable if the console
+                // assigns it an angular mover later in this session.
+                movingModel: inline[faceIndex].flatMap { $0.moves || $0.kind == .brush ? $0.modelIndex : nil },
                 probePatch: fallbackMaterialName != nil && matchedWaterSurface == nil ? sourceMaterialName?.lowercased() : nil
             )
             if let matchedWaterSurface {

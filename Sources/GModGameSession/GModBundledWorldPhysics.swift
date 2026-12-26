@@ -24,6 +24,7 @@ extension SourceDeterministicPhysicsEnvironment {
             names = ["default", "default_silent", "default", "brick", "concrete", "grass"]
             counts = (17, 17)
         default:
+            try buildInlineBrushGeometry(bsp)
             return 0
         }
         let physics = try bsp.lump(at: 29) // LUMP_PHYSCOLLIDE

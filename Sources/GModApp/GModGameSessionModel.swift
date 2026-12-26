@@ -2877,13 +2877,14 @@ final class GModGameSessionModel: ObservableObject {
             return resolution
         }
         var probeCache: [String:SourceStudioCube] = [:]
-        var probeBudget = 16 * 1024 * 1024
+        // Eight 256-square RGBA16F probes, including their authored mip chains.
+        var probeBudget = 32 * 1024 * 1024
         func probe(_ patch: String?) -> SourceStudioCube? {
             let reader = textureResolver.sourceMaterialResolver
             guard let patch, let path = try? reader.worldProbePath(named:patch) else { return nil }
             if let cached = probeCache[path] { return cached }
             guard probeBudget > 0, let cube = try? reader.worldProbe(path:path) else { return nil }
-            let cost = cube.faces.reduce(0) { $0 + $1.rgbaBytes.count }
+            let cost = cube.byteCount
             guard cost <= probeBudget else { return nil }
             probeBudget -= cost
             probeCache[path] = cube
@@ -2937,9 +2938,7 @@ final class GModGameSessionModel: ObservableObject {
             }
             let waterMaterial = waterResolution?.material
             let glass: GModMetalReflectiveGlass? = range.isReflectiveGlass ? range.materialName.flatMap { name in
-                guard let doc = try? textureResolver.sourceMaterialResolver.resolveReflectiveGlass(named:name)
-                    else { return nil }
-                return GModMetalReflectiveGlass(doc)
+                textureResolver.resolveGlass(named:name) { retentionBudget.retain($0) }
             } : nil
             let terrainMaterial = waterSurface == nil && glass == nil
                 ? range.materialName.flatMap { resolveWorldTerrainMaterial(named:$0,patch:range.sourceMaterialNames.first) }

@@ -3,9 +3,15 @@ import Foundation
 /// One immutable snapshot for the walk / Lua traces, IVP and all draw passes.
 public struct SourceBrushFrame: Equatable, Sendable {
     public var offsets: [Int:SourceVector3] = [:]
+    public var rotations: [Int:SourceEntityTransform] = [:]
     public var lightStyles: [Int:Bool] = [:]
     public init() {}
+    public func isMoving(_ id: Int?) -> Bool {
+        guard let id else { return false }
+        return rotations[id] != nil || offsets[id] != nil
+    }
     public func placed(_ brush: SourceInlineBrush) -> SourceInlineBrush {
+        if let pose = rotations[brush.modelIndex] { return brush.rotated(pose.angles) }
         guard brush.moves, let offset = offsets[brush.modelIndex] else { return brush }
         return brush.translated(offset)
     }
@@ -17,7 +23,7 @@ public final class SourceBrushState: @unchecked Sendable {
     public init() {}
     func place(_ brushes: [SourceInlineBrush]) -> [SourceInlineBrush] {
         let current = frame
-        if current.offsets.isEmpty { return brushes }
+        if current.offsets.isEmpty && current.rotations.isEmpty { return brushes }
         return brushes.map { current.placed($0) }
     }
     public var frame: SourceBrushFrame {
@@ -26,7 +32,7 @@ public final class SourceBrushState: @unchecked Sendable {
     }
 }
 
-/// A translation-only subset of CBaseToggle / CBaseButton / CFuncMoveLinear.
+/// CBaseToggle, CBaseButton, CFuncMoveLinear and CFuncRotating motion.
 /// The rest pose is the map's authored pose, including StartPosition.
 public struct SourceBrushController: Sendable {
     private struct Output: Sendable {
@@ -38,6 +44,77 @@ public struct SourceBrushController: Sendable {
         let output: Output
         var delay: Float
     }
+    // CFuncRotating uses a delayed start and separate 100 ms spin-up /
+    // spin-down thinks. Integrate at each boundary even on a 15 ms tick.
+    private struct Rotor: Sendable {
+        let maximum, friction: Float
+        let ramp: Bool
+        var reversed = false
+        var home = false
+        var speed: Float = 0
+        var target: Float = 0
+        var think: Float = 0.1
+        var delay: Float
+        var angle: Float = 0
+
+        mutating func input(_ command: String, _ argument: String) -> Bool {
+            var factor: Float = 1
+            switch command {
+            case "start": break
+            case "startforward": reversed = false
+            case "startbackward": reversed = true
+            case "reverse": reversed.toggle(); factor = abs(speed)/maximum
+            case "stop": factor = 0
+            case "stopatstartpos":
+                home = speed != 0 && angle != 0
+                if home { delay = 0; return true }
+                factor = 0
+            case "toggle": factor = speed > 0 ? 0 : 1
+            case "setspeed":
+                guard let n = Float(argument), n.isFinite else { return false }
+                reversed = n < 0
+                factor = min(1,abs(n))
+            default: return false
+            }
+            delay = 0
+            home = false
+            target = (reversed ? -maximum : maximum)*factor
+            think = 0.1
+            if !ramp { speed = target }
+            return true
+        }
+
+        mutating func step(_ seconds: Float) {
+            var left = seconds
+            if delay > 0 {
+                let span = min(delay,left)
+                left -= span
+                delay -= span
+                guard delay == 0 else { return }
+                _ = input("start","")
+            }
+            while left > 0 {
+                let changing = ramp && speed != target && !home
+                let span = changing ? min(left,think) : left
+                let move = speed*span
+                if home && abs(move) >= (move*angle < 0 ? abs(angle) : 360-abs(angle)) {
+                    angle = 0; home = false; target = 0; speed = 0
+                    return
+                }
+                angle = (angle+move).truncatingRemainder(dividingBy:360)
+                left -= span
+                guard changing else { return }
+                think -= span
+                if think <= 0 {
+                    think = 0.1
+                    let goal: Float = speed*target < 0 ? 0 : target
+                    let rate: Float = abs(speed) < abs(goal) ? 0.2 : 0.1
+                    let delta = rate*maximum*friction
+                    speed = speed < goal ? min(goal,speed+delta) : max(goal,speed-delta)
+                }
+            }
+        }
+    }
     private struct Mover: Sendable {
         let brush: SourceInlineBrush
         let name, hammer: String
@@ -48,7 +125,35 @@ public struct SourceBrushController: Sendable {
         var locked: Bool
         var countdown: Float?
         var outputs: [Output]
-        var offset: SourceVector3 { axis * ((value-start)*travel) }
+        let initial: SourceQAngle
+        let oneWay: Bool
+        var swing: Float = 1
+        var rotor: Rotor?
+        var offset: SourceVector3 { brush.kind.angular ? .zero : axis * ((value-start)*travel) }
+        var angles: SourceQAngle {
+            let turn = axis * (rotor?.angle ?? ((value-start)*travel*swing))
+            return .init(pitch:initial.pitch+turn.x,yaw:initial.yaw+turn.y,roll:initial.roll+turn.z)
+        }
+        func record(in frame: inout SourceBrushFrame) {
+            let i = brush.modelIndex
+            if brush.kind.angular {
+                frame.rotations[i] = .init(origin:brush.origin,angles:angles)
+            } else {
+                frame.offsets[i] = offset == .zero ? nil : offset
+            }
+        }
+
+        // CBaseDoor::DoorGoUp, choose the swing away from the activator.
+        mutating func openingSide(_ from: SourceVector3?) {
+            guard brush.kind == .rotDoor, !oneWay, axis.y != 0, value == 0 else { return }
+            swing = 1
+            guard let from else { return }
+            let pose = SourceEntityTransform(origin:brush.origin,angles:initial)
+            var point = pose.inverseTransformPointToLocal(from)
+            for i in 0..<3 { point[i] = min(brush.maximum[i]-brush.origin[i],max(brush.minimum[i]-brush.origin[i],point[i])) }
+            let a = brush.origin-from, b = pose.transformPointFromLocal(point)-from
+            if a.x*b.y-a.y*b.x > 0 { swing = -1 }
+        }
 
         init?(_ b: SourceInlineBrush, _ e: SourceBSPParsedEntity) {
             guard b.moves else { return nil }
@@ -58,7 +163,7 @@ public struct SourceBrushController: Sendable {
                 return n
             }
             let flags = Int(key("spawnflags")) ?? 0
-            let button = b.kind == .button, door = b.kind == .door
+            let button = b.kind.buttonLike, door = b.kind.doorLike
             let dir = key("movedir").split(whereSeparator:\.isWhitespace).compactMap { Float($0) }
             let a = dir.count == 3 && dir.allSatisfy(\.isFinite) ? dir : [0,num("angle",0),0]
             let v: SourceVector3
@@ -76,13 +181,37 @@ public struct SourceBrushController: Sendable {
             let d = b.kind == .linear && explicit > 0 ? explicit : span-(button && lip == 0 ? 4 : lip)
             guard d.isFinite, abs(d) < 1_000_000 else { return nil }
             brush = b
-            axis = v
-            travel = button && (abs(d) < 1 || flags & 1 != 0) ? 0 : d
-            start = b.kind == .linear ? min(1,max(0,num("startposition",0))) : 0
-            value = door && (flags & 1 != 0 || key("spawnpos") == "1") ? 1 : start
-            goal = value
+            oneWay = flags & 16 != 0
             let rawSpeed = num("speed",0)
             speed = rawSpeed > 0 ? rawSpeed : (button ? 40 : 100)
+            if b.kind.angular {
+                let fan = b.kind == .rotating
+                let roll = flags & (fan ? 4 : 64) != 0
+                let pitch = flags & (fan ? 8 : 128) != 0
+                let basis = roll ? SourceVector3(0,0,1) : pitch ? .init(1,0,0) : .init(0,1,0)
+                axis = basis * (flags & 2 != 0 ? -1 : 1)
+                let values = key("angles").split(whereSeparator:\.isWhitespace).compactMap { Float($0) }
+                let ang = values.count == 3 && values.allSatisfy(\.isFinite) ? values : [0,num("angle",0),0]
+                let dist = num("distance",0)
+                guard abs(dist) < 1_000_000 else { return nil }
+                let obsolete = door && flags & 1 != 0
+                let shift = axis * (obsolete ? dist : 0)
+                initial = .init(pitch:ang[0]+shift.x,yaw:ang[1]+shift.y,roll:ang[2]+shift.z)
+                travel = obsolete ? -dist : dist
+                if fan {
+                    let maxSpeed = abs(num("maxspeed",0)), friction = abs(num("fanfriction",0))
+                    guard maxSpeed < 1_000_000 else { return nil }
+                    rotor = Rotor(maximum:maxSpeed == 0 ? 100 : maxSpeed,friction:friction == 0 ? 1 : friction/100,
+                                  ramp:flags & 16 != 0,delay:flags & 1 != 0 ? 0.2 : 0)
+                }
+            } else {
+                initial = .zero
+                axis = v
+                travel = button && (abs(d) < 1 || flags & 1 != 0) ? 0 : d
+            }
+            start = b.kind == .linear ? min(1,max(0,num("startposition",0))) : 0
+            value = door && ((!b.kind.angular && flags & 1 != 0) || key("spawnpos") == "1") ? 1 : start
+            goal = value
             let delay = num("wait",door ? 3 : 0)
             wait = button && delay == 0 ? 1 : delay
             toggle = (button || door) && flags & 32 != 0
@@ -104,6 +233,7 @@ public struct SourceBrushController: Sendable {
         }
 
         mutating func input(_ command: String, _ arg: String) -> Bool {
+            if rotor != nil { return rotor!.input(command,arg) }
             switch command {
             case "lock": locked = true
             case "unlock": locked = false
@@ -129,11 +259,12 @@ public struct SourceBrushController: Sendable {
         }
 
         mutating func step(_ dt: Float) -> [Output] {
+            if rotor != nil { rotor!.step(dt); return [] }
             if let left = countdown {
                 if left > dt { countdown = left-dt; return [] }
                 countdown = nil
                 goal = 0
-                return brush.kind == .door ? fire("onclose") : []
+                return brush.kind.doorLike ? fire("onclose") : []
             }
             guard goal != value else { return [] }
             let distance = abs(travel)
@@ -141,7 +272,7 @@ public struct SourceBrushController: Sendable {
             value = goal > value ? min(goal,value+step) : max(goal,value-step)
             guard goal == value, goal == 0 || goal == 1 else { return [] }
             if goal == 1 && !toggle && wait >= 0 && brush.kind != .linear { countdown = wait }
-            let event = brush.kind == .button ? (goal == 1 ? "onin" : "onout") :
+            let event = brush.kind.buttonLike ? (goal == 1 ? "onin" : "onout") :
                 (goal == 1 ? "onfullyopen" : "onfullyclosed")
             return fire(event)
         }
@@ -180,11 +311,46 @@ public struct SourceBrushController: Sendable {
                   let b = byID[i], cls == b.kind.rawValue, seen.insert(i).inserted,
                   let mover = Mover(b,e) else { continue }
             movers.append(mover)
-            if mover.offset != .zero { frame.offsets[i] = mover.offset }
+            mover.record(in:&frame)
         }
     }
 
-    public mutating func send(_ target: String, _ command: String, _ argument: String = "") -> Bool {
+    /// Session-only console overrides for maps with stationary func_brush
+    /// models. Reuse the same server mover, collision model and pivot. Map
+    /// outputs use send() and cannot change another entity's class.
+    public mutating func console(_ target: String, _ input: String, _ argument: String) -> Bool {
+        let cmd = input.lowercased()
+        let kind = SourceInlineBrush.Kind(rawValue:cmd)
+        guard cmd == "restore" || kind?.angular == true else { return send(target,cmd,argument) }
+        guard target.first == "*", let id = Int(target.dropFirst()),
+              let source = brushes.first(where:{ $0.modelIndex == id && $0.kind == .brush && $0.visible })
+        else { return false }
+        if cmd == "restore" {
+            guard argument.isEmpty, let idx = movers.firstIndex(where:{ $0.brush.modelIndex == id }) else { return false }
+            movers.remove(at:idx)
+            frame.rotations[id] = nil
+            return true
+        }
+        guard let kind, frame.rotations[id] == nil, let value = Float(argument),
+              value.isFinite, value != 0 else { return false }
+        let fan = kind == .rotating
+        // The native shadow takes the shortest arc per server tick.
+        guard !fan || abs(value)*SourceGlobalVars.intervalPerTick < 180 else { return false }
+        let flags = (value < 0 ? 2 : 0) | (kind == .rotDoor ? 16+32+256 : kind == .rotButton ? 32+1024 : 0)
+        let keys = SourceBSPParsedEntity(keyValues:[
+            .init(key:"spawnflags",value:String(flags)),
+            .init(key:fan ? "maxspeed" : "distance",value:String(abs(value)))
+        ])
+        let active = SourceInlineBrush(kind:kind,modelIndex:id,origin:source.origin,minimum:source.minimum,
+            maximum:source.maximum,visible:true,solid:source.solid,passableToPlayer:source.passableToPlayer,angles:.zero)
+        guard var mover = Mover(active,keys) else { return false }
+        if fan { _ = mover.input("start","") }
+        movers.append(mover)
+        mover.record(in:&frame)
+        return true
+    }
+
+    public mutating func send(_ target: String, _ command: String, _ argument: String = "", activator: SourceVector3? = nil) -> Bool {
         let name = target.lowercased(), cmd = command.lowercased()
         guard !name.isEmpty else { return false }
         var accepted = false
@@ -196,8 +362,10 @@ public struct SourceBrushController: Sendable {
             guard movers[i].goal != old else { continue }
             let startEvent: String
             switch movers[i].brush.kind {
-            case .button: startEvent = "onpressed"
-            case .door: startEvent = movers[i].goal == 1 ? "onopen" : "onclose"
+            case .button,.rotButton: startEvent = "onpressed"
+            case .door,.rotDoor:
+                if movers[i].goal == 1 { movers[i].openingSide(activator) }
+                startEvent = movers[i].goal == 1 ? "onopen" : "onclose"
             default: continue
             }
             for output in movers[i].fire(startEvent) where queue.count < 1024 {
@@ -225,10 +393,10 @@ public struct SourceBrushController: Sendable {
             let hit = try frame.placed(b).trace(in:bsp,ray:ray,mask:mask,collisionGroup:8)
             if hit.didHit && hit.fraction <= fraction {
                 fraction = hit.fraction
-                target = b.kind == .button || b.kind == .door ? b.modelIndex : nil
+                target = movers.contains { $0.brush.modelIndex == b.modelIndex && $0.acceptsUse } ? b.modelIndex : nil
             }
         }
-        if let target { _ = send("*\(target)","use") }
+        if let target { _ = send("*\(target)","use",activator:ray.actualStart) }
     }
 
     /// Return unhandled entity I/O to the session (projected textures).
@@ -237,7 +405,7 @@ public struct SourceBrushController: Sendable {
         advance(seconds:seconds) { _,_,_ in true }
     }
 
-    /// CPhysicsPushedEntities::PerformLinearPush / SpeculativelyCheckPush.
+    /// CPhysicsPushedEntities::PerformLinearPush / PerformRotatePush.
     /// The caller sweeps against the map, displacements and other bodies
     /// with only this pusher unlinked. A blocked mover retains its old pose
     /// and output counters and can retry on the next simulation tick.
@@ -255,27 +423,42 @@ public struct SourceBrushController: Sendable {
             let pad = SourceVector3(0.0625,0.0625,0.0625)
             let ray = SourceRay(start:player.origin,end:player.origin,mins:lo-pad,maxs:hi+pad)
             if try frame.placed(mover.brush).trace(in:bsp,ray:ray,mask:mask,collisionGroup:8).startSolid {
-                _ = send("*\(mover.brush.modelIndex)","touch")
+                _ = send("*\(mover.brush.modelIndex)","touch",activator:player.origin)
             }
         }
-        return try advance(seconds:seconds) { brush,delta,current in
+        return try advance(seconds:seconds) { brush,proposed,current in
             let pos = player.origin
+            let angular = brush.kind.angular
+            func carried(_ v: SourceVector3) -> SourceVector3 {
+                proposed.transform.transformPointFromLocal(brush.transform.inverseTransformPointToLocal(v))-v
+            }
+            var delta = angular ? carried(pos) : proposed.origin-brush.origin
             func hull(_ end: SourceVector3) -> SourceRay { .init(start:pos,end:end,mins:lo,maxs:hi) }
             let support = try brush.trace(in:bsp,ray:hull(pos - .init(0,0,SourceWorldWalkSolver.groundProbeDistance)),
                                           mask:mask,collisionGroup:8)
             let riding = player.isOnGround && support.didHit && !support.startSolid &&
                          support.plane.normal.z >= SourceWorldWalkSolver.walkableNormalZ
             if !riding {
-                let relative = try brush.trace(in:bsp,ray:hull(pos-delta),mask:mask,collisionGroup:8)
+                let back = angular ? brush.transform.transformPointFromLocal(
+                    proposed.transform.inverseTransformPointToLocal(pos)) : pos-delta
+                let relative = try brush.trace(in:bsp,ray:hull(back),mask:mask,collisionGroup:8)
                 if !relative.didHit || relative.startSolid { return true }
+                if angular {
+                    var corner = pos
+                    for i in 0..<3 { corner[i] += delta[i] < 0 ? hi[i] : lo[i] }
+                    delta = carried(corner)
+                }
             }
             let hit = try sweep(hull(pos+delta),brush.modelIndex,current)
             guard !hit.startSolid, !hit.allSolid else { return false }
             let next = hit.endPosition
-            if hit.fraction < 1 {
-                let overlap = try brush.translated(delta).trace(in:bsp,
+            if angular || hit.fraction < 1 {
+                let overlap = try proposed.trace(in:bsp,
                     ray:.init(start:next,end:next,mins:lo,maxs:hi),mask:mask,collisionGroup:8)
                 if overlap.startSolid || overlap.allSolid { return false }
+            }
+            if angular {
+                player.viewAngles.yaw += (proposed.angles.yaw-brush.angles.yaw).remainder(dividingBy:360)
             }
             player.origin = next
             return true
@@ -283,23 +466,22 @@ public struct SourceBrushController: Sendable {
     }
 
     private mutating func advance(seconds: Float,
-                                  accept: (SourceInlineBrush,SourceVector3,SourceBrushFrame) throws -> Bool)
+                                  accept: (SourceInlineBrush,SourceInlineBrush,SourceBrushFrame) throws -> Bool)
         rethrows -> [(String,String,String)] {
         guard seconds.isFinite, seconds > 0 else { return [] }
         for i in queue.indices { queue[i].delay -= seconds }
         for i in movers.indices {
             var next = movers[i]
             let events = next.step(seconds)
-            let delta = next.offset-movers[i].offset
-            if delta != .zero && next.brush.blocks(8) {
-                guard try accept(frame.placed(next.brush),delta,frame) else { continue }
+            if next.brush.blocks(8) && (next.offset != movers[i].offset || next.angles != movers[i].angles) {
+                let posed = next.brush.kind.angular ? next.brush.rotated(next.angles) : next.brush.translated(next.offset)
+                guard try accept(frame.placed(next.brush),posed,frame) else { continue }
             }
             movers[i] = next
             for output in events where queue.count < 1024 {
                 queue.append(Pending(output:output,delay:output.delay))
             }
-            let offset = movers[i].offset
-            frame.offsets[movers[i].brush.modelIndex] = offset == .zero ? nil : offset
+            next.record(in:&frame)
         }
         var other: [(String,String,String)] = []
         // Remove each delivery before dispatch, since an input can enqueue

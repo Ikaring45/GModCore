@@ -542,6 +542,12 @@ public final class SourceDeterministicPhysicsEnvironment:
         ivp?.brushFrame = frame
         #endif
     }
+    package func buildInlineBrushGeometry(_ map: SourceBSP) throws {
+        #if canImport(PADIVP)
+        try ivp?.buildInlineGeometry(map)
+        #endif
+    }
+
     /// Called by the game-session loader only after hashing the actual BSP.
     package func importVerifiedWorld(
         _ lump: SourceBSPLump, solidCount: Int, totalCount: Int,

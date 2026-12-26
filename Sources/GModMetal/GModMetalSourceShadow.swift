@@ -1,6 +1,30 @@
 import GModEngine
 import Foundation
 
+/// Transform the baked, map-space point around its model pivot. Compose
+/// Source -> Metal (-y,z,-x) in the host once per draw, not once per vertex.
+struct GModMetalBrushTransform {
+    let x, y, z: SIMD4<Float>
+    init(_ frame: SourceBrushFrame, model: Int?) {
+        let offset = model.flatMap { frame.offsets[$0] } ?? .zero
+        guard let id = model, let pose = frame.rotations[id], pose.angles != .zero else {
+            x = .init(1,0,0,-offset.y)
+            y = .init(0,1,0,offset.z)
+            z = .init(0,0,1,-offset.x)
+            return
+        }
+        func column(_ v: SourceVector3) -> SIMD3<Float> {
+            let r = pose.transformDirectionFromLocal(v)
+            return .init(-r.y,r.z,-r.x)
+        }
+        let a = column(.init(0,-1,0)), b = column(.init(0,0,1)), c = column(.init(-1,0,0))
+        let shift = pose.origin - pose.transformDirectionFromLocal(pose.origin) + offset
+        x = .init(a.x,b.x,c.x,-shift.y)
+        y = .init(a.y,b.y,c.y,shift.z)
+        z = .init(a.z,b.z,c.z,-shift.x)
+    }
+}
+
 /// Perspective, positive forward, Metal depth [0,1]. The vertex pass uses
 /// the transpose of these rows. Receivers invert Y once for texture space.
 struct GModMetalFlashlight {
@@ -75,7 +99,7 @@ extension GModMetalStudioRig {
     /// Keep SIMD lane order identical to PADStudioParameters in MSL.
     struct Parameters {
         let eyeAndAlpha, phong, fresnel, tint, environment, rim: SIMD4<Float>
-        let surfaceFlags, emission, glow, envControl, specular, detailParams: SIMD4<Float>
+        let surfaceFlags, emission, glow, envControl, specular, detailParams, warps: SIMD4<Float>
 
         init(_ m: SourceStudioRig.Material, eye: SIMD3<Float>) {
             let e = m.effects, f = m.fresnel
@@ -95,6 +119,7 @@ extension GModMetalStudioRig {
             glow = .init(1-bias,bias,max(0,v.z),v.y)
             envControl = .init(e.contrast,e.saturation,e.baseAlphaEnvironment ? 1 : 0,e.invertPhongMask ? 1 : 0)
             specular = .init(e.specularTint.x,e.specularTint.y,e.specularTint.z,e.tintReplacement ?? 0)
+            warps = .init(e.lightWarp == nil ? 0 : 1,e.phongWarp == nil ? 0 : 1,e.envMapFresnel,e.phong ? 1 : 0)
             detailParams = .init(e.detailScale,Float(e.detailMode),e.detailFactor,e.detail == nil ? 0 : 1)
         }
     }

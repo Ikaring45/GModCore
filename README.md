@@ -4,20 +4,20 @@ Garry's Mod の Lua・Sandbox・Source アセットを iPad 上の Swift と Met
 
 原版の Lua / Derma / VGUI を動かすことを目標にしています。**開発途中であり、通常の Garry's Mod と同等に遊べる完成版ではありません。**
 
-## [GModCore 0.1.75](https://github.com/Ikaring45/GModCore/releases/tag/0.1.75)
+## [GModCore 0.1.76](https://github.com/Ikaring45/GModCore/releases/tag/0.1.76)
 
-配置したライトと手持ちのライトを最大4灯まで扱います。材質の組み合わせと移動ブラシの状態を描画に渡します。
+HDR環境テクスチャの読み込み、反射と屈折、ブラシの回転に対応する処理を追加しました。
 
-[Swift Playgrounds用アプリ](https://github.com/Ikaring45/GModCore/releases/download/0.1.75/GarrysPAD-0.1.75-Playgrounds.swiftpm.zip) を展開して実行できます。最初の起動時にこのタグのSwiftパッケージを取得します。旧 `GarrysPAD-Source` と同時には追加しないでください。
+[Swift Playgrounds用アプリ](https://github.com/Ikaring45/GModCore/releases/download/0.1.76/GarrysPAD-0.1.76-Playgrounds.swiftpm.zip) を展開して実行できます。最初の起動時にこのタグのSwiftパッケージを取得します。旧 `GarrysPAD-Source` と同時には追加しないでください。
 
-車両とラグドールのIVPシミュレーションはXcode版で利用できます。Swift Playgrounds版では車両とラグドールの操作を隠しています。 [Xcode版と対応範囲の詳細](RELEASE_NOTES_0.1.75.md)を参照してください。
+車両とラグドールのIVPシミュレーションはXcode版で利用できます。Swift Playgrounds版では車両とラグドールの操作を隠しています。 [Xcode版と対応範囲の詳細](RELEASE_NOTES_0.1.76.md)を参照してください。
 
 ## iPad / Swift Playgrounds で起動する
 
 必要なものは、iPadOS 16 以降に対応する環境、Swift Playgrounds、自分が正規に所有する Garry's Mod の PC インストール、コンテンツ ZIP を置く空き容量です。
 
 1. Swift Playgrounds で新しい「App」を作成します。
-2. パッケージ `https://github.com/Ikaring45/GModCore.git` を追加し、GModApp 製品を有効にします。バージョンは 0.1.75 を選択します。
+2. パッケージ `https://github.com/Ikaring45/GModCore.git` を追加し、GModApp 製品を有効にします。バージョンは 0.1.76 を選択します。
 3. 生成された ContentView.swift を[薄いホスト用の ContentView](Apps/GarrysPADPlayground/ContentView.swift)へ置き換えます。ゲームの実装はパッケージ側にあります。
 4. 下記で作成した ZIP を「ファイル」または iCloud Drive に置きます。**解凍せず、App の Resources にも追加しません。**
 5. 実行し「Choose ZIP from Files」から ZIP を選択します。保存されたアクセス許可は次回起動にも使用します。

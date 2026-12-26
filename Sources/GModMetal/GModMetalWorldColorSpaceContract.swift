@@ -132,6 +132,9 @@ public enum GModMetalWorldColorSpaceContract: Sendable {
 
 #if canImport(Metal)
 public extension GModMetalWorldColorSpaceContract {
+    // Geometry, planar reflection/refraction and the water composite
+    // share linear HDR. Only the final resolve, viewmodel and UI use SDR.
+    static let scenePixelFormat: MTLPixelFormat = .rgba16Float
     static let drawablePixelFormat: MTLPixelFormat = .bgra8Unorm
 }
 #endif

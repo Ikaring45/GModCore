@@ -649,7 +649,7 @@ public final class GModPlayableSession {
             return 1
         case "pad_brush":
             guard (3...4).contains(tokens.count),
-                  brushController.send(String(tokens[1]),String(tokens[2]),tokens.count == 4 ? String(tokens[3]) : "")
+                  brushController.console(String(tokens[1]),String(tokens[2]),tokens.count == 4 ? String(tokens[3]) : "")
             else { throw SourceDynamicsError.invalidCommand }
             return 1
         case "pad_projector":
@@ -1933,7 +1933,7 @@ public final class GModPlayableSession {
             ? (stateBeforeMovement.moveType == .noClip
                ? worldWalkSolver.configuration.noClipMovement.maximumSpeed : maximumSpeed)
             : 1
-        let command = SourceUserCommand(
+        var command = SourceUserCommand(
             commandNumber: commandNumber,
             tickCount: commandNumber,
             viewAngles: movementInput.viewAngles ?? stateBeforeMovement.viewAngles,
@@ -1967,6 +1967,7 @@ public final class GModPlayableSession {
                 return objects.startSolid || objects.fraction < world.fraction ? objects : world
             }
             for (target,input,value) in outputs { _ = projectors.input(target,input,value) }
+            command.viewAngles.yaw += pushed.viewAngles.yaw - stateBeforeMovement.viewAngles.yaw
             brushState.frame = brushController.frame
             physicsEnvironment.updateBrushes(brushController.frame)
             func simulate(_ state: SourceWorldWalkState, _ input: SourceUserCommand,

@@ -59,7 +59,20 @@ final class SourceIVPSimulation {
     // Collision-disabled bodies may run in an environment with no map.
     // Only send targets to VPHY surfaces actually attached to this scene.
     private var attachedMovers: [InlineSolid] = []
-    var brushFrame = SourceBrushFrame()
+    var brushFrame = SourceBrushFrame() {
+        didSet {
+            // Only an explicit conversion of a stationary model changes
+            // its immovable/shadow status. A normal angle update does not
+            // rebuild any IVP islands.
+            guard world != nil, oldValue.rotations.keys != brushFrame.rotations.keys else { return }
+            if inlineSolids.contains(where:{ solid in
+                let id = solid.entity.modelIndex
+                return !solid.entity.moves && oldValue.isMoving(id) != brushFrame.isMoving(id)
+            }) {
+                discardWorld()
+            }
+        }
+    }
     private var simulatedBrushes: SourceBrushFrame?
     var inlineCount: Int { inlineSolids.count }
 
@@ -125,6 +138,21 @@ final class SourceIVPSimulation {
         inlineSolids = placed
         terrain = all.prefix(solidCount).map { (-1, $0) }
         water = totalCount > solidCount ? all.last : nil
+    }
+
+    /// For maps without an authenticated compact surface, use the same
+    /// checked half-space intersections as worldspawn. No VPHY offsets
+    /// from these files enter the native unserializer.
+    func buildInlineGeometry(_ map: SourceBSP) throws {
+        guard scene != nil, world == nil, terrain.isEmpty, inlineSolids.isEmpty else { throw Failure.environment }
+        var solids = [InlineSolid]()
+        for brush in try SourceInlineBrush.read(map) where brush.solid {
+            let hulls = try SourceBSPStaticPhysicsBridge.inlineHulls(in:map,model:brush.modelIndex)
+            guard !hulls.isEmpty else { continue }
+            let shape = try Surface(hulls.flatMap { $0.map(\.ivp) },hulls.map { Int32($0.count) })
+            solids.append(.init(entity:brush,shape:shape,material:"default"))
+        }
+        inlineSolids = solids
     }
 
     private(set) var rejectedTriangles = 0
@@ -296,7 +324,7 @@ final class SourceIVPSimulation {
                 try test(surface, scene.transform, scene.bodyID, Int(material))
             }
             for solid in inlineSolids where solid.entity.blocks(query.collisionGroup) {
-                try test(solid.shape,.init(origin:brushFrame.placed(solid.entity).origin),scene.bodyID,-1)
+                try test(solid.shape,brushFrame.placed(solid.entity).transform,scene.bodyID,-1)
             }
         }
         return best
@@ -331,7 +359,7 @@ final class SourceIVPSimulation {
                 }
                 let queryGroup = movingGroup ?? group(of:body.bodyID)
                 for solid in inlineSolids where solid.entity.blocks(queryGroup) {
-                    try visit(solid.shape,.init(origin:brushFrame.placed(solid.entity).origin),scene.bodyID,-1)
+                    try visit(solid.shape,brushFrame.placed(solid.entity).transform,scene.bodyID,-1)
                     if best?.fraction == 0 { return best }
                 }
             }
@@ -360,8 +388,11 @@ final class SourceIVPSimulation {
         }
         for solid in inlineSolids {
             var local = body
-            local.pose.origin = (simulatedBrushes ?? brushFrame).placed(solid.entity).origin.ivp
-            if solid.entity.moves {
+            let mobile = solid.entity.moves || brushFrame.isMoving(solid.entity.modelIndex)
+            let placement = mobile ? (simulatedBrushes ?? brushFrame).placed(solid.entity) : solid.entity
+            local.pose.origin = placement.origin.ivp
+            local.pose.rotation = SourcePhysicsConstraintQuaternion(placement.angles).ivp
+            if mobile {
                 // CPhysicsShadowController::AttachObject with no free axes.
                 local.immovable = 0
                 local.shadowMover = 1
@@ -527,8 +558,9 @@ final class SourceIVPSimulation {
         guard let world else { throw Failure.environment }
         if poses.count != ids.count { poses = .init(repeating: PADIVPPose(), count: ids.count) }
         for solid in attachedMovers {
-            let target = brushFrame.placed(solid.entity).origin
-            guard PADIVPShadowTarget(world,solid.shape.handle,target.ivp,
+            let target = brushFrame.placed(solid.entity)
+            guard PADIVPShadowTarget(world,solid.shape.handle,target.origin.ivp,
+                                      SourcePhysicsConstraintQuaternion(target.angles).ivp,
                                       SourcePhysicsContract.fixedTimeStepSeconds) != 0 else { throw Failure.body }
         }
         try rig.drive(world, firstRigSlot)
