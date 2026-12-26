@@ -35,6 +35,11 @@ struct GModSourceDynamicsControls: View {
                        japanese ? "ライト" : "Light", "pad_flashlight")
                     .foregroundColor(frame.flashlight == nil ? .white : .yellow)
                     .accessibilityValue(frame.flashlight == nil ? "OFF" : "ON")
+                action("light.max", japanese ? "照明を置く" : "Place", "pad_projector add")
+                    .disabled(frame.activeProjectors.count >= SourceFlashlight.maximumLights)
+                if !frame.projectors.isEmpty {
+                    action("light.min", japanese ? "照明解除" : "Remove", "pad_projector clear")
+                }
                 if SourceDynamicsFrame.hasNativeIVP {
                     action("car.fill", japanese ? "車両" : "Car", "pad_vehicle")
                     action("figure.stand", japanese ? "ラグドール" : "Ragdoll", "pad_ragdoll")

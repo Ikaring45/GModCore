@@ -75,6 +75,8 @@ private struct GModWorldMaterialBucketKey: Hashable {
     /// must follow geometry provenance, not a guessed VMT name or shader.
     let isDisplacement: Bool
     var isReflectiveGlass: Bool = false
+    var movingModel: Int? = nil
+    var probePatch: String? = nil
 }
 
 private struct GModWorldPendingVisibilitySpan {
@@ -660,6 +662,7 @@ public struct GModWorldMaterialRange: Sendable, Equatable {
     /// reclassifies ordinary brushes, water, or a sky render layer.
     public let isDisplacement: Bool
     public let isReflectiveGlass: Bool
+    public let movingModel: Int?
 
     public init(
         materialName: String?,
@@ -669,7 +672,8 @@ public struct GModWorldMaterialRange: Sendable, Equatable {
         waterSurface: GModWorldWaterSurface? = nil,
         renderLayer: GModWorldRenderLayer = .world,
         isDisplacement: Bool = false,
-        isReflectiveGlass: Bool = false
+        isReflectiveGlass: Bool = false,
+        movingModel: Int? = nil
     ) {
         self.materialName = materialName
         self.firstIndex = firstIndex
@@ -679,6 +683,7 @@ public struct GModWorldMaterialRange: Sendable, Equatable {
         self.renderLayer = renderLayer
         self.isDisplacement = isDisplacement
         self.isReflectiveGlass = isReflectiveGlass
+        self.movingModel = movingModel
     }
 }
 
@@ -830,6 +835,7 @@ public struct GModWorldLightmapAtlas: Sendable, Equatable {
     public let height: Int
     /// Native little-endian RGBA16Float texels containing Source linear light.
     public let linearRGBA16Float: Data
+    public let tiles: [SourceLightmapTile]
     /// A white texel reserved for surfaces without a baked lightmap.
     public let unlitTextureCoordinate: GModWorldTextureCoordinate
     public let clampedChannelCount: Int
@@ -839,11 +845,13 @@ public struct GModWorldLightmapAtlas: Sendable, Equatable {
         height: Int,
         linearRGBA16Float: Data,
         unlitTextureCoordinate: GModWorldTextureCoordinate,
-        clampedChannelCount: Int
+        clampedChannelCount: Int,
+        tiles: [SourceLightmapTile] = []
     ) {
         self.width = width
         self.height = height
         self.linearRGBA16Float = linearRGBA16Float
+        self.tiles = tiles
         self.unlitTextureCoordinate = unlitTextureCoordinate
         self.clampedChannelCount = clampedChannelCount
     }
@@ -1238,7 +1246,9 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                 material: bucketMaterial,
                 renderLayer: renderLayer,
                 isDisplacement: displacement != nil,
-                isReflectiveGlass: inline[faceIndex]?.kind == .mirror
+                isReflectiveGlass: inline[faceIndex]?.kind == .mirror,
+                movingModel: inline[faceIndex].flatMap { $0.moves ? $0.modelIndex : nil },
+                probePatch: fallbackMaterialName != nil && matchedWaterSurface == nil ? sourceMaterialName?.lowercased() : nil
             )
             if let matchedWaterSurface {
                 waterSurfaces[materialKey] = matchedWaterSurface
@@ -1662,7 +1672,8 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                     waterSurface: waterSurfaces[key],
                     renderLayer: key.renderLayer,
                     isDisplacement: key.isDisplacement,
-                    isReflectiveGlass: key.isReflectiveGlass
+                    isReflectiveGlass: key.isReflectiveGlass,
+                    movingModel: key.movingModel
                 )
             )
             if let faceClusters, waterSurfaces[key] == nil {
@@ -2533,6 +2544,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
         let height = requiredHeight
         var bytes = Data(count: width * height * 8)
         var clampedChannelCount = 0
+        var tiles: [SourceLightmapTile] = []
         bytes.withUnsafeMutableBytes { rawBytes in
             let texels = rawBytes.bindMemory(to: UInt16.self)
             let one = Float16(1).bitPattern.littleEndian
@@ -2581,6 +2593,10 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                     Int(id) < styleWeights.count ? styleWeights[Int(id)] : (i == 0 ? 1 : 0)
                 }
                 let stride = placement.width + 2
+                if styles.contains(where:{ (32..<64).contains($0) }) {
+                    tiles.append(.init(map:entry.lightmap,styles:styles.map(Int.init),initial:weights,
+                                       x:placement.contentX-1,y:placement.contentY-1,planes:placement.planes))
+                }
                 // Alpha is unused by world lighting. Store the horizontal UV
                 // increment exactly as a half (denominator 2048). A value of
                 // 1 denotes a single base plane, including the white fallback.
@@ -2609,7 +2625,8 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                 u: 1.5 / Float(width),
                 v: 1.5 / Float(height)
             ),
-            clampedChannelCount: clampedChannelCount
+            clampedChannelCount: clampedChannelCount,
+            tiles: tiles
         )
         return LightmapAtlasResult(
             atlas: atlas,
@@ -2991,11 +3008,8 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
         return normalized
     }
 
-    /// Source's generated cubemap material path is
-    /// `maps/<map>/<base>_<x>_<y>_<z>`. The current authorized ZIP/VPK resolver
-    /// cannot mount LUMP_PAKFILE, but it can resolve every stock base material;
-    /// retaining the exact source names in diagnostics makes this fallback
-    /// explicit instead of silently drawing a blue solid range.
+    /// Keep the common base material for texture caching. Include the
+    /// generated patch in the draw key to retain the per-face cubemap.
     private static func cubemapBaseMaterialName(_ value: String) -> String? {
         let normalized = value.replacingOccurrences(of: "\\", with: "/")
         var components = normalized.split(separator: "/").map(String.init)

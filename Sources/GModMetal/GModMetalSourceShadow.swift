@@ -5,18 +5,18 @@ import Foundation
 /// the transpose of these rows. Receivers invert Y once for texture space.
 struct GModMetalFlashlight {
     static let resolution = 1024
-    let x, y, z, w, originAndFar, attenuation, options: SIMD4<Float>
+    let x, y, z, w, originAndFar, attenuation, options, tintAndWorld: SIMD4<Float>
 
     init(_ light: SourceFlashlight?, shadows: Bool, hasImage: Bool = true) {
         guard let light else {
             x = .zero; y = .zero; z = .zero; w = .zero
-            originAndFar = .zero; attenuation = .zero; options = .zero
+            originAndFar = .zero; attenuation = .zero; options = .zero; tintAndWorld = .zero
             return
         }
         let origin = light.origin
         func row(_ v: SourceVector3) -> SIMD4<Float> { .init(-v.y,v.z,-v.x,-v.dot(origin)) }
-        let scale = 1 / tan(SourceFlashlight.fov * .pi / 360)
-        let far = SourceFlashlight.farZ
+        let scale = 1 / tan(light.coneDegrees * .pi / 360)
+        let far = light.range
         let depth = far / (far-light.nearZ)
         let forward = row(light.forward)
         x = row(light.right) * scale
@@ -26,7 +26,9 @@ struct GModMetalFlashlight {
         originAndFar = .init(-origin.y,origin.z,-origin.x,far)
         let a = SourceFlashlight.attenuation
         attenuation = .init(a.x,a.y,a.z,SourceFlashlight.shadowAttenuation)
-        options = .init(1,light.cookie == nil || !hasImage ? 0 : 1,shadows ? 1 : 0,1/Float(Self.resolution))
+        let rgb = light.linearColor
+        tintAndWorld = .init(rgb.x,rgb.y,rgb.z,light.lightsWorld ? 1 : 0)
+        options = .init(1,light.cookie == nil || !hasImage ? 0 : 1,shadows && light.castsShadows ? 1 : 0,1/Float(Self.resolution))
     }
 }
 

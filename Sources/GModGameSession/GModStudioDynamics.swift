@@ -79,16 +79,20 @@ extension GModStudioModelRepository {
     /// Lua permission tables remain independent of the local vehicle/figure.
     /// The depth projector uses Metal clamp-to-zero at the cookie border.
     public func flashlightCookie() -> SourceFlashlight.Cookie? {
-        guard let reader = studioReader else { return nil }
-        for name in ["flashlight_border", "flashlight001"] {
-            guard case let .data(bytes) = reader.read(path: "materials/effects/"+name+".vtf",
-                    pathID: "GAME", maximumBytes: 8_388_608),
-                  let file = try? SourceVTFFile(data: bytes),
-                  (1...2048).contains(file.width), (1...2048).contains(file.height),
-                  let image = try? file.decodeRGBA8() else { continue }
-            return .init(image)
-        }
-        return nil
+        projectorCookie("effects/flashlight_border") ?? projectorCookie("effects/flashlight001")
+    }
+
+    func projectorCookie(_ textureName: String) -> SourceFlashlight.Cookie? {
+        var name = textureName.lowercased().replacingOccurrences(of:"\\",with:"/")
+        if name.hasSuffix(".vtf") { name.removeLast(4) }
+        if name.hasPrefix("materials/") { name.removeFirst(10) }
+        guard !name.isEmpty, name.utf8.count < 240, !name.hasPrefix("/"), !name.contains(".."),
+              !name.contains(":"), let reader = studioReader,
+              case let .data(bytes) = reader.read(path:"materials/"+name+".vtf",pathID:"GAME",maximumBytes:8_388_608),
+              let file = try? SourceVTFFile(data:bytes),
+              (1...2048).contains(file.width), (1...2048).contains(file.height),
+              let image = try? file.decodeRGBA8() else { return nil }
+        return .init(image)
     }
 
     func dynamicsModel(_ kind: SourceStudioRig.Kind) throws -> SourceStudioRig {

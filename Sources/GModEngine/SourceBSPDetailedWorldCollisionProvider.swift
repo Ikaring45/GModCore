@@ -50,6 +50,7 @@ public final class SourceBSPDetailedWorldCollisionProvider:
     public let tolerance: Float
     public let worldIdentity: SourceCanonicalEntityIdentity?
 
+    private let brushState: SourceBrushState?
     private let inlineBrushes: [SourceInlineBrush]
     private let brushWorkspace: SourceBSPTraceWorkspace
     private let displacementGroups: [DisplacementGroup]
@@ -57,6 +58,7 @@ public final class SourceBSPDetailedWorldCollisionProvider:
 
     public init(
         bsp: SourceBSP,
+        brushState: SourceBrushState? = nil,
         staticPhysicsAsset: SourceBSPAttestedStaticPhysicsAsset,
         worldIdentity: SourceCanonicalEntityIdentity? = nil,
         tolerance: Float = SourceCollisionConstants.distanceEpsilon,
@@ -144,6 +146,7 @@ public final class SourceBSPDetailedWorldCollisionProvider:
         self.bsp = bsp
         self.tolerance = tolerance
         self.worldIdentity = worldIdentity
+        self.brushState = brushState
         inlineBrushes = try SourceInlineBrush.read(bsp).filter(\.solid)
         self.brushWorkspace = brushWorkspace
         displacementGroups = groups
@@ -180,6 +183,14 @@ public final class SourceBSPDetailedWorldCollisionProvider:
         )
     }
 
+    /// PerformLinearPush temporarily unlinks the pusher. Exclude just this
+    /// model in this query without changing the concurrent CLIENT snapshot.
+    public func tracePush(_ ray: SourceRay, ignoring model: Int,
+                          world: SourceCanonicalEntityIdentity, frame: SourceBrushFrame) throws -> SourceGameTrace {
+        try trace(ray,kind:.hull,mask:SourceWorldWalkSolver.playerMask,collisionGroup:8,
+                  worldIdentity:world,brushOverride:inlineBrushes.filter { $0.modelIndex != model }.map(frame.placed))
+    }
+
     /// Point contents deliberately remains the BSP leaf/brush result. An open
     /// displacement surface has no enclosed volume and therefore must not
     /// manufacture point contents above or below the terrain.
@@ -187,7 +198,7 @@ public final class SourceBSPDetailedWorldCollisionProvider:
         at point: SourceVector3,
         mask: SourceContents
     ) throws -> SourceContents {
-        try SourceInlineBrush.walkContents(bsp,brushes:inlineBrushes,point:point,mask:mask)
+        try SourceInlineBrush.walkContents(bsp,brushes:brushState?.place(inlineBrushes) ?? inlineBrushes,point:point,mask:mask)
     }
 
     private func trace(
@@ -195,9 +206,11 @@ public final class SourceBSPDetailedWorldCollisionProvider:
         kind: GMLuaTraceKind,
         mask: SourceContents,
         collisionGroup: Int32,
-        worldIdentity: SourceCanonicalEntityIdentity
+        worldIdentity: SourceCanonicalEntityIdentity,
+        brushOverride: [SourceInlineBrush]? = nil
     ) throws -> SourceGameTrace {
-        var result = try SourceInlineBrush.traceMap(bsp,brushes:inlineBrushes,ray:ray,mask:mask,
+        var result = try SourceInlineBrush.traceMap(bsp,
+            brushes:brushOverride ?? brushState?.place(inlineBrushes) ?? inlineBrushes,ray:ray,mask:mask,
             collisionGroup:collisionGroup,tolerance:tolerance,workspace:brushWorkspace)
         if result.didHit {
             result.entityHandle = worldIdentity.handle

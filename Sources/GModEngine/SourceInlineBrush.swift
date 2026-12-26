@@ -1,4 +1,4 @@
-/// Stationary BSP inline models. The render mesh, CM traces and VPhysics
+/// BSP inline models with stationary or linearly translated collision. The render mesh, CM traces and VPhysics
 /// share the entity placement. The BSP vertex/plane data is model-local.
 public struct SourceInlineBrush: Sendable, Equatable {
     public enum Kind: String, Sendable {
@@ -6,13 +6,22 @@ public struct SourceInlineBrush: Sendable, Equatable {
         case mirror = "func_reflective_glass"
         case vehicleClip = "func_vehicleclip"
         case illusion = "func_illusionary"
+        case button = "func_button"
+        case linear = "func_movelinear"
+        case door = "func_door"
     }
 
     public let kind: Kind
     public let modelIndex: Int
     public let origin, minimum, maximum: SourceVector3
     public let visible, solid: Bool
-    public var group: Int32 { kind == .vehicleClip ? 12 : 0 }
+    public let passableToPlayer: Bool
+    public var moves: Bool { kind == .button || kind == .door || kind == .linear }
+    public func translated(_ offset: SourceVector3) -> Self {
+        .init(kind:kind,modelIndex:modelIndex,origin:origin+offset,minimum:minimum+offset,
+              maximum:maximum+offset,visible:visible,solid:solid,passableToPlayer:passableToPlayer)
+    }
+    public var group: Int32 { kind == .vehicleClip ? 12 : (passableToPlayer ? 15 : 0) }
 
     public static func read(_ bsp: SourceBSP) throws -> [Self] {
         guard bsp.models.count > 1 else { return [] }
@@ -41,15 +50,19 @@ public struct SourceInlineBrush: Sendable, Equatable {
             guard (0..<3).allSatisfy({ lo[$0].isFinite && hi[$0].isFinite && lo[$0] <= hi[$0] }) else { continue }
             let enabled = key("StartDisabled") != "1"
             let solidity = Int(key("Solidity") ?? "") ?? 0
-            let solid = kind != .illusion && (kind == .vehicleClip ? enabled : solidity == 2 || (enabled && solidity != 1))
+            let flags = Int(key("spawnflags") ?? "") ?? 0
+            let solid = kind != .illusion && (kind == .linear || kind == .door ? flags & 8 == 0 :
+                kind == .vehicleClip ? enabled : solidity == 2 || (enabled && solidity != 1))
             result.append(.init(kind:kind,modelIndex:i,origin:origin,minimum:lo,maximum:hi,
-                                visible:enabled && kind != .vehicleClip,solid:solid))
+                                visible:enabled && kind != .vehicleClip,solid:solid,
+                                passableToPlayer:kind == .door && flags & 4 != 0))
         }
         return result
     }
 
     func blocks(_ collisionGroup: Int32) -> Bool {
-        solid && (group == 0 || SourceNativeRuntime.shouldCollide(group,collisionGroup))
+        if passableToPlayer && (collisionGroup == 5 || collisionGroup == 8) { return false }
+        return solid && (group == 0 || SourceNativeRuntime.shouldCollide(group,collisionGroup))
     }
 
     static func traceMap(_ bsp: SourceBSP, brushes: [Self], ray: SourceRay,

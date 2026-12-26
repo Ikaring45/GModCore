@@ -537,7 +537,7 @@ public struct GModMetalView:
                 } else {
                     fogColorAndEnabled = .zero
                     fogStartEndDensityRadial = .zero
-                    fogCameraEye = .zero
+                    fogCameraEye = SIMD4<Float>(waterFogCameraEye,0)
                     fogCameraForward = .zero
                 }
                 if let waterRefractionFog,
@@ -595,6 +595,17 @@ public struct GModMetalView:
             /// Normal map presence, secondary normal map, SSBump, reserved.
             let bump: SIMD4<Float>
             let emission: SIMD4<Float>
+            var envTint = SIMD4<Float>.zero
+            var envParams = SIMD4<Float>.zero
+            var mapping = SIMD4<Float>.zero
+            var base0 = SIMD4<Float>(1,0,0,0)
+            var base1 = SIMD4<Float>(0,1,0,0)
+            var second0 = SIMD4<Float>(1,0,0,0)
+            var second1 = SIMD4<Float>(0,1,0,0)
+            var normal0 = SIMD4<Float>(1,0,0,0)
+            var normal1 = SIMD4<Float>(0,1,0,0)
+            var aux0 = SIMD4<Float>(1,0,0,0)
+            var aux1 = SIMD4<Float>(0,1,0,0)
 
             static let disabled = Self(
                 detailRow0: SIMD4<Float>(1, 0, 0, 0),
@@ -822,6 +833,7 @@ public struct GModMetalView:
         }
 
         private struct CachedWorldLightmap {
+            let switches: [Int:Bool]
             let identifier: String
             let width: Int
             let height: Int
@@ -2175,6 +2187,7 @@ public struct GModMetalView:
                     if !cacheMatches {
                         worldVisibilityWorkspace.reset()
                         sky3DVisibilityWorkspace.reset()
+                        worldCubes.removeAll()
                         cachedWorldMesh = try Self.makeCachedWorldMesh(
                             scene,
                             device: device
@@ -2195,7 +2208,7 @@ public struct GModMetalView:
                         if !lightmapCacheMatches {
                             do {
                                 cachedWorldLightmap = try Self.makeWorldLightmapTexture(
-                                    atlas,
+                                    atlas, switches: activeDynamics.brushes.lightStyles,
                                     device: device
                                 )
                                 worldLightmapIssue = nil
@@ -2548,7 +2561,7 @@ public struct GModMetalView:
         }
 
         private static func makeWorldLightmapTexture(
-            _ atlas: GModMetalWorldLightmapAtlas,
+            _ atlas: GModMetalWorldLightmapAtlas, switches: [Int:Bool],
             device: MTLDevice
         ) throws -> CachedWorldLightmap {
             guard !atlas.identifier.trimmingCharacters(
@@ -2604,7 +2617,18 @@ public struct GModMetalView:
                     bytesPerRow: atlas.width * 8
                 )
             }
+            if !switches.isEmpty {
+                for tile in atlas.tiles {
+                    guard let pixels = tile.texels(for:switches,atlasWidth:atlas.width,atlasHeight:atlas.height) else { continue }
+                    pixels.withUnsafeBytes { bytes in
+                        guard let start = bytes.baseAddress else { return }
+                        texture.replace(region:MTLRegionMake2D(tile.x,tile.y,tile.width,tile.height),
+                                        mipmapLevel:0,withBytes:start,bytesPerRow:tile.width*8)
+                    }
+                }
+            }
             return CachedWorldLightmap(
+                switches: switches,
                 identifier: atlas.identifier,
                 width: atlas.width,
                 height: atlas.height,
@@ -2957,7 +2981,8 @@ public struct GModMetalView:
                         isSRGB: true
                     )] = bitmap
                 }
-                for normal in [range.terrainMaterial?.bump,range.terrainMaterial?.bump2] {
+                for normal in [range.terrainMaterial?.bump,range.terrainMaterial?.bump2,range.terrainMaterial?.mask,
+                               range.terrainMaterial?.bumpMaskOrWarp] {
                     if let bitmap = normal?.bitmap {
                         required[Self.worldTextureKey(for:bitmap,isSRGB:false)] = bitmap
                     }
@@ -3090,6 +3115,18 @@ public struct GModMetalView:
             }
             let pendingScenes = takePendingScenes()
             applyPendingWorldScene(pendingScenes.world, device: device)
+            // A button may fire with a stationary camera. Avoid writing to a
+            // texture sampled by an earlier in-flight command buffer.
+            if let atlas = activeWorldScene?.lightmapAtlas,
+               let cached = cachedWorldLightmap, cached.switches != activeDynamics.brushes.lightStyles {
+                do {
+                    cachedWorldLightmap = try Self.makeWorldLightmapTexture(atlas,
+                        switches:activeDynamics.brushes.lightStyles,device:device)
+                    worldLightmapIssue = nil
+                } catch {
+                    worldLightmapIssue = String(describing:error)
+                }
+            }
             applyPendingDynamicEntityScene(pendingScenes.dynamicEntity)
             applyPendingFirstPersonViewModelScene(
                 pendingScenes.firstPersonViewModel
@@ -3858,6 +3895,7 @@ public struct GModMetalView:
             skyboxSampler: MTLSamplerState,
             encoder: MTLRenderCommandEncoder
         ) {
+            bindBrush(encoder)
             bindFlashlight(encoder, enabled:false)
             let width = Swift.max(1, viewport.x)
             let height = Swift.max(1, viewport.y)
@@ -3891,7 +3929,7 @@ public struct GModMetalView:
                         ambient.x, ambient.y, ambient.z, 0
                     ),
                     clipPlane: GModMetalWaterClipPlaneContract.disabled,
-                    fog: fog
+                    fog: fog, waterFogCameraEye: eye
                 )
                 withUnsafeBytes(of: &uniforms) { bytes in
                     guard let address = bytes.baseAddress else { return }
@@ -4331,6 +4369,7 @@ public struct GModMetalView:
             skyboxSampler: MTLSamplerState,
             encoder: MTLRenderCommandEncoder
         ) -> WorldDrawResult {
+            bindBrush(encoder)
             bindFlashlight(encoder, enabled:true)
             let width = Swift.max(1, viewport.x)
             let height = Swift.max(1, viewport.y)
@@ -4467,7 +4506,10 @@ public struct GModMetalView:
             for (materialRangeIndex, range) in ranges.enumerated() where
                 range.renderLayer == .world && range.waterSurface == nil {
                 var firstVisibleDrawSpan = visibleDrawSpanCursor
-                if appliesWorldVisibility {
+                // Static BSP leaf spans describe the rest pose only.
+                if let model = range.movingModel { bindBrush(encoder,model:model) }
+                defer { if range.movingModel != nil { bindBrush(encoder) } }
+                if appliesWorldVisibility && range.movingModel == nil {
                     while visibleDrawSpanCursor <
                             worldVisibilityWorkspace.visibleDrawSpans.count,
                           worldVisibilityWorkspace.visibleDrawSpans[
@@ -4499,8 +4541,7 @@ public struct GModMetalView:
                     encoder.setFragmentTexture(pass.targets.reflectionColor,index:10)
                     encoder.setFragmentTexture(pass.targets.refractionColor,index:11)
                     draw(range)
-                    encoder.setFragmentTexture(nil,index:10)
-                    encoder.setFragmentTexture(nil,index:11)
+                    bindFlashlight(encoder,enabled:true)
                     texturedRangeCount += 1
                     continue
                 }
@@ -4564,7 +4605,7 @@ public struct GModMetalView:
                         lightmappedRangeCount += 1
                     }
                 }
-                if appliesWorldVisibility {
+                if appliesWorldVisibility && range.movingModel == nil {
                     for index in firstVisibleDrawSpan..<visibleDrawSpanCursor {
                         let span = worldVisibilityWorkspace.visibleDrawSpans[index]
                         draw(
@@ -4581,15 +4622,21 @@ public struct GModMetalView:
             // Keep sky, water, the viewmodel and masked pixels out of this pass.
             if drawsDynamicEntities, let shadowPipelines, bindShadows(encoder) {
                 encoder.setRenderPipelineState(shadowPipelines.receiver)
+                for range in ranges where range.movingModel != nil && range.renderLayer == .world &&
+                    range.waterSurface == nil && range.glass == nil {
+                    bindBrush(encoder,model:range.movingModel)
+                    draw(range)
+                    bindBrush(encoder)
+                }
                 if appliesWorldVisibility {
                     for span in worldVisibilityWorkspace.visibleDrawSpans {
                         let range = ranges[span.materialRangeIndex]
-                        if range.renderLayer == .world && range.waterSurface == nil && range.glass == nil {
+                        if range.movingModel == nil && range.renderLayer == .world && range.waterSurface == nil && range.glass == nil {
                             draw(firstIndex:span.firstIndex,indexCount:span.indexCount)
                         }
                     }
                 } else {
-                    for range in ranges where range.renderLayer == .world && range.waterSurface == nil && range.glass == nil {
+                    for range in ranges where range.movingModel == nil && range.renderLayer == .world && range.waterSurface == nil && range.glass == nil {
                         draw(range)
                     }
                 }
@@ -4829,6 +4876,7 @@ public struct GModMetalView:
                 encoder.setVertexBytes(address, length: bytes.count, index: 1)
                 encoder.setFragmentBytes(address, length: bytes.count, index: 1)
             }
+            bindBrush(encoder)
             encoder.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
             encoder.setDepthStencilState(waterDepthState)
             encoder.setFragmentTexture(
@@ -5255,46 +5303,77 @@ public struct GModMetalView:
         }
 
         private enum ProjectorError: Error { case allocation }
-        private var emptyCookie, emptyDepth, flashlightDepth, flashlightTexture: MTLTexture?
-        private var loadedCookie: SourceFlashlight.Cookie?
-        private var flashlightParameters = GModMetalFlashlight(nil, shadows:false)
+        private var emptyCookie, emptyDepth: MTLTexture?
+        private final class ProjectorSlot {
+            var cookie: SourceFlashlight.Cookie?
+            var image, depth: MTLTexture?
+            var parameters = GModMetalFlashlight(nil,shadows:false)
+        }
+        private let projectorSlots = (0..<SourceFlashlight.maximumLights).map { _ in ProjectorSlot() }
 
-        private func bindFlashlight(_ encoder: MTLRenderCommandEncoder, enabled: Bool) {
-            var p = enabled ? flashlightParameters : GModMetalFlashlight(nil, shadows:false)
-            encoder.setFragmentBytes(&p,length:MemoryLayout<GModMetalFlashlight>.stride,index:7)
-            encoder.setFragmentTexture(flashlightTexture ?? emptyCookie,index:8)
-            encoder.setFragmentTexture(flashlightDepth ?? emptyDepth,index:9)
+        private func bindBrush(_ encoder: MTLRenderCommandEncoder, model: Int? = nil) {
+            var translation = SIMD4<Float>.zero
+            if let model, let v = activeDynamics.brushes.offsets[model] {
+                translation = SIMD4<Float>(-v.y,v.z,-v.x,0)
+            }
+            encoder.setVertexBytes(&translation,length:MemoryLayout<SIMD4<Float>>.stride,index:5)
         }
 
-        /// Render the full light frustum, independent of the eye PVS. A wall
-        /// just outside the view and the caster itself can occlude this light.
+        private func bindFlashlight(_ encoder: MTLRenderCommandEncoder, enabled: Bool) {
+            let off = GModMetalFlashlight(nil,shadows:false)
+            let parameters = projectorSlots.map { enabled ? $0.parameters : off }
+            parameters.withUnsafeBufferPointer { buffer in
+                encoder.setFragmentBytes(buffer.baseAddress!,length:buffer.count * MemoryLayout<GModMetalFlashlight>.stride,index:7)
+            }
+            for (i,slot) in projectorSlots.enumerated() {
+                encoder.setFragmentTexture(slot.image ?? emptyCookie,index:8+i)
+                encoder.setFragmentTexture(slot.depth ?? emptyDepth,index:12+i)
+            }
+        }
+
         private func prepareFlashlight(device: MTLDevice, command: MTLCommandBuffer, depth: MTLDepthStencilState,
                                         pair: (scene:GModMetalWorldScene,mesh:CachedWorldMesh)?,
                                         sampler: MTLSamplerState, budget: inout WorldUploadBudget) {
-            flashlightParameters = GModMetalFlashlight(nil, shadows:false)
-            guard let pair, let light = activeDynamics.flashlight else {
-                flashlightDepth = nil
-                flashlightTexture = nil
-                loadedCookie = nil
-                return
+            let lights = activeDynamics.activeProjectors
+            for (i,slot) in projectorSlots.enumerated() {
+                slot.parameters = GModMetalFlashlight(nil,shadows:false)
+                guard let pair, i < lights.count else {
+                    slot.depth = nil
+                    slot.image = nil
+                    slot.cookie = nil
+                    continue
+                }
+                let light = lights[i]
+                if slot.cookie !== light.cookie {
+                    let shared = projectorSlots.first { $0.cookie === light.cookie && $0.image != nil }
+                    slot.image = shared?.image ?? light.cookie.flatMap { RigResource.texture($0.image,srgb:true,device:device) }
+                    slot.cookie = slot.image == nil ? nil : light.cookie
+                }
+                slot.parameters = GModMetalFlashlight(light,shadows:false,hasImage:slot.image != nil)
+                guard light.castsShadows else { slot.depth = nil; continue }
+                renderProjector(slot,light:light,device:device,command:command,depth:depth,
+                                pair:pair,sampler:sampler,budget:&budget)
             }
-            if loadedCookie !== light.cookie {
-                flashlightTexture = light.cookie.flatMap { RigResource.texture($0.image,srgb:true,device:device) }
-                loadedCookie = flashlightTexture == nil ? nil : light.cookie
-            }
-            let hasImage = flashlightTexture != nil
-            flashlightParameters = GModMetalFlashlight(light, shadows:false, hasImage:hasImage)
+        }
+
+        /// Each projection needs its own depth surface until all views finish.
+        /// Render the full light frustum independently of the eye PVS.
+        private func renderProjector(_ slot: ProjectorSlot, light: SourceFlashlight, device: MTLDevice,
+                                     command: MTLCommandBuffer, depth: MTLDepthStencilState,
+                                     pair: (scene:GModMetalWorldScene,mesh:CachedWorldMesh),
+                                     sampler: MTLSamplerState, budget: inout WorldUploadBudget) {
+            let hasImage = slot.image != nil
             guard let pipelines = shadowPipelines else { return }
-            if flashlightDepth == nil {
+            if slot.depth == nil {
                 let size = GModMetalFlashlight.resolution
                 let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat:.depth32Float,
                     width:size,height:size,mipmapped:false)
                 d.storageMode = .private
                 d.usage = [.renderTarget,.shaderRead]
-                flashlightDepth = device.makeTexture(descriptor:d)
-                flashlightDepth?.label = "Source flashlight depth"
+                slot.depth = device.makeTexture(descriptor:d)
+                slot.depth?.label = "Source projector depth"
             }
-            guard let target = flashlightDepth else { return }
+            guard let target = slot.depth else { return }
             let pass = MTLRenderPassDescriptor()
             pass.depthAttachment.texture = target
             pass.depthAttachment.loadAction = .clear
@@ -5312,6 +5391,7 @@ public struct GModMetalView:
             // The constant D3D depth offset is subtracted from the receiver.
             encoder.setDepthBias(0,slopeScale:16,clamp:0)
             let mesh = pair.mesh
+            bindBrush(encoder)
             encoder.setVertexBuffer(mesh.vertexBuffer,offset:0,index:0)
             func draw(_ first: Int, _ count: Int) {
                 encoder.drawIndexedPrimitives(type:.triangle,indexCount:count,indexType:.uint32,
@@ -5335,7 +5415,9 @@ public struct GModMetalView:
                 } else {
                     encoder.setRenderPipelineState(pipelines.world)
                 }
+                if let model = range.movingModel { bindBrush(encoder,model:model) }
                 draw(range.firstIndex,range.indexCount)
+                if range.movingModel != nil { bindBrush(encoder) }
             }
             for pose in activeDynamics.studio {
                 let key = ObjectIdentifier(pose.model)
@@ -5352,7 +5434,7 @@ public struct GModMetalView:
                 }
             }
             encoder.endEncoding()
-            flashlightParameters = p
+            slot.parameters = p
         }
 
         private func prepareShadows(device: MTLDevice, command: MTLCommandBuffer,
@@ -5567,6 +5649,8 @@ public struct GModMetalView:
                 self.texture = texture
             }
         }
+        private var worldCubes: [ObjectIdentifier:StudioCubeTexture] = [:]
+        private var emptyWorldCube: StudioCubeTexture?
         private var studioCubes: [StudioCubeTexture] = []
         private var rigMeshes: [ObjectIdentifier: RigResource] = [:]
 
@@ -6292,8 +6376,29 @@ public struct GModMetalView:
                 encoder.setFragmentSamplerState(sampler,index:index)
                 return loaded
             }
+            // DX9 has mutually exclusive DETAILTEXTURE, BUMPMASK and
+            // WARPLIGHTING combos. Reuse the detail binding for the latter two.
+            var special: Float = 0
+            if !hasDetail, let bitmap = layer?.bumpMaskOrWarp?.bitmap,
+               let texture = worldTexture(for:bitmap,device:device,uploadBudget:&uploadBudget,isSRGB:false) {
+                detailTexture = texture
+                special = layer?.lighting?.bumpMask == nil ? 2 : 1
+                let configuration = GModMetalWorldSamplerConfiguration(bitmap:bitmap,
+                    renderLayer:range.renderLayer,usage:range.textureUsage)
+                detailSampler = samplerStateForWorldTexture(for:configuration,device:device) ?? defaultSampler
+            }
             let bump = bindNormal(layer?.bump,5)
-            let bump2 = bindNormal(layer?.bump2,6)
+            // ENVMAPMASK and BUMPMAP2 are mutually exclusive in the DX9 shader.
+            let aux = bindNormal(layer?.bump2 ?? layer?.mask,6)
+            let bump2: Float = layer?.bump2 != nil ? aux : 0
+            var cube: StudioCubeTexture?
+            if let sample = layer?.probe {
+                let key = ObjectIdentifier(sample)
+                if worldCubes[key] == nil { worldCubes[key] = StudioCubeTexture(device:device,sample:sample) }
+                cube = worldCubes[key]
+            }
+            if emptyWorldCube == nil { emptyWorldCube = StudioCubeTexture(device:device,sample:nil) }
+            encoder.setFragmentTexture(cube?.texture ?? emptyWorldCube?.texture,index:7)
             let detailTransform = range.terrainMaterial?.detail?
                 .textureTransform ?? .identity
             let blendTransform = range.terrainMaterial?.vertexTransition?
@@ -6310,14 +6415,32 @@ public struct GModMetalView:
                     hasBase2 ? 1 : 0
                 ),
                 flags: SIMD4<Float>(
-                    hasBlendModulate ? 1 : 0,
+                    hasBlendModulate ? (layer?.lighting?.maskedBlending == true ? 2 : 1) : 0,
                     range.textureUsage == .displacementTerrain ? 1 : 0,
                     layer?.lighting?.alphaTest ?? -1, layer?.lighting?.unlit == true ? 1 : 0
                 ),
-                bump: .init(bump,bump2,layer?.lighting?.selfShadowed == true ? 1 : 0,
+                bump: .init(layer?.lighting?.diffuseBump == false ? bump*2 : bump,bump2,
+                            layer?.lighting?.selfShadowed == true ? 1 : 0,
                             layer?.lighting?.noFog == true ? 1 : 0),
                 emission: .init(emission?.x ?? 0,emission?.y ?? 0,emission?.z ?? 0,emission == nil ? 0 : 1)
             )
+            if let layer, let fx = layer.lighting {
+                uniforms.base0 = .init(layer.baseUV.row0,0)
+                uniforms.base1 = .init(layer.baseUV.row1,0)
+                uniforms.second0 = .init(layer.secondUV.row0,0)
+                uniforms.second1 = .init(layer.secondUV.row1,0)
+                uniforms.normal0 = .init(layer.bumpUV.row0,0)
+                uniforms.normal1 = .init(layer.bumpUV.row1,0)
+                uniforms.aux0 = .init(layer.auxiliaryUV.row0,0)
+                uniforms.aux1 = .init(layer.auxiliaryUV.row1,0)
+                uniforms.mapping = .init(fx.seamlessScale,fx.noEnvBase ? 0 : 1,fx.noEnvSecond ? 0 : 1,special)
+                var mask: Float = fx.normalAlphaMask ? 1 : (fx.baseAlphaMask ? 2 : (fx.mask != nil ? 3 : 0))
+                if special == 1 && bump2 != 0 { mask = 1 }
+                if cube != nil && (mask != 3 || aux != 0) && (mask != 1 || bump != 0) {
+                    uniforms.envTint = .init(fx.envTint.x,fx.envTint.y,fx.envTint.z,1)
+                    uniforms.envParams = .init(fx.contrast,fx.saturation,fx.fresnel,mask)
+                }
+            }
             withUnsafeBytes(of: &uniforms) { bytes in
                 guard let address = bytes.baseAddress else { return }
                 encoder.setFragmentBytes(
@@ -6994,6 +7117,8 @@ public struct GModMetalView:
             float4 flags;
             float4 bump;
             float4 emission;
+            float4 envTint, envParams, mapping;
+            float4 base0, base1, second0, second1, normal0, normal1, aux0, aux1;
         };
 
         struct WorldSunSpriteUniforms
@@ -7014,9 +7139,11 @@ public struct GModMetalView:
             float2 uv;
             float2 lightmapUV;
             float displacementAlpha;
+            float3 seamlessWeights;
         };
 
         vertex WorldVertexOutput worldVertexMain(
+            constant float4 &brushTranslation [[buffer(5)]],
             const device WorldVertex *vertices
                 [[buffer(0)]],
 
@@ -7029,10 +7156,16 @@ public struct GModMetalView:
         {
             WorldVertexOutput output;
             WorldVertex sourceVertex = vertices[vertexID];
+            sourceVertex.position += brushTranslation;
             output.position =
                 uniforms.viewProjection * sourceVertex.position;
             output.worldPosition = sourceVertex.position.xyz;
             output.normal = sourceVertex.normal.xyz;
+            #ifdef PAD_SOURCE_COMMON
+            output.seamlessWeights = PADSeamlessWeights(output.normal.zxy);
+            #else
+            output.seamlessWeights = float3(0.0f);
+            #endif
             output.uv = sourceVertex.uv;
             output.lightmapUV = sourceVertex.lightmapUV;
             output.displacementAlpha = sourceVertex.sourceParameters.x;
@@ -7070,6 +7203,7 @@ public struct GModMetalView:
             output.normal = worldNormal;
             output.uv = sourceVertex.uv;
             output.lightmapUV = float2(0.0);
+            output.seamlessWeights = float3(0.0f);
             output.displacementAlpha = 0.0;
             return output;
         }
@@ -7096,6 +7230,7 @@ public struct GModMetalView:
             output.normal = normalize(sourceVertex.normal.xyz);
             output.uv = sourceVertex.uv;
             output.lightmapUV = float2(0.0);
+            output.seamlessWeights = float3(0.0f);
             output.displacementAlpha = 0.0;
             return output;
         }
@@ -7335,6 +7470,22 @@ public struct GModMetalView:
             return sourceTexture.sample(sourceSampler, uv);
         }
 
+        inline float4 padMappedTexture(WorldVertexOutput input, float scale, float4 row0, float4 row1,
+            texture2d<float> tex, sampler state, bool lod)
+        {
+            #ifdef PAD_SOURCE_COMMON
+            if (scale != 0.0f) {
+                float3 p = input.worldPosition;
+                float3 v = float3(-p.z,-p.x,p.y)*scale;
+                return PADSeamlessBlend(input.seamlessWeights,
+                    gmodSampleTerrainTexture(tex,state,v.zy,lod),
+                    gmodSampleTerrainTexture(tex,state,v.xz,lod),
+                    gmodSampleTerrainTexture(tex,state,v.xy,lod));
+            }
+            #endif
+            return gmodSampleTerrainTexture(tex,state,gmodTerrainUV(input.uv,row0,row1),lod);
+        }
+
         float4 gmodSampleTerrainBase(
             WorldVertexOutput input,
             constant WorldTerrainUniforms &terrain,
@@ -7351,12 +7502,8 @@ public struct GModMetalView:
         {
             blendFactor = 0.0f;
             bool usesDisplacementLOD = terrain.flags.y > 0.5;
-            float4 baseColor = gmodSampleTerrainTexture(
-                baseTexture,
-                baseSampler,
-                input.uv,
-                usesDisplacementLOD
-            );
+            float4 baseColor = padMappedTexture(input,terrain.mapping.x,terrain.base0,terrain.base1,
+                                                  baseTexture,baseSampler,usesDisplacementLOD);
             if (terrain.controls.w > 0.5)
             {
                 blendFactor = saturate(input.displacementAlpha);
@@ -7375,23 +7522,13 @@ public struct GModMetalView:
                     ).gr;
                     float minimumBlend = saturate(modulate.x - modulate.y);
                     float maximumBlend = saturate(modulate.x + modulate.y);
-                    blendFactor = smoothstep(
-                        minimumBlend,
-                        maximumBlend,
-                        blendFactor
-                    );
+                    blendFactor = terrain.flags.x > 1.5f ? modulate.x :
+                        (minimumBlend < maximumBlend ? smoothstep(minimumBlend,maximumBlend,blendFactor)
+                                                     : (blendFactor >= maximumBlend ? 1.0f : 0.0f));
                 }
-                float4 secondColor = gmodSampleTerrainTexture(
-                    baseTexture2,
-                    baseSampler2,
-                    input.uv,
-                    usesDisplacementLOD
-                );
-                baseColor.rgb = mix(
-                    baseColor.rgb,
-                    secondColor.rgb,
-                    blendFactor
-                );
+                float4 secondColor = padMappedTexture(input,terrain.mapping.x,terrain.second0,terrain.second1,
+                                                        baseTexture2,baseSampler2,usesDisplacementLOD);
+                baseColor = mix(baseColor,secondColor,blendFactor);
             }
             if (terrain.controls.z > 0.5)
             {
@@ -7467,8 +7604,9 @@ public struct GModMetalView:
 
         struct PADFlashlight {
             float4 x, y, z, w;
-            float4 originAndFar, attenuation, options;
+            float4 originAndFar, attenuation, options, tintAndWorld;
         };
+        struct PADProjectors { PADFlashlight lights[4]; };
 
         inline float3 padProjectedLight(float3 position, float3 normal, float ssLambert,
             constant PADFlashlight &light, texture2d<float> cookie, depth2d<float> depth)
@@ -7496,7 +7634,75 @@ public struct GModMetalView:
             }
             if (ssLambert >= 0.0f) color *= ssLambert;
             return PADFlashlightLighting(light.originAndFar.xyz,position,normal,ssLambert < 0.0f,
-                light.originAndFar.w,light.attenuation.xyz,color,visibility,light.attenuation.w);
+                light.originAndFar.w,light.attenuation.xyz,color*light.tintAndWorld.xyz,visibility,light.attenuation.w);
+            #else
+            return float3(0.0f);
+            #endif
+        }
+
+        inline bool padTangentFrame(WorldVertexOutput input, float3 n, thread float3 &t, thread float3 &b)
+        {
+            float3 dpdx = dfdx(input.worldPosition), dpdy = dfdy(input.worldPosition);
+            float2 duvdx = dfdx(input.uv), duvdy = dfdy(input.uv);
+            float determinant = duvdx.x*duvdy.y - duvdx.y*duvdy.x;
+            float3 tangent = (dpdx*duvdy.y - dpdy*duvdx.y) * sign(determinant);
+            float3 bitangent = (dpdy*duvdx.x - dpdx*duvdy.x) * sign(determinant);
+            tangent -= n * dot(n,tangent);
+            if (dot(tangent,tangent) <= 1e-16f || dot(bitangent,bitangent) <= 1e-16f) return false;
+            t = normalize(tangent);
+            b = cross(n,t);
+            b *= dot(b,bitangent) < 0.0f ? -1.0f : 1.0f;
+            return true;
+        }
+
+        inline float4 padWorldNormalSample(WorldVertexOutput input, constant WorldTerrainUniforms &terrain,
+            float blendFactor, texture2d<float> bumpMap, texture2d<float> bumpMap2, sampler s1, sampler s2,
+            texture2d<float> third, sampler s3)
+        {
+            bool lod = terrain.flags.y > 0.5f;
+            float4 raw = padMappedTexture(input,terrain.mapping.x,terrain.normal0,terrain.normal1,bumpMap,s1,lod);
+            if (terrain.bump.y > 0.5f) {
+                float4 second = padMappedTexture(input,terrain.mapping.x,terrain.aux0,terrain.aux1,bumpMap2,s2,lod);
+                #ifdef PAD_SOURCE_COMMON
+                if (terrain.mapping.w == 1.0f) {
+                    float4 m = padMappedTexture(input,0.0f,terrain.base0,terrain.base1,third,s3,lod);
+                    m.rgb = m.rgb * 2.0f - 1.0f;
+                    raw.rgb = PADBumpMask(raw.rgb*2.0f-1.0f,second.rgb*2.0f-1.0f,m)*0.5f+0.5f;
+                    raw.a = m.a;
+                    return raw;
+                }
+                #endif
+                raw.rgb = mix(raw.rgb,second.rgb,blendFactor);
+                if (terrain.flags.x > 0.5f) raw.a = mix(raw.a,second.a,blendFactor);
+            }
+            return raw;
+        }
+
+        inline float3 padWorldProbe(WorldVertexOutput input, constant WorldTerrainUniforms &terrain,
+            float3 eye, float4 raw, float alpha, float blendFactor, texturecube<float> envCube,
+            texture2d<float> maskTexture, sampler state)
+        {
+            #ifdef PAD_SOURCE_COMMON
+            if (terrain.envTint.w == 0.0f) return float3(0.0f);
+            float3 n = normalize(input.normal);
+            float3 t,b;
+            if (terrain.bump.x > 0.5f && padTangentFrame(input,n,t,b)) {
+                float3 a = raw.xyz*2.0f-1.0f;
+                if (terrain.bump.z > 0.5f && dot(raw.xyz,raw.xyz)>1e-8f) a = PADSSBumpNormal(raw.xyz);
+                if (dot(a,a) > 1e-8f) n = normalize(t*a.x+b*a.y+n*a.z);
+            }
+            float3 factor = float3(mix(terrain.mapping.y,terrain.mapping.z,blendFactor));
+            if (terrain.envParams.w == 1.0f) factor *= raw.a;
+            if (terrain.envParams.w == 2.0f) factor *= 1.0f-alpha;
+            if (terrain.envParams.w == 3.0f)
+                factor *= padMappedTexture(input,0.0f,terrain.aux0,terrain.aux1,maskTexture,state,terrain.flags.y>0.5f).rgb;
+            constexpr sampler surface(coord::normalized,address::repeat,filter::linear);
+            float3 view = eye-input.worldPosition;
+            if (dot(view,view) <= 1e-12f) return float3(0.0f);
+            float3 r = reflect(-normalize(view),n);
+            float3 probe = envCube.sample(surface,float3(-r.z,-r.x,r.y)).rgb;
+            return PADWorldReflection(probe,factor,terrain.envTint.rgb,terrain.envParams.x,
+                terrain.envParams.y,terrain.envParams.z,n,view,terrain.flags.x>0.5f);
             #else
             return float3(0.0f);
             #endif
@@ -7511,16 +7717,8 @@ public struct GModMetalView:
             float weighted = -1.0f;
             #ifdef PAD_SOURCE_COMMON
             if (light.options.x > 0.5f && hasBump) {
-                float3 dpdx = dfdx(input.worldPosition), dpdy = dfdy(input.worldPosition);
-                float2 duvdx = dfdx(input.uv), duvdy = dfdy(input.uv);
-                float determinant = duvdx.x*duvdy.y - duvdx.y*duvdy.x;
-                float3 tangent = (dpdx*duvdy.y - dpdy*duvdx.y) * sign(determinant);
-                float3 bitangent = (dpdy*duvdx.x - dpdx*duvdy.x) * sign(determinant);
-                tangent -= n * dot(n,tangent);
-                if (dot(tangent,tangent) > 1e-16f && dot(bitangent,bitangent) > 1e-16f) {
-                    float3 t = normalize(tangent);
-                    float3 b = cross(n,t);
-                    b *= dot(b,bitangent) < 0.0f ? -1.0f : 1.0f;
+                float3 t,b;
+                if (padTangentFrame(input,n,t,b)) {
                     if (ssbump) {
                         float3 v = normalize(light.originAndFar.xyz - input.worldPosition);
                         weighted = PADFlashlightSSBump(raw,float3(dot(t,v),dot(b,v),dot(n,v)));
@@ -7532,6 +7730,18 @@ public struct GModMetalView:
             }
             #endif
             return padProjectedLight(input.worldPosition,n,weighted,light,cookie,depth);
+        }
+
+        inline float3 padProjectors(float3 position, float3 normal, bool world,
+            constant PADProjectors &p, array<texture2d<float>,4> cookies, array<depth2d<float>,4> depths)
+        {
+            float3 sum = float3(0.0f);
+            for (int i=0; i<4; ++i) {
+                if (p.lights[i].options.x == 0.0f) break;
+                if (!world || p.lights[i].tintAndWorld.w > 0.5f)
+                    sum += padProjectedLight(position,normal,-1.0f,p.lights[i],cookies[i],depths[i]);
+            }
+            return sum;
         }
 
         fragment void padWorldShadowCutout(
@@ -7600,9 +7810,9 @@ public struct GModMetalView:
         }
 
         fragment float4 worldFragmentMain(
-            constant PADFlashlight &projector [[buffer(7)]],
-            texture2d<float> flashCookie [[texture(8)]],
-            depth2d<float> flashDepth [[texture(9)]],
+            constant PADProjectors &projector [[buffer(7)]],
+            array<texture2d<float>,4> flashCookie [[texture(8)]],
+            array<depth2d<float>,4> flashDepth [[texture(12)]],
             WorldVertexOutput input [[stage_in]],
 
             constant WorldUniforms &uniforms
@@ -7617,15 +7827,20 @@ public struct GModMetalView:
                 input,
                 uniforms,
                 baseLinear * (gmodWorldEnvironmentLight(input.normal, uniforms) +
-                    padProjectedLight(input.worldPosition,normalize(input.normal),-1.0f,projector,flashCookie,flashDepth)),
+                    padProjectors(input.worldPosition,normalize(input.normal),true,projector,flashCookie,flashDepth)),
                 1.0
             );
         }
 
         fragment float4 worldTexturedFragmentMain(
-            constant PADFlashlight &projector [[buffer(7)]],
-            texture2d<float> flashCookie [[texture(8)]],
-            depth2d<float> flashDepth [[texture(9)]],
+            texture2d<float> bumpMap [[texture(5)]],
+            texture2d<float> bumpMap2 [[texture(6)]],
+            texturecube<float> worldProbe [[texture(7)]],
+            sampler normalSampler [[sampler(5)]],
+            sampler normalSampler2 [[sampler(6)]],
+            constant PADProjectors &projector [[buffer(7)]],
+            array<texture2d<float>,4> flashCookie [[texture(8)]],
+            array<depth2d<float>,4> flashDepth [[texture(12)]],
             WorldVertexOutput input [[stage_in]],
 
             constant WorldUniforms &uniforms
@@ -7666,11 +7881,24 @@ public struct GModMetalView:
                 blendModulateSampler, blendFactor
             );
             if (sample.a < terrain.flags.z) discard_fragment();
+            bool hasBump = terrain.bump.x > 0.5f;
+            bool ssbump = terrain.bump.z > 0.5f;
+            float4 normalSample = float4(0.5f,0.5f,1.0f,1.0f);
+            if (hasBump && (terrain.envTint.w > 0.5f || projector.lights[0].options.x > 0.5f))
+                normalSample = padWorldNormalSample(input,terrain,blendFactor,bumpMap,bumpMap2,normalSampler,
+                                                    normalSampler2,detailTexture,detailSampler);
+            float3 projected = float3(0.0f);
+            for (int i=0; i<4; ++i) {
+                if (projector.lights[i].options.x == 0.0f) break;
+                if (projector.lights[i].tintAndWorld.w > 0.5f)
+                    projected += padTerrainFlashlight(input,normalSample.rgb,hasBump,ssbump,projector.lights[i],flashCookie[i],flashDepth[i]);
+            }
             float3 litColor = terrain.flags.w > 0.5f ? sample.rgb :
-                sample.rgb * (gmodWorldEnvironmentLight(input.normal, uniforms) +
-                    padProjectedLight(input.worldPosition,normalize(input.normal),-1.0f,projector,flashCookie,flashDepth));
+                sample.rgb * (gmodWorldEnvironmentLight(input.normal, uniforms) + projected);
             if (terrain.emission.w > 0.5f)
                 litColor = mix(litColor,terrain.emission.rgb * sample.rgb,sample.a);
+            litColor += padWorldProbe(input,terrain,uniforms.fogCameraEye.xyz,normalSample,sample.a,
+                                      blendFactor,worldProbe,bumpMap2,normalSampler2);
             litColor = gmodApplyDetailAfterLighting(
                 input,
                 terrain,
@@ -7688,9 +7916,9 @@ public struct GModMetalView:
         }
 
         fragment float4 worldLightmappedFragmentMain(
-            constant PADFlashlight &projector [[buffer(7)]],
-            texture2d<float> flashCookie [[texture(8)]],
-            depth2d<float> flashDepth [[texture(9)]],
+            constant PADProjectors &projector [[buffer(7)]],
+            array<texture2d<float>,4> flashCookie [[texture(8)]],
+            array<depth2d<float>,4> flashDepth [[texture(12)]],
             WorldVertexOutput input [[stage_in]],
 
             constant WorldUniforms &uniforms
@@ -7712,15 +7940,15 @@ public struct GModMetalView:
             return gmodWorldFogOutput(
                 input,
                 uniforms,
-                baseLinear * (bakedLight + padProjectedLight(input.worldPosition,normalize(input.normal),-1.0f,projector,flashCookie,flashDepth)),
+                baseLinear * (bakedLight + padProjectors(input.worldPosition,normalize(input.normal),true,projector,flashCookie,flashDepth)),
                 1.0
             );
         }
 
         fragment float4 worldTexturedLightmappedFragmentMain(
-            constant PADFlashlight &projector [[buffer(7)]],
-            texture2d<float> flashCookie [[texture(8)]],
-            depth2d<float> flashDepth [[texture(9)]],
+            constant PADProjectors &projector [[buffer(7)]],
+            array<texture2d<float>,4> flashCookie [[texture(8)]],
+            array<depth2d<float>,4> flashDepth [[texture(12)]],
             WorldVertexOutput input [[stage_in]],
 
             constant WorldUniforms &uniforms
@@ -7744,6 +7972,7 @@ public struct GModMetalView:
             sampler lightmapSampler [[sampler(1)]],
             texture2d<float> bumpMap [[texture(5)]],
             texture2d<float> bumpMap2 [[texture(6)]],
+            texturecube<float> worldProbe [[texture(7)]],
             sampler normalSampler [[sampler(5)]],
             sampler normalSampler2 [[sampler(6)]],
 
@@ -7771,22 +8000,20 @@ public struct GModMetalView:
             if (base.a < terrain.flags.z) discard_fragment();
             float4 atlas = lightmapTexture.sample(lightmapSampler,input.lightmapUV);
             float3 bakedLight = atlas.rgb;
-            float3 raw = float3(0.5f,0.5f,1.0f);
+            float4 normalSample = float4(0.5f,0.5f,1.0f,1.0f);
+            float3 raw = normalSample.xyz;
             bool ssbump = terrain.bump.z > 0.5f;
             bool hasBump = terrain.bump.x > 0.5f;
             #ifdef PAD_SOURCE_COMMON
             // The base plane's alpha encodes the exact horizontal distance
             // between filtered HDR planes. Non-bump and white texels use 1.
             bool bakedBump = atlas.a > 0.0f && atlas.a < 0.5f;
-            if (hasBump && (bakedBump || projector.options.x > 0.5f)) {
-                bool lod = terrain.flags.y > 0.5f;
-                raw = gmodSampleTerrainTexture(bumpMap,normalSampler,input.uv,lod).rgb;
-                if (terrain.bump.y > 0.5f) {
-                    float3 second = gmodSampleTerrainTexture(bumpMap2,normalSampler2,input.uv,lod).rgb;
-                    raw = mix(raw,second,blendFactor);
-                }
+            if (hasBump && (bakedBump || terrain.envTint.w > 0.5f || projector.lights[0].options.x > 0.5f)) {
+                normalSample = padWorldNormalSample(input,terrain,blendFactor,bumpMap,bumpMap2,normalSampler,
+                                                    normalSampler2,detailTexture,detailSampler);
+                raw = normalSample.xyz;
             }
-            if (hasBump && bakedBump) {
+            if (hasBump && bakedBump && terrain.bump.x < 1.5f) {
                 bool lod = terrain.flags.y > 0.5f;
                 float3 n = ssbump ? raw : raw * 2.0f - 1.0f;
                 float2 stepUV = float2(atlas.a,0.0f);
@@ -7800,11 +8027,22 @@ public struct GModMetalView:
                 }
                 bakedLight = PADBumpedLight(n,ssbump,c1,c2,c3,detail);
             }
+            if (terrain.mapping.w == 2.0f) {
+                float coordinate = PADWarpCoordinate(bakedLight);
+                bakedLight *= 2.0f * detailTexture.sample(detailSampler,float2(coordinate,0.0f)).rgb;
+            }
             #endif
-            float3 projected = padTerrainFlashlight(input,raw,hasBump,ssbump,projector,flashCookie,flashDepth);
+            float3 projected = float3(0.0f);
+            for (int i=0; i<4; ++i) {
+                if (projector.lights[i].options.x == 0.0f) break;
+                if (projector.lights[i].tintAndWorld.w > 0.5f)
+                    projected += padTerrainFlashlight(input,raw,hasBump,ssbump,projector.lights[i],flashCookie[i],flashDepth[i]);
+            }
             float3 litColor = terrain.flags.w > 0.5f ? base.rgb : base.rgb * (bakedLight + projected);
             if (terrain.emission.w > 0.5f)
                 litColor = mix(litColor,terrain.emission.rgb * base.rgb,base.a);
+            litColor += padWorldProbe(input,terrain,uniforms.fogCameraEye.xyz,normalSample,base.a,
+                                      blendFactor,worldProbe,bumpMap2,normalSampler2);
             litColor = gmodApplyDetailAfterLighting(
                 input,
                 terrain,
@@ -7936,9 +8174,9 @@ public struct GModMetalView:
         }
 
         fragment float4 padStudioFragmentMain(
-            constant PADFlashlight &projector [[buffer(7)]],
-            texture2d<float> flashCookie [[texture(8)]],
-            depth2d<float> flashDepth [[texture(9)]],
+            constant PADProjectors &projector [[buffer(7)]],
+            array<texture2d<float>,4> flashCookie [[texture(8)]],
+            array<depth2d<float>,4> flashDepth [[texture(12)]],
             PADStudioOutput studio [[stage_in]],
             constant WorldUniforms &uniforms [[buffer(1)]],
             constant DynamicEntityAppearance &appearance [[buffer(2)]],
@@ -7985,8 +8223,13 @@ public struct GModMetalView:
             if (params.surfaceFlags.w > 0.5f)
                 diffuse = PADBlendTint(base, params.tint.rgb, params.specular.w);
             #endif
-            float3 projected = params.surfaceFlags.z > 0.5f ? float3(0.0f) :
-                padProjectedLight(studio.worldPosition,n,-1.0f,projector,flashCookie,flashDepth);
+            float3 projected = float3(0.0f);
+            float3 perLight[4] = {};
+            for (int i=0; i<4; ++i) {
+                if (params.surfaceFlags.z > 0.5f || projector.lights[i].options.x == 0.0f) break;
+                perLight[i] = padProjectedLight(studio.worldPosition,n,-1.0f,projector.lights[i],flashCookie[i],flashDepth[i]);
+                projected += perLight[i];
+            }
             float3 color = params.surfaceFlags.z > 0.5f ? diffuse :
                 diffuse * (padStudioLight(n,uniforms,appearance) + projected);
             #ifdef PAD_SOURCE_COMMON
@@ -8036,9 +8279,10 @@ public struct GModMetalView:
                         appearance.positiveZ.xyz,appearance.negativeZ.xyz);
                     spec += rimAmbient * params.rim.x * saturate(rim*n.y);
                 }
-                if (any(projected > 0.0f)) {
-                    float3 L = normalize(projector.originAndFar.xyz - studio.worldPosition);
-                    spec += projected * PADFlashlightSpecular(n,L,max(power,0.0001f),view)
+                for (int i=0; i<4; ++i) {
+                    if (!any(perLight[i] > 0.0f)) continue;
+                    float3 L = normalize(projector.lights[i].originAndFar.xyz - studio.worldPosition);
+                    spec += perLight[i] * PADFlashlightSpecular(n,L,max(power,0.0001f),view)
                         * specMask * fresnel * params.phong.x;
                 }
                 color += spec * PADPhongTint(base,ex,params.specular.rgb);
@@ -8129,9 +8373,9 @@ public struct GModMetalView:
         }
 
         fragment float4 dynamicEntityTexturedFragmentMain(
-            constant PADFlashlight &projector [[buffer(7)]],
-            texture2d<float> flashCookie [[texture(8)]],
-            depth2d<float> flashDepth [[texture(9)]],
+            constant PADProjectors &projector [[buffer(7)]],
+            array<texture2d<float>,4> flashCookie [[texture(8)]],
+            array<depth2d<float>,4> flashDepth [[texture(12)]],
             WorldVertexOutput input [[stage_in]],
 
             constant WorldUniforms &uniforms
@@ -8155,15 +8399,15 @@ public struct GModMetalView:
                 uniforms,
                 sample.rgb * modulation *
                     (padStudioLight(input.normal, uniforms, appearance) +
-                    padProjectedLight(input.worldPosition,normalize(input.normal),-1.0f,projector,flashCookie,flashDepth)),
+                    padProjectors(input.worldPosition,normalize(input.normal),false,projector,flashCookie,flashDepth)),
                 appearance.displayRGBAndAlpha.a
             );
         }
 
         fragment float4 dynamicEntityColorFragmentMain(
-            constant PADFlashlight &projector [[buffer(7)]],
-            texture2d<float> flashCookie [[texture(8)]],
-            depth2d<float> flashDepth [[texture(9)]],
+            constant PADProjectors &projector [[buffer(7)]],
+            array<texture2d<float>,4> flashCookie [[texture(8)]],
+            array<depth2d<float>,4> flashDepth [[texture(12)]],
             WorldVertexOutput input [[stage_in]],
 
             constant WorldUniforms &uniforms
@@ -8179,7 +8423,7 @@ public struct GModMetalView:
                 uniforms,
                 gmodDecodeDisplaySRGB(appearance.displayRGBAndAlpha.rgb) *
                     (appearance.flags.y > 0.5f ? padStudioLight(input.normal, uniforms, appearance) +
-                     padProjectedLight(input.worldPosition,normalize(input.normal),-1.0f,projector,flashCookie,flashDepth) : float3(1.0f)),
+                     padProjectors(input.worldPosition,normalize(input.normal),false,projector,flashCookie,flashDepth) : float3(1.0f)),
                 appearance.displayRGBAndAlpha.a
             );
         }

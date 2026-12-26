@@ -7,7 +7,7 @@ public final class SourceStudioCube: Equatable, Sendable {
     public let origin: SourceVector3
     public let faces: [SourceVTFDecodedImage]
 
-    fileprivate init(origin: SourceVector3, data: Data) throws {
+    init(origin: SourceVector3, data: Data) throws {
         let vtf = try SourceVTFFile(data: data)
         guard vtf.faceCount >= 6, vtf.width == vtf.height, vtf.width > 0, vtf.width <= 512 else {
             throw SourceStudioRig.Failure.malformed("env_cubemap")

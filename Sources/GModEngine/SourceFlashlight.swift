@@ -10,6 +10,12 @@ public struct SourceFlashlight: Equatable, Sendable {
     public let origin, forward, right, up: SourceVector3
     public let nearZ: Float
     public let cookie: Cookie?
+    public var coneDegrees = Self.fov
+    public var range = Self.farZ
+    public var linearColor = SourceVector3(1,1,1)
+    public var castsShadows = true
+    public var lightsWorld = true
+    public static let maximumLights = 4
     public static let farZ: Float = 750
     public static let fov: Float = 45
     public static let shadowAttenuation: Float = 0.35

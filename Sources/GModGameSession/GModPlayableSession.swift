@@ -647,6 +647,38 @@ public final class GModPlayableSession {
                 flashlight = .init(cookie: flashlightCookie)
             }
             return 1
+        case "pad_brush":
+            guard (3...4).contains(tokens.count),
+                  brushController.send(String(tokens[1]),String(tokens[2]),tokens.count == 4 ? String(tokens[3]) : "")
+            else { throw SourceDynamicsError.invalidCommand }
+            return 1
+        case "pad_projector":
+            guard tokens.count > 1 else { throw SourceDynamicsError.invalidCommand }
+            switch tokens[1].lowercased() {
+            case "clear" where tokens.count == 2:
+                projectors.clear()
+            case "add":
+                let args = tokens.dropFirst(2).compactMap { Float($0) }
+                guard [0,3,4,5].contains(args.count), args.count == tokens.count-2,
+                      let player = sourceAdapter.canonicalSnapshot(for:playerIdentity) else {
+                    throw SourceDynamicsError.invalidCommand
+                }
+                if !triedFlashlightCookie {
+                    flashlightCookie = studioModelRepository?.flashlightCookie()
+                    triedFlashlightCookie = true
+                }
+                let pose = Self.playerWalkState(from:player)
+                let color: SourceVector3 = args.isEmpty ? .init(255,255,255) : .init(args[0],args[1],args[2])
+                guard let light = SourceFlashlight.projected(origin:pose.movement.origin+pose.viewOffset,
+                        angles:pose.viewAngles,color:color,cone:args.count >= 4 ? args[3] : 45,
+                        far:args.count == 5 ? args[4] : 750,shadows:true,cookie:flashlightCookie),
+                      projectors.add(light,player:flashlight != nil) else { throw SourceDynamicsError.invalidCommand }
+            default:
+                guard (3...4).contains(tokens.count),
+                      projectors.input(String(tokens[1]),String(tokens[2]),tokens.count == 4 ? String(tokens[3]) : "")
+                else { throw SourceDynamicsError.invalidCommand }
+            }
+            return 1
         case "pad_vehicle", "pad_ragdoll":
             guard tokens.count == 1, let player = sourceAdapter.canonicalSnapshot(for: playerIdentity) else {
                 throw SourceDynamicsError.invalidCommand
@@ -921,6 +953,12 @@ public final class GModPlayableSession {
         let bspSHA256 = bspHasher.hexadecimalDigest()
         reportProgress(.init(stage: .parsingWorld))
         let loadedBSP = try SourceBSP(data: bspData)
+        let loadedBrushes = try SourceBrushController(loadedBSP)
+        let loadedBrushState = SourceBrushState()
+        loadedBrushState.frame = loadedBrushes.frame
+        let loadedProjectors = SourceProjectedTextures(entities:try loadedBSP.entities.parsedEntities()) {
+            loadedStudioModelRepository?.projectorCookie($0)
+        }
         let loadedMapPakFileSystem = try SourceBSPPakFileSystem(bsp: loadedBSP)
         let loadedContentPackGameFileSystem = try loadedContentPackAssetSource.map {
             try GModContentPackGameFileSystem(source: $0)
@@ -977,12 +1015,12 @@ public final class GModPlayableSession {
         // against authoritative traces and invalidate monotonic query order.
         let serverWorldTraceProvider = try
             SourceBSPDetailedWorldCollisionProvider(
-                bsp: loadedBSP,
+                bsp: loadedBSP, brushState:loadedBrushState,
                 staticPhysicsAsset: loadedStaticWorldPhysicsAsset
             )
         let clientWorldTraceProvider = try
             SourceBSPDetailedWorldCollisionProvider(
-                bsp: loadedBSP,
+                bsp: loadedBSP, brushState:loadedBrushState,
                 staticPhysicsAsset: loadedStaticWorldPhysicsAsset
             )
         let serverDynamicTraceSource = GModCanonicalDynamicTraceSource(
@@ -1296,7 +1334,7 @@ public final class GModPlayableSession {
             } else {
                 loadedWorldWalkCollisionProvider = try
                     SourceBSPDetailedWorldCollisionProvider(
-                        bsp: loadedBSP,
+                        bsp: loadedBSP, brushState:loadedBrushState,
                         staticPhysicsAsset: loadedStaticWorldPhysicsAsset,
                         worldIdentity: sourceWorldIdentity
                     )
@@ -1567,6 +1605,11 @@ public final class GModPlayableSession {
             attestedPropPhysicsAssetResolver =
                 loadedAttestedPropPhysicsAssetResolver
             bsp = loadedBSP
+            pushWorld = serverWorldTraceProvider
+            brushState = loadedBrushState
+            brushController = loadedBrushes
+            projectors = loadedProjectors
+            loadedPhysicsEnvironment.updateBrushes(loadedBrushes.frame)
             mapPakFileSystem = loadedMapPakFileSystem
             surfacePropertiesAttestation =
                 loadedSurfacePropertiesAttestation
@@ -1808,6 +1851,10 @@ public final class GModPlayableSession {
     }
 
     private let projectorWorld: any SourceWorldWalkCollisionProvider
+    private let pushWorld: SourceBSPDetailedWorldCollisionProvider
+    private let brushState: SourceBrushState
+    private var brushController: SourceBrushController
+    private var projectors: SourceProjectedTextures
     private var flashlight: SourceFlashlight.Controller?
     private var flashlightCookie: SourceFlashlight.Cookie?
     private var triedFlashlightCookie = false
@@ -1906,6 +1953,22 @@ public final class GModPlayableSession {
             lastMoveHookFailures.removeAll(keepingCapacity: true)
             let oldButtons = previousMoveButtons
             previousMoveButtons = command.buttons
+            if command.buttons.contains(.use), !oldButtons.contains(.use), !stateBeforeMovement.movement.isDead {
+                let eye = stateBeforeMovement.movement.origin + stateBeforeMovement.viewOffset
+                let ray = SourceRay(start:eye,end:eye + command.viewAngles.sourceBasis.forward * 80)
+                let obstacle = try physicsEnvironment.clipDynamicBodies(ray)
+                try brushController.use(ray,in:bsp,maximumFraction:obstacle.fraction)
+            }
+            var pushed = stateBeforeMovement
+            let outputs = try brushController.advance(seconds:SourceGlobalVars.intervalPerTick,in:bsp,player:&pushed) {
+                [pushWorld,physicsEnvironment,worldIdentity] ray,model,frame in
+                let world = try pushWorld.tracePush(ray,ignoring:model,world:worldIdentity,frame:frame)
+                let objects = try physicsEnvironment.clipDynamicBodies(ray)
+                return objects.startSolid || objects.fraction < world.fraction ? objects : world
+            }
+            for (target,input,value) in outputs { _ = projectors.input(target,input,value) }
+            brushState.frame = brushController.frame
+            physicsEnvironment.updateBrushes(brushController.frame)
             func simulate(_ state: SourceWorldWalkState, _ input: SourceUserCommand,
                           _ speed: Float) throws -> SourceWorldWalkTick {
                 try worldWalkSolver.simulate(
@@ -1916,7 +1979,7 @@ public final class GModPlayableSession {
                 )
             }
             let tick = try serverRuntime.runPlayerMovement(
-                player: playerIdentity, from: stateBeforeMovement, command: command,
+                player: playerIdentity, from: pushed, command: command,
                 oldButtons: oldButtons, maximumSpeed: maximumSpeed,
                 failure: { message in
                     lastMoveHookFailures.append(message)
@@ -1985,6 +2048,8 @@ public final class GModPlayableSession {
             updatePlayerFootsteps(state: tick.state, surface: tick.groundSurface)
         }
         var frame = physicsEnvironment.dynamicsFrame.lit(in: bsp, reflections: studioReflections)
+        frame.brushes = brushController.frame
+        frame.projectors = projectors.active
         let camera = try chaseCamera(frame)
         if var controller = flashlight {
             let walk = movement.state

@@ -53,9 +53,14 @@ final class SourceIVPSimulation {
         let entity: SourceInlineBrush
         let shape: Surface
         let material: String
-        var transform: SourceEntityTransform { .init(origin:entity.origin) }
+
     }
     private var inlineSolids: [InlineSolid] = []
+    // Collision-disabled bodies may run in an environment with no map.
+    // Only send targets to VPHY surfaces actually attached to this scene.
+    private var attachedMovers: [InlineSolid] = []
+    var brushFrame = SourceBrushFrame()
+    private var simulatedBrushes: SourceBrushFrame?
     var inlineCount: Int { inlineSolids.count }
 
     func importMap(_ data: Data, solidCount: Int, totalCount: Int, brushes: [SourceInlineBrush]) throws {
@@ -158,6 +163,7 @@ final class SourceIVPSimulation {
             PADIVPDestroy(world)
         }
         world = nil
+        attachedMovers.removeAll(keepingCapacity:true)
         previous.removeAll(keepingCapacity: true)
         jointIDs.removeAll(keepingCapacity: true)
     }
@@ -290,7 +296,7 @@ final class SourceIVPSimulation {
                 try test(surface, scene.transform, scene.bodyID, Int(material))
             }
             for solid in inlineSolids where solid.entity.blocks(query.collisionGroup) {
-                try test(solid.shape,solid.transform,scene.bodyID,-1)
+                try test(solid.shape,.init(origin:brushFrame.placed(solid.entity).origin),scene.bodyID,-1)
             }
         }
         return best
@@ -325,7 +331,7 @@ final class SourceIVPSimulation {
                 }
                 let queryGroup = movingGroup ?? group(of:body.bodyID)
                 for solid in inlineSolids where solid.entity.blocks(queryGroup) {
-                    try visit(solid.shape,solid.transform,scene.bodyID,-1)
+                    try visit(solid.shape,.init(origin:brushFrame.placed(solid.entity).origin),scene.bodyID,-1)
                     if best?.fraction == 0 { return best }
                 }
             }
@@ -354,7 +360,15 @@ final class SourceIVPSimulation {
         }
         for solid in inlineSolids {
             var local = body
-            local.pose.origin = solid.entity.origin.ivp
+            local.pose.origin = (simulatedBrushes ?? brushFrame).placed(solid.entity).origin.ivp
+            if solid.entity.moves {
+                // CPhysicsShadowController::AttachObject with no free axes.
+                local.immovable = 0
+                local.shadowMover = 1
+                local.mass = 50_000
+                local.inertia = .init(x:1e14,y:1e14,z:1e14)
+                local.pose.sleeping = 1
+            }
             local.collisionGroup = solid.entity.group
             local.material = -1
             if let surface = studioMaterials[solid.material] ?? worldProperties[0] {
@@ -363,6 +377,7 @@ final class SourceIVPSimulation {
                 local.studioElasticity = surface.elasticity
             }
             guard PADIVPAdd(env,0,solid.shape.handle,&local) != 0 else { throw Failure.body }
+            if local.shadowMover != 0 { attachedMovers.append(solid) }
         }
         if let water {
             // The authenticated gm_construct fluid block specifies z=-160,
@@ -492,6 +507,7 @@ final class SourceIVPSimulation {
             bodies[id] = s.body
         }
         if ids.isEmpty {
+            simulatedBrushes = brushFrame
             if world != nil { discardWorld(); surfaces.removeAll() }
             return []
         }
@@ -510,10 +526,16 @@ final class SourceIVPSimulation {
         }
         guard let world else { throw Failure.environment }
         if poses.count != ids.count { poses = .init(repeating: PADIVPPose(), count: ids.count) }
+        for solid in attachedMovers {
+            let target = brushFrame.placed(solid.entity).origin
+            guard PADIVPShadowTarget(world,solid.shape.handle,target.ivp,
+                                      SourcePhysicsContract.fixedTimeStepSeconds) != 0 else { throw Failure.body }
+        }
         try rig.drive(world, firstRigSlot)
         for _ in 0..<stepsPerTick {
             guard PADIVPAdvance(world, &poses, Int32(ids.count)) != 0 else { throw Failure.invalidStep }
         }
+        simulatedBrushes = brushFrame
         for (i, id) in ids.enumerated() {
             var body = bodies[id]!
             if body.isDynamic {

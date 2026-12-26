@@ -1155,6 +1155,9 @@ public struct GModMetalWorldVertexTransitionMaterial: Sendable, Equatable {
 public struct GModMetalWorldTerrainMaterial: Sendable, Equatable {
     public let lighting: GMLuaSourceSurfaceLighting?
     public let bump, bump2: GModMetalWorldMaterialResolution?
+    public let mask, bumpMaskOrWarp: GModMetalWorldMaterialResolution?
+    public let probe: SourceStudioCube?
+    public let baseUV, secondUV, bumpUV, auxiliaryUV: GModMetalWorldUVTransform
     public let detail: GModMetalWorldDetailMaterial?
     public let vertexTransition: GModMetalWorldVertexTransitionMaterial?
 
@@ -1162,12 +1165,25 @@ public struct GModMetalWorldTerrainMaterial: Sendable, Equatable {
         lighting: GMLuaSourceSurfaceLighting? = nil,
         bump: GModMetalWorldMaterialResolution? = nil,
         bump2: GModMetalWorldMaterialResolution? = nil,
+        mask: GModMetalWorldMaterialResolution? = nil,
+        bumpMaskOrWarp: GModMetalWorldMaterialResolution? = nil,
+        probe: SourceStudioCube? = nil,
         detail: GModMetalWorldDetailMaterial? = nil,
         vertexTransition: GModMetalWorldVertexTransitionMaterial? = nil
     ) {
         self.lighting = lighting
         self.bump = bump
         self.bump2 = bump2
+        self.mask = mask
+        self.bumpMaskOrWarp = bumpMaskOrWarp
+        self.probe = probe
+        func transform(_ matrix: SourceVMTMatrix?) -> GModMetalWorldUVTransform {
+            GModMetalSurfaceSourceMaterialResolver.makeUVTransform(matrix,scale:1) ?? .identity
+        }
+        baseUV = transform(lighting?.baseTransform)
+        secondUV = transform(lighting?.baseTransform2)
+        bumpUV = transform(lighting?.bumpTransform)
+        auxiliaryUV = transform(lighting?.auxiliaryTransform)
         self.detail = detail
         self.vertexTransition = vertexTransition
     }
@@ -1187,6 +1203,7 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
     public let renderLayer: GModMetalWorldRenderLayer
     public let isDisplacement: Bool
     public let glass: GModMetalReflectiveGlass?
+    public let movingModel: Int?
     /// A real BSP displacement in the normal world is the only range allowed
     /// onto the derivative terrain minification path. This excludes water and
     /// both Source sky layers even if their VMT uses a terrain-capable shader.
@@ -1215,7 +1232,8 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
         terrainMaterial: GModMetalWorldTerrainMaterial? = nil,
         renderLayer: GModMetalWorldRenderLayer = .world,
         isDisplacement: Bool = false,
-        glass: GModMetalReflectiveGlass? = nil
+        glass: GModMetalReflectiveGlass? = nil,
+        movingModel: Int? = nil
     ) {
         self.materialName = materialName
         self.firstIndex = firstIndex
@@ -1226,6 +1244,7 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
         self.renderLayer = renderLayer
         self.isDisplacement = isDisplacement
         self.glass = glass
+        self.movingModel = movingModel
         if let bitmap {
             materialResolution = .resolved(bitmap)
         } else if waterSurface != nil || glass != nil || materialName == nil {
@@ -1250,7 +1269,8 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
         terrainMaterial: GModMetalWorldTerrainMaterial? = nil,
         renderLayer: GModMetalWorldRenderLayer = .world,
         isDisplacement: Bool = false,
-        glass: GModMetalReflectiveGlass? = nil
+        glass: GModMetalReflectiveGlass? = nil,
+        movingModel: Int? = nil
     ) {
         self.materialName = materialName
         self.firstIndex = firstIndex
@@ -1262,6 +1282,7 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
         self.renderLayer = renderLayer
         self.isDisplacement = isDisplacement
         self.glass = glass
+        self.movingModel = movingModel
         let skybox = renderLayer == .sky2D
             ? Self.skyboxBinding(for: materialName)
             : nil
@@ -1951,17 +1972,20 @@ public struct GModMetalWorldLightmapAtlas: Sendable, Equatable {
     public let height: Int
     /// Native little-endian RGBA16Float texels in Source linear-light space.
     public let linearRGBA16Float: Data
+    public let tiles: [SourceLightmapTile]
 
     public init(
         identifier: String,
         width: Int,
         height: Int,
-        linearRGBA16Float: Data
+        linearRGBA16Float: Data,
+        tiles: [SourceLightmapTile] = []
     ) {
         self.identifier = identifier
         self.width = width
         self.height = height
         self.linearRGBA16Float = linearRGBA16Float
+        self.tiles = tiles
     }
 }
 

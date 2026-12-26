@@ -537,6 +537,11 @@ public final class SourceDeterministicPhysicsEnvironment:
     public var ivpRejectedTerrainTriangles: Int { ivp?.rejectedTriangles ?? 0 }
     private(set) var ivp: SourceIVPSimulation?
     #endif
+    public func updateBrushes(_ frame: SourceBrushFrame) {
+        #if canImport(PADIVP)
+        ivp?.brushFrame = frame
+        #endif
+    }
     /// Called by the game-session loader only after hashing the actual BSP.
     package func importVerifiedWorld(
         _ lump: SourceBSPLump, solidCount: Int, totalCount: Int,

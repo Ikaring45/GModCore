@@ -129,16 +129,59 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
     public let selfShadowed, unlit, noFog: Bool
     public let alphaTest: Float?
     public let selfIllumTint: SourceVector3?
+    public let seamlessScale: Float
+    public let baseTransform, baseTransform2, bumpTransform, auxiliaryTransform: SourceVMTMatrix?
+    public let environment, mask, bumpMask, warp: String?
+    public let maskedBlending, diffuseBump: Bool
+    public let normalAlphaMask, baseAlphaMask, noEnvBase, noEnvSecond: Bool
+    public let envTint: SourceVector3
+    public let contrast, saturation, fresnel: Float
 
     init?(_ document: SourceVMTDocument) {
         func flag(_ name: String) -> Bool { (try? document.boolean(named:name)) == true }
         func normal(_ name: String) -> String? {
-            guard !flag("$nodiffusebumplighting"), let path = try? document.string(named:name),
+            guard let path = try? document.string(named:name),
                   !path.isEmpty else { return nil }
             return path
         }
+        func scalar(_ name: String, _ defaultValue: Float) -> Float {
+            guard let number = try? document.number(named:name), Float(number).isFinite else { return defaultValue }
+            return Float(number)
+        }
+        let shader = document.shader.lowercased()
+        let mapped = shader == "lightmappedgeneric" || shader == "worldvertextransition"
+        let authored = try? document.string(named:"$envmap")
+        environment = mapped && authored?.isEmpty == false ? authored : nil
+        let tint = (try? document.vector(named:"$envmaptint",componentCount:3...3)) ?? [1,1,1]
+        envTint = .init(Float(tint[0]),Float(tint[1]),Float(tint[2]))
+        contrast = scalar("$envmapcontrast",0)
+        saturation = scalar("$envmapsaturation",1)
+        fresnel = scalar("$fresnelreflection",1)
+        noEnvBase = flag("$basetexturenoenvmap")
+        noEnvSecond = flag("$basetexture2noenvmap")
+        baseTransform = try? document.matrix(named:"$basetexturetransform")
+        baseTransform2 = try? document.matrix(named:"$basetexturetransform2")
+        bumpTransform = try? document.matrix(named:"$bumptransform")
+        // LightmappedGeneric's static skip rules exclude SEAMLESS + DETAIL
+        // or masked blending. Keep their authored UVs in those combinations.
+        seamlessScale = mapped && (try? document.string(named:"$detail")) == nil &&
+            (try? document.string(named:"$blendmodulatetexture")) == nil ? scalar("$seamless_scale",0) : 0
         bump = normal("$bumpmap")
         bump2 = bump == nil ? nil : normal("$bumpmap2")
+        diffuseBump = !flag("$nodiffusebumplighting")
+        maskedBlending = flag("$maskedblending")
+        let hasDetail = (try? document.string(named:"$detail")) != nil
+        let hasSecondBase = (try? document.string(named:"$basetexture2")) != nil
+        let canMask = mapped && bump2 != nil && !hasDetail && !hasSecondBase &&
+            !flag("$selfillum") && !noEnvBase && seamlessScale == 0 && !flag("$ssbump")
+        bumpMask = canMask ? (try? document.string(named:"$bumpmask")) : nil
+        warp = mapped && !hasDetail && bump2 == nil && seamlessScale == 0
+            ? (try? document.string(named:"$lightwarptexture")) : nil
+        normalAlphaMask = bump != nil && flag("$normalmapalphaenvmapmask")
+        baseAlphaMask = bump == nil && !flag("$selfillum") && flag("$basealphaenvmapmask")
+        mask = environment != nil && bump2 == nil && !normalAlphaMask && !baseAlphaMask
+            ? (try? document.string(named:"$envmapmask")) : nil
+        auxiliaryTransform = try? document.matrix(named:bump2 == nil ? "$envmapmasktransform" : "$bumptransform2")
         selfShadowed = flag("$ssbump")
         unlit = document.shader.lowercased() == "unlitgeneric"
         noFog = flag("$nofog")
@@ -150,7 +193,8 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
         } else {
             selfIllumTint = nil
         }
-        if bump == nil && !unlit && !noFog && alphaTest == nil && selfIllumTint == nil { return nil }
+        if bump == nil && !unlit && !noFog && alphaTest == nil && selfIllumTint == nil &&
+            seamlessScale == 0 && baseTransform == nil && baseTransform2 == nil && environment == nil && warp == nil && !maskedBlending { return nil }
     }
 }
 
@@ -521,6 +565,26 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
     }
 
     /// Use the same bounded VMT loader and Patch include policy as Water.
+    /// VBSP emits a material patch per probe. Read its actual replacement so
+    /// merged base textures never substitute the viewer's nearest cubemap.
+    public func worldProbePath(named name: String) throws -> String? {
+        guard name.lowercased().hasPrefix("maps/"), let path = try Self.normalizedMaterialPath(name),
+              let doc = try loadVMTDocument(logicalPath:path), let env = try doc.string(named:"$envmap"),
+              let texture = try Self.normalizedVTFPath(env), texture.lowercased().hasPrefix("materials/maps/")
+        else { return nil }
+        return texture.lowercased()
+    }
+
+    public func worldProbe(path: String) throws -> SourceStudioCube? {
+        guard let path = try Self.normalizedVTFPath(path),path.hasPrefix("materials/maps/"),
+              let filename = path.split(separator:"/").last, filename.first == "c",filename.hasSuffix(".vtf")
+        else { return nil }
+        let parts = filename.dropFirst().dropLast(4).split(separator:"_")
+        guard parts.count == 3, let x = Int32(parts[0]), let y = Int32(parts[1]), let z = Int32(parts[2]),
+              let bytes = try load(path), bytes.count <= 8_388_608 else { return nil }
+        return try .init(origin:.init(Float(x),Float(y),Float(z)),data:bytes)
+    }
+
     public func resolveReflectiveGlass(named name: String) throws -> SourceVMTDocument? {
         guard let path = try Self.normalizedMaterialPath(name),
               let doc = try loadVMTDocument(logicalPath:path),

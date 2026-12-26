@@ -2876,8 +2876,21 @@ final class GModGameSessionModel: ObservableObject {
             }
             return resolution
         }
+        var probeCache: [String:SourceStudioCube] = [:]
+        var probeBudget = 16 * 1024 * 1024
+        func probe(_ patch: String?) -> SourceStudioCube? {
+            let reader = textureResolver.sourceMaterialResolver
+            guard let patch, let path = try? reader.worldProbePath(named:patch) else { return nil }
+            if let cached = probeCache[path] { return cached }
+            guard probeBudget > 0, let cube = try? reader.worldProbe(path:path) else { return nil }
+            let cost = cube.faces.reduce(0) { $0 + $1.rgbaBytes.count }
+            guard cost <= probeBudget else { return nil }
+            probeBudget -= cost
+            probeCache[path] = cube
+            return cube
+        }
         func resolveWorldTerrainMaterial(
-            named name: String
+            named name: String, patch: String?
         ) -> GModMetalWorldTerrainMaterial? {
             guard let resolved = try? textureResolver
                 .resolveWorldTerrainMaterial(named: name) else {
@@ -2902,6 +2915,9 @@ final class GModGameSessionModel: ObservableObject {
                 lighting: resolved.lighting,
                 bump: resolved.bump.map(retainTerrainResolution),
                 bump2: resolved.bump2.map(retainTerrainResolution),
+                mask: resolved.mask.map(retainTerrainResolution),
+                bumpMaskOrWarp: resolved.bumpMaskOrWarp.map(retainTerrainResolution),
+                probe: resolved.lighting?.environment == nil ? nil : probe(patch),
                 detail: detail,
                 vertexTransition: transition
             )
@@ -2926,7 +2942,7 @@ final class GModGameSessionModel: ObservableObject {
                 return GModMetalReflectiveGlass(doc)
             } : nil
             let terrainMaterial = waterSurface == nil && glass == nil
-                ? range.materialName.flatMap(resolveWorldTerrainMaterial(named:))
+                ? range.materialName.flatMap { resolveWorldTerrainMaterial(named:$0,patch:range.sourceMaterialNames.first) }
                 : nil
             let materialResolution: GModMetalWorldMaterialResolution
             if glass != nil {
@@ -2954,7 +2970,8 @@ final class GModGameSessionModel: ObservableObject {
                 terrainMaterial: terrainMaterial,
                 renderLayer: renderLayer,
                 isDisplacement: range.isDisplacement,
-                glass: glass
+                glass: glass,
+                movingModel: range.movingModel
             )
         }
         func metalVisibility(
@@ -3074,7 +3091,8 @@ final class GModGameSessionModel: ObservableObject {
                 identifier: "\(meshIdentifier):lightmap",
                 width: $0.width,
                 height: $0.height,
-                linearRGBA16Float: $0.linearRGBA16Float
+                linearRGBA16Float: $0.linearRGBA16Float,
+                tiles: $0.tiles
             )
         }
         let lightmapAtlasStatus: GModMetalWorldLightmapAtlasStatus

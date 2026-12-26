@@ -203,6 +203,8 @@ public final class GModMetalSurfaceSourceMaterialResolver:
         return GModMetalWorldTerrainMaterial(
             lighting: lighting, bump: lighting?.bump.map(textureResolution),
             bump2: lighting?.bump2.map(textureResolution),
+            mask: lighting?.mask.map(textureResolution),
+            bumpMaskOrWarp: (lighting?.bumpMask ?? lighting?.warp).map(textureResolution),
             detail: detail,
             vertexTransition: vertexTransition
         )
@@ -339,7 +341,7 @@ public final class GModMetalSurfaceSourceMaterialResolver:
         return bitmap
     }
 
-    private static func makeUVTransform(
+    static func makeUVTransform(
         _ source: SourceVMTMatrix?,
         scale: Float
     ) -> GModMetalWorldUVTransform? {

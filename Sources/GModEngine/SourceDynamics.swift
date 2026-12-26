@@ -36,6 +36,11 @@ public struct SourceDynamicsFrame: Equatable, Sendable {
     public internal(set) var studio: [SourceStudioRigPose] = []
     public internal(set) var shadowControl: SourceShadowControl?
     public var flashlight: SourceFlashlight?
+    public var projectors: [SourceFlashlight] = []
+    public var brushes = SourceBrushFrame()
+    public var activeProjectors: [SourceFlashlight] {
+        Array(((flashlight.map { [$0] } ?? []) + projectors).prefix(SourceFlashlight.maximumLights))
+    }
     public func lit(in map: SourceBSP, reflections: SourceStudioReflectionLibrary? = nil) -> Self {
         guard !pieces.isEmpty else { return self }
         if !studio.isEmpty {
