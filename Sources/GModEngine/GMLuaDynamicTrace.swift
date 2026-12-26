@@ -291,6 +291,11 @@ public enum GMLuaDynamicTraceEngine {
     ) throws -> SourceGameTrace {
         switch request.kind {
         case .line:
+            if candidate.hullCollision != nil && !candidate.studioHitboxes.contains(where: {
+                !$0.contents.intersection(request.mask).isEmpty
+            }) {
+                return try traceHull(request,candidate:candidate,tolerance:tolerance)
+            }
             return try traceLine(
                 request,
                 candidate: candidate,

@@ -24,6 +24,7 @@ public final class SourceStudioReflectionLibrary {
         let point: SourceVector3
         let path: String
     }
+    public let shadows: SourceShadowControl
     private let pak: SourceBSPPakFileSystem
     private let samples: [Sample]
     private var cache: [String:SourceStudioCube] = [:]
@@ -32,6 +33,7 @@ public final class SourceStudioReflectionLibrary {
     public var count: Int { samples.count }
 
     public init(map: SourceBSP, pak: SourceBSPPakFileSystem) {
+        self.shadows = .init(map: map)
         self.pak = pak
         guard let data = try? map.lump(at:42).data, data.count <= 16*4096, data.count % 16 == 0 else {
             samples = []

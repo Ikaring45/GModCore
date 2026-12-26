@@ -172,14 +172,45 @@ extension SourceIVPRigState {
 #endif
 
 public extension SourceDeterministicPhysicsEnvironment {
+    #if canImport(PADIVP)
+    private func castStudio(_ rig: SourceIVPRigState, kind: SourceStudioRig.Kind, by delta: SourceVector3,
+                            ivp: SourceIVPSimulation) throws -> SourcePhysicsQueryHitSnapshot? {
+        let car = rig.car.map { [$0.body] } ?? []
+        let figure = rig.figure.map { $0.body }
+        let props = bodies.values.sorted {
+            let a = $0.bodyID, b = $1.bodyID
+            return a.entityIdentity == b.entityIdentity ? a.solidIndex < b.solidIndex :
+                a.entityIdentity.handle < b.entityIdentity.handle
+        }
+        return try ivp.cast(kind == .vehicle ? car : figure, by: delta,
+                            against: props + (kind == .vehicle ? figure : car))
+    }
+    #endif
+
+    /// Earliest blocking contact while translating a live Studio rig.
+    /// The returned position is that of the first blocked solid's origin.
+    func sweepStudioDynamics(_ kind: SourceStudioRig.Kind, by delta: SourceVector3) throws
+        -> SourcePhysicsQueryHitSnapshot? {
+        #if canImport(PADIVP)
+        guard let ivp else { throw SourceDynamicsError.nativePhysicsUnavailable }
+        return try castStudio(ivp.rig, kind: kind, by: delta, ivp: ivp)
+        #else
+        throw SourceDynamicsError.nativePhysicsUnavailable
+        #endif
+    }
+
     func spawnStudioDynamics(_ model: SourceStudioRig, at pose: SourceEntityTransform,
-                             velocity: SourceVector3 = .zero) throws {
+                             velocity: SourceVector3 = .zero, checkPlacement: Bool = false) throws {
         #if canImport(PADIVP)
         guard let ivp else { throw SourceDynamicsError.nativePhysicsUnavailable }
         var staged = ivp.rig
         switch model.kind {
         case .vehicle: try staged.installStudioCar(model, at: pose)
         case .ragdoll: try staged.installStudioRagdoll(model, at: pose, velocity: velocity)
+        }
+        if checkPlacement, try castStudio(staged, kind: model.kind, by: .zero, ivp: ivp) != nil {
+            // Reject the transaction without disturbing the running rig.
+            throw SourceDynamicsError.obstructed
         }
         ivp.discardWorld()
         ivp.rig = staged

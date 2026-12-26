@@ -124,7 +124,37 @@ public struct GMLuaSourceWorldVertexTransitionParameters: Sendable, Equatable {
 /// Complete static result shared by GLua resource handles and renderer adapters.
 /// `rgbaBytes == nil` is intentional for real VMTs whose base texture is an
 /// engine render target or is absent from the mounted search paths.
+public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
+    public let bump, bump2: String?
+    public let selfShadowed, unlit: Bool
+    public let alphaTest: Float?
+    public let selfIllumTint: SourceVector3?
+
+    init?(_ document: SourceVMTDocument) {
+        func flag(_ name: String) -> Bool { (try? document.boolean(named:name)) == true }
+        func normal(_ name: String) -> String? {
+            guard !flag("$nodiffusebumplighting"), let path = try? document.string(named:name),
+                  !path.isEmpty else { return nil }
+            return path
+        }
+        bump = normal("$bumpmap")
+        bump2 = bump == nil ? nil : normal("$bumpmap2")
+        selfShadowed = flag("$ssbump")
+        unlit = document.shader.lowercased() == "unlitgeneric"
+        let cutoff = (try? document.number(named:"$alphatestreference")) ?? 0
+        alphaTest = flag("$alphatest") ? (cutoff > 0 ? Float(min(1,cutoff)) : 0.5) : nil
+        if flag("$selfillum") {
+            let c = (try? document.vector(named:"$selfillumtint",componentCount:3...3)) ?? [1,1,1]
+            selfIllumTint = .init(Float(c[0]), Float(c[1]), Float(c[2]))
+        } else {
+            selfIllumTint = nil
+        }
+        if bump == nil && !unlit && alphaTest == nil && selfIllumTint == nil { return nil }
+    }
+}
+
 public struct GMLuaResolvedSourceMaterial: Sendable, Equatable {
+    public let surfaceLighting: GMLuaSourceSurfaceLighting?
     public let metadata: GMLuaMaterialMetadata
     /// Tightly packed, top-left-origin, straight-alpha RGBA8 mip zero pixels.
     public let rgbaBytes: Data?
@@ -147,6 +177,7 @@ public struct GMLuaResolvedSourceMaterial: Sendable, Equatable {
         sourceTextureFlags: SourceVTFTextureFlags? = nil,
         mipImages: [SourceVTFDecodedImage] = [],
         entityColorProxies: [GMLuaSourceEntityColorProxy] = [],
+        surfaceLighting: GMLuaSourceSurfaceLighting? = nil,
         detailParameters: GMLuaSourceDetailMaterialParameters? = nil,
         worldVertexTransitionParameters:
             GMLuaSourceWorldVertexTransitionParameters? = nil
@@ -156,6 +187,7 @@ public struct GMLuaResolvedSourceMaterial: Sendable, Equatable {
         self.sourceTextureFormat = sourceTextureFormat
         self.sourceTextureFlags = sourceTextureFlags
         self.entityColorProxies = entityColorProxies
+        self.surfaceLighting = surfaceLighting
         self.detailParameters = detailParameters
         self.worldVertexTransitionParameters =
             worldVertexTransitionParameters
@@ -652,6 +684,7 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
             sourceTextureFlags: vtf.flags,
             mipImages: mipImages,
             entityColorProxies: entityColorProxies,
+            surfaceLighting: GMLuaSourceSurfaceLighting(document),
             detailParameters: detailParameters,
             worldVertexTransitionParameters: worldVertexTransitionParameters
         )

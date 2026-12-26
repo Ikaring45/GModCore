@@ -961,8 +961,8 @@ struct GModWorldRenderMeshAllocationEstimate: Sendable, Equatable {
 /// Each ordinary face keeps its own vertices so its plane normal remains
 /// exact. Displacement faces expand Source's real oriented power grid, vector
 /// field, recursive triangle topology, base UVs, and displacement lightmap UVs.
-/// The atlas combines the initial light styles on each base plane. The
-/// directional bump planes and later style updates are not baked here.
+/// The atlas combines the initial light styles on each base plane.
+/// Directional bump planes use the same HDR atlas when the map budget permits.
 /// Per-view selection uses BSP visibility rows and frustum planes.
 public struct GModWorldRenderMesh: Sendable, Equatable {
     public let vertices: [GModWorldRenderVertex]
@@ -977,6 +977,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
     public let worldVisibility: GModWorldVisibility?
     public let sky3DVisibility: GModWorldSky3DVisibility?
     public let lightmapAtlas: GModWorldLightmapAtlas?
+    public let shadowControl: SourceShadowControl?
     public let environmentLighting: GModWorldEnvironmentLighting?
     public let sunSprites: [GModWorldSunSprite]
     public let diagnostics: GModWorldRenderMeshDiagnostics
@@ -994,6 +995,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
         worldVisibility: GModWorldVisibility? = nil,
         sky3DVisibility: GModWorldSky3DVisibility? = nil,
         lightmapAtlas: GModWorldLightmapAtlas? = nil,
+        shadowControl: SourceShadowControl? = nil,
         environmentLighting: GModWorldEnvironmentLighting? = nil,
         sunSprites: [GModWorldSunSprite] = [],
         diagnostics: GModWorldRenderMeshDiagnostics
@@ -1010,6 +1012,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
         self.worldVisibility = worldVisibility
         self.sky3DVisibility = sky3DVisibility
         self.lightmapAtlas = lightmapAtlas
+        self.shadowControl = shadowControl
         self.environmentLighting = environmentLighting
         self.sunSprites = sunSprites
         self.diagnostics = diagnostics
@@ -1506,6 +1509,28 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             skybox = nil
         }
 
+        // Pack all four directions next to each other with independent
+        // gutters. Tallest-first shelves avoid wasting most of the device
+        // budget on narrow faces. Keep the original layout for small budgets.
+        var directional = LightmapAtlasLayout()
+        var remap: [Int:LightmapAtlasPlacement] = [:]
+        if ignoredBumpLightFaces > 0 && !lightmapLayout.hasUnplaceableWidth {
+            let ordered = lightmapLayout.entries.sorted { a,b in
+                a.lightmap.height == b.lightmap.height ? a.faceIndex < b.faceIndex :
+                    a.lightmap.height > b.lightmap.height
+            }
+            for e in ordered {
+                remap[e.placement.index] = directional.append(faceIndex:e.faceIndex, lightmap:e.lightmap,
+                                                               planes:e.lightmap.bumpSampleCount)
+            }
+            if !directional.hasUnplaceableWidth && directional.requiredHeight <= LightmapAtlasLayout.maximumHeight &&
+                UInt64(directional.requiredHeight * LightmapAtlasLayout.width * 8) <= allocationPolicy.maximumLightmapAtlasByteCount {
+                lightmapLayout = directional
+                ignoredBumpLightFaces = 0
+            } else {
+                remap.removeAll()
+            }
+        }
         let lightmapResult = Self.makeLightmapAtlas(
             from: lightmapLayout, bsp: bsp, styleWeights: lightStyles,
             allocationPolicy: allocationPolicy
@@ -1516,14 +1541,15 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             vertices = zip(vertices, pendingLightmapCoordinates).map { vertex, pending in
                 let atlasCoordinate: GModWorldTextureCoordinate?
                 if let pending {
+                    let surface = remap[pending.placement.index] ?? pending.placement
                     atlasCoordinate = GModWorldTextureCoordinate(
                         u: (
-                            Float(pending.placement.contentX) +
-                                pending.local.u * Float(pending.placement.width)
+                            Float(surface.contentX) +
+                                pending.local.u * Float(surface.width)
                         ) / Float(lightmapAtlas.width),
                         v: (
-                            Float(pending.placement.contentY) +
-                                pending.local.v * Float(pending.placement.height)
+                            Float(surface.contentY) +
+                                pending.local.v * Float(surface.height)
                         ) / Float(lightmapAtlas.height)
                     )
                 } else {
@@ -1722,6 +1748,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             worldVisibility: worldVisibility,
             sky3DVisibility: sky3DVisibility,
             lightmapAtlas: lightmapAtlas,
+            shadowControl: .init(map: bsp),
             environmentLighting: environmentLightingResult.lighting,
             sunSprites: sunSpriteResult.sprites,
             diagnostics: GModWorldRenderMeshDiagnostics(
@@ -2319,6 +2346,8 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
     }
 
     private struct LightmapAtlasPlacement {
+        let index: Int
+        let planes: Int
         let contentX: Int
         let contentY: Int
         let width: Int
@@ -2352,9 +2381,10 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
 
         mutating func append(
             faceIndex: Int,
-            lightmap: SourceBSPFaceLightmap
+            lightmap: SourceBSPFaceLightmap,
+            planes: Int = 1
         ) -> LightmapAtlasPlacement? {
-            let expandedWidth = lightmap.width + 2
+            let expandedWidth = (lightmap.width + 2) * planes
             let expandedHeight = lightmap.height + 2
             guard expandedWidth <= Self.width else {
                 requiredWidth = Swift.max(requiredWidth, expandedWidth)
@@ -2367,6 +2397,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                 shelfHeight = 0
             }
             let placement = LightmapAtlasPlacement(
+                index: entries.count, planes: planes,
                 contentX: cursorX + 1,
                 contentY: cursorY + 1,
                 width: lightmap.width,
@@ -2487,18 +2518,19 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                 y: Int,
                 red: Float,
                 green: Float,
-                blue: Float
+                blue: Float,
+                strideBits: UInt16
             ) {
                 let component = (y * width + x) * 4
                 texels[component] = halfBits(red)
                 texels[component + 1] = halfBits(green)
                 texels[component + 2] = halfBits(blue)
-                texels[component + 3] = one
+                texels[component + 3] = strideBits
             }
 
             for y in 0..<3 {
                 for x in 0..<3 {
-                    write(x: x, y: y, red: 1, green: 1, blue: 1)
+                    write(x: x, y: y, red: 1, green: 1, blue: 1, strideBits: one)
                 }
             }
             for entry in layout.entries {
@@ -2507,25 +2539,23 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                 let weights: [Float] = styles.enumerated().map { i, id in
                     Int(id) < styleWeights.count ? styleWeights[Int(id)] : (i == 0 ? 1 : 0)
                 }
-                guard let plane = entry.lightmap.basePlane(weights: weights) else { continue }
-                for expandedY in 0..<(placement.height + 2) {
-                    let sampleY = Swift.min(
-                        placement.height - 1,
-                        Swift.max(0, expandedY - 1)
-                    )
-                    for expandedX in 0..<(placement.width + 2) {
-                        let sampleX = Swift.min(
-                            placement.width - 1,
-                            Swift.max(0, expandedX - 1)
-                        )
-                        let color = plane[sampleY * placement.width + sampleX]
-                        write(
-                            x: placement.contentX + expandedX - 1,
-                            y: placement.contentY + expandedY - 1,
-                            red: color.x,
-                            green: color.y,
-                            blue: color.z
-                        )
+                let stride = placement.width + 2
+                // Alpha is unused by world lighting. Store the horizontal UV
+                // increment exactly as a half (denominator 2048). A value of
+                // 1 denotes a single base plane, including the white fallback.
+                let strideBits = placement.planes == 4
+                    ? Float16(Float(stride)/Float(width)).bitPattern.littleEndian : one
+                for direction in 0..<placement.planes {
+                    guard let plane = entry.lightmap.basePlane(weights:weights,bumpSample:direction) else { continue }
+                    for expandedY in 0..<(placement.height + 2) {
+                        let y = Swift.min(placement.height - 1,Swift.max(0,expandedY - 1))
+                        for expandedX in 0..<stride {
+                            let x = Swift.min(placement.width - 1,Swift.max(0,expandedX - 1))
+                            let color = plane[y * placement.width + x]
+                            write(x:placement.contentX + direction * stride + expandedX - 1,
+                                  y:placement.contentY + expandedY - 1,
+                                  red:color.x,green:color.y,blue:color.z,strideBits:strideBits)
+                        }
                     }
                 }
             }

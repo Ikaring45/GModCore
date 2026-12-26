@@ -80,7 +80,7 @@ extension GModStudioModelRepository {
         var remaining = 96 * 1024 * 1024
         func texture(_ key: String) throws -> SourceVTFDecodedImage {
             let name = key.lowercased().replacingOccurrences(of: "\\", with: "/")
-            guard name.hasPrefix("models/"), !name.contains("..") else { throw SourceStudioRig.Failure.malformed(key) }
+            guard (name.hasPrefix("models/") || name.hasPrefix("detail/")), !name.contains("..") else { throw SourceStudioRig.Failure.malformed(key) }
             if let existing = textures[name] { return existing }
             let file = try SourceVTFFile(data: bytes("materials/"+name+".vtf", 33_554_432))
             guard file.width <= 4096, file.height <= 4096, file.width * file.height <= remaining / 4 else {
@@ -134,7 +134,9 @@ extension GModStudioModelRepository {
                 environmentNormalAlpha: flags["$normalmapalphaenvmapmask"] == "1",
                 baseAlphaPhong: flags["$basemapalphaphongmask"] == "1", rimMask: flags["$rimmask"] == "1",
                 rimPower: max(1,value("$rimlightexponent",4)),
-                rimBoost: flags["$rimlight"] == "1" ? value("$rimlightboost",1) : 0))
+                rimBoost: flags["$rimlight"] == "1" ? value("$rimlightboost",1) : 0,
+                effects: .init(shader: root.key, flags: flags,
+                    emissionMask: flags["$selfillummask"].map(texture), detail: flags["$detail"].map(texture))))
         }
         return try SourceStudioRig(kind: kind, path: path, asset: asset, vertices: vertices,
             indices: render.indices, materials: materials, vehicleScript: script)

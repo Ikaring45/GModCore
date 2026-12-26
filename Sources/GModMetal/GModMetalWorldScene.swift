@@ -1153,13 +1153,21 @@ public struct GModMetalWorldVertexTransitionMaterial: Sendable, Equatable {
 }
 
 public struct GModMetalWorldTerrainMaterial: Sendable, Equatable {
+    public let lighting: GMLuaSourceSurfaceLighting?
+    public let bump, bump2: GModMetalWorldMaterialResolution?
     public let detail: GModMetalWorldDetailMaterial?
     public let vertexTransition: GModMetalWorldVertexTransitionMaterial?
 
     public init(
+        lighting: GMLuaSourceSurfaceLighting? = nil,
+        bump: GModMetalWorldMaterialResolution? = nil,
+        bump2: GModMetalWorldMaterialResolution? = nil,
         detail: GModMetalWorldDetailMaterial? = nil,
         vertexTransition: GModMetalWorldVertexTransitionMaterial? = nil
     ) {
+        self.lighting = lighting
+        self.bump = bump
+        self.bump2 = bump2
         self.detail = detail
         self.vertexTransition = vertexTransition
     }
@@ -2056,6 +2064,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
     public let materialDiagnostics: GModMetalWorldMaterialDiagnostics
     public let lightmapAtlas: GModMetalWorldLightmapAtlas?
     public let lightmapDiagnostics: GModMetalWorldLightmapDiagnostics
+    public let shadowControl: SourceShadowControl?
     public let environmentLighting: GModMetalWorldEnvironmentLighting?
     public let sunSprites: [GModMetalWorldSunSprite]
     public let worldFog: GModMetalWorldSky3DFog?
@@ -2098,6 +2107,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         materialRanges: [GModMetalWorldMaterialRange] = [],
         lightmapAtlas: GModMetalWorldLightmapAtlas? = nil,
         lightmapDiagnostics: GModMetalWorldLightmapDiagnostics = .init(),
+        shadowControl: SourceShadowControl? = nil,
         environmentLighting: GModMetalWorldEnvironmentLighting? = nil,
         sunSprites: [GModMetalWorldSunSprite] = [],
         worldFog: GModMetalWorldSky3DFog? = nil,
@@ -2132,6 +2142,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         self.materialDiagnostics = Self.makeMaterialDiagnostics(materialRanges)
         self.lightmapAtlas = lightmapAtlas
         self.lightmapDiagnostics = lightmapDiagnostics
+        self.shadowControl = shadowControl
         self.environmentLighting = environmentLighting
         self.sunSprites = sunSprites
         self.worldFog = worldFog
@@ -2172,6 +2183,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
             materialRanges: materialRanges,
             lightmapAtlas: lightmapAtlas,
             lightmapDiagnostics: lightmapDiagnostics,
+            shadowControl: shadowControl,
             environmentLighting: environmentLighting,
             sunSprites: sunSprites,
             worldFog: worldFog,
@@ -2209,6 +2221,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         materialRanges: [GModMetalWorldMaterialRange],
         lightmapAtlas: GModMetalWorldLightmapAtlas?,
         lightmapDiagnostics: GModMetalWorldLightmapDiagnostics,
+        shadowControl: SourceShadowControl?,
         environmentLighting: GModMetalWorldEnvironmentLighting?,
         sunSprites: [GModMetalWorldSunSprite],
         worldFog: GModMetalWorldSky3DFog?,
@@ -2235,6 +2248,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         self.materialDiagnostics = Self.makeMaterialDiagnostics(materialRanges)
         self.lightmapAtlas = lightmapAtlas
         self.lightmapDiagnostics = lightmapDiagnostics
+        self.shadowControl = shadowControl
         self.environmentLighting = environmentLighting
         self.sunSprites = sunSprites
         self.worldFog = worldFog

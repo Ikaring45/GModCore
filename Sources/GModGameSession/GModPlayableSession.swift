@@ -648,7 +648,7 @@ public final class GModPlayableSession {
             let origin = base + (vehicle ? .zero : right * 75)
             let pose = SourceEntityTransform(origin: origin + SourceVector3(0,0,vehicle ? 12 : 28),
                                              angles: .init(yaw: yaw - 90))
-            try physicsEnvironment.spawnStudioDynamics(model, at: pose, velocity: vehicle ? .zero : forward * 48)
+            try physicsEnvironment.spawnStudioDynamics(model, at: pose, velocity: vehicle ? .zero : forward * 48, checkPlacement: true)
             studioRigs[kind] = model
             if studioReflections == nil { studioReflections = .init(map: bsp, pak: mapPakFileSystem) }
             return 1
@@ -1816,7 +1816,9 @@ public final class GModPlayableSession {
         let desired = focus - angles.sourceBasis.forward * (authored == nil ? 208 : 348)
         let ray = SourceRay(start: focus, end: desired, mins: .init(-4,-4,-4), maxs: .init(4,4,4))
         let trace = try bsp.traceWorld(ray, mask: SourceMasks.playerSolidBrushOnly)
-        return SourceEntityTransform(origin: trace.endPosition, angles: angles)
+        let props = try physicsEnvironment.clipDynamicBodies(ray, excludingVehicle: true)
+        let nearest = props.fraction < trace.fraction ? props : trace
+        return SourceEntityTransform(origin: nearest.endPosition, angles: angles)
     }
 
     /// Runs one Source SERVER fixed tick, drains its queued realm traffic, and
@@ -1930,6 +1932,7 @@ public final class GModPlayableSession {
         let serverReport = try sourceAdapter.runServerFixedTick()
         try advanceCanonicalWeaponAnimations()
         let physicsInputs = try sourceAdapter.prepareCanonicalPropPhysicsStep()
+        physicsEnvironment.updateCollisionGroups(physicsInputs)
         let propPhysics = try propPhysicsCoordinator.step(
             inputs: physicsInputs,
             simulationTick: UInt64(sourceAdapter.serverGlobals.tickCount)

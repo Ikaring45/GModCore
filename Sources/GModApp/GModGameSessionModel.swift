@@ -2899,6 +2899,9 @@ final class GModGameSessionModel: ObservableObject {
                 )
             }
             return GModMetalWorldTerrainMaterial(
+                lighting: resolved.lighting,
+                bump: resolved.bump.map(retainTerrainResolution),
+                bump2: resolved.bump2.map(retainTerrainResolution),
                 detail: detail,
                 vertexTransition: transition
             )
@@ -3123,6 +3126,7 @@ final class GModGameSessionModel: ObservableObject {
                     mesh.diagnostics.ignoredBumpLightFaceCount,
                 clampedChannelCount: mesh.lightmapAtlas?.clampedChannelCount ?? 0
             ),
+            shadowControl: mesh.shadowControl,
             environmentLighting: environmentLighting,
             sunSprites: sunSprites,
             worldFog: metalSky3DFog(mesh.worldFog),

@@ -1,5 +1,8 @@
 #if canImport(PADIVP)
 import PADIVP
+#if canImport(PADSourceRuntime)
+import PADSourceRuntime
+#endif
 import Foundation
 
 /// The native environment is confined to the same command lane as the
@@ -30,6 +33,14 @@ final class SourceIVPSimulation {
     private let materials: SourcePhysicsMaterialTable
     private var world: OpaquePointer?
     var rig = SourceIVPRigState()
+    var propGroups: [SourceCanonicalEntityIdentity:Int32] = [:] {
+        didSet { if propGroups != oldValue { discardWorld() } }
+    }
+
+    func group(of id: ID) -> Int32 {
+        if id == rig.car?.body.bodyID { return 7 } // COLLISION_GROUP_VEHICLE
+        return propGroups[id.entityIdentity] ?? 0
+    }
     private var stepsPerTick: Int { rig.figureModel == nil ? 1 : 3 }
     private var previous: [ID: Body] = [:]
     private var jointIDs = Set<CID>()
@@ -206,13 +217,53 @@ final class SourceIVPSimulation {
                 materialIndex: material >= 0 ? material : (hit.material >= 0 ? Int(hit.material) : nil),
                 startedSolid: hit.startedSolid != 0, allSolid: hit.allSolid != 0)
         }
+        let mask = SourceContents(rawValue:query.contentsMask)
         for body in eligible {
+            let contents: SourceContents = body.motionType == .staticBody ? .solid : [.solid,.moveable]
+            guard !mask.intersection(contents).isEmpty,
+                  SourceNativeRuntime.shouldCollide(query.collisionGroup,group(of:body.bodyID)) else { continue }
             try test(surface(for: body), body.transform, body.bodyID, body.materialIndex)
         }
         if includeWorld, let scene {
             try buildTerrain(scene)
             for (material, surface) in terrain {
                 try test(surface, scene.transform, scene.bodyID, Int(material))
+            }
+        }
+        return best
+    }
+
+    // Translate actual oriented PHY solids. Body origins are independent
+    // for a ragdoll, so every segment receives the same world-space delta.
+    func cast(_ moving: [Body], by delta: SourceVector3, against targets: [Body]) throws
+        -> SourcePhysicsQueryHitSnapshot? {
+        if let scene { try buildTerrain(scene) }
+        var best: SourcePhysicsQueryHitSnapshot?
+        for body in moving where body.isCollisionEnabled {
+            let collider = try surface(for: body)
+            let start = body.transform.origin
+            let rotation = SourcePhysicsConstraintQuaternion(body.transform.angles).ivp
+            func visit(_ target: Surface, _ pose: SourceEntityTransform, _ id: ID, _ material: Int) throws {
+                var raw = PADIVPTrace()
+                guard PADIVPSweepCollide(collider.handle, rotation, start.ivp, (start + delta).ivp,
+                        target.handle, pose.origin.ivp, SourcePhysicsConstraintQuaternion(pose.angles).ivp,
+                        &raw) != 0 else { throw Failure.invalidStep }
+                guard raw.fraction < (best?.fraction ?? 1) else { return }
+                best = try SourcePhysicsQueryHitSnapshot(bodyID: id, fraction: raw.fraction,
+                    position: start + delta * raw.fraction, normal: SourceVector3(raw.normal),
+                    materialIndex: material >= 0 ? material : (raw.material >= 0 ? Int(raw.material) : nil),
+                    startedSolid: raw.startedSolid != 0, allSolid: raw.allSolid != 0)
+            }
+            if let scene {
+                for (index, surface) in terrain {
+                    try visit(surface, scene.transform, scene.bodyID, Int(index))
+                    if best?.fraction == 0 { return best }
+                }
+            }
+            for other in targets where other.isCollisionEnabled {
+                guard SourceNativeRuntime.shouldCollide(group(of: body.bodyID), group(of: other.bodyID)) else { continue }
+                try visit(surface(for: other), other.transform, other.bodyID, other.materialIndex)
+                if best?.fraction == 0 { return best }
             }
         }
         return best
@@ -261,6 +312,7 @@ final class SourceIVPSimulation {
         description.drag = value.isDragEnabled && value.isDynamic ? 1 : 0
         guard let material = Int32(exactly: value.materialIndex) else { throw Failure.body }
         description.material = material
+        description.collisionGroup = group(of: value.bodyID)
         guard PADIVPAdd(env, slot, shape.handle, &description) != 0,
               PADIVPSetBuoyancy(env, slot, value.buoyancyRatio.explicitValue ?? 1) != 0 else { throw Failure.body }
     }
@@ -285,6 +337,9 @@ final class SourceIVPSimulation {
             throw Failure.environment
         }
         world = env
+        #if canImport(PADSourceRuntime)
+        guard PADIVPSetGroupPolicy(env,PADSourceShouldCollide) != 0 else { throw Failure.environment }
+        #endif
         surfaces = surfaces.filter { bodies[$0.key] != nil }
         for (isWorld, table) in [(Int32(1), worldProperties), (Int32(0), runtimeProperties)] {
             for (key, material) in table {

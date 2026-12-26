@@ -7,6 +7,7 @@ public final class SourceStudioRig: Sendable, Equatable {
     public enum Kind: Sendable { case vehicle, ragdoll }
     public enum Failure: Error { case missing(String), malformed(String), unsupported(String) }
     public struct Material: Sendable {
+        public let effects: SourceStudioEffects
         public let firstIndex, count: Int
         public let base: SourceVTFDecodedImage
         public let bump, exponent: SourceVTFDecodedImage?
@@ -21,7 +22,9 @@ public final class SourceStudioRig: Sendable, Equatable {
                     bump: SourceVTFDecodedImage?, exponent: SourceVTFDecodedImage?, boost: Float,
                     power: Float, fresnel: SourceVector3, translucent: Bool, halfLambert: Bool,
                     tint: SourceVector3, environmentTint: SourceVector3, environmentMask: SourceVTFDecodedImage?,
-                    environmentNormalAlpha: Bool, baseAlphaPhong: Bool, rimMask: Bool, rimPower: Float, rimBoost: Float) {
+                    environmentNormalAlpha: Bool, baseAlphaPhong: Bool, rimMask: Bool, rimPower: Float, rimBoost: Float,
+                    effects: SourceStudioEffects = .init()) {
+            self.effects = effects
             self.firstIndex = firstIndex
             self.count = count
             self.base = base
@@ -30,7 +33,7 @@ public final class SourceStudioRig: Sendable, Equatable {
             self.boost = boost
             self.power = power
             self.fresnel = fresnel
-            self.translucent = translucent
+            self.translucent = translucent || effects.additive || effects.opacity < 1
             self.halfLambert = halfLambert
             self.tint = tint
             self.environmentTint = environmentTint
@@ -50,6 +53,7 @@ public final class SourceStudioRig: Sendable, Equatable {
     public let materials: [Material]
     public let bones: [SourceStudioBone]
     public let solids: [SourceStudioSolid]
+    let shadowBounds: [SourceShadowBounds]
     let vehicle: SourceStudioVehicle?
     let bind: [SourceStudioMatrix3x4]
     let physics: [SourceKeyValuesParser.Entry]
@@ -89,6 +93,7 @@ public final class SourceStudioRig: Sendable, Equatable {
         self.indices = indices
         self.materials = materials
         bones = model.bones
+        shadowBounds = SourceShadowBounds.build(vertices, count: model.bones.count)
         bind = model.defaultBoneToWorld()
         vehicle = try kind == .vehicle ? SourceStudioVehicle(payload: asset.renderPayload) : nil
         physics = values

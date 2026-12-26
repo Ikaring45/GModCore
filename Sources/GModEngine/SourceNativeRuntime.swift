@@ -5,6 +5,16 @@ import PADSourceRuntime
 
 /// Identifies the actual compiled backend, independent of map/content versions.
 public enum SourceNativeRuntime {
+    /// Shared CGameRules policy for dynamic entity pairs. BSP world solids
+    /// are independent of this policy, including Sandbox world-only group 20.
+    public static func shouldCollide(_ first: Int32, _ second: Int32) -> Bool {
+        #if canImport(PADSourceRuntime)
+        return PADSourceShouldCollide(first, second) != 0
+        #else
+        return first == 0 && second == 0
+        #endif
+    }
+
     public static var revision: String? {
         #if canImport(PADSourceRuntime)
         return String(cString: PADSourceRevision())

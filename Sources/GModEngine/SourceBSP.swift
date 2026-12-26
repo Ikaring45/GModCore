@@ -574,9 +574,10 @@ public struct SourceBSPFaceLightmap: Sendable, Equatable {
         )
     }
 
-    /// Sum style-major base planes in linear space before atlas padding
-    /// and half conversion. The directional planes are a stride, not lights.
-    public func basePlane(weights: [Float]) -> [SourceVector3]? {
+    /// Accumulate a single plane across every style. For SURF_BUMPLIGHT
+    /// the order within each style is base, tangent light 1, 2, 3.
+    public func basePlane(weights: [Float], bumpSample: Int = 0) -> [SourceVector3]? {
+        guard bumpSample >= 0, bumpSample < bumpSampleCount else { return nil }
         let count = width * height
         guard count > 0, count <= Int32.max, weights.count == styleCount,
               (1...4).contains(styleCount), bumpSampleCount == 1 || bumpSampleCount == 4,
@@ -587,7 +588,7 @@ public struct SourceBSPFaceLightmap: Sendable, Equatable {
         #if canImport(PADSourceRuntime)
         var output = Array(repeating: PADVec3(), count: count)
         lighting.encodedSamples.withUnsafeBytes { bytes in
-            let start = bytes.bindMemory(to: UInt8.self).baseAddress! + encodedByteOffset
+            let start = bytes.bindMemory(to: UInt8.self).baseAddress! + encodedByteOffset + 4 * bumpSample * count
             weights.withUnsafeBufferPointer { w in
                 output.withUnsafeMutableBufferPointer { colors in
                     PADLightPlane(start, Int32(count), Int32(styleCount), Int32(bumpSampleCount),
@@ -600,7 +601,7 @@ public struct SourceBSPFaceLightmap: Sendable, Equatable {
         var result = Array(repeating: SourceVector3.zero, count: count)
         for style in weights.indices where weights[style] > 0 {
             for i in 0..<count {
-                guard let c = sample(style: style, x: i % width, y: i / width)?.linearColor else { return nil }
+                guard let c = sample(style: style, bumpSample:bumpSample, x: i % width, y: i / width)?.linearColor else { return nil }
                 result[i] += SourceVector3(c.x, c.y, c.z) * weights[style]
             }
         }

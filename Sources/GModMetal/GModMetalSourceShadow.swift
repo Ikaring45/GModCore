@@ -1,0 +1,68 @@
+import GModEngine
+
+/// Three rows project a Metal world position to (u,v,depth). Metal viewport
+/// Y inversion occurs only in the caster matrix, never in the sampler.
+struct GModMetalSourceShadow {
+    let s, t, z, fade: SIMD4<Float>
+
+    init(_ p: SourceShadowProjection) {
+        func row(_ axis: SourceVector3, _ extent: Float, _ offset: Float) -> SIMD4<Float> {
+            let n = axis / extent
+            return SIMD4<Float>(-n.y,n.z,-n.x, offset - n.dot(p.origin))
+        }
+        s = row(p.horizontal,p.width,0.5)
+        t = row(p.vertical,p.height,0.5)
+        z = row(p.direction,p.reach,0)
+        fade = .init(p.falloffStart/p.reach, (240.0/255) * p.reach / (p.reach-p.falloffStart),
+                     0.125/p.reach, 1/Float(p.resolution))
+    }
+
+    var clipRows: [SIMD4<Float>] {
+        let w = SIMD4<Float>(0,0,0,1)
+        return [2*s-w, w-2*t, z, w]
+    }
+
+    struct PropBounds {
+        var low = SourceVector3(.infinity,.infinity,.infinity)
+        var high = SourceVector3(-.infinity,-.infinity,-.infinity)
+        init(_ vertices: [GModMetalDynamicEntityVertex]) {
+            for v in vertices {
+                let m = v.metalLocalPosition
+                let local = SourceVector3(-m.z,-m.x,m.y)
+                for i in 0..<3 {
+                    low[i] = min(low[i],local[i])
+                    high[i] = max(high[i],local[i])
+                }
+            }
+        }
+    }
+}
+
+extension GModMetalStudioRig {
+    /// Keep SIMD lane order identical to PADStudioParameters in MSL.
+    struct Parameters {
+        let eyeAndAlpha, phong, fresnel, tint, environment, rim: SIMD4<Float>
+        let surfaceFlags, emission, glow, envControl, specular, detailParams: SIMD4<Float>
+
+        init(_ m: SourceStudioRig.Material, eye: SIMD3<Float>) {
+            let e = m.effects, f = m.fresnel
+            eyeAndAlpha = SIMD4<Float>(eye, m.translucent ? 1 : 0)
+            phong = .init(m.boost,m.power,m.bump == nil ? 0 : 1,m.exponent == nil ? 0 : 1)
+            fresnel = .init((f.y-f.x)*2,f.y,(f.z-f.y)*2,m.baseAlphaPhong ? 1 : 0)
+            tint = .init(m.tint.x,m.tint.y,m.tint.z,m.environmentNormalAlpha ? 1 : 0)
+            environment = .init(m.environmentTint.x,m.environmentTint.y,m.environmentTint.z,
+                                m.environmentMask == nil ? 0 : 1)
+            rim = .init(m.rimBoost,m.rimPower,m.rimMask ? 1 : 0,0)
+            surfaceFlags = .init(e.alphaTest ?? -1,e.opacity,e.unlit ? 1 : 0,e.tintReplacement == nil ? 0 : 1)
+            let c = e.emissionTint ?? .zero
+            let mode: Float = e.emissionTint == nil ? 0 : (e.emissionFresnel != nil ? 3 : (e.emissionMask != nil ? 2 : 1))
+            emission = .init(c.x,c.y,c.z,mode)
+            let v = e.emissionFresnel ?? .zero
+            let bias = v.y == 0 ? 0 : v.x / v.y
+            glow = .init(1-bias,bias,max(0,v.z),v.y)
+            envControl = .init(e.contrast,e.saturation,e.baseAlphaEnvironment ? 1 : 0,e.invertPhongMask ? 1 : 0)
+            specular = .init(e.specularTint.x,e.specularTint.y,e.specularTint.z,e.tintReplacement ?? 0)
+            detailParams = .init(e.detailScale,Float(e.detailMode),e.detailFactor,e.detail == nil ? 0 : 1)
+        }
+    }
+}

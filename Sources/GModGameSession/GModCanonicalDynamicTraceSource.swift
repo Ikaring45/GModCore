@@ -53,59 +53,30 @@ final class GModCanonicalDynamicTraceSource:
         var candidates: [GMLuaDynamicTraceCandidate] = []
         candidates.reserveCapacity(entities.count)
         for entity in entities {
-            switch request.kind {
-            case .line:
-                guard entity.kind == .propPhysics || entity.kind == .weapon,
-                      let modelReference = entity.model,
-                      let studioRepository,
-                      case let .loaded(asset) = studioRepository.renderAsset(
-                        for: modelReference
-                      ), !asset.renderPayload.model.hitboxSets.isEmpty else {
-                    continue
-                }
-                let hitboxes = try GMLuaDynamicTraceCandidate
-                    .defaultPoseStudioHitboxes(
-                        model: asset.renderPayload.model,
-                        entityTransform: entity.transform
-                    )
-                guard !hitboxes.isEmpty else { continue }
-                candidates.append(GMLuaDynamicTraceCandidate(
-                    identity: entity.identity,
-                    className: entity.className,
-                    collisionGroup: entity.collisionGroup,
-                    studioHitboxes: hitboxes
-                ))
-
-            case .hull:
-                guard entity.kind == .propPhysics,
-                      let modelReference = entity.model,
-                      let collisionProperty = entity.collisionProperty,
-                      let propPhysicsResolver,
-                      case let .valid(asset) = propPhysicsResolver.resolve(
-                        modelReference
-                      ) else {
-                    continue
-                }
-                let surfaceProperty = Int16(exactly:
-                    asset.identity.materialIndex
-                )
-                guard let surfaceProperty else { continue }
-                let hull = try GMLuaDynamicHullCollision(
-                    transform: entity.transform,
-                    collisionProperty: collisionProperty,
-                    physicsShape: asset.bodyDefinition.shape,
-                    contents: .solid,
-                    surface: SourceTraceSurface(
-                        surfaceProperties: surfaceProperty
-                    )
-                )
-                candidates.append(GMLuaDynamicTraceCandidate(
-                    identity: entity.identity,
-                    className: entity.className,
-                    collisionGroup: entity.collisionGroup,
-                    hullCollision: hull
-                ))
+            guard let ref = entity.model else { continue }
+            var hitboxes: [GMLuaDynamicStudioHitbox] = []
+            if request.kind == .line, entity.kind == .propPhysics || entity.kind == .weapon,
+               let studioRepository, case let .loaded(asset) = studioRepository.renderAsset(for: ref),
+               !asset.renderPayload.model.hitboxSets.isEmpty {
+                hitboxes = try GMLuaDynamicTraceCandidate.defaultPoseStudioHitboxes(
+                    model: asset.renderPayload.model, entityTransform: entity.transform)
             }
+            // A line without matching hitbox contents can still hit a
+            // SOLID_VPHYSICS prop. Never use its render AABB for the hit.
+            let matchesBones = hitboxes.contains { !$0.contents.intersection(request.mask).isEmpty }
+            var hull: GMLuaDynamicHullCollision?
+            if !matchesBones, entity.kind == .propPhysics,
+               !request.mask.intersection([.solid,.moveable]).isEmpty,
+               let property = entity.collisionProperty, let propPhysicsResolver,
+               case let .valid(asset) = propPhysicsResolver.resolve(ref),
+               let index = Int16(exactly:asset.identity.materialIndex) {
+                hull = try GMLuaDynamicHullCollision(transform:entity.transform,
+                    collisionProperty:property, physicsShape:asset.bodyDefinition.shape,
+                    contents:[.solid,.moveable], surface:SourceTraceSurface(surfaceProperties:index))
+            }
+            if !matchesBones && hull == nil { continue }
+            candidates.append(.init(identity:entity.identity, className:entity.className,
+                collisionGroup:entity.collisionGroup, studioHitboxes:hitboxes, hullCollision:hull))
         }
         return candidates
     }
@@ -122,13 +93,11 @@ final class GModCanonicalDynamicTraceSource:
             (entity.lifecycle == .spawned || entity.lifecycle == .active)
     }
 
-    /// The canonical collision group is projected into every candidate. The
-    /// nonzero Source game-rules matrix remains fail-closed until its verified
-    /// policy is supplied instead of being guessed by the trace bridge.
+    /// Both realms and the IVP scene share the pinned base GameRules matrix.
     func shouldCollide(
         queryCollisionGroup: Int32,
         candidateCollisionGroup: Int32
     ) -> Bool {
-        queryCollisionGroup == 0 && candidateCollisionGroup == 0
+        SourceNativeRuntime.shouldCollide(queryCollisionGroup, candidateCollisionGroup)
     }
 }

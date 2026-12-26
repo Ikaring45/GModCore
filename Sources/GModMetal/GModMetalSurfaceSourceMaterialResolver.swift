@@ -198,8 +198,11 @@ public final class GModMetalSurfaceSourceMaterialResolver:
             vertexTransition = nil
         }
 
-        guard detail != nil || vertexTransition != nil else { return nil }
+        let lighting = resolved.surfaceLighting
+        guard detail != nil || vertexTransition != nil || lighting != nil else { return nil }
         return GModMetalWorldTerrainMaterial(
+            lighting: lighting, bump: lighting?.bump.map(textureResolution),
+            bump2: lighting?.bump2.map(textureResolution),
             detail: detail,
             vertexTransition: vertexTransition
         )

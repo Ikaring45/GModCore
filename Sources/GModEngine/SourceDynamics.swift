@@ -34,10 +34,12 @@ public struct SourceDynamicsFrame: Equatable, Sendable {
     public let gear: Int
     public let engineRPM: Float
     public internal(set) var studio: [SourceStudioRigPose] = []
+    public internal(set) var shadowControl: SourceShadowControl?
     public func lit(in map: SourceBSP, reflections: SourceStudioReflectionLibrary? = nil) -> Self {
         guard !pieces.isEmpty else { return self }
         if !studio.isEmpty {
             var next = self
+            next.shadowControl = reflections?.shadows ?? SourceShadowControl(map: map)
             for i in studio.indices {
                 next.studio[i].ambient = map.studioAmbient(at: studio[i].origin)
                 next.studio[i].reflection = reflections?.nearest(to: studio[i].origin)
@@ -54,7 +56,7 @@ public struct SourceDynamicsFrame: Equatable, Sendable {
 }
 
 public enum SourceDynamicsError: Error {
-    case nativePhysicsUnavailable, noVehicle, invalidControl, invalidCommand
+    case nativePhysicsUnavailable, noVehicle, invalidControl, invalidCommand, obstructed
 }
 
 public extension SourceDeterministicPhysicsEnvironment {
