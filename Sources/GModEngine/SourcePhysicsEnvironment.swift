@@ -173,7 +173,8 @@ public struct SourcePhysicsShapeSnapshot: Equatable, Sendable {
 
 /// Source-compatible mass data. `principalInertia` mirrors the Vector exposed
 /// by `IPhysicsObject::GetInertia`/`SetInertia`; it is never synthesized from
-/// bounds or a fallback density.
+/// bounds or a fallback density. Principal moments are expressed in kg m².
+/// VPhysics GetInertia permutes IVP axes without applying an inch scale.
 public struct SourcePhysicsMassProperties: Equatable, Sendable {
     public let massKilograms: Float
     public let principalInertia: SourceVector3

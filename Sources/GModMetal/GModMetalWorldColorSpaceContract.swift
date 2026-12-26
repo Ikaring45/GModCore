@@ -1,4 +1,5 @@
 import Foundation
+import GModEngine
 
 #if canImport(Metal)
 import Metal
@@ -21,6 +22,7 @@ public enum GModMetalWorldColorSpaceContract: Sendable {
 
     public static func decodeDisplaySRGB(_ value: Float) -> Float {
         let display = finiteSDR(value)
+        if let native = SourceSceneColor.decode(display) { return native }
         if display <= 0.04045 {
             return display / 12.92
         }
@@ -29,6 +31,7 @@ public enum GModMetalWorldColorSpaceContract: Sendable {
 
     public static func encodeLinearSDR(_ value: Float) -> Float {
         let linear = finiteSDR(value)
+        if let native = SourceSceneColor.encode(linear) { return native }
         if linear <= 0.0031308 {
             return linear * 12.92
         }
@@ -70,15 +73,19 @@ public enum GModMetalWorldColorSpaceContract: Sendable {
 
     /// Kept beside the CPU oracle so constants and transfer math cannot drift
     /// independently from the runtime-compiled Metal source.
-    static let metalShaderSupport =
+    static let metalShaderSupport = SourceSceneColor.metalSupport +
     """
     inline float gmodDecodeDisplaySRGB(float value)
     {
         float display = isfinite(value) ? clamp(value, 0.0, 1.0) :
             (value > 0.0 ? 1.0 : 0.0);
+        #ifdef PAD_SOURCE_COMMON
+        return SrgbGammaToLinear(display);
+        #else
         return display <= 0.04045
             ? display / 12.92
             : pow((display + 0.055) / 1.055, 2.4);
+        #endif
     }
 
     inline float3 gmodDecodeDisplaySRGB(float3 value)
@@ -94,9 +101,13 @@ public enum GModMetalWorldColorSpaceContract: Sendable {
     {
         float linear = isfinite(value) ? clamp(value, 0.0, 1.0) :
             (value > 0.0 ? 1.0 : 0.0);
+        #ifdef PAD_SOURCE_COMMON
+        return SrgbLinearToGamma(linear);
+        #else
         return linear <= 0.0031308
             ? linear * 12.92
             : 1.055 * pow(linear, 1.0 / 2.4) - 0.055;
+        #endif
     }
 
     inline float3 gmodEncodeLinearSDR(float3 value)

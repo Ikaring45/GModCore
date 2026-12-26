@@ -375,48 +375,17 @@ public final class SourceCanonicalPhysicsObjectGLuaBridge: @unchecked Sendable {
                 snapshot.transform.inverseTransformDirectionToLocal(world)
             )]
         }
-        // IPhysicsObject::CalculateVelocityOffset reports the immediate
-        // linear/angular velocity change for an impulse at a world position.
-        // Use the same mass, principal inertia, body basis, and degree-space
-        // angular result as the deterministic backend's ApplyForceOffset.
-        try setPhysicsReadMethod("CalculateVelocityOffset") {
-            snapshot, arguments in
-            let impulse = try self.requiredFiniteVector(
-                arguments,
-                at: 1,
-                function: "PhysObj:CalculateVelocityOffset"
-            )
-            let worldPosition = try self.requiredFiniteVector(
-                arguments,
-                at: 2,
-                function: "PhysObj:CalculateVelocityOffset"
-            )
-            let offset = worldPosition - snapshot.massProperties
-                .worldMassCenter(for: snapshot.transform)
-            let angularImpulse = Self.cross(offset, impulse)
-            let localAngularImpulse = snapshot.transform
-                .inverseTransformDirectionToLocal(angularImpulse)
-            let inertia = snapshot.massProperties.principalInertia
-            let localAngularVelocity = SourceVector3(
-                localAngularImpulse.x / inertia.x,
-                localAngularImpulse.y / inertia.y,
-                localAngularImpulse.z / inertia.z
-            )
-            // CalculateVelocityOffset feeds AddAngleVelocity directly. Both
-            // use body-local AngularImpulse axes, not world Euler rates.
-            let angularVelocity = localAngularVelocity * (180 / Float.pi)
-            let linearVelocity = impulse /
-                snapshot.massProperties.massKilograms
-            guard Self.isFinite(linearVelocity),
-                  Self.isFinite(angularVelocity) else {
-                throw LuaError.runtime(
-                    "PhysObj:CalculateVelocityOffset produced non-finite velocity"
-                )
+        for name in ["CalculateForceOffset", "CalculateVelocityOffset"] {
+            try setPhysicsReadMethod(name) { snapshot, arguments in
+                let impulse = try self.requiredFiniteVector(arguments, at: 1, function: "PhysObj:\(name)")
+                let point = try self.requiredFiniteVector(arguments, at: 2, function: "PhysObj:\(name)")
+                let result = SourceRigidMotion(snapshot).impulse(impulse, at: point,
+                    asVelocity: name == "CalculateVelocityOffset")
+                guard Self.isFinite(result.linear), Self.isFinite(result.angular) else {
+                    throw LuaError.runtime("PhysObj:\(name) produced a non-finite result")
+                }
+                return [try self.vector(result.linear), try self.vector(result.angular)]
             }
-            return [
-                try self.vector(linearVelocity),
-                try self.vector(angularVelocity),
-            ]
         }
         try setPhysicsReadMethod("GetVelocity") { snapshot in
             [try self.vector(snapshot.linearVelocity)]
@@ -430,15 +399,7 @@ public final class SourceCanonicalPhysicsObjectGLuaBridge: @unchecked Sendable {
                 at: 1,
                 function: "PhysObj:GetVelocityAtPoint"
             )
-            let worldAngularRadians = snapshot.transform
-                .transformDirectionFromLocal(snapshot.angularVelocity) *
-                (Float.pi / 180)
-            let velocity = snapshot.linearVelocity + Self.cross(
-                worldAngularRadians,
-                point - snapshot.massProperties.worldMassCenter(
-                    for: snapshot.transform
-                )
-            )
+            let velocity = SourceRigidMotion(snapshot).velocity(at: point)
             guard Self.isFinite(velocity) else {
                 throw LuaError.runtime("PhysObj:GetVelocityAtPoint produced non-finite velocity")
             }
@@ -548,7 +509,9 @@ public final class SourceCanonicalPhysicsObjectGLuaBridge: @unchecked Sendable {
             ))
         }
         try setPhysicsMutationMethod("ApplyForceCenter") { arguments in
-            .applyCenterForce(try self.requiredVector(
+            // CPhysicsObject::ApplyForceCenter queues an impulse, not a
+            // per-second force. Do not apply dt a second time.
+            .applyCenterImpulse(try self.requiredVector(
                 arguments,
                 at: 1,
                 function: "PhysObj:ApplyForceCenter"

@@ -68,6 +68,7 @@ public struct GModMetalView:
     @Binding private var stats: String
     private let worldScene: GModMetalWorldScene?
     private let dynamicEntityScene: GModMetalDynamicEntityScene?
+    private let dynamics: SourceDynamicsFrame
     private let firstPersonViewModelScene:
         GModMetalFirstPersonViewModelScene?
     private let surfaceScene: GModMetalSurfaceScene?
@@ -81,6 +82,7 @@ public struct GModMetalView:
         stats: Binding<String>,
         worldScene: GModMetalWorldScene? = nil,
         dynamicEntityScene: GModMetalDynamicEntityScene? = nil,
+        dynamics: SourceDynamicsFrame = .empty,
         firstPersonViewModelScene:
             GModMetalFirstPersonViewModelScene? = nil,
         surfaceScene: GModMetalSurfaceScene? = nil,
@@ -94,6 +96,7 @@ public struct GModMetalView:
         self._stats = stats
         self.worldScene = worldScene
         self.dynamicEntityScene = dynamicEntityScene
+        self.dynamics = dynamics
         self.firstPersonViewModelScene = firstPersonViewModelScene
         self.surfaceScene = surfaceScene
         self.preferredFramesPerSecond = preferredFramesPerSecond <= 60 ? 60 : 120
@@ -110,6 +113,7 @@ public struct GModMetalView:
             stats: $stats,
             worldScene: worldScene,
             dynamicEntityScene: dynamicEntityScene,
+            dynamics: dynamics,
             firstPersonViewModelScene: firstPersonViewModelScene,
             surfaceScene: surfaceScene,
             onFrame: onFrame,
@@ -218,6 +222,7 @@ public struct GModMetalView:
         context.coordinator.submit(
             worldScene: worldScene,
             dynamicEntityScene: dynamicEntityScene,
+            dynamics: dynamics,
             firstPersonViewModelScene: firstPersonViewModelScene,
             surfaceScene: surfaceScene
         )
@@ -636,6 +641,23 @@ public struct GModMetalView:
             /// RGB remains authored display-sRGB until the fragment shader;
             /// alpha is the fixed Source blend amount for the selected mode.
             let displayRGBAndAlpha: SIMD4<Float>
+            let positiveX, negativeX, positiveY, negativeY, positiveZ, negativeZ: SIMD4<Float>
+            let flags: SIMD4<Float>
+
+            init(displayRGBAndAlpha: SIMD4<Float>, ambient: SourceAmbientCube?, litColor: Bool = false) {
+                self.displayRGBAndAlpha = displayRGBAndAlpha
+                func light(_ v: SourceVector3?) -> SIMD4<Float> {
+                    guard let v else { return .zero }
+                    return SIMD4<Float>(v.x,v.y,v.z,0)
+                }
+                positiveX = light(ambient?.positiveX)
+                negativeX = light(ambient?.negativeX)
+                positiveY = light(ambient?.positiveY)
+                negativeY = light(ambient?.negativeY)
+                positiveZ = light(ambient?.positiveZ)
+                negativeZ = light(ambient?.negativeZ)
+                flags = SIMD4<Float>(ambient == nil ? 0 : 1, litColor ? 1 : 0, 0, 0)
+            }
         }
 
         private struct FirstPersonViewModelMaterialUniforms {
@@ -650,6 +672,7 @@ public struct GModMetalView:
         }
 
         private struct DynamicEntityRenderPipelines {
+            let studioOpaque, studioAlpha: MTLRenderPipelineState
             let opaque: DynamicEntityPipelinePair
             let sourceAlpha: DynamicEntityPipelinePair
             let sourceColorAlpha: MTLRenderPipelineState
@@ -979,6 +1002,8 @@ public struct GModMetalView:
         private var pendingSurfaceScene:
             PendingSurfaceScene?
 
+        private var pendingDynamics: SourceDynamicsFrame?
+        private var activeDynamics: SourceDynamicsFrame = .empty
         private var pendingDynamicEntityScene:
             PendingDynamicEntityScene?
 
@@ -1145,6 +1170,7 @@ public struct GModMetalView:
             stats: Binding<String>,
             worldScene: GModMetalWorldScene?,
             dynamicEntityScene: GModMetalDynamicEntityScene? = nil,
+            dynamics: SourceDynamicsFrame = .empty,
             firstPersonViewModelScene:
                 GModMetalFirstPersonViewModelScene? = nil,
             surfaceScene: GModMetalSurfaceScene? = nil,
@@ -1169,6 +1195,7 @@ public struct GModMetalView:
             } else {
                 pendingSurfaceScene = .clear
             }
+            pendingDynamics = dynamics
             if let dynamicEntityScene {
                 pendingDynamicEntityScene = .replace(dynamicEntityScene)
             } else {
@@ -1224,6 +1251,8 @@ public struct GModMetalView:
                                 "worldVertexMain"
                         ),
 
+                    let studioVertex = library.makeFunction(name: "padStudioVertexMain"),
+                    let studioFragment = library.makeFunction(name: "padStudioFragmentMain"),
                     let dynamicEntityVertexFunction =
                         library.makeFunction(
                             name:
@@ -1459,7 +1488,14 @@ public struct GModMetalView:
                         )
                     )
                 }
+                func studioPipeline(_ blend: GModMetalDynamicEntityBlendMode) throws -> MTLRenderPipelineState {
+                    try device.makeRenderPipelineState(descriptor: Self.makeDynamicEntityPipelineDescriptor(
+                        vertexFunction: studioVertex, fragmentFunction: studioFragment, blendMode: blend,
+                        colorPixelFormat: colorPixelFormat, depthPixelFormat: depthPixelFormat))
+                }
                 dynamicEntityPipelines = try DynamicEntityRenderPipelines(
+                    studioOpaque: studioPipeline(.opaque),
+                    studioAlpha: studioPipeline(.sourceAlpha),
                     opaque: makeDynamicEntityPipelinePair(
                         blendMode: .opaque
                     ),
@@ -1831,6 +1867,7 @@ public struct GModMetalView:
         func submit(
             worldScene: GModMetalWorldScene?,
             dynamicEntityScene: GModMetalDynamicEntityScene?,
+            dynamics: SourceDynamicsFrame = .empty,
             firstPersonViewModelScene:
                 GModMetalFirstPersonViewModelScene?,
             surfaceScene: GModMetalSurfaceScene?
@@ -1846,6 +1883,7 @@ public struct GModMetalView:
             } else {
                 pendingSurfaceScene = .clear
             }
+            pendingDynamics = dynamics
             if let dynamicEntityScene {
                 pendingDynamicEntityScene = .replace(dynamicEntityScene)
             } else {
@@ -1898,6 +1936,8 @@ public struct GModMetalView:
                 pendingSurfaceScene
             )
             pendingWorldScene = nil
+            if let pendingDynamics { activeDynamics = pendingDynamics }
+            pendingDynamics = nil
             pendingDynamicEntityScene = nil
             pendingFirstPersonViewModelScene = nil
             pendingSurfaceScene = nil
@@ -3671,31 +3711,23 @@ public struct GModMetalView:
         ) {
             let width = Swift.max(1, viewport.x)
             let height = Swift.max(1, viewport.y)
-            let sky2DProjection = Self.makePerspectiveMatrix(
-                verticalFieldOfViewRadians:
-                    scene.verticalFieldOfViewRadians,
-                aspect: Float(width) / Float(height),
-                near: 1,
-                far: 65_536
-            )
             encoder.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
 
             func setUniforms(
                 eye: SIMD3<Float>,
-                projection: simd_float4x4,
+                near: Float, far: Float,
                 fog: GModMetalSky3DFogUniforms? = nil
             ) {
-                let view = Self.makeViewMatrix(
-                    eye: eye,
-                    forward: metalCameraForward,
-                    up: metalCameraUp
-                )
+                let worldToClip = Self.makeWorldToClip(
+                    eye: eye, forward: metalCameraForward, up: metalCameraUp,
+                    vertical: scene.verticalFieldOfViewRadians, aspect: Float(width) / Float(height),
+                    near: near, far: far)
                 let lighting = scene.environmentLighting
                 let lightDirection = lighting?.metalDirectionToLight ?? .zero
                 let direct = lighting?.directLinearRGB ?? .zero
                 let ambient = lighting?.ambientLinearRGB ?? .zero
                 var uniforms = WorldUniforms(
-                    viewProjection: simd_mul(projection, view),
+                    viewProjection: worldToClip,
                     lightDirection: SIMD4<Float>(
                         lightDirection.x,
                         lightDirection.y,
@@ -3736,7 +3768,7 @@ public struct GModMetalView:
                 : []
             setUniforms(
                 eye: scene.metalSkyboxCameraEye,
-                projection: sky2DProjection
+                near: 1, far: 65_536
             )
             encoder.setDepthStencilState(skyboxDepthState)
             encoder.setFragmentSamplerState(skyboxSampler, index: 0)
@@ -3790,13 +3822,6 @@ public struct GModMetalView:
                 scale: sky3D.scale
             )
             let aspect = Float(width) / Float(height)
-            let sky3DProjection = Self.makePerspectiveMatrix(
-                verticalFieldOfViewRadians:
-                    scene.verticalFieldOfViewRadians,
-                aspect: aspect,
-                near: clipPlanes.near,
-                far: clipPlanes.far
-            )
             let appliesSky3DVisibility: Bool
             if let visibility = scene.sky3DVisibility {
                 appliesSky3DVisibility = sky3DVisibilityWorkspace.update(
@@ -3826,7 +3851,7 @@ public struct GModMetalView:
             }
             setUniforms(
                 eye: metalCameraEye,
-                projection: sky3DProjection,
+                near: clipPlanes.near, far: clipPlanes.far,
                 fog: sky3DFog
             )
             encoder.setDepthStencilState(worldDepthState)
@@ -4050,19 +4075,9 @@ public struct GModMetalView:
             ), !scene.sunSprites.isEmpty else { return }
             let width = Swift.max(1, viewport.x)
             let height = Swift.max(1, viewport.y)
-            let projection = Self.makePerspectiveMatrix(
-                verticalFieldOfViewRadians:
-                    scene.verticalFieldOfViewRadians,
-                aspect: Float(width) / Float(height),
-                near: 1,
-                far: 65_536
-            )
-            let view = Self.makeViewMatrix(
-                eye: metalCameraEye,
-                forward: metalCameraForward,
-                up: metalCameraUp
-            )
-            let viewProjection = simd_mul(projection, view)
+            let viewProjection = Self.makeWorldToClip(
+                eye: metalCameraEye, forward: metalCameraForward, up: metalCameraUp,
+                vertical: scene.verticalFieldOfViewRadians, aspect: Float(width) / Float(height))
             encoder.setRenderPipelineState(pipeline)
             encoder.setDepthStencilState(depthState)
 
@@ -4168,13 +4183,6 @@ public struct GModMetalView:
             let width = Swift.max(1, viewport.x)
             let height = Swift.max(1, viewport.y)
             let aspect = Float(width) / Float(height)
-            let projection = Self.makePerspectiveMatrix(
-                verticalFieldOfViewRadians:
-                    scene.verticalFieldOfViewRadians,
-                aspect: aspect,
-                near: 1,
-                far: 65_536
-            )
 
             encoder.setVertexBuffer(
                 mesh.vertexBuffer,
@@ -4215,17 +4223,15 @@ public struct GModMetalView:
             }
 
             func setUniforms(eye: SIMD3<Float>) {
-                let view = Self.makeViewMatrix(
-                    eye: eye,
-                    forward: metalCameraForward,
-                    up: metalCameraUp
-                )
+                let worldToClip = Self.makeWorldToClip(
+                    eye: eye, forward: metalCameraForward, up: metalCameraUp,
+                    vertical: scene.verticalFieldOfViewRadians, aspect: aspect)
                 let lighting = scene.environmentLighting
                 let lightDirection = lighting?.metalDirectionToLight ?? .zero
                 let direct = lighting?.directLinearRGB ?? .zero
                 let ambient = lighting?.ambientLinearRGB ?? .zero
                 var uniforms = WorldUniforms(
-                    viewProjection: simd_mul(projection, view),
+                    viewProjection: worldToClip,
                     lightDirection: SIMD4<Float>(
                         lightDirection.x,
                         lightDirection.y,
@@ -4239,6 +4245,16 @@ public struct GModMetalView:
                         ambient.x, ambient.y, ambient.z, 0
                     ),
                     clipPlane: clipPlane,
+                    fog: scene.worldFog.flatMap {
+                        GModMetalSky3DFogContract.uniforms(
+                            fog: $0,
+                            sourceCameraForward: SIMD3<Float>(
+                                -metalCameraForward.z, -metalCameraForward.x, metalCameraForward.y
+                            ),
+                            metalCameraEye: eye,
+                            metalCameraForward: metalCameraForward
+                        )
+                    },
                     waterRefractionFog: waterRefractionFog,
                     waterFogCameraEye: eye,
                     waterFogCameraForward: metalCameraForward
@@ -4390,6 +4406,12 @@ public struct GModMetalView:
                 } else {
                     draw(range)
                 }
+            }
+
+            if drawsDynamicEntities && (!activeDynamics.studio.isEmpty || !rigMeshes.isEmpty) {
+                drawDynamics(device: device, pipelines: dynamicEntityPipelines, eye: metalCameraEye,
+                             opaque: worldDepthState, translucent: waterDepthState, encoder: encoder)
+                encoder.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
             }
 
             // Fixed-mode Source entities draw after opaque BSP. Normal models
@@ -4586,24 +4608,15 @@ public struct GModMetalView:
         ) {
             let width = Swift.max(1, viewport.x)
             let height = Swift.max(1, viewport.y)
-            let projection = Self.makePerspectiveMatrix(
-                verticalFieldOfViewRadians:
-                    scene.verticalFieldOfViewRadians,
-                aspect: Float(width) / Float(height),
-                near: 1,
-                far: 65_536
-            )
-            let view = Self.makeViewMatrix(
-                eye: scene.metalCameraEye,
-                forward: scene.metalCameraForward,
-                up: scene.metalCameraUp
-            )
+            let worldToClip = Self.makeWorldToClip(
+                eye: scene.metalCameraEye, forward: scene.metalCameraForward, up: scene.metalCameraUp,
+                vertical: scene.verticalFieldOfViewRadians, aspect: Float(width) / Float(height))
             let lighting = scene.environmentLighting
             let lightDirection = lighting?.metalDirectionToLight ?? .zero
             let direct = lighting?.directLinearRGB ?? .zero
             let ambient = lighting?.ambientLinearRGB ?? .zero
             var worldUniforms = WorldUniforms(
-                viewProjection: simd_mul(projection, view),
+                viewProjection: worldToClip,
                 lightDirection: SIMD4<Float>(
                     lightDirection.x,
                     lightDirection.y,
@@ -4612,7 +4625,15 @@ public struct GModMetalView:
                 ),
                 directLinearRGB: SIMD4<Float>(direct.x, direct.y, direct.z, 0),
                 ambientLinearRGB: SIMD4<Float>(ambient.x, ambient.y, ambient.z, 0),
-                clipPlane: GModMetalWaterClipPlaneContract.disabled
+                clipPlane: GModMetalWaterClipPlaneContract.disabled,
+                fog: scene.worldFog.flatMap {
+                    GModMetalSky3DFogContract.uniforms(
+                        fog: $0,
+                        sourceCameraForward: scene.cameraForward,
+                        metalCameraEye: scene.metalCameraEye,
+                        metalCameraForward: scene.metalCameraForward
+                    )
+                }
             )
             withUnsafeBytes(of: &worldUniforms) { bytes in
                 guard let address = bytes.baseAddress else { return }
@@ -5008,6 +5029,152 @@ public struct GModMetalView:
             }
         }
 
+        private struct StudioTextures {
+            let base, normal, exponent, mask: MTLTexture
+        }
+        private struct RigResource {
+            // Retain identity until the command encoder no longer refers to it.
+            let model: SourceStudioRig
+            let vertices, indices: MTLBuffer
+            let textures: [StudioTextures]
+
+            init?(device: MTLDevice, model: SourceStudioRig) {
+                func upload<Element>(_ values: [Element]) -> MTLBuffer? {
+                    values.withUnsafeBytes { data -> MTLBuffer? in
+                        guard let p = data.baseAddress, !data.isEmpty else { return nil }
+                        return device.makeBuffer(bytes: p, length: data.count, options: .storageModeShared)
+                    }
+                }
+                func texture(_ image: SourceVTFDecodedImage, srgb: Bool) -> MTLTexture? {
+                    let w = image.width, h = image.height
+                    guard w > 0, h > 0, image.rgbaBytes.count == w*h*4 else { return nil }
+                    let d = MTLTextureDescriptor.texture2DDescriptor(
+                        pixelFormat: srgb ? .rgba8Unorm_srgb : .rgba8Unorm,
+                        width: w, height: h, mipmapped: false)
+                    d.usage = .shaderRead
+                    d.storageMode = .shared
+                    guard let result = device.makeTexture(descriptor: d) else { return nil }
+                    image.rgbaBytes.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                        result.replace(region: MTLRegionMake2D(0,0,w,h), mipmapLevel: 0,
+                                       withBytes: bytes.baseAddress!, bytesPerRow: w*4)
+                    }
+                    return result
+                }
+                guard let vb = upload(model.vertices.map(GModMetalStudioRig.Vertex.init)),
+                      let ib = upload(model.indices) else { return nil }
+                var maps: [StudioTextures] = []
+                for m in model.materials {
+                    guard let base = texture(m.base, srgb: true) else { return nil }
+                    // Bind a valid texture even when the shader branch is disabled.
+                    var normal = base, exponent = base
+                    if let bump = m.bump {
+                        guard let value = texture(bump, srgb: false) else { return nil }
+                        normal = value
+                    }
+                    if let exp = m.exponent {
+                        guard let value = texture(exp, srgb: false) else { return nil }
+                        exponent = value
+                    }
+                    var mask = base
+                    if let image = m.environmentMask {
+                        guard let value = texture(image, srgb: false) else { return nil }
+                        mask = value
+                    }
+                    maps.append(.init(base: base, normal: normal, exponent: exponent, mask: mask))
+                }
+                self.model = model
+                vertices = vb
+                indices = ib
+                textures = maps
+            }
+        }
+
+        private struct StudioParameters {
+            let eyeAndAlpha, phong, fresnel, tint, environment, rim: SIMD4<Float>
+        }
+
+        private struct StudioCubeTexture {
+            let sample: SourceStudioCube?
+            let texture: MTLTexture
+
+            init?(device: MTLDevice, sample: SourceStudioCube?) {
+                let n = sample?.faces.first?.width ?? 1
+                let d = MTLTextureDescriptor.textureCubeDescriptor(pixelFormat: .rgba8Unorm_srgb,
+                                                                    size: n, mipmapped: false)
+                d.storageMode = .shared
+                d.usage = .shaderRead
+                guard let texture = device.makeTexture(descriptor: d) else { return nil }
+                for i in 0..<6 {
+                    let data = sample?.faces[i].rgbaBytes ?? Data(count: 4)
+                    data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                        texture.replace(region: MTLRegionMake2D(0,0,n,n), mipmapLevel: 0, slice: i,
+                            withBytes: bytes.baseAddress!, bytesPerRow: n*4, bytesPerImage: n*n*4)
+                    }
+                }
+                self.sample = sample
+                self.texture = texture
+            }
+        }
+        private var studioCubes: [StudioCubeTexture] = []
+        private var rigMeshes: [ObjectIdentifier: RigResource] = [:]
+
+        private func drawDynamics(
+            device: MTLDevice, pipelines: DynamicEntityRenderPipelines, eye: SIMD3<Float>,
+            opaque: MTLDepthStencilState, translucent: MTLDepthStencilState, encoder: MTLRenderCommandEncoder
+        ) {
+            let poses = activeDynamics.studio
+            studioCubes.removeAll { cube in !poses.contains { $0.reflection == cube.sample } }
+            if !rigMeshes.isEmpty {
+                rigMeshes = rigMeshes.filter { item in poses.contains { $0.model === item.value.model } }
+            }
+            guard !poses.isEmpty else { return }
+            encoder.setCullMode(.none)
+            for blended in [false,true] {
+                encoder.setDepthStencilState(blended ? translucent : opaque)
+                encoder.setRenderPipelineState(blended ? pipelines.studioAlpha : pipelines.studioOpaque)
+                for pose in poses {
+                    let model = pose.model
+                    guard model.materials.contains(where: { $0.translucent == blended }) else { continue }
+                    let key = ObjectIdentifier(model)
+                    if rigMeshes[key] == nil { rigMeshes[key] = RigResource(device: device, model: model) }
+                    guard let resource = rigMeshes[key] else { continue }
+                    if !studioCubes.contains(where: { $0.sample == pose.reflection }),
+                       let cube = StudioCubeTexture(device: device, sample: pose.reflection) {
+                        studioCubes.append(cube)
+                    }
+                    guard let cube = studioCubes.first(where: { $0.sample == pose.reflection }) else { continue }
+                    encoder.setFragmentTexture(cube.texture, index: 4)
+                    encoder.setVertexBuffer(resource.vertices, offset: 0, index: 0)
+                    GModMetalStudioRig.rows(pose).withUnsafeBytes { bytes in
+                        encoder.setVertexBytes(bytes.baseAddress!, length: bytes.count, index: 2)
+                    }
+                    for (i,m) in model.materials.enumerated() where m.translucent == blended {
+                        let t = resource.textures[i]
+                        encoder.setFragmentTexture(t.base, index: 0)
+                        encoder.setFragmentTexture(t.normal, index: 1)
+                        encoder.setFragmentTexture(t.exponent, index: 2)
+                        encoder.setFragmentTexture(t.mask, index: 3)
+                        var a = DynamicEntityAppearanceUniforms(displayRGBAndAlpha: SIMD4<Float>(repeating: 1),
+                                                               ambient: pose.ambient, litColor: m.halfLambert)
+                        let f = m.fresnel
+                        var params = StudioParameters(
+                            eyeAndAlpha: SIMD4<Float>(eye, blended ? 1 : 0),
+                            phong: SIMD4<Float>(m.boost,m.power,m.bump == nil ? 0 : 1,m.exponent == nil ? 0 : 1),
+                            fresnel: SIMD4<Float>((f.y-f.x)*2,f.y,(f.z-f.y)*2,m.baseAlphaPhong ? 1 : 0),
+                            tint: SIMD4<Float>(m.tint.x,m.tint.y,m.tint.z,m.environmentNormalAlpha ? 1 : 0),
+                            environment: SIMD4<Float>(m.environmentTint.x,m.environmentTint.y,m.environmentTint.z,
+                                                      m.environmentMask == nil ? 0 : 1),
+                            rim: SIMD4<Float>(m.rimBoost,m.rimPower,m.rimMask ? 1 : 0,0))
+                        encoder.setFragmentBytes(&a, length: MemoryLayout<DynamicEntityAppearanceUniforms>.stride, index: 2)
+                        encoder.setFragmentBytes(&params, length: MemoryLayout<StudioParameters>.stride, index: 3)
+                        encoder.drawIndexedPrimitives(type: .triangle, indexCount: m.count, indexType: .uint32,
+                            indexBuffer: resource.indices, indexBufferOffset: m.firstIndex * MemoryLayout<UInt32>.stride)
+                    }
+                }
+            }
+            encoder.setDepthStencilState(opaque)
+        }
+
         private func drawDynamicEntities(
             scene: GModMetalDynamicEntityScene,
             device: MTLDevice,
@@ -5131,7 +5298,8 @@ public struct GModMetalView:
                                 .displayRGBAndAlpha(
                                     color: instance.colorModulation,
                                     blendMode: blendMode
-                                )
+                                ),
+                        ambient: instance.ambient
                     )
                     withUnsafeBytes(of: &appearanceUniforms) { bytes in
                         guard let address = bytes.baseAddress else { return }
@@ -5999,6 +6167,20 @@ public struct GModMetalView:
             }
         }
 
+        private static func makeWorldToClip(
+            eye: SIMD3<Float>, forward: SIMD3<Float>, up: SIMD3<Float>,
+            vertical: Float, aspect: Float, near: Float = 1, far: Float = 65_536
+        ) -> simd_float4x4 {
+            if let camera = SourceNativeView.fromMetal(eye: eye, forward: forward, up: up,
+                    verticalRadians: vertical, aspect: aspect, near: near, far: far) {
+                let m = camera.worldToClip.forMetalVertices
+                return simd_float4x4(columns: (m.x, m.y, m.z, m.w))
+            }
+            return simd_mul(makePerspectiveMatrix(verticalFieldOfViewRadians: vertical,
+                                aspect: aspect, near: near, far: far),
+                            makeViewMatrix(eye: eye, forward: forward, up: up))
+        }
+
         private static func makeViewMatrix(
             eye: SIMD3<Float>,
             forward rawForward: SIMD3<Float>,
@@ -6031,6 +6213,12 @@ public struct GModMetalView:
             near: Float,
             far: Float
         ) -> simd_float4x4 {
+            // First-person geometry is already in view space.
+            if let camera = SourceNativeView(eye: .zero, forward: .init(1,0,0), up: .init(0,0,1),
+                    verticalRadians: fieldOfView, aspect: aspect, near: near, far: far) {
+                let m = camera.projection
+                return simd_float4x4(columns: (m.x, m.y, m.z, m.w))
+            }
             let yScale = 1 / tan(fieldOfView * 0.5)
             let xScale = yScale / Swift.max(aspect, Float.ulpOfOne)
             let zScale = far / (near - far)
@@ -6116,7 +6304,8 @@ public struct GModMetalView:
                 } else {
                     visibilitySummary = "PVS/frustum unavailable"
                 }
-                rendererStats =
+                let sourceRevision = SourceNativeRuntime.revision.map { "Source " + $0 + " | " } ?? ""
+                rendererStats = sourceRevision +
                     "World: \(scene.meshIdentifier) (\(mesh.indexCount / 3) triangles; " +
                     "\(visibilitySummary); " +
                     "textures \(lastWorldTexturedRangeCount)/" +
@@ -6275,6 +6464,8 @@ public struct GModMetalView:
         struct DynamicEntityAppearance
         {
             float4 displayRGBAndAlpha;
+            float4 positiveX, negativeX, positiveY, negativeY, positiveZ, negativeZ;
+            float4 flags;
         };
 
         struct FirstPersonViewModelMaterial
@@ -6467,6 +6658,13 @@ public struct GModMetalView:
             float start = uniforms.fogStartEndDensityRadial.x;
             float end = uniforms.fogStartEndDensityRadial.y;
             float maximumDensity = uniforms.fogStartEndDensityRadial.z;
+            #ifdef PAD_SOURCE_COMMON
+            float inverseRange = 1.0f / (end - start);
+            float factor = CalcRangeFog(fogDistance, start * inverseRange,
+                                        maximumDensity, inverseRange);
+            return BlendPixelFog(linearRGB, factor, uniforms.fogColorAndEnabled.rgb,
+                                 PIXEL_FOG_TYPE_RANGE);
+            #else
             float factor = saturate(min(
                 maximumDensity,
                 (fogDistance - start) / (end - start)
@@ -6475,6 +6673,7 @@ public struct GModMetalView:
             // approximate the hardware fog curve.
             factor *= factor;
             return mix(linearRGB, uniforms.fogColorAndEnabled.rgb, factor);
+            #endif
         }
 
         float4 gmodWorldFogOutput(
@@ -6498,6 +6697,14 @@ public struct GModMetalView:
                 ) / (farPlane - nearPlane);
                 float depthFromEye = uniforms.waterFogCameraEye.y
                     - input.worldPosition.y;
+                #ifdef PAD_SOURCE_COMMON
+                outputAlpha = abs(depthFromEye) > 1.0e-7f
+                    ? CalcWaterFogAlpha(
+                        uniforms.waterFogSurfaceInverseRangeAndEnabled.x,
+                        uniforms.waterFogCameraEye.y, input.worldPosition.y,
+                        projectedDepth, uniforms.waterFogSurfaceInverseRangeAndEnabled.y)
+                    : 0.0f;
+                #else
                 float fractionBelowWater = 0.0;
                 if (abs(depthFromEye) > 1.0e-7)
                 {
@@ -6513,6 +6720,7 @@ public struct GModMetalView:
                     fractionBelowWater * projectedDepth *
                         uniforms.waterFogSurfaceInverseRangeAndEnabled.y
                 );
+                #endif
             }
             return gmodWorldOutput(
                 gmodApplyWorldFog(input, uniforms, linearRGB),
@@ -6540,6 +6748,9 @@ public struct GModMetalView:
             float factor
         )
         {
+            #ifdef PAD_SOURCE_COMMON
+            return TextureCombine(baseColor, detailColor, mode, factor);
+            #else
             switch (mode)
             {
                 case 0:
@@ -6611,6 +6822,7 @@ public struct GModMetalView:
                     break;
             }
             return baseColor;
+            #endif
         }
 
         float4 gmodSampleTerrainTexture(
@@ -6743,6 +6955,10 @@ public struct GModMetalView:
                 terrain.flags.y > 0.5
             ).rgb;
             float factor = terrain.controls.x;
+            #ifdef PAD_SOURCE_COMMON
+            return TextureCombinePostLighting(litColor, float4(detailColor, 1.0f),
+                                              mode, factor);
+            #else
             if (mode == 5)
             {
                 return litColor + factor * detailColor;
@@ -6756,6 +6972,7 @@ public struct GModMetalView:
             return litColor + saturate(
                 multiplier * detailColor + additive
             );
+            #endif
         }
 
         fragment float4 worldFragmentMain(
@@ -6966,6 +7183,146 @@ public struct GModMetalView:
             );
         }
 
+        float3 padStudioLight(float3 normal, constant WorldUniforms &uniforms,
+                              constant DynamicEntityAppearance &a)
+        {
+            #ifdef PAD_SOURCE_COMMON
+            float3 n = normalize(normal);
+            float3 ambient = uniforms.ambientLinearRGB.xyz;
+            if (a.flags.x > 0.5f) {
+                // Metal world coordinates are (-sourceY, sourceZ, -sourceX).
+                ambient = PADStudioAmbient(float3(-n.z,-n.x,n.y),
+                    a.positiveX.xyz,a.negativeX.xyz,a.positiveY.xyz,a.negativeY.xyz,
+                    a.positiveZ.xyz,a.negativeZ.xyz);
+            }
+            if (uniforms.lightDirection.w < 0.5f)
+                return a.flags.x > 0.5f ? ambient : float3(1.0f);
+            float diffuse = PADStudioCosine(n, normalize(uniforms.lightDirection.xyz), a.flags.y > 0.5f);
+            return ambient + uniforms.directLinearRGB.xyz * diffuse;
+            #else
+            return gmodWorldEnvironmentLight(normal, uniforms);
+            #endif
+        }
+
+        struct PADStudioVertex
+        {
+            float4 position, normal, tangent, weights;
+            uint4 joints;
+            float2 uv;
+        };
+        struct PADStudioOutput
+        {
+            float4 position [[position]];
+            float3 worldPosition;
+            float3 normal;
+            float4 tangent;
+            float2 uv;
+        };
+        struct PADStudioParameters
+        {
+            float4 eyeAndAlpha, phong, fresnel, tint, environment, rim;
+        };
+
+        inline float3 padStudioTransform(float4 x, float4 y, float4 z, float4 value)
+        {
+            return float3(-dot(y,value),dot(z,value),-dot(x,value));
+        }
+
+        vertex PADStudioOutput padStudioVertexMain(
+            const device PADStudioVertex *src [[buffer(0)]],
+            constant WorldUniforms &uniforms [[buffer(1)]],
+            constant float4 *bones [[buffer(2)]],
+            uint index [[vertex_id]])
+        {
+            PADStudioVertex v = src[index];
+            uint3 j = v.joints.xyz * 3u;
+            float4 r[3];
+            for (uint k=0; k<3; ++k) {
+                #ifdef PAD_SOURCE_COMMON
+                r[k] = PADStudioBlendRow(bones[j.x+k],bones[j.y+k],bones[j.z+k],v.weights.xyz);
+                #else
+                r[k] = bones[j.x+k]*v.weights.x + bones[j.y+k]*v.weights.y + bones[j.z+k]*v.weights.z;
+                #endif
+            }
+            PADStudioOutput o;
+            o.worldPosition = padStudioTransform(r[0],r[1],r[2],v.position);
+            o.position = uniforms.viewProjection * float4(o.worldPosition,1);
+            o.normal = padStudioTransform(r[0],r[1],r[2],v.normal);
+            o.tangent = float4(padStudioTransform(r[0],r[1],r[2],float4(v.tangent.xyz,0)),v.tangent.w);
+            o.uv = v.uv;
+            return o;
+        }
+
+        fragment float4 padStudioFragmentMain(
+            PADStudioOutput studio [[stage_in]],
+            constant WorldUniforms &uniforms [[buffer(1)]],
+            constant DynamicEntityAppearance &appearance [[buffer(2)]],
+            constant PADStudioParameters &params [[buffer(3)]],
+            texture2d<float> albedo [[texture(0)]],
+            texture2d<float> bump [[texture(1)]],
+            texture2d<float> gloss [[texture(2)]],
+            texture2d<float> envMask [[texture(3)]],
+            texturecube<float> envCube [[texture(4)]])
+        {
+            WorldVertexOutput input;
+            input.position = studio.position;
+            input.worldPosition = studio.worldPosition;
+            input.normal = studio.normal;
+            input.uv = studio.uv;
+            input.lightmapUV = float2(0);
+            input.displacementAlpha = 0;
+            gmodApplyWorldClip(input,uniforms);
+            constexpr sampler surface(coord::normalized,address::repeat,filter::linear);
+            float4 base = albedo.sample(surface,studio.uv);
+            float3 n = normalize(studio.normal);
+            float mask = base.a;
+            if (params.phong.z > 0.5f) {
+                float4 texel = bump.sample(surface,studio.uv);
+                float3 ts = 2.0f*texel.rgb-1.0f;
+                float3 t = normalize(studio.tangent.xyz - n*dot(studio.tangent.xyz,n));
+                float3 b = cross(n,t)*studio.tangent.w;
+                n = normalize(ts.x*t + ts.y*b + ts.z*n);
+                mask = texel.a;
+            }
+            float3 color = base.rgb * params.tint.rgb * padStudioLight(n,uniforms,appearance);
+            float3 view = normalize(params.eyeAndAlpha.xyz - studio.worldPosition);
+            if (any(params.environment.rgb > 0.0f)) {
+                float3 r = reflect(-view,n);
+                float3 reflection = envCube.sample(surface,float3(-r.z,-r.x,r.y)).rgb;
+                float3 m = params.environment.w > 0.5f ? envMask.sample(surface,studio.uv).rgb :
+                    float3(params.tint.w > 0.5f ? mask : base.a);
+                color += params.environment.rgb * reflection * m;
+            }
+            #ifdef PAD_SOURCE_COMMON
+            if (params.phong.x > 0.0f) {
+                float4 ex = params.phong.w > 0.5f ? gloss.sample(surface,studio.uv) : float4(1);
+                float power = params.phong.y;
+                if (params.phong.w > 0.5f && power <= 0.0f) power = 1.0f + 149.0f * ex.r;
+                float fresnel = PADStudioFresnel(n,view,params.fresnel.xyz);
+                float specMask = params.fresnel.w > 0.5f ? base.a : mask;
+                float rim = PADStudioRimFresnel(n,view) * (params.rim.z > 0.5f ? ex.a : 1.0f);
+                float3 spec = float3(0);
+                if (uniforms.lightDirection.w > 0.5f) {
+                    float3 light = normalize(uniforms.lightDirection.xyz);
+                    float3 direct = uniforms.directLinearRGB.xyz;
+                    spec = PADStudioSpecular(n,light,max(power,0.0f),view,direct)
+                        * specMask * fresnel * params.phong.x;
+                    if (params.rim.x > 0.0f)
+                        spec = max(spec,PADStudioSpecular(n,light,params.rim.y,view,direct)*rim);
+                }
+                if (params.rim.x > 0.0f && appearance.flags.x > 0.5f) {
+                    float3 rimAmbient = PADStudioAmbient(float3(-view.z,-view.x,view.y),
+                        appearance.positiveX.xyz,appearance.negativeX.xyz,
+                        appearance.positiveY.xyz,appearance.negativeY.xyz,
+                        appearance.positiveZ.xyz,appearance.negativeZ.xyz);
+                    spec += rimAmbient * params.rim.x * saturate(rim*n.y);
+                }
+                color += spec;
+            }
+            #endif
+            return gmodWorldFogOutput(input,uniforms,color,params.eyeAndAlpha.w > 0.5f ? base.a : 1.0f);
+        }
+
         fragment float4 dynamicEntityTexturedFragmentMain(
             WorldVertexOutput input [[stage_in]],
 
@@ -6989,7 +7346,7 @@ public struct GModMetalView:
                 input,
                 uniforms,
                 sample.rgb * modulation *
-                    gmodWorldEnvironmentLight(input.normal, uniforms),
+                    padStudioLight(input.normal, uniforms, appearance),
                 appearance.displayRGBAndAlpha.a
             );
         }
@@ -7008,9 +7365,8 @@ public struct GModMetalView:
             return gmodWorldFogOutput(
                 input,
                 uniforms,
-                gmodDecodeDisplaySRGB(
-                    appearance.displayRGBAndAlpha.rgb
-                ),
+                gmodDecodeDisplaySRGB(appearance.displayRGBAndAlpha.rgb) *
+                    (appearance.flags.y > 0.5f ? padStudioLight(input.normal, uniforms, appearance) : float3(1.0f)),
                 appearance.displayRGBAndAlpha.a
             );
         }
@@ -7314,6 +7670,9 @@ public struct GModMetalView:
                 float3 eyeVector = normalize(
                     water.cameraEyeAndTargetFlags.xyz - input.worldPosition
                 );
+                #ifdef PAD_SOURCE_COMMON
+                float fresnel = PADWaterFresnel(eyeVector, worldNormal, waterFogDepthValue, hasWaterFog);
+                #else
                 float normalDotEye = saturate(dot(worldNormal, eyeVector));
                 float fresnel = pow(1.0 - normalDotEye, 5.0);
                 if (hasWaterFog)
@@ -7322,6 +7681,7 @@ public struct GModMetalView:
                         (waterFogDepthValue - 0.05) * 20.0
                     );
                 }
+                #endif
                 composed = mix(refracted, reflected, fresnel);
             }
             else if (hasReflection)

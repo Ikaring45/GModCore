@@ -46,8 +46,7 @@ enum GModGameWorldInputPolicy {
         forwardAxis: Float,
         sideAxis: Float,
         jumpPressed: Bool,
-        heldActionButtons: SourceInputButtons = [],
-        speed: Float = 250
+        heldActionButtons: SourceInputButtons = []
     ) -> GModPlayableMovementInput {
         guard acceptsWorldInput else { return .idle }
         var buttons: SourceInputButtons = []
@@ -63,9 +62,10 @@ enum GModGameWorldInputPolicy {
         )
         return GModPlayableMovementInput(
             viewAngles: viewAngles,
-            forwardMove: forwardAxis * speed,
-            sideMove: sideAxis * speed,
-            buttons: buttons
+            forwardMove: forwardAxis,
+            sideMove: sideAxis,
+            buttons: buttons,
+            normalizedAxes: true
         )
     }
 }

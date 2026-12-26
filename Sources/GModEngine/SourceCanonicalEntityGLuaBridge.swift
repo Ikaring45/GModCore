@@ -194,6 +194,12 @@ public enum SourceCanonicalEntityGLuaBridge {
             state.setGlobal(name, value: .number(Double(mode.rawValue)))
         }
 
+        // stepsoundtimes_t, game/shared/baseplayer_shared.h
+        for (value, key) in ["STEPSOUNDTIME_NORMAL", "STEPSOUNDTIME_ON_LADDER",
+                             "STEPSOUNDTIME_WATER_KNEE", "STEPSOUNDTIME_WATER_FOOT"].enumerated() {
+            state.setGlobal(key, value: .number(Double(value)))
+        }
+
         let observerModeConstants: [
             (String, SourceCanonicalPlayerObserverMode)
         ] = [
@@ -1008,6 +1014,32 @@ public enum SourceCanonicalEntityGLuaBridge {
             )
             return [.boolean(snapshot.motion.isAlive)]
         }
+        for name in ["OnGround", "IsOnGround", "Crouching", "WaterLevel", "GetMaxSpeed",
+                     "IsDrivingEntity", "GetDrivingEntity", "GetDrivingMode"] {
+            try setMethod("Player:\(name)", on: playerMetatable) { arguments in
+                let value = try requiredSnapshot(arguments.first, function: "Player:\(name)", kind: .player)
+                switch name {
+                case "OnGround", "IsOnGround": return [.boolean(value.motion.isOnGround)]
+                case "Crouching": return [.boolean(value.motion.isDucked)]
+                case "WaterLevel": return [.number(Double(value.motion.waterLevel.rawValue))]
+                case "GetMaxSpeed":
+                    let settings = try requiredPlayerMovementSettings(value, function: "Player:GetMaxSpeed")
+                    let keys = registryBox.value?.playerInputButtonState(for: arguments[0])?.current ?? []
+                    return [.number(Double(settings.maximumSpeed(for: keys)))]
+                default:
+                    let target = value.motion.drivingEntity.flatMap { id -> LuaValue? in
+                        guard let registry = registryBox.value else { return nil }
+                        let entity = registry.entity(at: id.entryIndex)
+                        return registry.canonicalIdentity(for: entity) == id ? entity : nil
+                    }
+                    if name == "GetDrivingEntity" { return [target ?? nullValue] }
+                    if name == "GetDrivingMode" {
+                        return [.number(target == nil ? 0 : Double(value.motion.drivingMode))]
+                    }
+                    return [.boolean(target != nil)]
+                }
+            }
+        }
         try setMethod("Player:GetClassID", on: playerMetatable) { arguments in
             let snapshot = try requiredSnapshot(
                 arguments.first,
@@ -1295,6 +1327,27 @@ public enum SourceCanonicalEntityGLuaBridge {
         // keeps every mutation surface and ents.Create SERVER-exclusive.
         guard runtime.realm == .server else { return }
 
+        try setMethod("Player:SetDrivingEntity", on: playerMetatable) { arguments in
+            let player = try requiredSnapshot(arguments.first, function: "Player:SetDrivingEntity", kind: .player)
+            var target: SourceCanonicalEntityIdentity?
+            var mode: Int32 = 0
+            if arguments.count > 1, case .nilValue = arguments[1] {
+                target = nil
+            } else {
+                let entity = try requiredSnapshot(arguments.count > 1 ? arguments[1] : nil,
+                                                  function: "Player:SetDrivingEntity")
+                mode = Int32(try requiredInteger(arguments, index: 2, function: "Player:SetDrivingEntity"))
+                guard mode > 0, entity.identity != player.identity else {
+                    throw LuaError.runtime("invalid drive target or mode")
+                }
+                target = entity.identity
+            }
+            _ = try requiredHost("Player:SetDrivingEntity").updateCanonicalEntity(player.identity) {
+                $0.motion.drivingEntity = target
+                $0.motion.drivingMode = mode
+            }
+            return []
+        }
         try setMethod("Player:SetClassID", on: playerMetatable) { arguments in
             let player = try requiredSnapshot(
                 arguments.first,

@@ -6,6 +6,7 @@ public struct GModDynamicEntityRenderInstanceSnapshot: Sendable, Equatable {
     public let sourceEntityRevision: UInt64
     public let transform: SourceEntityTransform
     public let resourceID: GModStudioRenderableModelResourceID
+    public internal(set) var ambient: SourceAmbientCube?
     /// Renderer-facing Source color32 modulation. Metal consumes this in a
     /// later slice; retaining it here prevents render projection from erasing
     /// the replicated Entity appearance.

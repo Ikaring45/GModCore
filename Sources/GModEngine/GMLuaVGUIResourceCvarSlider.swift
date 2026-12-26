@@ -12,10 +12,20 @@ struct GMLuaVGUIResourceCvarSlider {
     let captionMaximum: Double
     let allowsOutOfRange: Bool
 
-    init(control: SourceVGUIResource.Control, registry: GMLuaConVarRegistry?) throws {
+    init(control: SourceVGUIResource.Control, registry: GMLuaConVarRegistry?,
+         constructor: GMLuaVGUIResourceConVarBinding? = nil) throws {
         typealias Failure = GMLuaVGUIResourceInstance.ResourceError
         func invalid(_ key: String) -> Failure { .invalidField(control: control.name, key: key) }
-        guard let name = control.value("cvar_name"), !name.isEmpty, name.utf8.count < 64,
+        let constructorValues: (String, Double, Double, Bool)?
+        switch constructor {
+        case let .slider(name, minimum, maximum, allowsOutOfRange):
+            constructorValues = (name, minimum, maximum, allowsOutOfRange)
+        case .none: constructorValues = nil
+        default: throw invalid("constructor convar binding")
+        }
+        // CCvarSlider::ApplySettings does not replace SetupSlider arguments
+        // when m_bCreatedInCode is true. Do not treat them as mere fallbacks.
+        guard let name = constructorValues?.0 ?? control.value("cvar_name"), !name.isEmpty, name.utf8.count < 64,
               let bounds = registry?.bounds(for: name) else { throw invalid("cvar_name") }
         func number(_ key: String, default fallback: Double) throws -> Double {
             guard let raw = control.value(key) else { return fallback }
@@ -27,9 +37,11 @@ struct GMLuaVGUIResourceCvarSlider {
             guard value == "0" || value == "1" else { throw invalid(key) }
             return value == "1"
         }
-        var low = try number("minvalue", default: 0)
-        var high = try number("maxvalue", default: 1)
-        let useConVarBounds = try boolean("use_convar_minmax")
+        var low = try constructorValues?.1 ?? number("minvalue", default: 0)
+        var high = try constructorValues?.2 ?? number("maxvalue", default: 1)
+        let useConVarBounds: Bool
+        if constructorValues != nil { useConVarBounds = false }
+        else { useConVarBounds = try boolean("use_convar_minmax") }
         if let bound = bounds.minimum { low = useConVarBounds ? bound : max(low, bound) }
         if let bound = bounds.maximum { high = useConVarBounds ? bound : min(high, bound) }
         // The native slider stores signed int ticks at a scale of 100. Reject
@@ -44,7 +56,7 @@ struct GMLuaVGUIResourceCvarSlider {
         maximum = upper
         captionMinimum = low
         captionMaximum = high
-        allowsOutOfRange = try boolean("allowoutofrange")
+        allowsOutOfRange = try constructorValues?.3 ?? boolean("allowoutofrange")
     }
 
     func install(runtime: GMLuaRuntime, panel: LuaValue, scheme: SourceVGUIScheme?) throws {

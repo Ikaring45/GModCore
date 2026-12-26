@@ -446,13 +446,14 @@ public final class GMLuaMenuSession: @unchecked Sendable {
         scheme: SourceVGUIScheme? = nil,
         context: GMLuaVGUIResourceInstance.ExistingPanel? = nil,
         existingPanels: [GMLuaVGUIResourceInstance.ExistingPanel] = [],
+        constructorConVars: [String: GMLuaVGUIResourceConVarBinding] = [:],
         missingFactoryPolicy: GMLuaVGUIResourceInstance.MissingFactoryPolicy = .fail,
         onCommand: @escaping (String) throws -> Void
     ) throws -> GMLuaVGUIResourceInstance {
         try requireActive()
         return try GMLuaVGUIResourceInstance(runtime: runtime, resource: resource,
             rootControlName: rootControlName, scheme: scheme, context: context, existingPanels: existingPanels,
-            missingFactoryPolicy: missingFactoryPolicy, onCommand: onCommand)
+            constructorConVars: constructorConVars, missingFactoryPolicy: missingFactoryPolicy, onCommand: onCommand)
     }
 
     public func loadLoadingResource(_ resource: SourceVGUIResource, scheme: SourceVGUIScheme? = nil) throws -> GMLuaVGUIResourceInstance {

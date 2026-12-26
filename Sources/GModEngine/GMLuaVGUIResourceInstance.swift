@@ -19,6 +19,7 @@ public final class GMLuaVGUIResourceInstance {
         fileprivate let runtime: GMLuaRuntime
         fileprivate let panel: LuaValue
         fileprivate let baseControlName: String
+        fileprivate let conVarBinding: GMLuaVGUIResourceConVarBinding?
     }
 
     public enum MissingFactoryPolicy: Equatable, Sendable {
@@ -62,6 +63,7 @@ public final class GMLuaVGUIResourceInstance {
     private var panels: [String: LuaValue] = [:]
     private var ownedPanels: Set<String> = []
     private var panelKinds: [String: String] = [:]
+    private var panelConVarBindings: [String: GMLuaVGUIResourceConVarBinding] = [:]
     private var controls: [SourceVGUIResource.Control] = []
     private var resource: SourceVGUIResource
     private let scheme: SourceVGUIScheme?
@@ -75,12 +77,13 @@ public final class GMLuaVGUIResourceInstance {
         "frame": "DFrame", "panel": "DPanel", "editablepanel": "EditablePanel",
         "label": "DLabel", "button": "DButton", "checkbutton": "DCheckBoxLabel",
         "textentry": "DTextEntry", "progressbar": "DProgress", "imagepanel": "DImage",
-        "combobox": "DComboBox", "ccvarslider": "DSlider"
+        "combobox": "DComboBox", "ccvarslider": "DSlider", "cvartogglecheckbutton": "DCheckBoxLabel"
     ]
 
     init(runtime: GMLuaRuntime, resource: SourceVGUIResource,
          rootControlName: String?, scheme: SourceVGUIScheme? = nil,
          context: ExistingPanel? = nil, existingPanels: [ExistingPanel] = [],
+         constructorConVars: [String: GMLuaVGUIResourceConVarBinding] = [:],
          missingFactoryPolicy: MissingFactoryPolicy = .fail,
          onCommand: @escaping (String) throws -> Void) throws {
         self.runtime = runtime
@@ -94,6 +97,15 @@ public final class GMLuaVGUIResourceInstance {
         guard resource.directives.isEmpty else { throw ResourceError.unresolvedDirectives }
         if let rootControlName, !resource.controls.contains(where: { $0.fieldName == rootControlName }) {
             throw ResourceError.missingRoot(rootControlName)
+        }
+        var constructorBindings: [String: GMLuaVGUIResourceConVarBinding] = [:]
+        for (block, binding) in constructorConVars {
+            guard resource.controls.contains(where: { $0.name.caseInsensitiveCompare(block) == .orderedSame }) else {
+                throw ResourceError.missingControl(block)
+            }
+            guard constructorBindings.updateValue(binding, forKey: block.lowercased()) == nil else {
+                throw ResourceError.invalidField(control: block, key: "duplicate constructor binding")
+            }
         }
         // BuildGroup matches existing panels by resource BLOCK key, case
         // insensitively, before asking the context's factory for a new panel.
@@ -117,6 +129,8 @@ public final class GMLuaVGUIResourceInstance {
             guard original.conditional == nil, original.entries.allSatisfy({ $0.conditional == nil }) else {
                 throw ResourceError.unresolvedConditional(original.name)
             }
+            let constructor = constructorBindings[original.name.lowercased()]
+            panelConVarBindings[original.fieldName] = constructor
             if let (binding, _) = candidates.first(where: {
                 $0.1.caseInsensitiveCompare(original.name) == .orderedSame
             }) {
@@ -124,6 +138,12 @@ public final class GMLuaVGUIResourceInstance {
                     + [.init(key: "ControlName", value: .string(binding.baseControlName), conditional: nil)]
                 controls.append(.init(name: original.name, entries: entries, conditional: nil))
                 reusedPanels[original.fieldName] = binding.panel
+                if let prior = binding.conVarBinding {
+                    if let constructor, constructor != prior {
+                        throw ResourceError.invalidField(control: original.name, key: "constructor convar binding")
+                    }
+                    panelConVarBindings[original.fieldName] = prior
+                }
                 reusedControls.append(.init(name: original.name, declaredControlName: original.controlName,
                     appliedBaseControlName: binding.baseControlName))
                 if context != nil, candidates.first?.1.caseInsensitiveCompare(original.name) == .orderedSame {
@@ -149,6 +169,7 @@ public final class GMLuaVGUIResourceInstance {
         // Unknown native classes never become dummy or fictitious cvar widgets.
         var fieldNames: Set<String> = []
         var sliders: [String: GMLuaVGUIResourceCvarSlider] = [:]
+        var cvarChecks: [String: GMLuaVGUIResourceCvarCheckButton] = [:]
         for control in controls {
             guard fieldNames.insert(control.fieldName).inserted else {
                 throw ResourceError.invalidField(control: control.name, key: "duplicate fieldName")
@@ -166,9 +187,16 @@ public final class GMLuaVGUIResourceInstance {
             }
             if name.lowercased() == "ccvarslider" {
                 sliders[control.fieldName] = try GMLuaVGUIResourceCvarSlider(
-                    control: control, registry: runtime.conVarRegistry)
+                    control: control, registry: runtime.conVarRegistry, constructor: panelConVarBindings[control.fieldName])
+            } else if name.lowercased() == "cvartogglecheckbutton" {
+                let check = try GMLuaVGUIResourceCvarCheckButton(control: control,
+                    registry: runtime.conVarRegistry, constructor: panelConVarBindings[control.fieldName])
+                cvarChecks[control.fieldName] = check
+                panelConVarBindings[control.fieldName] = .toggle(name: check.name)
+            } else if panelConVarBindings[control.fieldName] != nil {
+                throw ResourceError.invalidField(control: control.name, key: "constructor convar binding")
             }
-            if ["checkbutton", "frame"].contains(name.lowercased()),
+            if control.isResourceCheckButton || name.lowercased() == "frame",
                !(name.lowercased() == "frame" && control.value("settitlebarvisible") == "0"),
                let scheme, scheme.fonts.isEmpty {
                 throw SourceVGUIScheme.SchemeError.missingFont("Marlett")
@@ -191,7 +219,7 @@ public final class GMLuaVGUIResourceInstance {
                 let parent = control.fieldName == self.rootControlName ? LuaValue.nilValue
                     : self.rootControlName.flatMap { panels[$0] } ?? contextPanel ?? .nilValue
                 let hidesTitle = control.controlName?.lowercased() == "frame" && control.value("settitlebarvisible") == "0"
-                let sourceCheck = scheme != nil && control.controlName?.lowercased() == "checkbutton"
+                let sourceCheck = scheme != nil && control.isResourceCheckButton
                 let panel: LuaValue
                 if let existing = reusedPanels[control.fieldName] {
                     panel = existing
@@ -231,7 +259,7 @@ public final class GMLuaVGUIResourceInstance {
                 }
                 if control.controlName?.lowercased() == "button" {
                     _ = try call(control.fieldName, "SetDoubleClickingEnabled", [.boolean(false)])
-                } else if control.controlName?.lowercased() == "checkbutton", !sourceCheck {
+                } else if control.isResourceCheckButton, !sourceCheck {
                     let configure = try runtime.executeReturningValues("""
                         return function(p)
                             p.Button:SetDoubleClickingEnabled(false)
@@ -304,7 +332,7 @@ public final class GMLuaVGUIResourceInstance {
                     _ = try call(control.fieldName, "SetText", [.string(LuaString(text))])
                     applied.insert("text")
                 }
-                if control.controlName?.lowercased() == "checkbutton",
+                if control.isResourceCheckButton,
                    let selected = control.value("selected") {
                     guard selected == "0" || selected == "1" else {
                         throw ResourceError.invalidField(control: control.name, key: "selected")
@@ -368,7 +396,7 @@ public final class GMLuaVGUIResourceInstance {
                 if let scheme {
                     try GMLuaVGUIResourceSchemeColors.install(runtime: runtime, panel: panel, control: control, scheme: scheme)
                     let kind = control.controlName?.lowercased() ?? ""
-                    if !["label", "button", "checkbutton", "progressbar", "ccvarslider", "frame", "panel", "editablepanel"].contains(kind) {
+                    if !["label", "button", "checkbutton", "cvartogglecheckbutton", "progressbar", "ccvarslider", "frame", "panel", "editablepanel"].contains(kind) {
                         unappliedSchemeColorControls.append(control.fieldName)
                     }
                     if control.controlName?.lowercased() == "label" {
@@ -377,6 +405,10 @@ public final class GMLuaVGUIResourceInstance {
                     if scheme.fonts.isEmpty, Self.usesSchemeFont(control) {
                         unappliedSchemeFontControls.append(control.fieldName)
                     }
+                }
+                if let check = cvarChecks[control.fieldName] {
+                    try check.install(runtime: runtime, panel: panel)
+                    applied.formUnion(["cvar_name", "cvar_value"])
                 }
                 unappliedFields += control.entries.filter { !applied.contains($0.key.lowercased()) }
                     .filter { !(hidesTitle && $0.key.lowercased() == "settitlebarvisible") }
@@ -429,8 +461,8 @@ public final class GMLuaVGUIResourceInstance {
                 let kind = control.controlName?.lowercased() ?? ""
                 let alias = kind == "frame" ? (control.value("title_font") ?? scheme.string("FrameTitleBar.Font") ?? "Default") :
                     (control.value("font") ?? (kind == "ccvarslider" ? "DefaultVerySmall" : "Default"))
-                let symbol = ["checkbutton", "frame"].contains(kind) ? try scheme.font(
-                    kind == "checkbutton" && control.value("smallcheckimage") == "1" ? "MarlettSmall" : "Marlett",
+                let symbol = control.isResourceCheckButton || kind == "frame" ? try scheme.font(
+                    control.isResourceCheckButton && control.value("smallcheckimage") == "1" ? "MarlettSmall" : "Marlett",
                     viewportHeight: viewportHeight) : nil
                 if let symbol, !GMLuaMarlettSymbolText.supports(face: symbol.face) || symbol.flags["symbol"] != true {
                     throw SourceVGUIScheme.SchemeError.unsupportedFont(symbol.alias)
@@ -469,7 +501,7 @@ public final class GMLuaVGUIResourceInstance {
 
     private static func usesSchemeFont(_ control: SourceVGUIResource.Control) -> Bool {
         let kind = control.controlName?.lowercased() ?? ""
-        return ["label", "button", "checkbutton", "textentry", "combobox", "ccvarslider"].contains(kind) ||
+        return ["label", "button", "checkbutton", "cvartogglecheckbutton", "textentry", "combobox", "ccvarslider"].contains(kind) ||
             (kind == "frame" && control.value("settitlebarvisible") != "0")
     }
 
@@ -479,7 +511,8 @@ public final class GMLuaVGUIResourceInstance {
         guard let panel = panels[control], let kind = panelKinds[control] else {
             throw ResourceError.missingControl(control)
         }
-        return ExistingPanel(runtime: runtime, panel: panel, baseControlName: kind)
+        return ExistingPanel(runtime: runtime, panel: panel, baseControlName: kind,
+            conVarBinding: panelConVarBindings[control])
     }
 
     public func setText(_ text: String, control: String) throws {
@@ -590,11 +623,44 @@ public final class GMLuaVGUIResourceInstance {
     /// default. Persisting this value remains the owning settings host's job.
     public func isChecked(control: String) throws -> Bool {
         guard controls.contains(where: {
-            $0.fieldName == control && $0.controlName?.lowercased() == "checkbutton"
+            $0.fieldName == control && $0.isResourceCheckButton
         }), case let .boolean(value) = try call(control, "GetChecked", []).first else {
             throw ResourceError.invalidField(control: control, key: "selected")
         }
         return value
+    }
+
+    public func setChecked(_ checked: Bool, control: String) throws {
+        guard controls.contains(where: { $0.fieldName == control && $0.isResourceCheckButton }) else {
+            throw ResourceError.invalidField(control: control, key: "selected")
+        }
+        _ = try call(control, "SetChecked", [.boolean(checked)])
+    }
+
+    /// Native page hosts explicitly deliver ApplyChanges/Reset to the controls
+    /// they own. This is not an implicit global PropertySheet action signal.
+    public func applyChanges() throws {
+        for control in controls where Self.isConVarControl(control) {
+            _ = try call(control.fieldName, "ApplyChanges", [])
+        }
+    }
+
+    public func resetChanges() throws {
+        for control in controls where Self.isConVarControl(control) {
+            _ = try call(control.fieldName, "Reset", [])
+        }
+    }
+
+    public func hasBeenModified(control: String) throws -> Bool {
+        guard controls.contains(where: { $0.fieldName == control && Self.isConVarControl($0) }),
+              case let .boolean(value) = try call(control, "HasBeenModified", []).first else {
+            throw ResourceError.invalidField(control: control, key: "modified")
+        }
+        return value
+    }
+
+    private static func isConVarControl(_ control: SourceVGUIResource.Control) -> Bool {
+        ["ccvarslider", "cvartogglecheckbutton"].contains(control.controlName?.lowercased() ?? "")
     }
 
     public func setProgress(_ fraction: Double, control: String) throws {
@@ -612,6 +678,7 @@ public final class GMLuaVGUIResourceInstance {
         panels.removeAll()
         ownedPanels.removeAll()
         panelKinds.removeAll()
+        panelConVarBindings.removeAll()
         laidOutViewport = nil
         laidOutContextBounds = nil
     }

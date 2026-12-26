@@ -75,6 +75,8 @@ extension SourceCanonicalEntityState {
         }
         motion.isOnGround = false
         motion.isDucked = false
+        motion.duckProgress = nil
+        motion.jumpHeld = false
         isNotSolid = true
         isNoDraw = true
         combat.takeDamageMode = 0

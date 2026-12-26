@@ -1,6 +1,6 @@
-Sources/GModGameAssets/Resources/Maps/*.bsp filter=lfs diff=lfs merge=lfs -text
-Sources/GModGameAssets/Resources/Maps/*.nav filter=lfs diff=lfs merge=lfs -text
-Sources/GModGameAssets/Resources/Maps/graphs/*.ain filter=lfs diff=lfs merge=lfs -text
+Sources/GModGameAssets/Resources/Maps/*.bsp -text -diff
+Sources/GModGameAssets/Resources/Maps/*.nav -text -diff
+Sources/GModGameAssets/Resources/Maps/graphs/*.ain -text -diff
 Sources/GModGameAssets/Resources/ClientContent/** -text -diff
 Sources/GModEngine/Resources/Lua51Tests/*.lua -text -diff
 Sources/GModEngine/Resources/Lua51Tests/OFFICIAL_README.txt -text -diff

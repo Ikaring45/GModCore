@@ -513,6 +513,15 @@ public actor GModPlayableSessionLane {
         return try session.executeClientConsoleCommandLine(source)
     }
 
+    /// Share only the mounted, bounded reader. It owns its security scope
+    /// until both the session and the renderer release the mount.
+    public func installedStudioReader(expectedGeneration: UInt64) throws -> GModInstalledStudioReader? {
+        dedicatedExecutor.preconditionIsCurrentWorker()
+        guard let session else { throw GModPlayableSessionLaneError.notStarted }
+        try validate(expectedGeneration: expectedGeneration)
+        return session.studioModelRepository?.studioReader as? GModInstalledStudioReader
+    }
+
     /// Shares the session's already-validated, immutable BSP pak index with
     /// the App renderer. Returning this Sendable read-only object avoids a
     /// second 40+ MB map read and keeps Lua and Metal on the same GAME layer.

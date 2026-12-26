@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(PADSourceRuntime)
+import PADSourceRuntime
+#endif
 
 public struct SourceQAngle: Equatable, Hashable, Sendable {
     public var pitch: Float
@@ -37,6 +40,11 @@ public struct SourceAngleBasis: Equatable, Hashable, Sendable {
 public extension SourceQAngle {
     /// Matches Source SDK 2013 `AngleVectors` expression order and handedness.
     var sourceBasis: SourceAngleBasis {
+        #if canImport(PADSourceRuntime)
+        let basis = PADAngleVectors(native)
+        return SourceAngleBasis(forward: SourceVector3(basis.forward),
+                                right: SourceVector3(basis.right), up: SourceVector3(basis.up))
+        #else
         let degreesToRadians = Float.pi / 180
         let pitchRadians = pitch * degreesToRadians
         let yawRadians = yaw * degreesToRadians
@@ -64,6 +72,7 @@ public extension SourceQAngle {
                 cosineRoll * cosinePitch
             )
         )
+        #endif
     }
 }
 
@@ -280,6 +289,7 @@ public enum SourceMovementFeature: String, CaseIterable, Equatable, Sendable {
 }
 
 public enum SourceMovementFeatureStatus: Equatable, Sendable {
+    case nativeSource
     case equationCompatible
     case unimplemented
 }
@@ -288,13 +298,22 @@ public enum SourceMovementError: Error, Equatable {
     case unimplemented(SourceMovementFeature)
 }
 
-/// Independently authored server/client movement compatibility math, with
-/// operation order cross-checked against Source SDK 2013 `gamemovement.cpp`.
+/// The local Source port calls the imported CGameMovement functions. The
+/// public package retains its independent Swift implementation without the ZIP.
 /// All intermediates remain `Float` where prediction determinism requires it.
 public enum SourceGameMovement {
     public static func status(
         of feature: SourceMovementFeature
     ) -> SourceMovementFeatureStatus {
+        #if canImport(PADSourceRuntime)
+        switch feature {
+        case .gravitySplit, .friction, .groundAcceleration, .airAcceleration,
+             .noClipMove, .stepMove, .waterMove:
+            return .nativeSource
+        case .vPhysics:
+            return .unimplemented
+        }
+        #else
         switch feature {
         case .gravitySplit, .friction, .groundAcceleration, .airAcceleration,
              .noClipMove:
@@ -302,10 +321,11 @@ public enum SourceGameMovement {
         case .stepMove, .waterMove, .vPhysics:
             return .unimplemented
         }
+        #endif
     }
 
     public static func requireImplemented(_ feature: SourceMovementFeature) throws {
-        guard status(of: feature) == .equationCompatible else {
+        guard status(of: feature) != .unimplemented else {
             throw SourceMovementError.unimplemented(feature)
         }
     }
@@ -315,11 +335,15 @@ public enum SourceGameMovement {
         move: inout SourceMoveData,
         parameters: SourceMovementParameters
     ) {
+        #if canImport(PADSourceRuntime)
+        move.perform(PADStartGravity, parameters)
+        #else
         let entityGravity: Float = move.entityGravity != 0 ? move.entityGravity : 1
         move.velocity.z -= entityGravity * parameters.gravity * Float(0.5) * parameters.frameTime
         move.velocity.z += move.baseVelocity.z * parameters.frameTime
         move.baseVelocity.z = 0
         checkVelocity(move: &move, parameters: parameters)
+        #endif
     }
 
     /// `CGameMovement::FinishGravity`. Water-jump state suppresses this half.
@@ -327,10 +351,14 @@ public enum SourceGameMovement {
         move: inout SourceMoveData,
         parameters: SourceMovementParameters
     ) {
+        #if canImport(PADSourceRuntime)
+        move.perform(PADFinishGravity, parameters)
+        #else
         guard move.waterJumpTime == 0 else { return }
         let entityGravity: Float = move.entityGravity != 0 ? move.entityGravity : 1
         move.velocity.z -= entityGravity * parameters.gravity * parameters.frameTime * Float(0.5)
         checkVelocity(move: &move, parameters: parameters)
+        #endif
     }
 
     /// `CGameMovement::CheckVelocity`. Source's `IS_NAN` bit test also catches
@@ -340,6 +368,9 @@ public enum SourceGameMovement {
         move: inout SourceMoveData,
         parameters: SourceMovementParameters
     ) {
+        #if canImport(PADSourceRuntime)
+        move.perform(PADCheckVelocity, parameters)
+        #else
         for axis in 0 ..< 3 {
             if !move.velocity[axis].isFinite {
                 move.velocity[axis] = 0
@@ -354,6 +385,7 @@ public enum SourceGameMovement {
                 move.velocity[axis] = -parameters.maximumVelocity
             }
         }
+        #endif
     }
 
     /// `CGameMovement::Friction`; Source computes speed from the full velocity
@@ -362,6 +394,9 @@ public enum SourceGameMovement {
         move: inout SourceMoveData,
         parameters: SourceMovementParameters
     ) {
+        #if canImport(PADSourceRuntime)
+        move.perform(PADFriction, parameters)
+        #else
         guard move.waterJumpTime == 0 else { return }
 
         let speed = move.velocity.length
@@ -383,6 +418,7 @@ public enum SourceGameMovement {
         }
 
         move.outputWishVelocity -= (Float(1) - newSpeed) * move.velocity
+        #endif
     }
 
     /// `CGameMovement::Accelerate`. The caller supplies Source-normalized
@@ -394,6 +430,10 @@ public enum SourceGameMovement {
         acceleration: Float? = nil,
         parameters: SourceMovementParameters
     ) {
+        #if canImport(PADSourceRuntime)
+        move.perform(PADGroundAccelerate, parameters, direction: wishDirection,
+                     speed: wishSpeed, acceleration: acceleration ?? parameters.acceleration)
+        #else
         // Base CGameMovement::CanAccelerate rejects dead and water-jumping
         // players before evaluating the acceleration equation.
         guard !move.isDead, move.waterJumpTime == 0 else { return }
@@ -408,6 +448,7 @@ public enum SourceGameMovement {
         if accelerationSpeed > addSpeed { accelerationSpeed = addSpeed }
 
         move.velocity += wishDirection * accelerationSpeed
+        #endif
     }
 
     /// `CGameMovement::AirAccelerate`. The 30-unit wish-speed cap applies only
@@ -420,6 +461,10 @@ public enum SourceGameMovement {
         acceleration: Float? = nil,
         parameters: SourceMovementParameters
     ) {
+        #if canImport(PADSourceRuntime)
+        move.perform(PADAirAccelerate, parameters, direction: wishDirection,
+                     speed: wishSpeed, acceleration: acceleration ?? parameters.airAcceleration)
+        #else
         guard !move.isDead, move.waterJumpTime == 0 else { return }
 
         var cappedWishSpeed = wishSpeed
@@ -439,5 +484,6 @@ public enum SourceGameMovement {
         let addedVelocity = wishDirection * accelerationSpeed
         move.velocity += addedVelocity
         move.outputWishVelocity += addedVelocity
+        #endif
     }
 }

@@ -87,11 +87,13 @@ private final class SourceCanonicalViewModelValue: @unchecked Sendable {
     }
 }
 
-private final class SourceCanonicalUserCommandValue: @unchecked Sendable {
+final class SourceCanonicalUserCommandValue: @unchecked Sendable {
     let player: SourceCanonicalEntityIdentity
+    let command: SourceUserCommand?
 
-    init(player: SourceCanonicalEntityIdentity) {
+    init(player: SourceCanonicalEntityIdentity, command: SourceUserCommand? = nil) {
         self.player = player
+        self.command = command
     }
 }
 
@@ -1081,8 +1083,8 @@ public enum SourceCanonicalWeaponCombatBridge {
                 function: "CUserCmd:KeyDown"
             )
             let playerValue = registry.entity(at: command.player.entryIndex)
-            let buttons = registry.playerInputButtonState(for: playerValue)?
-                .current ?? SourceInputButtons()
+            let buttons = command.command?.buttons ??
+                registry.playerInputButtonState(for: playerValue)?.current ?? SourceInputButtons()
             return [.boolean(buttons.contains(SourceInputButtons(
                 rawValue: UInt32(bitPattern: raw)
             )))]

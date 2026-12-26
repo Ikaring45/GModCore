@@ -334,6 +334,10 @@ public final class SourceCanonicalPlayerLifecycleController {
             state.motion.waterJumpTime = 0
             state.motion.waterLevel = .notInWater
             state.motion.isDucked = false
+            state.motion.duckProgress = nil
+            state.motion.jumpHeld = false
+            state.motion.drivingEntity = nil
+            state.motion.drivingMode = 0
             state.motion.ladderNormal = .zero
             state.motion.isAlive = true
             state.motion.playerObserverState = request.observerState

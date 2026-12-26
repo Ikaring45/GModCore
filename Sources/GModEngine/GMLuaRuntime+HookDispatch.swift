@@ -8,6 +8,10 @@ extension GMLuaRuntime {
         named event: String,
         arguments: [LuaValue] = []
     ) throws {
+        _ = try callHostHook(named: event, arguments: arguments)
+    }
+
+    func callHostHook(named event: String, arguments: [LuaValue]) throws -> [LuaValue] {
         guard !isClosed else {
             throw LuaError.runtime("cannot dispatch \(event) into a closed \(realm.rawValue) runtime")
         }
@@ -22,7 +26,7 @@ extension GMLuaRuntime {
             throw LuaError.runtime("hook.Call is \(call.typeName), expected function")
         }
         let gamemode = state.getGlobal("GAMEMODE")
-        _ = try state.call(
+        return try state.call(
             call,
             arguments: [.string(LuaString(event)), gamemode] + arguments
         )

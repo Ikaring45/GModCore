@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(PADSourceRuntime)
+import PADSourceRuntime
+#endif
 
 /// Source SDK 2013 movevars consumed by `CGameMovement::FullNoClipMove`.
 /// Defaults are the replicated values declared by `movevars_shared.cpp`.
@@ -36,6 +39,17 @@ public extension SourceGameMovement {
         command: SourceUserCommand,
         parameters: SourceNoClipMovementParameters = SourceNoClipMovementParameters()
     ) {
+        #if canImport(PADSourceRuntime)
+        var data = move.native
+        var vars = PADVars()
+        vars.dt = parameters.frameTime
+        vars.friction = parameters.friction
+        let input = PADVec3(x: command.forwardMove, y: command.sideMove, z: command.upMove)
+        PADNoClip(&data, vars, command.viewAngles.native, input,
+                  command.buttons.contains(.speed) ? 1 : 0, parameters.speedFactor,
+                  parameters.maximumSpeed, parameters.maximumAcceleration)
+        move.commit(data)
+        #else
         var factor = parameters.speedFactor
         let maximumWishSpeed = parameters.maximumSpeed * factor
         if command.buttons.contains(.speed) {
@@ -45,14 +59,15 @@ public extension SourceGameMovement {
         let basis = command.viewAngles.sourceBasis
         let forwardMove = command.forwardMove * factor
         let sideMove = command.sideMove * factor
-        var wishVelocity = basis.forward * forwardMove + basis.right * sideMove
+        // The scalar Source VectorNormalize divides by length + FLT_EPSILON,
+        // even for the already unit-length AngleVectors basis.
+        let forward = basis.forward * (1 / (basis.forward.length + Float.ulpOfOne))
+        let right = basis.right * (1 / (basis.right.length + Float.ulpOfOne))
+        var wishVelocity = forward * forwardMove + right * sideMove
         wishVelocity.z += command.upMove * factor
 
-        var wishDirection = wishVelocity
-        var wishSpeed = wishDirection.length
-        if wishSpeed > 0 {
-            wishDirection = wishDirection / wishSpeed
-        }
+        var wishSpeed = wishVelocity.length
+        let wishDirection = wishVelocity * (1 / (wishSpeed + Float.ulpOfOne))
         if wishSpeed > maximumWishSpeed {
             wishVelocity *= maximumWishSpeed / wishSpeed
             wishSpeed = maximumWishSpeed
@@ -90,5 +105,6 @@ public extension SourceGameMovement {
         if parameters.maximumAcceleration < 0 {
             move.velocity = .zero
         }
+        #endif
     }
 }

@@ -178,6 +178,7 @@ public struct GModPlayableSessionConfiguration: Sendable, Equatable {
     public let playerUserID: Int
     public let initialViewport: GMLuaViewportSize
     public let contentPackURL: URL?
+    public let studioDirectory: URL?
     /// Independently trusted physics evidence for exact MDL/PHY bytes in the
     /// content pack. This deliberately remains outside the pack so game
     /// content cannot self-attest its collision geometry or mass properties.
@@ -189,6 +190,9 @@ public struct GModPlayableSessionConfiguration: Sendable, Equatable {
     public let languageCode: String
     public let languagePhrases: [String: String]
     public let hostName: String
+    /// The app boots the live Sandbox player. Low-level probes can still
+    /// connect an empty player to exercise individual lifecycle operations.
+    public let spawnLocalPlayer: Bool
 
     public init(
         map: GModBundledMap = .construct,
@@ -198,11 +202,13 @@ public struct GModPlayableSessionConfiguration: Sendable, Equatable {
         playerUserID: Int = 1,
         initialViewport: GMLuaViewportSize = .logicalDesktopDefault,
         contentPackURL: URL? = nil,
+        studioDirectory: URL? = nil,
         attestedPropPhysicsManifestURL: URL? = nil,
         surfaceMaterialResponseAttestationURL: URL? = nil,
         languageCode: String = "en",
         languagePhrases: [String: String] = [:],
-        hostName: String = "Garry's PAD"
+        hostName: String = "Garry's PAD",
+        spawnLocalPlayer: Bool? = nil
     ) {
         self.map = map
         self.gamemodeName = gamemodeName
@@ -211,6 +217,7 @@ public struct GModPlayableSessionConfiguration: Sendable, Equatable {
         self.playerUserID = playerUserID
         self.initialViewport = initialViewport
         self.contentPackURL = contentPackURL
+        self.studioDirectory = studioDirectory
         self.attestedPropPhysicsManifestURL =
             attestedPropPhysicsManifestURL
         self.surfaceMaterialResponseAttestationURL =
@@ -218,6 +225,7 @@ public struct GModPlayableSessionConfiguration: Sendable, Equatable {
         self.languageCode = languageCode
         self.languagePhrases = languagePhrases
         self.hostName = hostName
+        self.spawnLocalPlayer = spawnLocalPlayer ?? (contentPackURL != nil)
     }
 }
 
@@ -304,6 +312,8 @@ public struct GModPlayableFixedTickReport: Equatable, Sendable {
     public let physgunGameplay: SourceCanonicalPhysgunTickReport
     public let server: GMLuaSourceRuntimeRunReport
     public let propPhysics: SourceCanonicalPropPhysicsStepSnapshot
+    public let dynamics: SourceDynamicsFrame
+    public let vehicleCamera: SourceEntityTransform?
     public let client: GMLuaSourceRuntimeRunReport
     public let deliveredMessages: Int
     public let actionFailures: [GMLuaForwardedConsoleCommandFailure]
@@ -315,6 +325,9 @@ public struct GModPlayableMovementInput: Equatable, Sendable {
     public let sideMove: Float
     public let upMove: Float
     public let buttons: SourceInputButtons
+    /// Joystick samples are fractions of the live Player speed. Keyboard,
+    /// console and replay callers continue to supply Source units directly.
+    public let normalizedAxes: Bool
     /// One host-owned delta sample. ``GModPlayableSessionLane`` consumes it on
     /// only the first fixed tick in a catch-up batch; physical input/mailbox
     /// ownership remains outside this renderer-neutral session boundary.
@@ -327,6 +340,7 @@ public struct GModPlayableMovementInput: Equatable, Sendable {
         sideMove: Float = 0,
         upMove: Float = 0,
         buttons: SourceInputButtons = [],
+        normalizedAxes: Bool = false,
         physgunManipulation:
             SourceCanonicalPhysgunManipulationInput = .idle
     ) {
@@ -335,6 +349,7 @@ public struct GModPlayableMovementInput: Equatable, Sendable {
         self.sideMove = sideMove
         self.upMove = upMove
         self.buttons = buttons
+        self.normalizedAxes = normalizedAxes
         self.physgunManipulation = physgunManipulation
     }
 
@@ -352,6 +367,7 @@ public struct GModPlayableMovementInput: Equatable, Sendable {
             sideMove: sideMove,
             upMove: upMove,
             buttons: buttons,
+            normalizedAxes: normalizedAxes,
             physgunManipulation: .idle
         )
     }
@@ -483,6 +499,13 @@ public final class GModPlayableSession {
     let serverFileSystem: GMLuaMountedFileSystem
     let clientFileSystem: GMLuaMountedFileSystem
     private let worldWalkSolver: SourceWorldWalkSolver
+    private var stuckProbe = SourceStuckProbe()
+    private var previousMoveButtons: SourceInputButtons = []
+    public private(set) var initialSpawnFailure: String?
+    public private(set) var lastMoveHookFailures: [String] = []
+    private let playerSurfaceCatalog: GModPlayerSurfaceCatalog?
+    private var playerFootsteps = SourcePlayerFootsteps()
+    private var footstepDiagnostics = Set<String>()
     private let playerIdentity: SourceCanonicalEntityIdentity
     private let studioRenderableModelCache: GModStudioRenderableModelCache?
     // Session-lane ownership; immutable render inputs may retain the thread-safe
@@ -606,7 +629,61 @@ public final class GModPlayableSession {
     @discardableResult
     public func executeClientConsoleCommandLine(_ source: String) throws -> Int {
         try ensureOpen()
-        return try clientRuntime.invokeClientConsoleCommandLine(source)
+        let tokens = source.split(whereSeparator: \.isWhitespace)
+        switch tokens.first?.lowercased() {
+        case "pad_vehicle", "pad_ragdoll":
+            guard tokens.count == 1, let player = sourceAdapter.canonicalSnapshot(for: playerIdentity) else {
+                throw SourceDynamicsError.invalidCommand
+            }
+            let yaw = Self.playerWalkState(from: player).viewAngles.yaw
+            let forward = SourceQAngle(yaw: yaw).sourceBasis.forward
+            let vehicle = tokens[0].lowercased() == "pad_vehicle"
+            guard let studioModelRepository else {
+                throw SourceStudioRig.Failure.missing("GMod VPK / GarrysPAD_Content_Playable.zip")
+            }
+            let kind: SourceStudioRig.Kind = vehicle ? .vehicle : .ragdoll
+            let model = try studioRigs[kind] ?? studioModelRepository.dynamicsModel(kind)
+            let right = SourceQAngle(yaw: yaw).sourceBasis.right
+            let base = player.transform.origin + forward * (vehicle ? 288 : 112)
+            let origin = base + (vehicle ? .zero : right * 75)
+            let pose = SourceEntityTransform(origin: origin + SourceVector3(0,0,vehicle ? 12 : 28),
+                                             angles: .init(yaw: yaw - 90))
+            try physicsEnvironment.spawnStudioDynamics(model, at: pose, velocity: vehicle ? .zero : forward * 48)
+            studioRigs[kind] = model
+            if studioReflections == nil { studioReflections = .init(map: bsp, pak: mapPakFileSystem) }
+            return 1
+        case "pad_pilot":
+            guard tokens.count == 2, tokens[1] == "1" || tokens[1] == "0" else {
+                throw SourceDynamicsError.invalidCommand
+            }
+            let enabled = tokens[1] == "1"
+            try physicsEnvironment.driveSourceVehicle(throttle: 0, steering: 0, brake: enabled ? 0 : 1,
+                                                      handbrake: !enabled)
+            piloting = enabled
+            cockpit = false
+            return 1
+        case "pad_camera":
+            guard tokens.count == 1, piloting else { throw SourceDynamicsError.invalidCommand }
+            cockpit.toggle()
+            return 1
+        case "pad_drive":
+            guard (4...5).contains(tokens.count), let gas = Float(tokens[1]),
+                  let turn = Float(tokens[2]), let brake = Float(tokens[3]),
+                  tokens.count == 4 || tokens[4] == "0" || tokens[4] == "1" else {
+                throw SourceDynamicsError.invalidCommand
+            }
+            try physicsEnvironment.driveSourceVehicle(throttle: gas, steering: turn, brake: brake,
+                handbrake: tokens.count == 5 && tokens[4] == "1")
+            piloting = false
+            return 1
+        case "pad_clear":
+            guard tokens.count == 1 else { throw SourceDynamicsError.invalidCommand }
+            physicsEnvironment.clearSourceDynamics()
+            piloting = false
+            return 1
+        default:
+            return try clientRuntime.invokeClientConsoleCommandLine(source)
+        }
     }
 
     /// Drops the currently selected canonical Weapon through the same
@@ -686,6 +763,11 @@ public final class GModPlayableSession {
                 configuration.maxPlayers
             )
         }
+        if let revision = SourceNativeRuntime.revision {
+            logger(.server, "[Source] Native CGameMovement and cmodel active (\(revision))")
+        } else {
+            logger(.server, "[Source] Swift compatibility backend, no native Source import")
+        }
         let trimmedGamemode = configuration.gamemodeName
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedGamemode.isEmpty,
@@ -735,7 +817,11 @@ public final class GModPlayableSession {
                 for: configuration.map,
                 kind: .bsp
             )
-            loadedStudioModelRepository = studioModelRepositoryForTesting
+            if let directory = configuration.studioDirectory {
+                loadedStudioModelRepository = try GModStudioModelRepository(reader: GModInstalledStudioReader(directory: directory))
+            } else {
+                loadedStudioModelRepository = studioModelRepositoryForTesting
+            }
             loadedContentPackAssetSource = nil
         }
         var loadedAttestedPropPhysicsAssets = attestedPropPhysicsAssets
@@ -829,6 +915,9 @@ public final class GModPlayableSession {
             Self.loadSurfacePropertiesAttestationIfPresent(
                 from: loadedSourceGameFileSystem
             )
+        let loadedPlayerSurfaceCatalog = loadedSurfacePropertiesAttestation.map {
+            GModPlayerSurfaceCatalog(files: loadedSourceGameFileSystem, properties: $0)
+        }
         let loadedPhysicsMaterialCatalog:
             SourcePhysicsRuntimeMaterialCatalog?
         if let attestationURL =
@@ -923,6 +1012,7 @@ public final class GModPlayableSession {
             ),
         ])
         let clientConVars = try GMLuaEngineConVarCatalog(descriptors: [
+            GMLuaEngineConVarDescriptor(name: "sv_footsteps", defaultValue: "1"),
             GMLuaEngineConVarDescriptor(
                 name: "gmod_language",
                 defaultValue: configuration.languageCode
@@ -948,6 +1038,19 @@ public final class GModPlayableSession {
             systemTimeSource: systemTime,
             inputConfiguration: GMLuaInputConfiguration()
         )
+        // App chrome phrases are often supplied before a content ZIP finishes
+        // mounting. A nonempty partial host dictionary must not disable the
+        // native weapon/GameUI catalogs.
+        var clientPhrases: [String: String] = [:]
+        if let source = loadedContentPackAssetSource {
+            clientPhrases = GModSourceLocalizationTokens.load(languageCode: "en", source: source,
+                diagnostic: { logger(.client, "[Localization] \($0)") })
+            if configuration.languageCode != "en" {
+                clientPhrases.merge(GModSourceLocalizationTokens.load(languageCode: configuration.languageCode,
+                    source: source, diagnostic: { logger(.client, "[Localization] \($0)") })) { _, selected in selected }
+            }
+        }
+        clientPhrases.merge(configuration.languagePhrases) { _, host in host }
         let client = GMLuaRuntime(
             realm: .client,
             logger: { logger(.client, $0) },
@@ -963,17 +1066,7 @@ public final class GModPlayableSession {
             systemTimeSource: systemTime,
             inputConfiguration: GMLuaInputConfiguration(),
             languageConfiguration: GMLuaLanguageConfiguration(
-                phrases: configuration.languagePhrases.isEmpty
-                    ? loadedContentPackAssetSource.map { source in
-                        var phrases = GModSourceLocalizationTokens.load(languageCode: "en", source: source,
-                            diagnostic: { logger(.client, "[Localization] \($0)") })
-                        if configuration.languageCode != "en" {
-                            phrases.merge(GModSourceLocalizationTokens.load(languageCode: configuration.languageCode,
-                                source: source, diagnostic: { logger(.client, "[Localization] \($0)") })) { _, selected in selected }
-                        }
-                        return phrases
-                    } ?? [:]
-                    : configuration.languagePhrases
+                phrases: clientPhrases
             )
         )
 
@@ -1117,6 +1210,7 @@ public final class GModPlayableSession {
                 sourceAdapter?.canonicalEntitySnapshots ?? []
             }
             try sourceAdapter.installCanonicalEntityLuaBridge()
+            try server.installPlayerMoveMethods()
             try sourceAdapter.installCanonicalPhysicsObjectLuaBridge(
                 materialNames: loadedPhysicsMaterialCatalog?.nameTable
             )
@@ -1195,8 +1289,17 @@ public final class GModPlayableSession {
                 )
             let loadedPhysicsEnvironment =
                 SourceDeterministicPhysicsEnvironment(
-                    staticCollisionScene: loadedStaticWorldPhysicsScene
+                    staticCollisionScene: loadedStaticWorldPhysicsScene,
+                    useNativeIVP: true
                 )
+            if loadedPhysicsEnvironment.usesNativeIVP {
+                let solids = try loadedPhysicsEnvironment.loadBundledPhysics(
+                    from: loadedBSP, actualBSPHash: bspSHA256,
+                    properties: loadedSurfacePropertiesAttestation, catalog: loadedPhysicsMaterialCatalog
+                )
+                let terrain = solids == 0 ? "converted BSP geometry" : "\(solids) VPHY world solids"
+                logger(.server, "[Source] IVP 960c7228 + Havana, fixed step 15 ms, \(terrain)")
+            }
             let loadedPropPhysicsCoordinator =
                 SourceCanonicalPropPhysicsCoordinator(
                     environment: loadedPhysicsEnvironment,
@@ -1370,10 +1473,30 @@ public final class GModPlayableSession {
             try SourceCanonicalPlayerHandsGLuaBridge.install(into: client)
             reportProgress(.init(stage: .loadingClientSandbox))
             var playerConnectionDeliveries = 0
+            var spawnFailure: String?
             let clientStartup = try GMLuaStartupOrchestrator(
                 runtime: client,
                 fileSystem: clientFiles,
                 playerConnection: {
+                    // At this boundary CLIENT has registered its userinfo
+                    // ConVars. Let the original gamemode author the class,
+                    // settings, inventory, model and hands before snapshot #1.
+                    if configuration.spawnLocalPlayer {
+                        guard let registry = server.entityRegistry else {
+                            throw GModPlayableSessionError.missingRuntimeSurface(.server, "Player registry")
+                        }
+                        let player = registry.player(at: sourcePlayer.identity.entryIndex)
+                        do {
+                            try server.dispatchHostHook(named: "PlayerSpawn",
+                                arguments: [player, .boolean(false)])
+                            logger(.server, "[Session] PlayerSpawn completed")
+                        } catch {
+                            // Do not rerun an already partially applied loadout.
+                            // Missing Studio data must stay visible to the host.
+                            spawnFailure = GMLuaRuntime.describe(error)
+                            logger(.server, "[Session] PlayerSpawn incomplete: \(GMLuaRuntime.describe(error))")
+                        }
+                    }
                     try session.connectCanonical(
                         server: server,
                         client: client,
@@ -1406,6 +1529,7 @@ public final class GModPlayableSession {
             ))
             reportProgress(.init(stage: .preparingMaterials))
 
+            self.initialSpawnFailure = spawnFailure
             self.configuration = configuration
             serverRuntime = server
             clientRuntime = client
@@ -1438,8 +1562,14 @@ public final class GModPlayableSession {
             weaponGameplayController = loadedWeaponGameplayController
             weaponPickupController = loadedWeaponPickupController
             physgunGameplayController = loadedPhysgunGameplayController
+            playerSurfaceCatalog = loadedPlayerSurfaceCatalog
+            var materialProvider: any SourceWorldWalkCollisionProvider = loadedWorldWalkCollisionProvider
+            if let loadedPlayerSurfaceCatalog {
+                materialProvider = GModMaterialWorldWalkProvider(base: loadedWorldWalkCollisionProvider,
+                    catalog: loadedPlayerSurfaceCatalog, diagnostic: { logger(.server, "[Surface] \($0)") })
+            }
             worldWalkSolver = SourceWorldWalkSolver(
-                collisionProvider: loadedWorldWalkCollisionProvider,
+                collisionProvider: loadedPhysicsEnvironment.playerCollisionProvider(over: materialProvider),
                 configuration: SourceWorldWalkConfiguration(
                     standingViewOffsetZ: sourcePlayer.viewOffset.z
                 )
@@ -1531,7 +1661,14 @@ public final class GModPlayableSession {
                 cursor: cursor
             )
         }
-        return projector.snapshot(ifChangedFrom: revision)
+        guard let frame = projector.snapshot(ifChangedFrom: revision) else { return nil }
+        return GModDynamicEntityRenderSceneSnapshot(revision: frame.revision,
+            sourceProjectionCursor: frame.sourceProjectionCursor, resources: frame.resources,
+            instances: frame.instances.map { item in
+                var lit = item
+                lit.ambient = bsp.studioAmbient(at: item.transform.origin)
+                return lit
+            }, issues: frame.issues)
     }
 
     /// Resolves the replicated local Player's full-EHANDLE active Weapon,
@@ -1641,6 +1778,47 @@ public final class GModPlayableSession {
         )
     }
 
+    private var studioReflections: SourceStudioReflectionLibrary?
+    private var studioRigs: [SourceStudioRig.Kind: SourceStudioRig] = [:]
+    private var piloting = false
+    private var cockpit = false
+
+    /// Route only the movement axes to the IVP controller while piloting.
+    /// The local player's authoritative position remains independent of the car.
+    private func routedInput(_ input: GModPlayableMovementInput, speed: Float) throws -> GModPlayableMovementInput {
+        guard piloting else { return input }
+        let scale: Float = input.normalizedAxes ? 1 : max(speed,1)
+        func axis(_ value: Float, _ positive: SourceInputButtons, _ negative: SourceInputButtons) throws -> Float {
+            guard value.isFinite else { throw SourceDynamicsError.invalidControl }
+            if value != 0 { return min(1, max(-1, value / scale)) }
+            return (input.buttons.contains(positive) ? 1 : 0) - (input.buttons.contains(negative) ? 1 : 0)
+        }
+        let gas = try axis(input.forwardMove, .forward, .back)
+        let turn = try axis(input.sideMove, .moveRight, .moveLeft)
+        let brake = input.buttons.contains(.jump)
+        try physicsEnvironment.driveSourceVehicle(throttle: gas, steering: turn, brake: brake ? 1 : 0,
+                                                  handbrake: input.buttons.contains(.duck))
+        return .init(viewAngles: input.viewAngles)
+    }
+
+    private func chaseCamera(_ frame: SourceDynamicsFrame) throws -> SourceEntityTransform? {
+        guard piloting, let car = frame.pieces.first(where: { $0.part == .chassis }) else { return nil }
+        let forward = car.transform.transformDirectionFromLocal(.init(0,1,0))
+        let yaw = atan2(forward.y,forward.x) * (180 / Float.pi)
+        let angles = SourceQAngle(pitch: 16, yaw: yaw)
+        let authored = frame.studio.first { $0.model.kind == .vehicle }
+        if cockpit, let position = authored?.driverEye {
+            let horizontal = (forward.x*forward.x + forward.y*forward.y).squareRoot()
+            let pitch = atan2(-forward.z,horizontal) * (180 / Float.pi)
+            return .init(origin: position, angles: .init(pitch:pitch, yaw:yaw, roll:car.transform.angles.roll))
+        }
+        let focus = (authored?.origin ?? car.transform.origin) + SourceVector3(0,0,authored == nil ? 18 : 32)
+        let desired = focus - angles.sourceBasis.forward * (authored == nil ? 208 : 348)
+        let ray = SourceRay(start: focus, end: desired, mins: .init(-4,-4,-4), maxs: .init(4,4,4))
+        let trace = try bsp.traceWorld(ray, mask: SourceMasks.playerSolidBrushOnly)
+        return SourceEntityTransform(origin: trace.endPosition, angles: angles)
+    }
+
     /// Runs one Source SERVER fixed tick, drains its queued realm traffic, and
     /// then advances the CLIENT fixed tick. Render-frame Think stays separate.
     @discardableResult
@@ -1662,27 +1840,49 @@ public final class GModPlayableSession {
                 playerSnapshot.motion.playerMovementSettings else {
             preconditionFailure("canonical Player movement state is unavailable")
         }
+        let movementInput = try routedInput(movementInput, speed: playerMovement.maximumSpeed(for: movementInput.buttons))
         let stateBeforeMovement = Self.playerWalkState(from: playerSnapshot)
+        let maximumSpeed = playerMovement.maximumSpeed(for: movementInput.buttons)
+        let axisScale: Float = movementInput.normalizedAxes
+            ? (stateBeforeMovement.moveType == .noClip
+               ? worldWalkSolver.configuration.noClipMovement.maximumSpeed : maximumSpeed)
+            : 1
         let command = SourceUserCommand(
             commandNumber: commandNumber,
             tickCount: commandNumber,
             viewAngles: movementInput.viewAngles ?? stateBeforeMovement.viewAngles,
-            forwardMove: movementInput.forwardMove,
-            sideMove: movementInput.sideMove,
+            forwardMove: movementInput.forwardMove * axisScale,
+            sideMove: movementInput.sideMove * axisScale,
             upMove: movementInput.upMove,
             buttons: movementInput.buttons
         )
+        // Validate before exposing this command to Lua, even when GM:Move
+        // overrides the entire solver. Player:KeyDown/GetMaxSpeed must
+        // describe this command during SetupMove, not the previous tick.
+        try worldWalkSolver.validate(command: command)
+        let inputButtons = try updateCurrentPlayerInputButtons(movementInput.buttons)
         let movement: GModPlayableMovementResult
         do {
-            let tick = try worldWalkSolver.simulate(
-                state: stateBeforeMovement,
-                command: command,
-                maximumSpeed: playerMovement.maximumSpeed(
-                    for: movementInput.buttons
-                ),
-                crouchedWalkSpeed: playerMovement.crouchedWalkSpeed,
-                jumpPower: playerMovement.jumpPower
-            )
+            let time = Float(sourceAdapter.serverGlobals.tickCount) * SourceGlobalVars.intervalPerTick
+            lastMoveHookFailures.removeAll(keepingCapacity: true)
+            let oldButtons = previousMoveButtons
+            previousMoveButtons = command.buttons
+            func simulate(_ state: SourceWorldWalkState, _ input: SourceUserCommand,
+                          _ speed: Float) throws -> SourceWorldWalkTick {
+                try worldWalkSolver.simulate(
+                    state: state, command: input, maximumSpeed: speed,
+                    crouchedWalkSpeed: playerMovement.crouchedWalkSpeed,
+                    jumpPower: playerMovement.jumpPower, duckSpeed: playerMovement.duckSpeed,
+                    unDuckSpeed: playerMovement.unDuckSpeed, probe: &stuckProbe, serverTime: time
+                )
+            }
+            let tick = try serverRuntime.runPlayerMovement(
+                player: playerIdentity, from: stateBeforeMovement, command: command,
+                oldButtons: oldButtons, maximumSpeed: maximumSpeed,
+                failure: { message in
+                    lastMoveHookFailures.append(message)
+                    lifecycleLogger(.server, "[Movement] \(message)")
+                }, simulate: simulate)
             if tick.state != stateBeforeMovement {
                 _ = try sourceAdapter.updateCanonicalEntity(
                     playerIdentity
@@ -1694,8 +1894,8 @@ public final class GModPlayableSession {
         } catch let error as SourceWorldWalkError {
             let reason: SourceWorldWalkUnsupportedReason
             if case .embeddedInWorld = error {
-                // The solver cannot yet unstick a WALK hull. Preserve its
-                // transactional state, but keep the session and normal FIFO
+                // No safe nearby hull fit was found. Preserve the input
+                // state, but keep the session and normal FIFO
                 // alive so Sandbox can approve noclip or a teleport. Running
                 // console commands early would change SERVER tick ordering.
                 reason = .feature(.stuckRecovery)
@@ -1711,9 +1911,6 @@ public final class GModPlayableSession {
             ))
         }
         nextCommandNumber &+= 1
-        let inputButtons = try updateCurrentPlayerInputButtons(
-            movementInput.buttons
-        )
         serverRuntime.fireBulletsBridge?.beginAuthoritativeCommand(command)
         let weaponGameplay = weaponGameplayController.runServerTick(
             playerIdentity: playerIdentity
@@ -1744,6 +1941,10 @@ public final class GModPlayableSession {
             maximumDeliveries: maximumDeliveries
         )
         let clientReport = try sourceAdapter.runClientFixedTick()
+        if case let .advanced(tick) = movement {
+            updatePlayerFootsteps(state: tick.state, surface: tick.groundSurface)
+        }
+        let frame = physicsEnvironment.dynamicsFrame.lit(in: bsp, reflections: studioReflections)
         return GModPlayableFixedTickReport(
             movement: movement,
             inputButtons: inputButtons,
@@ -1752,6 +1953,8 @@ public final class GModPlayableSession {
             physgunGameplay: physgunGameplay,
             server: serverReport,
             propPhysics: propPhysics,
+            dynamics: frame,
+            vehicleCamera: try chaseCamera(frame),
             client: clientReport,
             deliveredMessages: delivery.successfulDeliveries,
             actionFailures: delivery.actionFailures
@@ -1823,6 +2026,39 @@ public final class GModPlayableSession {
     public func drainClientGameplaySoundEvents() throws -> [GMLuaSoundPlayEvent] {
         try ensureOpen()
         return clientRuntime.sound?.drainCapturedPlayEvents() ?? []
+    }
+
+    private func updatePlayerFootsteps(state: SourceWorldWalkState, surface: SourceTraceSurface?) {
+        guard let playerSurfaceCatalog else { return }
+        do {
+            let material = try surface.flatMap { try playerSurfaceCatalog.surface(for: $0.name) }
+            let enabled = (Float(clientRuntime.conVarRegistry?.stringValue(for: "sv_footsteps") ?? "1") ?? 0) != 0
+            guard let step = playerFootsteps.advance(state: state,
+                frameTime: sourceAdapter.serverGlobals.frameTime,
+                material: material?.material ?? "", hasLeftSound: material?.left != nil,
+                hasRightSound: material?.right != nil, enabled: enabled), let material else { return }
+            do {
+                let interval = try clientRuntime.normalPlayerStepTime(
+                    playerIndex: configuration.playerEntityIndex, walking: step.walking)
+                playerFootsteps.applyInterval(interval)
+            } catch {
+                let message = GMLuaRuntime.describe(error)
+                if footstepDiagnostics.insert(message).inserted { lifecycleLogger(.client, "[FOOTSTEP] \(message)") }
+            }
+            guard let name = step.foot == 0 ? material.right : material.left,
+                  let sound = try playerSurfaceCatalog.sound(named: name),
+                  let wave = sound.waves.randomElement() else {
+                let message = "unresolved authored footstep sound for \(surface?.name ?? "unknown")"
+                if footstepDiagnostics.insert(message).inserted { lifecycleLogger(.client, "[FOOTSTEP] \(message)") }
+                return
+            }
+            try clientRuntime.playLocalPlayerFootstep(playerIndex: configuration.playerEntityIndex,
+                position: state.origin, foot: step.foot, soundPath: wave, volume: step.volume,
+                level: sound.level, pitch: sound.pitch)
+        } catch {
+            let message = GMLuaRuntime.describe(error)
+            if footstepDiagnostics.insert(message).inserted { lifecycleLogger(.client, "[FOOTSTEP] \(message)") }
+        }
     }
 
     /// Routes one value-only host pointer sample through the live CLIENT VGUI
@@ -1949,6 +2185,8 @@ public final class GModPlayableSession {
         studioRenderableModelCache?.removeAll()
         firstPersonAnimatedModelCache?.removeAll()
         firstPersonAnimatedModelCache = nil
+        studioRigs.removeAll()
+        studioReflections = nil
         studioModelRepository?.removeAllCachedAssets()
         try sourceAdapter.close()
         let clientReport = clientRuntime.close()

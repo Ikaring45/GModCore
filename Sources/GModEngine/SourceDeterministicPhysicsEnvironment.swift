@@ -1,3 +1,7 @@
+#if canImport(PADSourceRuntime)
+import PADSourceRuntime
+#endif
+
 public enum SourceDeterministicPhysicsStaticSceneError:
     Error, Equatable, Sendable
 {
@@ -286,7 +290,31 @@ public final class SourceDeterministicPhysicsEnvironment:
         public let simulationTick: UInt64
     }
 
-    private struct BodyState: Equatable {
+    struct BodyState: Equatable {
+        static func fresh(_ creation: SourcePhysicsBodyCreationCommand, tick: UInt64) -> Self {
+            BodyState(
+                creation: creation,
+                massProperties: creation.massProperties,
+                transform: creation.transform,
+                linearVelocity: creation.linearVelocity,
+                angularVelocity: creation.angularVelocity,
+                damping: creation.damping,
+                materialIndex: creation.materialIndex,
+                isDragEnabled: creation.isDragEnabled,
+                buoyancyRatio: creation.buoyancyRatio,
+                accumulatedCenterForce: .zero,
+                accumulatedCenterTorque: .zero,
+                isMotionEnabled: creation.motionType != .staticBody,
+                isGravityEnabled: creation.isGravityEnabled,
+                isCollisionEnabled: creation.isCollisionEnabled,
+                isSleeping: creation.motionType == .staticBody ||
+                    (creation.motionType == .dynamicBody &&
+                        !creation.startsAwake),
+                settledTicks: 0,
+                simulationTick: tick
+            )
+        }
+
         let creation: SourcePhysicsBodyCreationCommand
         var massProperties: SourcePhysicsMassProperties
         var transform: SourceEntityTransform
@@ -317,7 +345,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         var isMovable: Bool { supportsMotion && isMotionEnabled }
     }
 
-    private struct FixedConstraintState: Equatable {
+    struct FixedConstraintState: Equatable {
         let creation: SourcePhysicsFixedConstraintCreationCommand
         let relativePose: SourcePhysicsFixedConstraintPose
         var simulationTick: UInt64
@@ -327,7 +355,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         }
     }
 
-    private struct LengthConstraintState: Equatable {
+    struct LengthConstraintState: Equatable {
         let creation: SourcePhysicsLengthConstraintCreationCommand
         /// Stable fallback for a rigid constraint whose anchors become
         /// coincident before the solver can recover a direction.
@@ -339,7 +367,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         }
     }
 
-    private struct NoCollideConstraintState: Equatable {
+    struct NoCollideConstraintState: Equatable {
         let creation: SourcePhysicsNoCollideConstraintCreationCommand
         var simulationTick: UInt64
 
@@ -370,9 +398,17 @@ public final class SourceDeterministicPhysicsEnvironment:
         var maximums: SourceVector3
 
         func intersects(_ other: Bounds) -> Bool {
+            #if canImport(PADSourceRuntime)
+            // Invalid transforms are rejected by the transaction validator.
+            guard minimums.lengthSquared.isFinite, maximums.lengthSquared.isFinite,
+                  other.minimums.lengthSquared.isFinite, other.maximums.lengthSquared.isFinite else { return false }
+            return PADBoxesIntersect(minimums.native, maximums.native,
+                                     other.minimums.native, other.maximums.native) != 0
+            #else
             minimums.x <= other.maximums.x && maximums.x >= other.minimums.x &&
                 minimums.y <= other.maximums.y && maximums.y >= other.minimums.y &&
                 minimums.z <= other.maximums.z && maximums.z >= other.minimums.z
+            #endif
         }
 
         func contains(_ point: SourceVector3) -> Bool {
@@ -494,6 +530,26 @@ public final class SourceDeterministicPhysicsEnvironment:
         let allSolid: Bool
     }
 
+    /// Game sessions use IVP. The deterministic replay tool retains its
+    /// versioned reference solver so recorded transactions can be compared.
+    public let usesNativeIVP: Bool
+    #if canImport(PADIVP)
+    public var ivpRejectedTerrainTriangles: Int { ivp?.rejectedTriangles ?? 0 }
+    private(set) var ivp: SourceIVPSimulation?
+    #endif
+    /// Called by the game-session loader only after hashing the actual BSP.
+    package func importVerifiedWorld(
+        _ lump: SourceBSPLump, solidCount: Int, totalCount: Int,
+        worldMaterials: [Int: SourceSurfacePhysicsProperties],
+        runtimeMaterials: [Int: SourceSurfacePhysicsProperties], waterDensity: Float?
+    ) throws {
+        #if canImport(PADIVP)
+        try ivp?.importMap(lump.data, solidCount: solidCount, totalCount: totalCount)
+        ivp?.worldProperties = worldMaterials
+        ivp?.runtimeProperties = runtimeMaterials
+        if let waterDensity, waterDensity > 0 { ivp?.waterDensity = waterDensity }
+        #endif
+    }
     public let configuration: Configuration
     public let staticCollisionScene: SourceDeterministicPhysicsStaticScene?
     /// Every contact pair resolves fail-closed. The default empty table keeps
@@ -524,7 +580,7 @@ public final class SourceDeterministicPhysicsEnvironment:
     private(set) var latestDynamicBroadphaseDiagnostics:
         DynamicBroadphaseDiagnostics
 
-    private var bodies: [SourcePhysicsBodyID: BodyState] = [:]
+    private(set) var bodies: [SourcePhysicsBodyID: BodyState] = [:]
     private var fixedConstraints: [
         SourcePhysicsConstraintID: FixedConstraintState
     ] = [:]
@@ -546,8 +602,18 @@ public final class SourceDeterministicPhysicsEnvironment:
     public init(
         configuration: Configuration = .sourceDefault,
         staticCollisionScene: SourceDeterministicPhysicsStaticScene? = nil,
-        materialTable: SourcePhysicsMaterialTable = .unconfigured
+        materialTable: SourcePhysicsMaterialTable = .unconfigured,
+        useNativeIVP: Bool = false
     ) {
+        #if canImport(PADIVP)
+        self.usesNativeIVP = useNativeIVP
+        if useNativeIVP {
+            self.ivp = SourceIVPSimulation(scene: staticCollisionScene, gravity: configuration.gravity,
+                                           materials: materialTable)
+        }
+        #else
+        self.usesNativeIVP = false
+        #endif
         self.configuration = configuration
         self.staticCollisionScene = staticCollisionScene
         self.materialTable = materialTable
@@ -731,6 +797,17 @@ public final class SourceDeterministicPhysicsEnvironment:
             )
         }
 
+        #if canImport(PADIVP)
+        // A later invalid command must not leave a speculative IVP world live.
+        var committed = false
+        let savedRig = ivp?.rig
+        defer {
+            if !committed {
+                if let savedRig { ivp?.rig = savedRig }
+                ivp?.discardWorld()
+            }
+        }
+        #endif
         var candidateBodies = bodies
         var candidateFixedConstraints = fixedConstraints
         var candidateLengthConstraints = lengthConstraints
@@ -748,27 +825,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                       staticCollisionScene?.bodyID != creation.bodyID else {
                     throw Error.duplicateBody(creation.bodyID)
                 }
-                candidateBodies[creation.bodyID] = BodyState(
-                    creation: creation,
-                    massProperties: creation.massProperties,
-                    transform: creation.transform,
-                    linearVelocity: creation.linearVelocity,
-                    angularVelocity: creation.angularVelocity,
-                    damping: creation.damping,
-                    materialIndex: creation.materialIndex,
-                    isDragEnabled: creation.isDragEnabled,
-                    buoyancyRatio: creation.buoyancyRatio,
-                    accumulatedCenterForce: .zero,
-                    accumulatedCenterTorque: .zero,
-                    isMotionEnabled: creation.motionType != .staticBody,
-                    isGravityEnabled: creation.isGravityEnabled,
-                    isCollisionEnabled: creation.isCollisionEnabled,
-                    isSleeping: creation.motionType == .staticBody ||
-                        (creation.motionType == .dynamicBody &&
-                            !creation.startsAwake),
-                    settledTicks: 0,
-                    simulationTick: candidateTick
-                )
+                candidateBodies[creation.bodyID] = BodyState.fresh(creation, tick: candidateTick)
 
             case let .deleteBody(deletion):
                 if let constraint = candidateFixedConstraints.values
@@ -992,6 +1049,9 @@ public final class SourceDeterministicPhysicsEnvironment:
         hasSimulated = candidateHasSimulated
         latestContacts = candidateContacts
         lastProcessedCommandSequence = finalSequence
+        #if canImport(PADIVP)
+        committed = true
+        #endif
         return snapshot
     }
 
@@ -1096,24 +1156,13 @@ public final class SourceDeterministicPhysicsEnvironment:
                 worldPosition - body.worldMassCenter,
                 operation: "applyForceOffsetWorldOffset"
             )
-            let angularImpulse = try checked(
-                offset.cross(force),
-                operation: "applyForceOffsetAngularImpulse"
-            )
+            _ = try checked(offset.cross(force), operation: "applyForceOffsetAngularImpulse")
+            let change = SourceRigidMotion(center: body.worldMassCenter,
+                angles: body.transform.angles, mass: body.massProperties)
+                .impulse(force, at: worldPosition, asVelocity: true)
             body.linearVelocity = try checked(
-                body.linearVelocity + force /
-                    body.massProperties.massKilograms,
-                operation: "applyForceOffsetLinearVelocity"
-            )
-            // r x impulse / inertia is radians/second. Source publishes
-            // angular velocity in degrees/second, matching the contact solver.
-            let angularVelocityDelta = try checked(
-                inverseInertiaLocalMultiply(
-                    body: body,
-                    worldVector: angularImpulse
-                ) * (180 / Float.pi),
-                operation: "applyForceOffsetAngularVelocityDelta"
-            )
+                body.linearVelocity + change.linear, operation: "applyForceOffsetLinearVelocity")
+            let angularVelocityDelta = try checked(change.angular, operation: "applyForceOffsetAngularVelocityDelta")
             body.angularVelocity = try checked(
                 body.angularVelocity + angularVelocityDelta,
                 operation: "applyForceOffsetAngularVelocity"
@@ -1207,6 +1256,32 @@ public final class SourceDeterministicPhysicsEnvironment:
     ) throws -> [ContactSnapshot] {
         let delta = SourcePhysicsContract.fixedTimeStepSeconds
         let orderedIDs = bodies.keys.sorted(by: Self.bodyIDPrecedes)
+        #if canImport(PADIVP)
+        if let ivp {
+            for id in orderedIDs {
+                guard var body = bodies[id] else { continue }
+                if body.isDynamic && !body.isSleeping {
+                    body.linearVelocity += body.accumulatedCenterForce * (delta / body.massProperties.massKilograms)
+                    body.angularVelocity += inverseInertiaLocalMultiply(
+                        body: body, worldVector: body.accumulatedCenterTorque
+                    ) * (delta * 180 / Float.pi)
+                    body.accumulatedCenterForce = .zero
+                    body.accumulatedCenterTorque = .zero
+                }
+                if body.motionType == .kinematicBody && body.isMotionEnabled {
+                    integratePose(&body, delta: delta)
+                }
+                bodies[id] = body
+            }
+            let contacts = try ivp.step(ids: orderedIDs, bodies: &bodies, fixed: fixedConstraints,
+                                        length: lengthConstraints, excluded: noCollideConstraints,
+                                        tick: simulationTick)
+            for key in fixedConstraints.keys { fixedConstraints[key]?.simulationTick = simulationTick }
+            for key in lengthConstraints.keys { lengthConstraints[key]?.simulationTick = simulationTick }
+            for key in noCollideConstraints.keys { noCollideConstraints[key]?.simulationTick = simulationTick }
+            return contacts
+        }
+        #endif
         var continuousContacts: [Contact] = []
 
         for bodyID in orderedIDs {
@@ -2084,8 +2159,21 @@ public final class SourceDeterministicPhysicsEnvironment:
         secondMaterialIndex: Int?,
         triangle: WorldTriangle
     ) -> Contact? {
+        let normal = triangle.normal
+        #if canImport(PADSourceRuntime)
+        // Source's triangle-plane test is strict on one side. Expand the
+        // enclosing box by one Source coordinate quantum so resting contact
+        // is still decided by the exact convex axes below.
+        let extents = (convex.bounds.maximums - convex.bounds.minimums) * 0.5
+        let padding = SourceVector3(1, 1, 1) * (1.0 / 32.0)
+        if normal != .zero && PADBoxTriangle(
+            convex.bounds.center.native, (extents + padding).native,
+            triangle.first.native, triangle.second.native, triangle.third.native,
+            normal.native, 0
+        ) == 0 { return nil }
+        #endif
         var axes = convex.faceNormals
-        axes.append(triangle.normal)
+        axes.append(normal)
         axes.reserveCapacity(
             axes.count + convex.edges.count * triangle.edges.count
         )
@@ -2392,9 +2480,10 @@ public final class SourceDeterministicPhysicsEnvironment:
         _ body: BodyState,
         offset: SourceVector3
     ) -> SourceVector3 {
-        let radiansPerSecond = body.transform
-            .transformDirectionFromLocal(body.angularVelocity) * (Float.pi / 180)
-        return body.linearVelocity + radiansPerSecond.cross(offset)
+        // Use the center as the coordinate origin while solving contacts.
+        // Both the lever arm and linear velocity are already world-oriented.
+        SourceRigidMotion(center: .zero, angles: body.transform.angles, mass: body.massProperties,
+                          velocity: body.linearVelocity, spin: body.angularVelocity).velocity(at: offset)
     }
 
     private func angularEffectiveMass(
@@ -2408,7 +2497,7 @@ public final class SourceDeterministicPhysicsEnvironment:
             body: body,
             worldVector: torqueAxis
         )
-        return inverseAngular.cross(offset).dot(normal)
+        return inverseAngular.cross(offset).dot(normal) * SourceRigidMotion.squaredMetersPerInch
     }
 
     private func applyImpulse(
@@ -2417,12 +2506,10 @@ public final class SourceDeterministicPhysicsEnvironment:
         to body: inout BodyState
     ) {
         guard body.isDynamic else { return }
-        body.linearVelocity += impulse * inverseMass(body)
-        let angularDeltaRadians = inverseInertiaLocalMultiply(
-            body: body,
-            worldVector: offset.cross(impulse)
-        )
-        body.angularVelocity += angularDeltaRadians * (180 / Float.pi)
+        let change = SourceRigidMotion(center: .zero, angles: body.transform.angles,
+                                       mass: body.massProperties).impulse(impulse, at: offset, asVelocity: true)
+        body.linearVelocity += change.linear
+        body.angularVelocity += change.angular
         if impulse.lengthSquared > 0 { wake(&body) }
     }
 
@@ -2493,7 +2580,12 @@ public final class SourceDeterministicPhysicsEnvironment:
             )
         }
         let ignored = Set(query.ignoredEntities)
-        let eligible = bodies.values
+        #if canImport(PADIVP)
+        let candidates = Array(bodies.values) + (ivp?.rig.segments.map { $0.body } ?? [])
+        #else
+        let candidates = bodies.values
+        #endif
+        let eligible = candidates
             .filter {
                 $0.isCollisionEnabled &&
                     !ignored.contains($0.bodyID.entityIdentity) &&
@@ -2501,6 +2593,17 @@ public final class SourceDeterministicPhysicsEnvironment:
             }
             .sorted { Self.bodyIDPrecedes($0.bodyID, $1.bodyID) }
 
+        #if canImport(PADIVP)
+        if let ivp {
+            let includeWorld = staticCollisionScene.map {
+                query.scope != .movingOnly && query.scope != .triggersOnly &&
+                !ignored.contains($0.bodyID.entityIdentity) && query.contentsMask & $0.contents.rawValue != 0
+            } ?? false
+            return try SourcePhysicsQueryResultSnapshot(queryID: query.queryID,
+                commandSequence: commandSequence, simulationTick: simulationTick,
+                hit: ivp.trace(query, eligible: eligible, includeWorld: includeWorld))
+        }
+        #endif
         var best: SourcePhysicsQueryHitSnapshot?
         for body in eligible {
             let hit: SourcePhysicsQueryHitSnapshot?
@@ -2822,6 +2925,13 @@ public final class SourceDeterministicPhysicsEnvironment:
         }
 
         let direction = end - start
+        #if canImport(PADSourceRuntime)
+        let hit = PADRayBox(start.native, direction.native, bounds.minimums.native, bounds.maximums.native, 0)
+        guard hit.hit != 0, hit.side >= 0, hit.side < 6 else { return nil }
+        var normal = SourceVector3.zero
+        normal[Int(hit.side) % 3] = hit.side < 3 ? -1 : 1
+        return SegmentBoundsHit(fraction: hit.enter, normal: normal, startedSolid: false, allSolid: false)
+        #else
         var entry: Float = 0
         var exit: Float = 1
         var entryNormal = SourceVector3.zero
@@ -2856,6 +2966,7 @@ public final class SourceDeterministicPhysicsEnvironment:
             startedSolid: false,
             allSolid: false
         )
+        #endif
     }
 
     private func sweptHullConvexPartHit(
@@ -3102,6 +3213,11 @@ public final class SourceDeterministicPhysicsEnvironment:
         direction: SourceVector3,
         triangle: WorldTriangle
     ) -> Float? {
+        #if canImport(PADSourceRuntime)
+        let f = PADRayTriangle(start.native, direction.native, triangle.first.native,
+                               triangle.second.native, triangle.third.native, 0)
+        return f >= 0 && f <= 1 ? f : nil
+        #else
         let firstEdge = triangle.second - triangle.first
         let secondEdge = triangle.third - triangle.first
         let cross = direction.cross(secondEdge)
@@ -3117,6 +3233,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         let fraction = secondEdge.dot(q) * inverse
         guard fraction >= 0, fraction <= 1 else { return nil }
         return fraction
+        #endif
     }
 
     private func pointInsideConvex(
@@ -3361,11 +3478,16 @@ public final class SourceDeterministicPhysicsEnvironment:
         delta: Float
     ) -> SourceQAngle {
         guard angularVelocity != .zero else { return angles }
+        #if canImport(PADSourceRuntime)
+        let result = PADAdvanceRotation(angles.native, angularVelocity.native, delta)
+        return SourceQAngle(pitch: result.x, yaw: result.y, roll: result.z)
+        #else
         return SourcePhysicsConstraintQuaternion(angles)
             .advanced(
                 localAngularVelocity: angularVelocity,
                 deltaSeconds: delta
             ).sourceAngles
+        #endif
     }
 
     private func makeSnapshot(

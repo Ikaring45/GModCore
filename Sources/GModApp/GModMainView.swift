@@ -147,6 +147,7 @@ public struct GModMainView: View {
     @State private var activeHomeUtility: GMLuaMenuUtility?
     @State private var showingQuitUnavailable = false
     @State private var isChoosingContentPack = false
+    @State private var isChoosingStudioDirectory = false
     @State private var menuVolumeBeforeMute: Double
     @State private var pendingContentManagementAction:
         GModPendingContentManagementAction?
@@ -334,6 +335,7 @@ public struct GModMainView: View {
                         stats: $stats,
                         worldScene: game.worldScene,
                         dynamicEntityScene: game.dynamicEntityScene,
+                        dynamics: game.dynamics,
                         firstPersonViewModelScene:
                             game.firstPersonViewModelScene,
                         surfaceScene: game.surfaceScene,
@@ -575,6 +577,16 @@ public struct GModMainView: View {
 
                             VStack {
                                 HStack(spacing: CGFloat(layout.utilitySpacing)) {
+                                    if game.acceptsWorldInput && SourceDynamicsFrame.hasNativeIVP {
+                                        GModSourceDynamicsControls(
+                                            frame: game.dynamics,
+                                            driving: game.vehicleCamera != nil,
+                                            japanese: localizationSelection.snapshot.code == "ja",
+                                            open: activeContentPackURL == nil,
+                                            execute: game.executeActiveConsoleCommandLine
+                                        )
+                                        .padding(.leading, CGFloat(layout.leadingInset))
+                                    }
                                     Spacer(minLength: 0)
 
                                     Button("Q") {
@@ -719,6 +731,14 @@ public struct GModMainView: View {
                 game.suspendInput()
             }
         }
+        .alert("Source Studio", isPresented: Binding(
+            get: { game.studioError != nil },
+            set: { if !$0 { game.studioError = nil } }
+        )) {
+            Button(localizationSelection.snapshot.appText(.okayButton), role: .cancel) { game.studioError = nil }
+        } message: {
+            Text(verbatim: game.studioError ?? "")
+        }
         .alert(
             localizationSelection.snapshot.phrase("quit"),
             isPresented: $showingQuitUnavailable
@@ -764,13 +784,13 @@ public struct GModMainView: View {
         }
         .fileImporter(
             isPresented: $isChoosingContentPack,
-            allowedContentTypes: [.zip],
-            allowsMultipleSelection: false
+            allowedContentTypes: attestedPropPhysicsManifestURL == nil ? [.zip, .json] : [.zip],
+            allowsMultipleSelection: attestedPropPhysicsManifestURL == nil
         ) { result in
             switch result {
             case let .success(urls):
-                guard let url = urls.first else { return }
-                content.selectContentPack(url: url)
+                guard !urls.isEmpty else { return }
+                content.selectContentFiles(urls)
             case let .failure(error):
                 content.reportSelectionFailure(error)
             }
@@ -977,18 +997,24 @@ public struct GModMainView: View {
                 showsForgetAction: false
             )
         case .missing:
-            contentPackNotice(
-                title: localizationSelection.snapshot.phrase(
-                    "garryspad.content.choose-title"
-                ),
-                detail: localizationSelection.snapshot.phrase(
-                    "garryspad.content.choose-detail"
-                ),
-                primaryActionTitle: localizationSelection.snapshot.phrase(
-                    "garryspad.content.choose-action"
-                ),
-                showsForgetAction: false
-            )
+            if presentation.showsHomeMenu {
+                if game.hasActiveSession {
+                    VStack(spacing: 16) {
+                        Button("Resume") { handlePresentationEvent(.homeMenuAction(.hideGameUI)) }
+                        Button("Disconnect") { handlePresentationEvent(.homeMenuAction(.disconnect)) }
+                    }
+                    .buttonStyle(GModButtonStyle())
+                    .padding(26)
+                    .background(Color.black.opacity(0.9), in: RoundedRectangle(cornerRadius: 12))
+                } else {
+                    contentPackNotice(
+                        title: localizationSelection.snapshot.phrase("garryspad.content.choose-title"),
+                        detail: localizationSelection.snapshot.phrase("garryspad.content.choose-detail"),
+                        primaryActionTitle: localizationSelection.snapshot.phrase("garryspad.content.choose-action"),
+                        showsForgetAction: false
+                    )
+                }
+            }
         case let .failed(message):
             contentPackNotice(
                 title: localizationSelection.snapshot.phrase(
@@ -1138,6 +1164,25 @@ public struct GModMainView: View {
                     }
                     .buttonStyle(GModButtonStyle())
                     .accessibilityIdentifier("garryspad.content.choose")
+                    if case .missing = content.state {
+                        Button(localizationSelection.snapshot.code == "ja"
+                               ? "GarrysMod フォルダを選択  /  gm_flatgrass" : "Choose GarrysMod folder  /  gm_flatgrass") {
+                            isChoosingStudioDirectory = true
+                        }
+                        .fileImporter(isPresented: $isChoosingStudioDirectory,
+                                      allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
+                            switch result {
+                            case let .success(urls):
+                                guard let root = urls.first else { return }
+                                handlePresentationEvent(.validatedMapSelected(.flatgrass), studioDirectory: root)
+                            case let .failure(error):
+                                game.studioError = error.localizedDescription
+                            }
+                        }
+                        .buttonStyle(GModButtonStyle())
+                        .accessibilityIdentifier("garryspad.ivp.flatgrass")
+                        .disabled(game.isDisconnecting)
+                    }
                 } else if let verification = content.verificationState {
                     VStack(alignment: .leading, spacing: 9) {
                         Text(localizationSelection.snapshot.phrase(
@@ -1211,6 +1256,10 @@ public struct GModMainView: View {
             }
             .padding(30)
         }
+    }
+
+    private var activePropManifestURL: URL? {
+        attestedPropPhysicsManifestURL ?? content.propPhysicsManifestURL
     }
 
     private var activeContentPackURL: URL? {
@@ -1397,7 +1446,8 @@ public struct GModMainView: View {
 
     private func handlePresentationEvent(
         _ event: GModGamePresentationEvent,
-        contentPackURL: URL? = nil
+        contentPackURL: URL? = nil,
+        studioDirectory: URL? = nil
     ) {
         var replacement = presentation
         let effects = replacement.reduce(event)
@@ -1419,7 +1469,9 @@ public struct GModMainView: View {
                 game.start(
                     map: map,
                     contentPackURL: contentPackURL ?? activeContentPackURL,
-                    attestedPropPhysicsManifestURL: attestedPropPhysicsManifestURL,
+                    studioDirectory: studioDirectory,
+                    attestedPropPhysicsManifestURL: contentPackURL == nil && activeContentPackURL == nil
+                        ? nil : activePropManifestURL,
                     languageCode: localizationSelection.snapshot.code,
                     languagePhrases: localizationSelection.snapshot.phrases
                 )
@@ -1743,7 +1795,7 @@ public struct GModMainView: View {
                 game.start(
                     map: .construct,
                     contentPackURL: activeContentPackURL,
-                    attestedPropPhysicsManifestURL: attestedPropPhysicsManifestURL,
+                    attestedPropPhysicsManifestURL: activePropManifestURL,
                     languageCode: localizationSelection.snapshot.code,
                     languagePhrases: localizationSelection.snapshot.phrases
                 )
@@ -1755,7 +1807,7 @@ public struct GModMainView: View {
                 game.start(
                     map: .flatgrass,
                     contentPackURL: activeContentPackURL,
-                    attestedPropPhysicsManifestURL: attestedPropPhysicsManifestURL,
+                    attestedPropPhysicsManifestURL: activePropManifestURL,
                     languageCode: localizationSelection.snapshot.code,
                     languagePhrases: localizationSelection.snapshot.phrases
                 )

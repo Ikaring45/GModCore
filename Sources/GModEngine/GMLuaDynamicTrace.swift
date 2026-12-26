@@ -362,6 +362,13 @@ public enum GMLuaDynamicTraceEngine {
             maximum: bounds.maxs
         ) else { return result }
 
+        #if canImport(PADIVP)
+        if tolerance == SourceCollisionConstants.distanceEpsilon {
+            return try SourceIVPSimulation.gameTrace(ray: request.ray,
+                shape: SourceIVPSimulation.makeSurface(hull.physicsShape), transform: hull.transform,
+                handle: candidate.identity.handle, contents: hull.contents, surface: hull.surface)
+        }
+        #endif
         for (partIndex, part) in hull.physicsShape.parts.enumerated() {
             let planes = try convexPlanes(
                 for: part,

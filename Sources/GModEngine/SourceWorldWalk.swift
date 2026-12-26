@@ -1,9 +1,14 @@
 import Foundation
+#if canImport(PADSourceRuntime)
+import PADSourceRuntime
+#endif
 
-/// World-collision boundary used by the minimum standing-player movement slice.
-/// It deliberately has no Lua Entity identity: callers receive value-semantic
-/// Source traces, and this milestone accepts only BSP world hits.
+/// Movement traces are value snapshots. The BSP provider accepts world hits.
+/// A simulation provider may additionally validate live body handles.
 public protocol SourceWorldWalkCollisionProvider: Sendable {
+    func allowsMovementHit(_ handle: SourceBaseHandle) -> Bool
+    /// Authored material friction, not a guessed runtime surface index.
+    func worldWalkSurfaceFriction(for surface: SourceTraceSurface) throws -> Float?
     func traceWorldWalk(
         _ ray: SourceRay,
         mask: SourceContents
@@ -13,6 +18,11 @@ public protocol SourceWorldWalkCollisionProvider: Sendable {
         at point: SourceVector3,
         mask: SourceContents
     ) throws -> SourceContents
+}
+
+extension SourceWorldWalkCollisionProvider {
+    public func allowsMovementHit(_ handle: SourceBaseHandle) -> Bool { handle.entryIndex == 0 }
+    public func worldWalkSurfaceFriction(for surface: SourceTraceSurface) throws -> Float? { nil }
 }
 
 /// Lane-confined BSP adapter for one authoritative or predicted movement
@@ -219,10 +229,12 @@ public struct SourceWorldWalkState: Equatable, Sendable {
     /// currents do not set `FL_BASEVELOCITY`, so the next command transfers
     /// this value into player velocity before PlayerMove and clears it.
     public var waterCurrentBaseVelocity: SourceVector3
-    /// Fully-ducked `FL_DUCKING`/`m_bDucked` state. Timed eye interpolation
-    /// and duck-jump timers are deliberately not represented by this slice.
+    /// True only while the short collision hull is active. Progress is the
+    /// normalized, pre-spline eye transition, nil at either settled endpoint.
     public var isDucked: Bool
-    /// Canonical local eye offset selected by the standing or duck view hull.
+    public var duckProgress: Float?
+    public var jumpHeld = false
+    /// Current eye offset, including any in-progress duck transition.
     public var viewOffset: SourceVector3
     /// Last world ladder plane selected by `CGameMovement::LadderMove`.
     /// Source retains this vector on the player and uses its negation for the
@@ -236,6 +248,8 @@ public struct SourceWorldWalkState: Equatable, Sendable {
         waterLevel: SourcePlayerWaterLevel = .notInWater,
         waterCurrentBaseVelocity: SourceVector3 = .zero,
         isDucked: Bool = false,
+        duckProgress: Float? = nil,
+        jumpHeld: Bool = false,
         viewOffset: SourceVector3 = SourceVector3(0, 0, 64),
         ladderNormal: SourceVector3 = .zero
     ) {
@@ -245,6 +259,8 @@ public struct SourceWorldWalkState: Equatable, Sendable {
         self.waterLevel = waterLevel
         self.waterCurrentBaseVelocity = waterCurrentBaseVelocity
         self.isDucked = isDucked
+        self.duckProgress = duckProgress
+        self.jumpHeld = jumpHeld
         self.viewOffset = viewOffset
         self.ladderNormal = ladderNormal
     }
@@ -288,6 +304,9 @@ public struct SourceWorldWalkState: Equatable, Sendable {
 /// Per-command diagnostics. They are value-only so render and prediction
 /// layers never retain a provider, BSP, or realm-local userdata.
 public struct SourceWorldWalkTick: Equatable, Sendable {
+    public let groundSurface: SourceTraceSurface?
+    /// Displacement used to clear an initially embedded world hull, before motion.
+    public let recoveryOffset: SourceVector3
     public let commandNumber: Int32
     public let state: SourceWorldWalkState
     public let bumpCount: Int
@@ -302,7 +321,9 @@ public struct SourceWorldWalkTick: Equatable, Sendable {
         bumpCount: Int,
         collisionCount: Int,
         didSnapToGround: Bool,
-        stepHeight: Float = 0
+        stepHeight: Float = 0,
+        groundSurface: SourceTraceSurface? = nil,
+        recoveryOffset: SourceVector3 = .zero
     ) {
         self.commandNumber = commandNumber
         self.state = state
@@ -310,6 +331,8 @@ public struct SourceWorldWalkTick: Equatable, Sendable {
         self.collisionCount = collisionCount
         self.didSnapToGround = didSnapToGround
         self.stepHeight = stepHeight
+        self.groundSurface = groundSurface
+        self.recoveryOffset = recoveryOffset
     }
 }
 
@@ -342,19 +365,16 @@ public struct SourceWorldWalkSolver: Sendable {
     public static let ladderJumpOffSpeed: Float = 270
 
     public static let unsupportedFeatures: [SourceWorldWalkUnsupportedFeature] = [
-        .duckTransition,
-        .duckJump,
         .verticalMove,
         .waterJump,
         .dynamicWaterVolume,
         .dynamicEntityCollision,
         .movingGround,
         .vPhysics,
-        .stuckRecovery,
         .surfaceProperties,
         .deadPlayer,
         .nonWalkMoveType,
-    ]
+    ] + (SourceNativeRuntime.revision == nil ? [.stuckRecovery] : [])
 
     private static let nonJumpUpwardVelocity: Float = 140
     private static let waterSinkSpeed: Float = 60
@@ -382,11 +402,12 @@ public struct SourceWorldWalkSolver: Sendable {
         let jumpPower = sqrt(
             2 * configuration.movement.gravity * configuration.jumpHeight
         )
+        var probe = SourceStuckProbe()
         return try simulateConfigured(
-            state: state,
+            state: state, probe: &probe, serverTime: nil,
             command: command,
             crouchedWalkSpeed: Self.duckSpeedScale,
-            jumpPower: jumpPower
+            jumpPower: jumpPower, duckSpeed: 0, unDuckSpeed: 0
         )
     }
 
@@ -399,7 +420,22 @@ public struct SourceWorldWalkSolver: Sendable {
         command: SourceUserCommand,
         maximumSpeed: Float,
         crouchedWalkSpeed: Float,
-        jumpPower: Float
+        jumpPower: Float,
+        duckSpeed: Float = 0,
+        unDuckSpeed: Float = 0
+    ) throws -> SourceWorldWalkTick {
+        var probe = SourceStuckProbe()
+        return try simulate(state: state, command: command,
+            maximumSpeed: maximumSpeed, crouchedWalkSpeed: crouchedWalkSpeed,
+            jumpPower: jumpPower, duckSpeed: duckSpeed, unDuckSpeed: unDuckSpeed,
+            probe: &probe, serverTime: nil)
+    }
+
+    public func simulate(
+        state: SourceWorldWalkState, command: SourceUserCommand,
+        maximumSpeed: Float, crouchedWalkSpeed: Float, jumpPower: Float,
+        duckSpeed: Float, unDuckSpeed: Float,
+        probe: inout SourceStuckProbe, serverTime: Float?
     ) throws -> SourceWorldWalkTick {
         var effectiveConfiguration = configuration
         effectiveConfiguration.maximumSpeed = maximumSpeed
@@ -408,24 +444,28 @@ public struct SourceWorldWalkSolver: Sendable {
             collisionProvider: collisionProvider,
             configuration: effectiveConfiguration
         ).simulateConfigured(
-            state: state,
+            state: state, probe: &probe, serverTime: serverTime,
             command: command,
             crouchedWalkSpeed: crouchedWalkSpeed,
-            jumpPower: jumpPower
+            jumpPower: jumpPower, duckSpeed: duckSpeed, unDuckSpeed: unDuckSpeed
         )
     }
 
     private func simulateConfigured(
-        state: SourceWorldWalkState,
+        state: SourceWorldWalkState, probe: inout SourceStuckProbe, serverTime: Float?,
         command: SourceUserCommand,
         crouchedWalkSpeed: Float,
-        jumpPower: Float
+        jumpPower: Float,
+        duckSpeed: Float = 0,
+        unDuckSpeed: Float = 0
     ) throws -> SourceWorldWalkTick {
         let configuration = self.configuration
         try validate(configuration: configuration)
         for (name, value) in [
             ("Player crouchedWalkSpeed", crouchedWalkSpeed),
             ("Player jumpPower", jumpPower),
+            ("Player duckSpeed", duckSpeed),
+            ("Player unDuckSpeed", unDuckSpeed),
         ] {
             guard value.isFinite else {
                 throw SourceWorldWalkError.nonFinite(name)
@@ -435,9 +475,48 @@ public struct SourceWorldWalkSolver: Sendable {
             }
         }
         try validate(state: state)
+        if let progress = state.duckProgress, !(0 ... 1).contains(progress) {
+            throw SourceWorldWalkError.invalidConfiguration("duckProgress")
+        }
         try validate(command: command)
         try rejectUnsupportedState(state)
 
+        do {
+            let result = try advanceValidated(state: state, command: command,
+                crouchedWalkSpeed: crouchedWalkSpeed, jumpPower: jumpPower,
+                duckSpeed: duckSpeed, unDuckSpeed: unDuckSpeed)
+            probe.clearOffset()
+            return result
+        } catch let error as SourceWorldWalkError {
+            #if canImport(PADSourceRuntime)
+            // The original SERVER cadence and CLIENT world-only search live in
+            // CheckStuck. Only retry a rejected command from an actual overlap.
+            guard case .embeddedInWorld = error, state.moveType == .walk else { throw error }
+            let hull = playerHull(isDucked: state.isDucked)
+            let point = try probe.probe(origin: state.origin, serverTime: serverTime) { point in
+                let trace = try traceHull(start: point, end: point, hull: hull, allowEmbedded: true)
+                return trace.startSolid || trace.allSolid || trace.fraction < 1
+            }
+            guard let point, point != state.origin else { throw error }
+            var cleared = state
+            cleared.origin = point
+            let result = try advanceValidated(state: cleared, command: command,
+                crouchedWalkSpeed: crouchedWalkSpeed, jumpPower: jumpPower,
+                duckSpeed: duckSpeed, unDuckSpeed: unDuckSpeed)
+            return SourceWorldWalkTick(commandNumber: result.commandNumber, state: result.state,
+                bumpCount: result.bumpCount, collisionCount: result.collisionCount,
+                didSnapToGround: result.didSnapToGround, stepHeight: result.stepHeight,
+                groundSurface: result.groundSurface, recoveryOffset: point - state.origin)
+            #else
+            throw error
+            #endif
+        }
+    }
+
+    private func advanceValidated(
+        state: SourceWorldWalkState, command: SourceUserCommand,
+        crouchedWalkSpeed: Float, jumpPower: Float, duckSpeed: Float, unDuckSpeed: Float
+    ) throws -> SourceWorldWalkTick {
         // Work only on this copy. Nothing outside this function can observe it
         // if a later trace or capability check throws.
         var next = state
@@ -465,11 +544,11 @@ public struct SourceWorldWalkSolver: Sendable {
             allowEmbedded: next.moveType == .noClip
         )
 
-        if command.buttons.contains(.jump),
-           (next.isDucked || command.buttons.contains(.duck)),
-           !initialWater.level.isSwimming {
-            throw SourceWorldWalkError.unsupported(.duckJump)
-        }
+        // Latch the physical button even in the air. A held jump must not
+        // retrigger at touchdown. Water and ladder movement still see the
+        // continuous button word.
+        next.jumpHeld = command.buttons.contains(.jump)
+        let jumpPressed = next.jumpHeld && !state.jumpHeld
 
         // `Duck()` calls `HandleDuckingSpeedCrop` before either FinishDuck or
         // FinishUnDuck. Preserve that order: a player who began this command
@@ -486,12 +565,10 @@ public struct SourceWorldWalkSolver: Sendable {
             movementCommand.upMove *= effectiveCrouchedWalkSpeed
         }
 
-        // This bounded slice commits the fully-ducked endpoints immediately.
-        // It models CanUnduck/FinishDuck/FinishUnDuck, while the SDK's 0.4 s
-        // and 0.2 s spline eye transitions remain an explicit capability miss.
         if try updateDuckState(
             state: &next,
-            wantsDuck: command.buttons.contains(.duck)
+            wantsDuck: command.buttons.contains(.duck),
+            duration: command.buttons.contains(.duck) ? duckSpeed : unDuckSpeed
         ) {
             activeHull = playerHull(isDucked: next.isDucked)
             initialWater = try checkWater(state: &next, hull: activeHull)
@@ -540,11 +617,16 @@ public struct SourceWorldWalkSolver: Sendable {
             next.moveType = .walk
         }
         if next.moveType == .ladder {
+            #if canImport(PADSourceRuntime)
+            try nativeTravel(PADLadderSlide, move: &next.movement, command: movementCommand,
+                             hull: activeHull, diagnostics: &diagnostics)
+            #else
             try slideMove(
                 move: &next.movement,
                 hull: activeHull,
                 diagnostics: &diagnostics
             )
+            #endif
             _ = try checkWater(state: &next, hull: activeHull)
             try validate(state: next)
             return SourceWorldWalkTick(
@@ -573,12 +655,17 @@ public struct SourceWorldWalkSolver: Sendable {
                     next.velocity.z = Self.slimeJumpSpeed
                 }
             }
+            #if canImport(PADSourceRuntime)
+            try nativeTravel(PADWater, move: &next.movement, command: movementCommand,
+                             hull: activeHull, diagnostics: &diagnostics)
+            #else
             try waterMove(
                 move: &next.movement,
                 command: movementCommand,
                 hull: activeHull,
                 diagnostics: &diagnostics
             )
+            #endif
             _ = try checkWater(state: &next, hull: activeHull)
             _ = try categorizeGround(move: &next.movement, hull: activeHull)
             SourceGameMovement.checkVelocity(
@@ -609,7 +696,7 @@ public struct SourceWorldWalkSolver: Sendable {
         // CGameMovement applies a ground jump before the split gravity step.
         // The SDK's default jump height is 21 Source units; deriving the
         // impulse keeps custom gravity values coherent.
-        if movementCommand.buttons.contains(.jump), next.isOnGround {
+        if jumpPressed, next.isOnGround {
             next.velocity.z = jumpPower
             next.isOnGround = false
         }
@@ -633,6 +720,11 @@ public struct SourceWorldWalkSolver: Sendable {
             parameters: configuration.movement
         )
 
+        #if canImport(PADSourceRuntime)
+        let travelMode = next.isOnGround ? PADWalk : PADAir
+        try nativeTravel(travelMode, move: &next.movement, command: movementCommand,
+                         hull: activeHull, diagnostics: &diagnostics)
+        #else
         if next.isOnGround {
             try groundMove(
                 move: &next.movement,
@@ -649,8 +741,9 @@ public struct SourceWorldWalkSolver: Sendable {
             )
         }
 
+        #endif
         _ = try checkWater(state: &next, hull: activeHull)
-        _ = try categorizeGround(move: &next.movement, hull: activeHull)
+        let finalGround = try categorizeGround(move: &next.movement, hull: activeHull)
         SourceGameMovement.checkVelocity(
             move: &next.movement,
             parameters: configuration.movement
@@ -674,60 +767,57 @@ public struct SourceWorldWalkSolver: Sendable {
             bumpCount: diagnostics.bumpCount,
             collisionCount: diagnostics.collisionCount,
             didSnapToGround: diagnostics.didSnapToGround,
-            stepHeight: diagnostics.stepHeight
+            stepHeight: diagnostics.stepHeight,
+            groundSurface: next.isOnGround ? finalGround?.surface : nil
         )
     }
 
-    /// Fully-ducked endpoints from Source SDK 2013 `FinishDuck`,
-    /// `CanUnduck`, and `FinishUnDuck`. The ordinary ground transition keeps
-    /// the feet fixed; the airborne transition keeps the hull top fixed by
-    /// shifting the origin by the exact standing/duck size delta.
-    @discardableResult
+    /// A grounded duck leaves the feet fixed. During takeoff, changing hulls
+    /// preserves the head position. Never grow into a ceiling or through a
+    /// floor when releasing crouch in midair.
     private func updateDuckState(
         state: inout SourceWorldWalkState,
-        wantsDuck: Bool
+        wantsDuck: Bool,
+        duration: Float
     ) throws -> Bool {
-        guard wantsDuck != state.isDucked else { return false }
-
+        guard wantsDuck != state.isDucked || state.duckProgress != nil else { return false }
         let standing = playerHull(isDucked: false)
         let duck = playerHull(isDucked: true)
-        let standingSize = standing.maxs - standing.mins
-        let duckSize = duck.maxs - duck.mins
-        let hullSizeDelta = standingSize - duckSize
+        let height = standing.maxs.z - duck.maxs.z
+        let previous = state.duckProgress ?? (state.isDucked ? Float(1) : 0)
+        let timed = state.isOnGround && duration > 0 && state.moveType == .walk
+        let amount = timed ? min(1, configuration.movement.frameTime / duration) : 1
+        var progress = wantsDuck ? min(1, previous + amount) : max(0, previous - amount)
+        if progress < 0.000_001 { progress = 0 }
+        if progress > 0.999_999 { progress = 1 }
 
-        if wantsDuck {
-            if state.isOnGround {
-                state.origin -= duck.mins - standing.mins
-            } else {
-                state.origin += hullSizeDelta
+        // Keep a standing hull during the descent until the eyes are down.
+        // Reserve standing clearance before raising the eyes, even on reversal.
+        if !wantsDuck && state.isDucked {
+            let feet = state.origin
+            let candidate = state.isOnGround ? feet : feet - SourceVector3(0, 0, height)
+            // When airborne, sweep the short hull down first. Tracing a tall
+            // hull at the elevated crouch origin would falsely hit the roof.
+            if !state.isOnGround {
+                let sweep = try traceHull(start: feet, end: candidate, hull: duck, allowEmbedded: true)
+                guard !sweep.startSolid, !sweep.allSolid, sweep.fraction == 1 else { return false }
             }
+            let fit = try traceHull(start: candidate, end: candidate, hull: standing, allowEmbedded: true)
+            guard !fit.startSolid, !fit.allSolid, fit.fraction == 1 else { return false }
+            state.origin = candidate
+            state.isDucked = false
+        } else if wantsDuck && !state.isDucked && progress == 1 {
+            if !state.isOnGround { state.origin.z += height }
             state.isDucked = true
-            state.viewOffset = SourceVector3(0, 0, configuration.duckViewOffsetZ)
-            return true
         }
-
-        var standingOrigin = state.origin
-        if state.isOnGround {
-            standingOrigin += duck.mins - standing.mins
-        } else {
-            standingOrigin -= hullSizeDelta
-        }
-
-        // CanUnduck temporarily selects the standing hull and traces from the
-        // current crouched origin to its candidate standing origin. A ceiling
-        // therefore leaves the player fully ducked without partially changing
-        // origin, hull, or view offset.
-        let trace = try traceHull(
-            start: state.origin,
-            end: standingOrigin,
-            hull: standing,
-            allowEmbedded: true
-        )
-        guard !trace.startSolid, trace.fraction == 1 else { return false }
-
-        state.origin = standingOrigin
-        state.isDucked = false
-        state.viewOffset = SourceVector3(0, 0, configuration.standingViewOffsetZ)
+        state.duckProgress = progress == 0 || progress == 1 ? nil : progress
+        #if canImport(PADSourceRuntime)
+        state.viewOffset.z = PADDuckEye(configuration.standingViewOffsetZ, configuration.duckViewOffsetZ, progress)
+        #else
+        let blend = progress * progress * (3 - 2 * progress)
+        let delta = configuration.duckViewOffsetZ - configuration.standingViewOffsetZ
+        state.viewOffset.z = configuration.standingViewOffsetZ + blend * delta
+        #endif
         return true
     }
 
@@ -844,6 +934,21 @@ public struct SourceWorldWalkSolver: Sendable {
         return true
     }
 
+    #if canImport(PADSourceRuntime)
+    private func nativeTravel(_ mode: PADTravelMode, move: inout SourceMoveData,
+                              command: SourceUserCommand, hull: PlayerHull,
+                              diagnostics: inout MovementDiagnostics) throws {
+        let report = try move.travel(mode, command: command, configuration: configuration) { start, end in
+            // StepMove, StayOnGround and TryPlayerMove inspect solid flags
+            // themselves, including the zero-length destination recheck.
+            try traceHull(start: start, end: end, hull: hull, allowEmbedded: true)
+        }
+        diagnostics.bumpCount += Int(report.sweeps)
+        diagnostics.collisionCount += Int(report.contacts)
+        diagnostics.didSnapToGround = report.snapped != 0
+        diagnostics.stepHeight += report.stepHeight
+    }
+    #else
     private func groundMove(
         move: inout SourceMoveData,
         command: SourceUserCommand,
@@ -872,7 +977,6 @@ public struct SourceWorldWalkSolver: Sendable {
         guard move.velocity.length >= 1 else {
             move.velocity = .zero
             move.velocity -= baseVelocity
-            try stayOnGround(move: &move, hull: hull, diagnostics: &diagnostics)
             return
         }
 
@@ -1257,6 +1361,8 @@ public struct SourceWorldWalkSolver: Sendable {
         }
     }
 
+    #endif
+
     @discardableResult
     private func categorizeGround(
         move: inout SourceMoveData,
@@ -1264,8 +1370,8 @@ public struct SourceWorldWalkSolver: Sendable {
         allowEmbedded: Bool = false
     ) throws -> SourceGameTrace? {
         // CGameMovement::CategorizePosition clears any previous surface's
-        // friction before determining the current ground. Surface properties
-        // are outside this slice, so world ground retains the neutral value.
+        // friction before determining the current ground. Missing material
+        // metadata retains the neutral value.
         move.surfaceFriction = 1
         if move.velocity.z > Self.nonJumpUpwardVelocity {
             move.isOnGround = false
@@ -1280,6 +1386,14 @@ public struct SourceWorldWalkSolver: Sendable {
         )
         move.isOnGround = trace.didHit &&
             trace.plane.normal.z >= Self.walkableNormalZ
+        if move.isOnGround,
+           let friction = try collisionProvider.worldWalkSurfaceFriction(for: trace.surface) {
+            guard friction.isFinite, friction >= 0 else {
+                throw SourceWorldWalkError.invalidConfiguration("surface friction")
+            }
+            // Source CategorizeGroundSurface boosts friction then caps it.
+            move.surfaceFriction = min(friction * 1.25, 1)
+        }
         return trace
     }
 
@@ -1374,7 +1488,7 @@ public struct SourceWorldWalkSolver: Sendable {
             guard let handle = trace.entityHandle else {
                 throw SourceWorldWalkError.hitMissingWorldIdentity
             }
-            guard handle.entryIndex == 0 else {
+            guard collisionProvider.allowsMovementHit(handle) else {
                 throw SourceWorldWalkError.unsupportedDynamicEntity(handle.entryIndex)
             }
         } else if trace.entityHandle != nil {
@@ -1507,6 +1621,7 @@ public struct SourceWorldWalkSolver: Sendable {
         )
     }
 
+    #if !canImport(PADSourceRuntime)
     private func wishMove(
         command: SourceUserCommand
     ) throws -> (direction: SourceVector3, speed: Float) {
@@ -1534,6 +1649,8 @@ public struct SourceWorldWalkSolver: Sendable {
     ) throws -> (forward: SourceVector3, right: SourceVector3) {
         try viewBasis(for: angles, flatten: true)
     }
+
+    #endif
 
     private func viewBasis(
         for angles: SourceQAngle,
@@ -1590,6 +1707,9 @@ public struct SourceWorldWalkSolver: Sendable {
         _ velocity: SourceVector3,
         against normal: SourceVector3
     ) -> SourceVector3 {
+        #if canImport(PADSourceRuntime)
+        return SourceVector3(PADClipVelocity(velocity.native, normal.native))
+        #else
         let backoff = velocity.dot(normal)
         var clipped = velocity - normal * backoff
         let adjustment = clipped.dot(normal)
@@ -1597,6 +1717,7 @@ public struct SourceWorldWalkSolver: Sendable {
             clipped -= normal * adjustment
         }
         return clipped
+        #endif
     }
 
     private func cross(_ lhs: SourceVector3, _ rhs: SourceVector3) -> SourceVector3 {
@@ -1748,7 +1869,7 @@ public struct SourceWorldWalkSolver: Sendable {
         )
     }
 
-    private func validate(command: SourceUserCommand) throws {
+    public func validate(command: SourceUserCommand) throws {
         for (name, value) in [
             ("command forwardMove", command.forwardMove),
             ("command sideMove", command.sideMove),

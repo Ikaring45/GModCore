@@ -42,6 +42,7 @@ public final class SourceBSPDetailedWorldCollisionProvider:
 {
     private struct DisplacementGroup {
         let contents: SourceContents
+        let surface: SourceTraceSurface
         let environment: SourceDeterministicPhysicsEnvironment
     }
 
@@ -78,7 +79,11 @@ public final class SourceBSPDetailedWorldCollisionProvider:
         )
         let firstDisplacementPart =
             staticPhysicsAsset.includedBrushIndices.count
-        var partsByContents: [SourceContents: [SourceDeterministicPhysicsStaticMeshPart]] = [:]
+        struct GroupKey: Hashable {
+            let contents: SourceContents
+            let textureInfoIndex: Int
+        }
+        var partsByContents: [GroupKey: [SourceDeterministicPhysicsStaticMeshPart]] = [:]
         for (offset, faceIndex) in
             staticPhysicsAsset.includedDisplacementFaceIndices.enumerated()
         {
@@ -103,16 +108,19 @@ public final class SourceBSPDetailedWorldCollisionProvider:
                 throw SourceBSPDetailedWorldCollisionProviderError
                     .assetDoesNotMatchBSP
             }
-            partsByContents[contents, default: []].append(part)
+            let key = GroupKey(contents: contents, textureInfoIndex: Int(bsp.faces[faceIndex].textureInfoIndex))
+            partsByContents[key, default: []].append(part)
         }
 
         var groups: [DisplacementGroup] = []
         groups.reserveCapacity(partsByContents.count)
-        for contents in partsByContents.keys.sorted(by: {
-            $0.rawValue < $1.rawValue
+        for key in partsByContents.keys.sorted(by: {
+            $0.contents.rawValue == $1.contents.rawValue
+                ? $0.textureInfoIndex < $1.textureInfoIndex : $0.contents.rawValue < $1.contents.rawValue
         }) {
+            let contents = key.contents
             let geometry = try SourceDeterministicPhysicsStaticGeometry(
-                parts: partsByContents[contents]!
+                parts: partsByContents[key]!
             )
             let scene = try SourceDeterministicPhysicsStaticScene(
                 bodyID: worldBodyID,
@@ -121,6 +129,11 @@ public final class SourceBSPDetailedWorldCollisionProvider:
             )
             groups.append(DisplacementGroup(
                 contents: contents,
+                surface: bsp.textureInfo.indices.contains(key.textureInfoIndex)
+                    ? SourceTraceSurface(name: bsp.textureName(forTextureDataIndex:
+                        Int(bsp.textureInfo[key.textureInfoIndex].textureDataIndex)) ?? "**empty**",
+                        flags: UInt16(truncatingIfNeeded: bsp.textureInfo[key.textureInfoIndex].flags))
+                    : SourceTraceSurface(),
                 environment: SourceDeterministicPhysicsEnvironment(
                     staticCollisionScene: scene
                 )
@@ -247,7 +260,8 @@ public final class SourceBSPDetailedWorldCollisionProvider:
                 hit: hit,
                 ray: ray,
                 contents: group.contents,
-                worldIdentity: worldIdentity
+                worldIdentity: worldIdentity,
+                surface: group.surface
             )
             merge(candidate, into: &result)
         }
@@ -258,7 +272,8 @@ public final class SourceBSPDetailedWorldCollisionProvider:
         hit: SourcePhysicsQueryHitSnapshot,
         ray: SourceRay,
         contents: SourceContents,
-        worldIdentity: SourceCanonicalEntityIdentity
+        worldIdentity: SourceCanonicalEntityIdentity,
+        surface: SourceTraceSurface
     ) -> SourceGameTrace {
         var trace = SourceGameTrace(ray: ray)
         trace.fraction = hit.fraction
@@ -268,6 +283,7 @@ public final class SourceBSPDetailedWorldCollisionProvider:
             distance: hit.normal.dot(hit.position)
         )
         trace.contents = contents
+        trace.surface = surface
         trace.displacementFlags = SourceDisplacementTraceFlags.surface
         trace.startSolid = hit.startedSolid
         trace.allSolid = hit.allSolid

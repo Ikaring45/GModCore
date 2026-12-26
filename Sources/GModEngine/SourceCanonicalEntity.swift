@@ -85,9 +85,13 @@ public struct SourceEntityMotionState: Equatable, Sendable {
     public var surfaceFriction: Float
     public var waterJumpTime: Float
     public var waterLevel: SourcePlayerWaterLevel
-    /// Fully-ducked Source Player state. Timed transition and duck-jump state
-    /// remain movement capability boundaries rather than hidden host mirrors.
+    /// The collision hull and the eye transition are independent while ducking.
     public var isDucked: Bool
+    public var duckProgress: Float?
+    public var jumpHeld = false
+    /// GLua drive targets have a generation independent of vehicle occupancy.
+    public var drivingEntity: SourceCanonicalEntityIdentity?
+    public var drivingMode: Int32 = 0
     /// Last world ladder plane retained by Source player movement while
     /// `MOVETYPE_LADDER` is active. This lives in the canonical Player motion
     /// snapshot so the next fixed tick does not depend on a host-side mirror.
@@ -150,6 +154,7 @@ public struct SourceEntityMotionState: Equatable, Sendable {
             Self.isFinite(waterCurrentBaseVelocity) &&
             Self.isFinite(outputWishVelocity) &&
             Self.isFinite(ladderNormal) &&
+            (duckProgress.map { (0 ... 1).contains($0) } ?? true) &&
             entityGravity.isFinite &&
             surfaceFriction.isFinite && surfaceFriction >= 0 &&
             waterJumpTime.isFinite && waterJumpTime >= 0 &&
@@ -851,6 +856,8 @@ public struct SourceCanonicalEntityState: Equatable, Sendable {
             waterLevel: motion.waterLevel,
             waterCurrentBaseVelocity: motion.waterCurrentBaseVelocity,
             isDucked: motion.isDucked,
+            duckProgress: motion.duckProgress,
+            jumpHeld: motion.jumpHeld,
             viewOffset: viewOffset,
             ladderNormal: motion.ladderNormal
         )
@@ -872,6 +879,8 @@ public struct SourceCanonicalEntityState: Equatable, Sendable {
         motion.waterLevel = walkState.waterLevel
         motion.waterCurrentBaseVelocity = walkState.waterCurrentBaseVelocity
         motion.isDucked = walkState.isDucked
+        motion.duckProgress = walkState.duckProgress
+        motion.jumpHeld = walkState.jumpHeld
         motion.ladderNormal = walkState.ladderNormal
         motion.isAlive = !walkState.movement.isDead
         viewOffset = walkState.viewOffset

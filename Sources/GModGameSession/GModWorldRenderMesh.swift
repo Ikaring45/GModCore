@@ -296,34 +296,9 @@ public struct GModWorldPotentialVisibility: Sendable, Equatable {
         into row: inout [UInt8]
     ) -> Bool {
         guard pvsOffsets.indices.contains(cluster) else { return false }
-        let rowByteCount = (clusterCount + 7) / 8
-        guard rowByteCount > 0 else { return false }
-        if row.count != rowByteCount {
-            row = [UInt8](repeating: 0, count: rowByteCount)
-        }
-        var output = 0
-        var cursor = pvsOffsets[cluster]
-        while output < rowByteCount {
-            guard encodedBytes.indices.contains(cursor) else { return false }
-            let value = encodedBytes[cursor]
-            cursor += 1
-            if value != 0 {
-                row[output] = value
-                output += 1
-                continue
-            }
-            guard encodedBytes.indices.contains(cursor) else { return false }
-            let runLength = Int(encodedBytes[cursor])
-            cursor += 1
-            guard runLength > 0, runLength <= rowByteCount - output else {
-                return false
-            }
-            for index in output..<(output + runLength) {
-                row[index] = 0
-            }
-            output += runLength
-        }
-        return true
+        return SourceSceneVisibility.decodeRow(
+            encodedBytes, offset: pvsOffsets[cluster], clusters: clusterCount, into: &row
+        )
     }
 
     public func containsVisibleCluster(
@@ -500,6 +475,9 @@ extension GModWorldVisibility {
             return nil
         }
 
+        let nativePlanes = SourceNativeFrustum(eye: cameraEye, forward: forward, right: right,
+            up: up, verticalRadians: verticalFieldOfViewRadians,
+            aspect: aspectRatio, near: nearPlane, far: farPlane)
         var sourceIndexCount = 0
         var visibleSpanCount = 0
         var visibleIndexCount = 0
@@ -548,7 +526,8 @@ extension GModWorldVisibility {
                     )
                 }
             guard pvsVisible,
-                  Self.intersectsFrustum(
+                  nativePlanes?.intersects(minimum: span.minimum, maximum: span.maximum)
+                  ?? Self.intersectsFrustum(
                     minimum: span.minimum,
                     maximum: span.maximum,
                     eye: cameraEye,
@@ -982,10 +961,9 @@ struct GModWorldRenderMeshAllocationEstimate: Sendable, Equatable {
 /// Each ordinary face keeps its own vertices so its plane normal remains
 /// exact. Displacement faces expand Source's real oriented power grid, vector
 /// field, recursive triangle topology, base UVs, and displacement lightmap UVs.
-/// Material names, Source base UVs, bounded per-face lightmap coordinates, and
-/// a capped first-style/base-bump atlas are preserved for a host renderer.
-/// Displacement collision, additional styles/bump planes, and PVS remain
-/// separate milestones and are not fabricated here.
+/// The atlas combines the initial light styles on each base plane. The
+/// directional bump planes and later style updates are not baked here.
+/// Per-view selection uses BSP visibility rows and frustum planes.
 public struct GModWorldRenderMesh: Sendable, Equatable {
     public let vertices: [GModWorldRenderVertex]
     public let indices: [UInt32]
@@ -993,6 +971,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
     public let maximum: SourceVector3
     public let materialRanges: [GModWorldMaterialRange]
     public let skybox: GModWorldSkybox?
+    public let worldFog: GModWorldSky3DFogStatus
     public let sky3D: GModWorldSky3D?
     public let skyVisibility: GModWorldSkyVisibility?
     public let worldVisibility: GModWorldVisibility?
@@ -1009,6 +988,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
         maximum: SourceVector3,
         materialRanges: [GModWorldMaterialRange] = [],
         skybox: GModWorldSkybox? = nil,
+        worldFog: GModWorldSky3DFogStatus = .disabled,
         sky3D: GModWorldSky3D? = nil,
         skyVisibility: GModWorldSkyVisibility? = nil,
         worldVisibility: GModWorldVisibility? = nil,
@@ -1024,6 +1004,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
         self.maximum = maximum
         self.materialRanges = materialRanges
         self.skybox = skybox
+        self.worldFog = worldFog
         self.sky3D = sky3D
         self.skyVisibility = skyVisibility
         self.worldVisibility = worldVisibility
@@ -1065,6 +1046,13 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             .flatMap(Self.normalizedSkyName)
         let potentialVisibility = Self.potentialVisibility(in: bsp)
         let skyVisibility = Self.skyVisibility(in: bsp)
+        let mapEntities = try bsp.entities.parsedEntities()
+        let controllers = mapEntities.filter {
+            $0.value(forKey: "classname")?.lowercased() == "env_fog_controller"
+        }
+        let master = controllers.first { (Int($0.value(forKey: "spawnflags") ?? "") ?? 0) & 1 != 0 }
+        let worldFog = (master ?? controllers.first).map { Self.sky3DFogStatus(from: $0) } ?? .disabled
+        let lightStyles = Self.initialLightStyles(mapEntities)
         let environmentLightingResult = Self.environmentLighting(in: bsp)
         let sunSpriteResult = try Self.sunSprites(in: bsp)
         let allocationEstimate = try Self.allocationEstimate(
@@ -1260,7 +1248,8 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             let lightmapPlacement: LightmapAtlasPlacement?
             if let faceLightmap {
                 lightmappedFaces += 1
-                if faceLightmap.styleCount > 1 {
+                if faceLightmap.styleCount > 1 &&
+                    face.lightStyles.prefix(faceLightmap.styleCount).contains(where: { $0 >= 64 }) {
                     ignoredAdditionalLightStyleFaces += 1
                 }
                 if faceLightmap.bumpSampleCount > 1 {
@@ -1518,7 +1507,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
         }
 
         let lightmapResult = Self.makeLightmapAtlas(
-            from: lightmapLayout,
+            from: lightmapLayout, bsp: bsp, styleWeights: lightStyles,
             allocationPolicy: allocationPolicy
         )
         let lightmapAtlas = lightmapResult.atlas
@@ -1727,6 +1716,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             maximum: maximum,
             materialRanges: materialRanges,
             skybox: skybox,
+            worldFog: worldFog,
             sky3D: sky3D,
             skyVisibility: skyVisibility,
             worldVisibility: worldVisibility,
@@ -2399,8 +2389,30 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
         let status: GModWorldLightmapAtlasStatus
     }
 
+    // CLight::Spawn registers named styles from 32 upward. Capture the
+    // initial frame for this immutable atlas. No network style changes here.
+    static func initialLightStyles(_ entities: [SourceBSPParsedEntity]) -> [Float] {
+        var styles = (0..<64).map { SourceSceneColor.lightStyle($0) }
+        for entity in entities {
+            guard let kind = entity.value(forKey: "classname")?.lowercased(),
+                  ["light", "light_spot", "light_environment"].contains(kind),
+                  let index = Int(entity.value(forKey: "style") ?? ""), (32..<64).contains(index)
+                  else { continue }
+            let flags = Int(entity.value(forKey: "spawnflags") ?? "") ?? 0
+            let pattern = entity.value(forKey: "pattern")
+            let standard = Int(entity.value(forKey: "defaultstyle") ?? "") ?? 0
+            if flags & 1 != 0 { styles[index] = 0 }
+            else if let pattern, !pattern.isEmpty {
+                styles[index] = SourceSceneColor.lightStyle(index, pattern: pattern)
+            } else {
+                styles[index] = SourceSceneColor.lightStyle((1...12).contains(standard) ? standard : 0)
+            }
+        }
+        return styles
+    }
+
     private static func makeLightmapAtlas(
-        from layout: LightmapAtlasLayout,
+        from layout: LightmapAtlasLayout, bsp: SourceBSP, styleWeights: [Float],
         allocationPolicy: GModMapAllocationPolicy
     ) -> LightmapAtlasResult {
         guard !layout.entries.isEmpty else {
@@ -2491,6 +2503,11 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             }
             for entry in layout.entries {
                 let placement = entry.placement
+                let styles = bsp.faces[entry.faceIndex].lightStyles.prefix(entry.lightmap.styleCount)
+                let weights: [Float] = styles.enumerated().map { i, id in
+                    Int(id) < styleWeights.count ? styleWeights[Int(id)] : (i == 0 ? 1 : 0)
+                }
+                guard let plane = entry.lightmap.basePlane(weights: weights) else { continue }
                 for expandedY in 0..<(placement.height + 2) {
                     let sampleY = Swift.min(
                         placement.height - 1,
@@ -2501,11 +2518,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                             placement.width - 1,
                             Swift.max(0, expandedX - 1)
                         )
-                        guard let sample = entry.lightmap.sample(
-                            x: sampleX,
-                            y: sampleY
-                        ) else { continue }
-                        let color = sample.linearColor
+                        let color = plane[sampleY * placement.width + sampleX]
                         write(
                             x: placement.contentX + expandedX - 1,
                             y: placement.contentY + expandedY - 1,
