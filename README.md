@@ -2,6 +2,31 @@
 
 Garry's Mod の Lua とゲーム素材を、iPad の Swift / Metal 上で動かすための実験的な互換ランタイムです。原版の MENU / CLIENT / SERVER Lua、Derma / VGUI、Source 形式のアセットに対応する実装を進めています。
 
+<p align="center">
+  <a href="Docs/Screenshots/loading.jpg"><img src="Docs/Screenshots/loading.jpg" width="32%" alt="gm_construct を Sandbox モードで読み込んでいる画面"></a>
+  <a href="Docs/Screenshots/toolgun.jpg"><img src="Docs/Screenshots/toolgun.jpg" width="65.7%" alt="Toolgun のモデルと、左下の移動スティック、右側の操作ボタン"></a>
+</p>
+
+**開発中の iPad 版**　左は `gm_construct` のロード画面、右は Toolgun とタッチ操作用のボタンです。画像をタップすると拡大できます。
+
+<details>
+<summary>メインメニューやマップ、スポーンメニューを見る（5枚）</summary>
+
+<p align="center">
+  <a href="Docs/Screenshots/home.jpg"><img src="Docs/Screenshots/home.jpg" width="44.7%" alt="Start New Game や Addons が並ぶメインメニュー"></a>
+  <a href="Docs/Screenshots/corridor.jpg"><img src="Docs/Screenshots/corridor.jpg" width="35.5%" alt="明るい壁から奥の暗がりへ続くマップ内の通路とタッチボタン"></a>
+  <a href="Docs/Screenshots/pause.jpg"><img src="Docs/Screenshots/pause.jpg" width="16.7%" alt="マップに重ねて表示したポーズメニュー。Resume Game と Disconnect が選択肢に加わる"></a>
+</p>
+
+画面右上の **Q** で開くスポーンメニューです。左は武器一覧と風船ツールの設定、右は **Vehicles** タブの座席一覧です。
+
+<p align="center">
+  <a href="Docs/Screenshots/weapons.jpg"><img src="Docs/Screenshots/weapons.jpg" width="48.3%" alt="武器の一覧と Balloons ツールのロープの長さ、力、色の設定"></a>
+  <a href="Docs/Screenshots/seats.jpg"><img src="Docs/Screenshots/seats.jpg" width="49.5%" alt="Chairs に並ぶ車両用シートやオフィスチェアなど10種類の座席"></a>
+</p>
+
+</details>
+
 **開発途中です。通常の Garry's Mod と同等に遊べる完成版ではありません。** パッケージのビルド成功と、iPad 実機での表示・操作・性能の確認は分けて記録しています。
 
 ## はじめに
