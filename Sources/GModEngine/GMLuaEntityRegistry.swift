@@ -1117,16 +1117,30 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
             [nullValue, semanticIndex]
     }
 
-    fileprivate func all(kind: GMLuaEntityKind? = nil) -> [LuaValue] {
+    /// Source game/server/baseentity.cpp NamesMatch compares ASCII without
+    /// case and stops at the first '*'. This is not a glob or Lua pattern.
+    private static func classMatches(_ name: String, query: LuaString) -> Bool {
+        func lower(_ byte: UInt8) -> UInt8 {
+            (65...90).contains(byte) ? byte + 32 : byte
+        }
+        var bytes = name.utf8.makeIterator()
+        for byte in query.bytes {
+            if byte == 0 { break }
+            if byte == 0x2a { return true }
+            guard let current = bytes.next(), lower(current) == lower(byte) else { return false }
+        }
+        return bytes.next() == nil
+    }
+
+    fileprivate func all(kind: GMLuaEntityKind? = nil, classQuery: LuaString? = nil) -> [LuaValue] {
         lock.lock()
         defer { lock.unlock() }
         return values.keys.sorted().compactMap { index in
             guard let value = values[index],
-                  GMLuaTypeSystem.typedObject(from: value)?.isValid == true else { return nil }
-            if let kind,
-               (GMLuaTypeSystem.typedObject(from: value)?.payload as? GMLuaEntityValue)?.kind != kind {
-                return nil
-            }
+                  let object = GMLuaTypeSystem.typedObject(from: value), object.isValid,
+                  let entity = object.payload as? GMLuaEntityValue else { return nil }
+            if let kind, entity.kind != kind { return nil }
+            if let classQuery, !Self.classMatches(entity.className, query: classQuery) { return nil }
             return value
         }
     }
@@ -1462,6 +1476,24 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
                 )
             ),
             for: .string("GetAll"),
+            in: ents
+        )
+        try state.setRawTableValue(
+            .nativeFunction(
+                LuaNativeFunctionBox(
+                    { [weak registry, weak state] arguments in
+                        guard case let .string(query)? = arguments.first else {
+                            let actual = arguments.first?.typeName ?? "no value"
+                            throw LuaError.runtime("bad argument #1 to 'FindByClass' (string expected, got \(actual))")
+                        }
+                        guard let registry, let state else { return [.table(LuaTable())] }
+                        return [.table(try valueArray(registry.all(classQuery: query), state: state))]
+                    },
+                    debugName: "ents.FindByClass",
+                    gcReferences: { [weak registry] in registry?.references ?? [] }
+                )
+            ),
+            for: .string("FindByClass"),
             in: ents
         )
         try state.setRawTableValue(entityLookup, for: .string("GetByIndex"), in: ents)

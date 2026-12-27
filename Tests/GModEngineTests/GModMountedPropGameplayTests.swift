@@ -244,6 +244,46 @@ final class GModMountedPropGameplayTests: XCTestCase {
             XCTAssertTrue(removed.propPhysics.jointConstraints.isEmpty, mode)
             XCTAssertFalse(removed.dynamics.sandbox.lines.contains { $0.kind == .rope })
         }
+        for (mode, commands, check) in [
+            ("colour", ["colour_r 7", "colour_g 100", "colour_b 145"],
+             "local c = ent:GetColor() assert(c.r == 7 and c.g == 100 and c.b == 145)"),
+            ("material", ["material_override models/debug/debugwhite"],
+             "assert(ent:GetMaterial() == 'models/debug/debugwhite')"),
+            ("physprop", ["physprop_material metal"],
+             "assert(ent:GetPhysicsObject():GetMaterial():lower() == 'metal')")
+        ] {
+            for command in commands { try session.executeClientConsoleCommandLine(command) }
+            try equip(mode)
+            let press = try session.runFixedTick(movementInput: .init(viewAngles: target(), buttons: [.attack]))
+            XCTAssertEqual(press.weaponGameplay.failures, [], mode)
+            _ = try session.runFixedTick()
+            try session.serverRuntime.execute("local ent = Entity(\(prop.identity.entryIndex)) " + check,
+                                              sourceName: "=(mounted \(mode) result)")
+            _ = try session.runFixedTick(movementInput: .init(viewAngles: target(), buttons: [.reload]))
+        }
+        try equip("axis")
+        let start = try session.runFixedTick(movementInput: .init(viewAngles: target(), buttons: [.attack]))
+        XCTAssertEqual(start.weaponGameplay.failures, [])
+        let ghost = try XCTUnwrap(session.sourceAdapter.canonicalEntitySnapshots.first {
+            $0.kind == .propPhysics && $0.identity != prop.identity
+        })
+        XCTAssertTrue(ghost.isNotSolid)
+        XCTAssertEqual(ghost.moveType, .none)
+        XCTAssertNil(session.sourceAdapter.primaryCanonicalPhysicsObject(for: ghost.identity))
+        try session.serverRuntime.execute("""
+            local ghost = Entity(\(ghost.identity.entryIndex))
+            assert(ghost.IsToolGhost and ghost:GetColor().a == 150)
+            assert(not IsValid(ghost:GetPhysicsObject()) and ghost:GetPhysicsObjectCount() == 0)
+            """, sourceName: "=(axis preview)")
+        let surface = SourceQAngle(pitch: 55, yaw: 85)
+        let preview = try session.runFixedTick(movementInput: .init(viewAngles: surface))
+        XCTAssertEqual(preview.weaponGameplay.failures, [])
+        let done = try session.runFixedTick(movementInput: .init(viewAngles: surface, buttons: [.attack]))
+        XCTAssertEqual(done.weaponGameplay.failures, [])
+        XCTAssertEqual(done.propPhysics.jointConstraints.count, 1)
+        XCTAssertFalse(session.clientCanonicalEntitySnapshots.contains { $0.identity == ghost.identity })
+        _ = try session.runFixedTick()
+        _ = try session.runFixedTick(movementInput: .init(viewAngles: target(), buttons: [.reload]))
         try equip("remover")
         let press = try session.runFixedTick(movementInput: .init(viewAngles: target(), buttons: [.attack]))
         XCTAssertEqual(press.weaponGameplay.failures, [])

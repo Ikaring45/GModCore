@@ -3,6 +3,56 @@ import XCTest
 import GModLua
 
 final class SourceCanonicalPhysicsObjectGLuaBridgeTests: XCTestCase {
+    func testAlignAnglesRotatesPickedFrameUsingEntityAndPhysObjPoses() throws {
+        let runtime = makeRuntime()
+        let adapter = try GMLuaSourceRuntimeAdapter(serverRuntime: runtime)
+        defer {
+            try? adapter.close()
+            _ = runtime.close()
+        }
+        try adapter.installCanonicalEntityLuaBridge()
+        let host = RecordingCanonicalPhysicsObjectHost()
+        let entityPose = SourceQAngle(pitch: 24, yaw: -115, roll: 37)
+        let solidPose = SourceQAngle(pitch: -12, yaw: 39, roll: 82)
+        func prop(_ pose: SourceQAngle) -> SourceCanonicalEntitySnapshot {
+            makeProp(entryIndex: 61, serialNumber: 14, lifecycle: .active,
+                     transform: .init(origin: .zero, angles: pose))
+        }
+        _ = try XCTUnwrap(runtime.entityRegistry).applyAuthoritativeSnapshot(prop(entityPose))
+        let body = try SourceCanonicalPhysicsObjectSnapshot(
+            pendingEntity: prop(solidPose), definition: makeDefinition(solidIndex: 0)
+        )
+        host.publish(body, asPrimary: true)
+        _ = try SourceCanonicalPhysicsObjectGLuaBridge.install(into: runtime, host: host)
+        let results = try runtime.executeReturningValues("""
+            local ent = Entity(61)
+            local phys = ent:GetPhysicsObject()
+            local from, to = Angle(31, 68, -21), Angle(-90, 17, 55)
+            local a, b = ent:AlignAngles(from, to), phys:AlignAngles(from, to)
+            assert(ent:GetAngles().y == -115 and phys:GetAngles().r == 82)
+            assert(not pcall(function() ent:AlignAngles(from) end))
+            assert(not pcall(function() phys:AlignAngles(from, Vector(1, 2, 3)) end))
+            assert(not pcall(function() ent:AlignAngles(Angle(0/0, 0, 0), to) end))
+            return a, b
+            """)
+        XCTAssertEqual(results.count, 2)
+        XCTAssertTrue(host.mutations.isEmpty)
+        let source = SourceQAngle(pitch: 31, yaw: 68, roll: -21).sourceBasis
+        let target = SourceQAngle(pitch: -90, yaw: 17, roll: 55).sourceBasis
+        for (value, initial) in zip(results, [entityPose, solidPose]) {
+            let v = try GMLuaVectorAngle.networkAngleComponents(from: value, function: "AlignAngles")
+            let result = SourceQAngle(pitch: Float(v.0), yaw: Float(v.1), roll: Float(v.2)).sourceBasis
+            let basis = initial.sourceBasis
+            for (before, after) in [(basis.forward, result.forward), (basis.right, result.right),
+                                    (basis.up, result.up)] {
+                // Each axis must retain its components in the picked frame.
+                XCTAssertEqual(before.dot(source.forward), after.dot(target.forward), accuracy: 0.00001)
+                XCTAssertEqual(before.dot(source.right), after.dot(target.right), accuracy: 0.00001)
+                XCTAssertEqual(before.dot(source.up), after.dot(target.up), accuracy: 0.00001)
+            }
+        }
+    }
+
     func testPendingAttestedBodyRunsFixInvalidPhysicsObjectAABBReadBranch() throws {
         let runtime = makeRuntime()
         defer { _ = runtime.close() }

@@ -2200,6 +2200,11 @@ private struct GModConstructionControls: View {
                         tool("slider", japanese ? "スライダー" : "Slider")
                         tool("axis", japanese ? "回転軸 · \(alt) を2回" : "Axis · \(alt) twice")
                         tool("remover", japanese ? "削除" : "Remover")
+                        Menu(japanese ? "色と材質" : "Colour & Materials") {
+                            tool("colour", japanese ? "色" : "Colour")
+                            tool("material", japanese ? "材質" : "Material")
+                            tool("physprop", japanese ? "物理特性" : "Physical Properties")
+                        }
                     } label: {
                         Image(systemName: physgun ? "scope" : "wrench.and.screwdriver")
                             .font(.system(size: 18, weight: .medium))

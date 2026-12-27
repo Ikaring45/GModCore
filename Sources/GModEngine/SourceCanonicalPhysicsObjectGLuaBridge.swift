@@ -366,6 +366,11 @@ public final class SourceCanonicalPhysicsObjectGLuaBridge: @unchecked Sendable {
         try setPhysicsReadMethod("GetAngles") { snapshot in
             [try self.angle(snapshot.transform.angles)]
         }
+        try setPhysicsReadMethod("AlignAngles") { snapshot, arguments in
+            [try self.angle(SourceCanonicalEntityGLuaBridge.alignedAngles(
+                for: snapshot.transform.angles, arguments: arguments, function: "PhysObj:AlignAngles"
+            ))]
+        }
         try setPhysicsReadMethod("LocalToWorld") { snapshot, arguments in
             let local = try self.requiredVector(
                 arguments,

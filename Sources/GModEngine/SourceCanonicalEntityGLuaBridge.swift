@@ -137,6 +137,31 @@ private final class SourceCanonicalEntityLuaWeakObject<Value: AnyObject>:
 /// authoritative host. CLIENT receives getters only and continues to be
 /// populated exclusively by the ordered replication stream.
 public enum SourceCanonicalEntityGLuaBridge {
+    /// Apply the rotation between two world frames to the current pose.
+    /// Converting the complete Source basis (+X forward, +Y left, +Z up)
+    /// preserves the picked surface's roll relative to the body.
+    static func alignedAngles(
+        for current: SourceQAngle, arguments: [LuaValue], function: String
+    ) throws -> SourceQAngle {
+        func frame(_ index: Int) throws -> SourcePhysicsConstraintQuaternion {
+            guard arguments.indices.contains(index) else {
+                throw LuaError.runtime("bad argument #\(index) to '\(function)' (Angle expected)")
+            }
+            let values = try GMLuaVectorAngle.networkAngleComponents(
+                from: arguments[index], function: function
+            )
+            let angles = SourceQAngle(pitch: Float(values.0), yaw: Float(values.1), roll: Float(values.2))
+            guard angles.pitch.isFinite, angles.yaw.isFinite, angles.roll.isFinite else {
+                throw LuaError.runtime("bad argument #\(index) to '\(function)' (finite Angle expected)")
+            }
+            return SourcePhysicsConstraintQuaternion(angles)
+        }
+        let source = try frame(1)
+        let target = try frame(2)
+        let delta = target * source.inverse
+        return (delta * SourcePhysicsConstraintQuaternion(current)).sourceAngles
+    }
+
     public static func install(
         into runtime: GMLuaRuntime,
         host: (any SourceCanonicalEntityLuaHost)? = nil
@@ -666,6 +691,12 @@ public enum SourceCanonicalEntityGLuaBridge {
             // Return a fresh Angle value, not an alias of canonical pose or
             // Player EyeAngles. Stock vehicle spawning edits the result.
             return [try angle(snapshot.transform.angles)]
+        }
+        try setMethod("Entity:AlignAngles", on: entityMetatable) { arguments in
+            let snapshot = try requiredSnapshot(arguments.first, function: "Entity:AlignAngles")
+            return [try angle(alignedAngles(
+                for: snapshot.transform.angles, arguments: arguments, function: "Entity:AlignAngles"
+            ))]
         }
         try setMethod("Entity:LocalToWorld", on: entityMetatable) { arguments in
             let snapshot = try requiredSnapshot(

@@ -373,6 +373,20 @@ public final class SourceCanonicalToolActionBridge: @unchecked Sendable {
         }
 
         if realm == .server {
+            try setMethod("Entity:PhysicsDestroy", on: entityMetatable) { arguments in
+                let entity = try snapshot(arguments.first, function: "Entity:PhysicsDestroy")
+                guard entity.kind == .propPhysics,
+                      entity.lifecycle == .spawned || entity.lifecycle == .active,
+                      entity.moveType != .none || !entity.isNotSolid else { return [] }
+                // Keep the entity and model alive for the tool's translucent preview.
+                // One canonical mutation removes it from both trace and solver input.
+                _ = try requiredHost("Entity:PhysicsDestroy")
+                    .updateCanonicalEntity(entity.identity) {
+                        $0.moveType = .none
+                        $0.isNotSolid = true
+                    }
+                return []
+            }
             try setMethod("Entity:SetNotSolid", on: entityMetatable) { arguments in
                 let entity = try snapshot(
                     arguments.first,

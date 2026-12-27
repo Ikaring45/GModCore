@@ -503,6 +503,7 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
                       for: bodyID.entityIdentity
                   ),
                   entity.kind == .propPhysics,
+                  !(entity.moveType == .none && entity.isNotSolid),
                   entity.lifecycle == .spawned || entity.lifecycle == .active
             else {
                 throw GMLuaSourceRuntimeAdapterError
@@ -2405,7 +2406,8 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
         guard let definition = canonicalPhysicsBodyDefinitions[bodyID],
               let entity = canonicalEntities.snapshot(
                   for: bodyID.entityIdentity
-              ) else { return nil }
+              ),
+              !(entity.moveType == .none && entity.isNotSolid) else { return nil }
         if let solver = canonicalPhysicsBodySnapshots[bodyID] {
             return try? SourceCanonicalPhysicsObjectSnapshot(body: solver)
         }
