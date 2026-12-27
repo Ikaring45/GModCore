@@ -37,6 +37,7 @@ final class GModGUIHostTests: XCTestCase {
         XCTAssertFalse(host.owns(hide))
     }
 
+    @MainActor
     private func drainGUIRequests() async {
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }

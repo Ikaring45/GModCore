@@ -169,7 +169,7 @@ enum GMLuaWorkshop {
         state.setGlobal("steamworks",value:.table(library))
     }
 
-    private static func itemID(_ first: LuaValue?) -> UInt64? {
+    static func itemID(_ first: LuaValue?) -> UInt64? {
         let id: UInt64?
         switch first {
         case let .string(text): id = UInt64(text.utf8String)
@@ -178,7 +178,7 @@ enum GMLuaWorkshop {
         }
         return id == 0 ? nil : id
     }
-    private static func requireCallback(_ args:[LuaValue],index:Int) throws -> LuaValue {
+    static func requireCallback(_ args:[LuaValue],index:Int) throws -> LuaValue {
         if args.indices.contains(index) {
             switch args[index] {
             case .luaFunction, .nativeFunction: return args[index]

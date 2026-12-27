@@ -29,6 +29,9 @@ struct GModWorkshopSection: View {
                     error = nil
                 }
             if let catalog {
+                if catalog.items.count > 1 {
+                    selectionSummary(catalog)
+                }
                 ForEach(catalog.items,id:\.id) { row in
                     detail(row)
                 }
@@ -51,7 +54,7 @@ struct GModWorkshopSection: View {
             } else {
                 Button(japanese ? "選択した\(selected.count)件を取得" : "Download \(selected.count) selected") { start(true) }
                     .accessibilityIdentifier("garryspad.workshop.download")
-                    .disabled(selected.isEmpty)
+                    .disabled(selected.isEmpty || compressedSize(catalog) > SourceWorkshop.limit)
             }
             if let error { Text(error).foregroundColor(.red) }
             if let message { Text(message).foregroundColor(.secondary) }
@@ -63,6 +66,38 @@ struct GModWorkshopSection: View {
                  : "Separate IDs with spaces or commas. Up to 256 MiB unpacked in total. Choose trusted add-ons and enable manually below.")
         }
         .onDisappear { cancel() }
+    }
+
+    private func compressedSize(_ result: SourceWorkshopCatalog?) -> Int {
+        guard let result else { return 0 }
+        return result.items.reduce(0) { sum, item in
+            sum + (selected.contains(item.id) && item.direct ? (item.size ?? 0) : 0)
+        }
+    }
+
+    private func selectionSummary(_ result: SourceWorkshopCatalog) -> some View {
+        let bytes = compressedSize(result)
+        let size = ByteCountFormatter.string(fromByteCount:Int64(bytes),countStyle:.binary)
+        let direct = result.items.filter(\.direct).map(\.id)
+        return VStack(alignment:.leading,spacing:6) {
+            Text(japanese ? "Steam 配布 \(direct.count)件 / 選択中 \(selected.count)件"
+                          : "\(direct.count) Steam downloads / \(selected.count) selected")
+            Text(japanese ? "選択した Steam 配布分の容量　\(size)" : "Steam download size  \(size)")
+                .font(.caption).foregroundColor(.secondary)
+            if bytes > SourceWorkshop.limit {
+                Text(japanese ? "256 MiB を超えます。選択数を減らしてください。"
+                              : "Over 256 MiB. Select fewer items.").foregroundColor(.red)
+            }
+            HStack {
+                Button(japanese ? "Steam 配布分を選択" : "Select Steam files") {
+                    selected.formUnion(direct)
+                }
+                Spacer()
+                Button(japanese ? "選択を解除" : "Clear selection") { selected.removeAll() }
+            }
+            .buttonStyle(.borderless)
+            .disabled(job != nil)
+        }
     }
 
     @ViewBuilder

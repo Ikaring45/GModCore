@@ -294,7 +294,7 @@ final class GModMetalLuaRenderer {
                 clearStencil = stencil
                 if let rgba {
                     pass.colorAttachments[0].loadAction = .clear
-                    let decode = GModMetalWorldColorSpaceContract.decodeDisplaySRGB
+                    let decode: (Float) -> Float = GModMetalWorldColorSpaceContract.decodeDisplaySRGB
                     pass.colorAttachments[0].clearColor = MTLClearColorMake(
                         Double(decode(rgba.x)),Double(decode(rgba.y)),Double(decode(rgba.z)),Double(rgba.w))
                 }

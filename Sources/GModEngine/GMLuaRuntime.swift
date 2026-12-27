@@ -92,6 +92,11 @@ public final class GMLuaRuntime {
     private var reportedVGUIFrameFailures: [String] = []
     private let fileLoader: ((String) throws -> String)?
     private let virtualFileSystem: LuaVirtualFileSystem?
+
+    /// Only for trusted client/menu scripts with a user-authorized Steam host.
+    public func connectWorkshopAccount(_ host: any GMLuaWorkshopAccountHost) throws {
+        try installWorkshopAccount(host, files:virtualFileSystem)
+    }
     private var includedFileStorage: [String] = []
     private var clientLuaFileStorage: [String] = []
     private var compatibilityGapStorage: [String] = []

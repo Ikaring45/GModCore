@@ -91,25 +91,42 @@ public enum SourceWorkshop {
         return url.url
     }
 
-    static func decodeDetails(_ data: Data, id: UInt64) throws -> SourceWorkshopItem {
-        func uint(_ value: Any?) -> UInt64? {
-            if let string = value as? String { return UInt64(string) }
-            if let number = value as? NSNumber { return UInt64(number.stringValue) }
-            return nil
-        }
-        guard data.count <= 1_048_576,
-              let root = try? JSONSerialization.jsonObject(with:data) as? [String:Any],
-              let response = root["response"] as? [String:Any],
-              let rows = response["publishedfiledetails"] as? [[String:Any]], rows.count == 1,
-              let item = rows.first, uint(item["publishedfileid"]) == id,
-              uint(item["result"]) == 1 else { throw SourceWorkshopError.unavailable }
+    static func uint(_ value: Any?) -> UInt64? {
+        if let string = value as? String { return UInt64(string) }
+        if let number = value as? NSNumber { return UInt64(number.stringValue) }
+        return nil
+    }
+
+    static func validatePublicItem(_ item: [String:Any]) throws {
+        guard uint(item["result"]) == 1 else { throw SourceWorkshopError.unavailable }
         guard uint(item["consumer_app_id"]) == 4000 else { throw SourceWorkshopError.wrongGame }
         guard uint(item["visibility"]) == 0, (item["banned"] as? Bool) != true else {
             throw SourceWorkshopError.notPublic
         }
-        let size = uint(item["file_size"]).map { Int(clamping:$0) }
+    }
+
+    /// Steam also publishes collections as items whose "file" is the cover
+    /// image. They can have a nonzero size and an otherwise valid UGC URL.
+    static func hasPreviewAsFile(_ item: [String:Any]) -> Bool {
+        if let handle = uint(item["hcontent_file"]), handle != 0,
+           handle == uint(item["hcontent_preview"]) { return true }
+        guard let url = item["file_url"] as? String, !url.isEmpty else { return false }
+        return url == item["preview_url"] as? String
+    }
+
+    static func decodeDetails(_ data: Data, id: UInt64) throws -> SourceWorkshopItem {
+        guard data.count <= 1_048_576,
+              let root = try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+              let response = root["response"] as? [String:Any],
+              let rows = response["publishedfiledetails"] as? [[String:Any]], rows.count == 1,
+              let item = rows.first, uint(item["publishedfileid"]) == id else {
+            throw SourceWorkshopError.unavailable
+        }
+        try validatePublicItem(item)
+        let previewOnly = hasPreviewAsFile(item)
+        let size = previewOnly ? nil : uint(item["file_size"]).map { Int(clamping:$0) }
         if let size, size > limit { throw SourceWorkshopError.tooLarge }
-        let url = contentURL(item["file_url"] as? String ?? "")
+        let url = previewOnly ? nil : contentURL(item["file_url"] as? String ?? "")
         let title = String((item["title"] as? String ?? String(id)).prefix(256))
         let description = (item["description"] as? String).map { String($0.prefix(16_384)) }
         let tags = (item["tags"] as? [[String:Any]])?.prefix(128).compactMap { entry in

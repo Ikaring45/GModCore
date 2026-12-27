@@ -47,8 +47,7 @@ extension SourceWorkshop {
             return result
         }
         func idOf(_ obj: [String:Any]) -> UInt64? {
-            if let text = obj["publishedfileid"] as? String { return UInt64(text) }
-            return (obj["publishedfileid"] as? NSNumber).flatMap { UInt64($0.stringValue) }
+            uint(obj["publishedfileid"])
         }
         for depth in 0...8 where !pending.isEmpty {
             try Task.checkCancellation()
@@ -60,15 +59,18 @@ extension SourceWorkshop {
                 let details = try rows(try await query(batch,false),"publishedfiledetails")
                 var children: [UInt64:[UInt64]] = [:]
                 let potentialGroups = batch.filter { id in
-                    guard let row = details.first(where:{ idOf($0)==id }) else { return true }
-                    return (row["file_url"] as? String ?? "").isEmpty &&
-                        String(describing:row["file_size"] ?? "0") == "0"
+                    // GetCollectionDetails does not carry the game's app ID
+                    // or visibility. Check both before following child IDs.
+                    guard let row = details.first(where:{ idOf($0)==id }),
+                          (try? validatePublicItem(row)) != nil else { return false }
+                    return hasPreviewAsFile(row) ||
+                        ((row["file_url"] as? String ?? "").isEmpty && (uint(row["file_size"]) ?? 0) == 0)
                 }
                 if !potentialGroups.isEmpty {
                     let collectionRows = try rows(try await query(potentialGroups,true),"collectiondetails")
                     for row in collectionRows {
                         guard let id = idOf(row), potentialGroups.contains(id),
-                              (row["result"] as? Int) == 1,
+                              uint(row["result"]) == 1,
                               let entries = row["children"] as? [[String:Any]] else { continue }
                         guard entries.count <= 256 else { throw SourceWorkshopError.tooLarge }
                         children[id] = entries.compactMap(idOf)

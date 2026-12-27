@@ -33,6 +33,50 @@ final class GModWorkshopImportTests: XCTestCase {
         XCTAssertThrowsError(try SourceWorkshop.inputIDs("99,https://example.com/?id=77"))
     }
 
+    func testSteamCollectionsWithNonzeroPreviewFilesAreExpandedAndNeverDownloaded() async throws {
+        let cover = "https://steamusercontent.com/ugc/784123877852809004/cover"
+        let asset = "https://steamusercontent.com/ugc/12345/content"
+        func metadata(_ id: UInt64) -> [String:Any] {
+            var row: [String:Any] = [
+                "publishedfileid": String(id), "result": 1, "consumer_app_id": id == 5 ? 440 : 4000,
+                "visibility": id == 6 ? 1 : 0, "banned": id == 7, "file_size": "123939",
+                "file_url": cover, "preview_url": cover
+            ]
+            if id == 2 {
+                // Identical handles even when the preview URL uses a different CDN.
+                row["preview_url"] = "https://steamuserimages-a.akamaihd.net/ugc/784123877852809004/cover"
+                row["hcontent_file"] = "784123877852809004"
+                row["hcontent_preview"] = 784123877852809004 as UInt64
+            } else if id == 3 {
+                row["file_url"] = asset
+                row["hcontent_file"] = "0"
+                row["hcontent_preview"] = "0"
+            }
+            return row
+        }
+        let report = try await SourceWorkshop.catalog(ids: [1, 5, 6, 7]) { ids, collection in
+            if collection {
+                XCTAssertTrue(ids == [1] || ids == [2], "unexpected collection lookup \(ids)")
+                let rows: [[String:Any]] = ids.map { id in
+                    ["publishedfileid": String(id), "result": 1,
+                     "children": [["publishedfileid": String(id + 1)]]]
+                }
+                return try JSONSerialization.data(withJSONObject: ["response": ["collectiondetails": rows]])
+            }
+            return try JSONSerialization.data(withJSONObject: ["response": ["publishedfiledetails": ids.map(metadata)]])
+        }
+        XCTAssertEqual(report.collections, [1, 2])
+        XCTAssertEqual(report.unavailableIDs, [5, 6, 7])
+        XCTAssertEqual(report.items.map(\.id), [3])
+        XCTAssertEqual(report.items.first?.contentURL?.absoluteString, asset)
+        for id: UInt64 in [1, 2] {
+            let data = try JSONSerialization.data(withJSONObject: ["response": ["publishedfiledetails": [metadata(id)]]])
+            let preview = try SourceWorkshop.decodeDetails(data, id: id)
+            XCTAssertFalse(preview.direct)
+            XCTAssertNil(preview.size)
+        }
+    }
+
     func testConvertAndMountExplicitSourceAndLuaCallbacks() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
         try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
