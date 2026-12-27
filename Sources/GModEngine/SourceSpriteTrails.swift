@@ -20,6 +20,7 @@ public struct SourceSpriteTrailSnapshot: Sendable, Equatable {
 /// userdata, but own no solid, networked prop or mutable client-side table.
 public final class SourceSpriteTrailRegistry: @unchecked Sendable {
     public typealias AttachmentPosition = @Sendable (SourceCanonicalEntitySnapshot, Int) -> SourceVector3?
+    public typealias ModelAsset = @Sendable (SourceEntityModelReference) -> SourceStudioModelAsset?
     private struct Step {
         let position: SourceVector3
         let time: Double
@@ -36,6 +37,8 @@ public final class SourceSpriteTrailRegistry: @unchecked Sendable {
         let life: Double
         var steps: [Step] = []
         var nextUpdate = -Double.infinity
+        var boundModel: SourceEntityModelReference?
+        var boundOffset: SourceVector3?
 
         init(owner: SourceCanonicalEntityIdentity, attachment: Int, material: String,
              additive: Bool, color: SourceVector3, alpha: Float, startWidth: Float,
@@ -95,25 +98,29 @@ public final class SourceSpriteTrailRegistry: @unchecked Sendable {
 
     private weak var runtime: GMLuaRuntime?
     private let mirrorOwner = GMLuaSourceMirrorOwner()
+    private let modelAsset: ModelAsset?
     private let attachmentPosition: AttachmentPosition?
     private var active: [SourceCanonicalEntityIdentity: Trail] = [:]
     private var serial = 0
     private var lastSample: Double?
 
-    private init(runtime: GMLuaRuntime, attachmentPosition: AttachmentPosition?) {
+    private init(runtime: GMLuaRuntime, modelAsset: ModelAsset?, attachmentPosition: AttachmentPosition?) {
         self.runtime = runtime
+        self.modelAsset = modelAsset
         self.attachmentPosition = attachmentPosition
     }
 
     public static func install(
         in runtime: GMLuaRuntime,
+        modelAsset: ModelAsset? = nil,
         attachmentPosition: AttachmentPosition? = nil
     ) throws -> SourceSpriteTrailRegistry {
         guard runtime.realm == .server, let meta = runtime.typeSystem?.metatable(named: "Entity"),
               runtime.entityRegistry != nil, case let .table(util) = runtime.state.getGlobal("util") else {
             throw LuaError.runtime("util.SpriteTrail requires a SERVER Entity registry")
         }
-        let instance = SourceSpriteTrailRegistry(runtime: runtime, attachmentPosition: attachmentPosition)
+        let instance = SourceSpriteTrailRegistry(runtime: runtime, modelAsset: modelAsset,
+                                                 attachmentPosition: attachmentPosition)
         let state = runtime.state
         try state.setRawTableValue(.nativeFunction(LuaNativeFunctionBox({ [instance] arguments in
             [try instance.create(arguments)]
@@ -173,10 +180,46 @@ public final class SourceSpriteTrailRegistry: @unchecked Sendable {
     }
 
     private func position(_ trail: Trail, _ owner: SourceCanonicalEntitySnapshot) -> SourceVector3 {
-        if trail.attachment > 0, let p = attachmentPosition?(owner, trail.attachment), p.lengthSquared.isFinite {
+        guard trail.attachment > 0 else { return owner.transform.origin }
+        if let p = attachmentPosition?(owner, trail.attachment), p.lengthSquared.isFinite {
             return p
         }
+        // Stock props use the immutable compiled bone pose. Cache only the
+        // local point (including missing results) for this trail's model.
+        if trail.boundModel != owner.model {
+            trail.boundModel = owner.model
+            trail.boundOffset = nil
+            if let model = owner.model, let asset = modelAsset?(model) {
+                trail.boundOffset = Self.attachmentOffset(asset.renderPayload, index: trail.attachment)
+            }
+        }
+        if let offset = trail.boundOffset {
+            return SourceStudioMatrix3x4(world: owner.transform).transformPoint(offset)
+        }
         return owner.transform.origin
+    }
+
+    /// studiohdr_t::pLocalAttachment uses a zero-based table. The public
+    /// Entity attachment index starts at one. The origin is the translation
+    /// column of mstudioattachment_t::local in the indexed bone's space.
+    private static func attachmentOffset(_ payload: SourceStudioImmutableRenderPayload,
+                                         index: Int) -> SourceVector3? {
+        payload.mdlData.withUnsafeBytes { (data: UnsafeRawBufferPointer) -> SourceVector3? in
+            func int(_ p: Int) -> Int {
+                Int(Int32(littleEndian: data.loadUnaligned(fromByteOffset: p, as: Int32.self)))
+            }
+            func scalar(_ p: Int) -> Float { Float(bitPattern: UInt32(truncatingIfNeeded: int(p))) }
+            guard data.count >= 408 else { return nil }
+            let count = int(240), start = int(244)
+            guard (1...256).contains(count), index > 0, index <= count,
+                  start >= 408, start <= data.count - count * 92 else { return nil }
+            let row = start + (index - 1) * 92
+            let bone = int(row + 8)
+            guard payload.model.bones.indices.contains(bone) else { return nil }
+            let local = SourceVector3(scalar(row + 24), scalar(row + 40), scalar(row + 56))
+            let point = payload.model.defaultBoneToWorld()[bone].transformPoint(local)
+            return point.lengthSquared.isFinite ? point : nil
+        }
     }
 
     private func owner(of trail: Trail, registry: GMLuaEntityRegistry) -> SourceCanonicalEntitySnapshot? {

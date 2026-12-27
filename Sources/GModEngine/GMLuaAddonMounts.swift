@@ -126,6 +126,14 @@ public final class GMLuaGMAArchive: GMLuaBoundedAddonSource, Sendable {
         modelCount = files.keys.filter { $0.hasPrefix("models/") && $0.hasSuffix(".mdl") }.count
     }
 
+    func validateWorkshopPayload() throws {
+        guard !records.isEmpty else { throw Failure.index }
+        for (name,record) in records where record.crc != 0 {
+            try Task.checkCancellation()
+            if GMLuaVPKArchive.crc32(blob[record.bytes]) != record.crc { throw Failure.checksum(name) }
+        }
+    }
+
     public func fileExists(at path: String) -> Bool { records[path.lowercased()] != nil }
     public func directoryExists(at path: String) -> Bool { directories[path.lowercased()] != nil }
     public func listDirectory(at path: String) throws -> [LuaVirtualFileSystemEntry] {
@@ -167,6 +175,11 @@ extension GMLuaAddonMounts: SourceStudioBoundedAssetReading {
 /// The same read-only overlay is shared between the two realms, the
 /// Source GAME search path and application material/model lookups.
 public final class GMLuaAddonMounts: SourceFileProvider, Sendable {
+    public static func isArchiveName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.hasSuffix(".gma") || lower.hasSuffix("_legacy.bin")
+    }
+
     public let files: GMLuaMountedFileSystem
     public let addons: [GMLuaMountedAddon]
     public let skipped: [String]
@@ -257,7 +270,8 @@ public final class GMLuaAddonMounts: SourceFileProvider, Sendable {
                                workshopID: "", size: 0, updated: 0))
             return true
         }
-        func mountArchive(_ data: Data, name: String) throws {
+        func mountArchive(_ encoded: Data, name: String) throws {
+            let data = try SourceWorkshop.unpack(encoded,limit:remaining)
             guard data.count <= remaining else { throw GMLuaGMAArchive.Failure.limit }
             remaining -= data.count
             let archive = try GMLuaGMAArchive(data: data,
@@ -279,7 +293,7 @@ public final class GMLuaAddonMounts: SourceFileProvider, Sendable {
                 if $0.isDirectory != $1.isDirectory { return $0.isDirectory }
                 return $0.name.lowercased() < $1.name.lowercased()
             }
-            for item in ordered where item.isDirectory || item.name.lowercased().hasSuffix(".gma") {
+            for item in ordered where item.isDirectory || Self.isArchiveName(item.name) {
                 let path = root.isEmpty ? item.name : root + "/" + item.name
                 guard found.count < 512, item.name != ".", item.name != "..",
                       !item.name.isEmpty, !item.name.contains("/"), !item.name.contains("\\"),
@@ -302,7 +316,7 @@ public final class GMLuaAddonMounts: SourceFileProvider, Sendable {
                 if try !mountDirectory(source, root: "", name: name) {
                     try scan(source, root: "")
                 }
-            } else if attributes.isRegularFile == true && url.pathExtension.lowercased() == "gma" {
+            } else if attributes.isRegularFile == true && Self.isArchiveName(name) {
                 let file = try FileHandle(forReadingFrom: url)
                 defer { try? file.close() }
                 let length = try file.seekToEnd()

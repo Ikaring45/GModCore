@@ -1,0 +1,208 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+public enum SourceWorkshopError: Error, Equatable, Sendable {
+    case invalidID, unavailable, wrongGame, notPublic, requiresSteam, invalidArchive, tooLarge, network
+}
+
+/// A published Workshop item is not necessarily a URL-addressable file.
+/// UGC manifest handles must be resolved by Steam, never treated as CDN URLs.
+public struct SourceWorkshopItem: Sendable, Equatable {
+    public let id: UInt64
+    public let title: String
+    public let size: Int?
+    public let updated: UInt64
+    let contentURL: URL?
+    public var direct: Bool { contentURL != nil }
+    public var page: URL { URL(string:"https://steamcommunity.com/sharedfiles/filedetails/?id=\(id)")! }
+}
+
+public enum SourceWorkshop {
+    public static let limit = 256 * 1024 * 1024
+    private static let details = URL(string:"https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/")!
+
+    public static func itemID(_ input: String) throws -> UInt64 {
+        let text = input.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard text.utf8.count <= 2048 else { throw SourceWorkshopError.invalidID }
+        var field = text
+        if let url = URLComponents(string:text), let scheme = url.scheme?.lowercased() {
+            guard ["http","https"].contains(scheme), url.user == nil, url.password == nil, url.port == nil,
+                  ["steamcommunity.com","www.steamcommunity.com"].contains(url.host?.lowercased() ?? ""),
+                  ["/sharedfiles/filedetails", "/workshop/filedetails"].contains(
+                    url.path.hasSuffix("/") ? String(url.path.dropLast()) : url.path),
+                  let ids = url.queryItems?.filter({ $0.name == "id" }), ids.count == 1,
+                  let raw = ids.first?.value else { throw SourceWorkshopError.invalidID }
+            field = raw
+        }
+        guard field.utf8.allSatisfy({ (48...57).contains($0) }), let id = UInt64(field), id > 0 else {
+            throw SourceWorkshopError.invalidID
+        }
+        return id
+    }
+
+    static func contentURL(_ text: String) -> URL? {
+        guard text.utf8.count <= 8192, var url = URLComponents(string:text),
+              ["http","https"].contains(url.scheme?.lowercased() ?? ""),
+              url.port == nil, url.user == nil, url.password == nil,
+              let host = url.host?.lowercased(),
+              ["steamusercontent.com","steamuserimages-a.akamaihd.net","steamcdn-a.akamaihd.net",
+               "steamcontent.com","steamstatic.com"].contains(where: { host == $0 || host.hasSuffix("." + $0) }),
+              url.path.hasPrefix("/ugc/") || url.path.hasPrefix("/workshop/") else { return nil }
+        url.scheme = "https"
+        return url.url
+    }
+
+    static func decodeDetails(_ data: Data, id: UInt64) throws -> SourceWorkshopItem {
+        func uint(_ value: Any?) -> UInt64? {
+            if let string = value as? String { return UInt64(string) }
+            if let number = value as? NSNumber { return UInt64(number.stringValue) }
+            return nil
+        }
+        guard data.count <= 1_048_576,
+              let root = try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+              let response = root["response"] as? [String:Any],
+              let rows = response["publishedfiledetails"] as? [[String:Any]], rows.count == 1,
+              let item = rows.first, uint(item["publishedfileid"]) == id,
+              uint(item["result"]) == 1 else { throw SourceWorkshopError.unavailable }
+        guard uint(item["consumer_app_id"]) == 4000 else { throw SourceWorkshopError.wrongGame }
+        guard uint(item["visibility"]) == 0, (item["banned"] as? Bool) != true else {
+            throw SourceWorkshopError.notPublic
+        }
+        let size = uint(item["file_size"]).map { Int(clamping:$0) }
+        if let size, size > limit { throw SourceWorkshopError.tooLarge }
+        let url = contentURL(item["file_url"] as? String ?? "")
+        let title = String((item["title"] as? String ?? String(id)).prefix(256))
+        return SourceWorkshopItem(id:id,title:title,size:size,updated:uint(item["time_updated"]) ?? 0,contentURL:url)
+    }
+
+    public static func lookup(_ input: String) async throws -> SourceWorkshopItem {
+        let id = try itemID(input)
+        var request = URLRequest(url:details)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField:"Content-Type")
+        request.httpBody = Data("itemcount=1&publishedfileids%5B0%5D=\(id)".utf8)
+        let data = try await WorkshopTransfer(maximum:1_048_576, content:false).run(request)
+        return try decodeDetails(data,id:id)
+    }
+
+    public static func download(_ item: SourceWorkshopItem) async throws -> URL {
+        guard let url = item.contentURL else { throw SourceWorkshopError.requiresSteam }
+        let bytes = try await WorkshopTransfer(maximum:limit,content:true).run(URLRequest(url:url))
+        try Task.checkCancellation()
+        let folder = try FileManager.default.url(for:.cachesDirectory,in:.userDomainMask,
+                                                  appropriateFor:nil,create:true)
+            .appendingPathComponent("GarrysPAD-Workshop",isDirectory:true)
+        return try save(bytes, item:item, in:folder)
+    }
+
+    static func save(_ data: Data, item: SourceWorkshopItem, in folder: URL) throws -> URL {
+        guard data.count <= limit else { throw SourceWorkshopError.tooLarge }
+        guard item.direct, item.size == nil || item.size == data.count else { throw SourceWorkshopError.invalidArchive }
+        let raw: Data
+        do {
+            raw = try unpack(data, limit:limit)
+            let archive = try GMLuaGMAArchive(data:raw)
+            try archive.validateWorkshopPayload()
+        } catch is CancellationError { throw CancellationError() }
+          catch { throw SourceWorkshopError.invalidArchive }
+        try Task.checkCancellation()
+        // A new download never changes an already trusted mount in place.
+        try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+        let file = folder.appendingPathComponent("\(UUID().uuidString)_\(item.id).gma")
+        try raw.write(to:file,options:.atomic)
+        return file
+    }
+
+    static func unpack(_ data: Data, limit: Int) throws -> Data {
+        guard data.count <= limit else { throw SourceWorkshopError.tooLarge }
+        if data.starts(with:[0x47,0x4d,0x41,0x44]) { return data }
+        let result = try SourceWorkshopLZMA.decode(data,limit:limit)
+        guard result.starts(with:[0x47,0x4d,0x41,0x44]) else { throw SourceWorkshopError.invalidArchive }
+        return result
+    }
+}
+
+/// One serial delegate queue per transfer. Check both declared and actual
+/// bytes so a chunked response cannot grow the GMA buffer past its budget.
+private final class WorkshopTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    let maximum: Int
+    let content: Bool
+    private var data = Data()
+    private var failure: SourceWorkshopError?
+    // Cancellation can run before the operation has registered its continuation.
+    private let transferLock = NSLock()
+    private var continuation: CheckedContinuation<Data,Error>?
+    init(maximum:Int,content:Bool) { self.maximum = maximum; self.content = content }
+
+    func run(_ request: URLRequest) async throws -> Data {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = content ? 600 : 45
+        let session = URLSession(configuration:config,delegate:self,delegateQueue:nil)
+        let task = session.dataTask(with:request)
+        defer { session.finishTasksAndInvalidate() }
+        return try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { reply in
+                transferLock.lock()
+                if Task.isCancelled {
+                    transferLock.unlock()
+                    task.cancel()
+                    reply.resume(throwing: CancellationError())
+                    return
+                }
+                continuation = reply
+                transferLock.unlock()
+                task.resume()
+            }
+        }, onCancel: {
+            self.transferLock.lock()
+            let started = self.continuation != nil
+            self.transferLock.unlock()
+            if started { task.cancel() }
+        })
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        guard content, let url = request.url, SourceWorkshop.contentURL(url.absoluteString) == url,
+              url.scheme == "https" else {
+            failure = .network
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+
+    func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive response:URLResponse,
+                    completionHandler:@escaping (URLSession.ResponseDisposition) -> Void) {
+        if (response as? HTTPURLResponse)?.statusCode != 200 { failure = .network }
+        if response.expectedContentLength > maximum { failure = .tooLarge }
+        completionHandler(failure == nil ? .allow : .cancel)
+    }
+
+    func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive chunk:Data) {
+        guard failure == nil else { return }
+        guard chunk.count <= maximum - data.count else {
+            failure = .tooLarge
+            dataTask.cancel()
+            return
+        }
+        data.append(chunk)
+    }
+
+    func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError error:Error?) {
+        transferLock.lock()
+        let reply = continuation
+        continuation = nil
+        transferLock.unlock()
+        if let failure { reply?.resume(throwing:failure) }
+        else if let error { reply?.resume(throwing:error) }
+        else { reply?.resume(returning:data) }
+    }
+}

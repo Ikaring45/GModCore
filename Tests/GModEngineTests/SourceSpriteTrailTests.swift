@@ -1,15 +1,17 @@
 import Foundation
 import GModLua
+import GModGameAssets
 import XCTest
 @testable import GModEngine
 @testable import GModGameSession
 
 final class SourceSpriteTrailTests: XCTestCase {
-    private func prop(_ serial: Int, x: Float, revision: UInt64 = 0) -> SourceCanonicalEntitySnapshot {
+    private func prop(_ serial: Int, x: Float, revision: UInt64 = 0, yaw: Float = 0,
+                      model: String = "models/props_c17/oildrum001.mdl") -> SourceCanonicalEntitySnapshot {
         .init(identity: .init(handle: .init(entryIndex: 20, serialNumber: serial)),
               kind: .propPhysics, className: SourceCanonicalEntityKind.propPhysics.className,
-              transform: .init(origin: .init(x, 0, 0)), motion: .init(),
-              model: .init("models/props_c17/oildrum001.mdl"),
+              transform: .init(origin: .init(x, 0, 0), angles: .init(pitch: 0, yaw: yaw)), motion: .init(),
+              model: .init(model),
               solidType: .vPhysics, moveType: .vPhysics, lifecycle: .active,
               isNetworkable: true, revision: revision)
     }
@@ -18,9 +20,9 @@ final class SourceSpriteTrailTests: XCTestCase {
         let server = GMLuaRuntime(realm: .server, logger: { _ in })
         defer { _ = server.close() }
         let registry = try XCTUnwrap(server.entityRegistry)
-        let trails = try SourceSpriteTrailRegistry.install(in: server) { owner, index in
+        let trails = try SourceSpriteTrailRegistry.install(in: server, attachmentPosition: { owner, index in
             index == 2 ? owner.transform.origin + SourceVector3(0, 0, 8) : nil
-        }
+        })
         try registry.applyAuthoritativeSnapshot(prop(1, x: 0))
         try server.execute("""
             local c = {r=255,g=0,b=64,a=128}
@@ -55,6 +57,45 @@ final class SourceSpriteTrailTests: XCTestCase {
         try registry.applyAuthoritativeSnapshot(prop(2, x: 0))
         XCTAssertTrue(trails.sample(time: 3).isEmpty)
         try server.execute("assert(not trail:IsValid() and #ents.FindByClass('env_spritetrail') == 0)")
+    }
+
+    func testConfiguredPackAttachmentFollowsRotatedBindPoseAndInvalidatesOnModelChange() throws {
+        guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"], !path.isEmpty else {
+            throw XCTSkip("GMOD_CONTENT_PACK_DIAGNOSTIC_PATH is not configured")
+        }
+        let pack = try GarrysPADContentPack(url: URL(fileURLWithPath: path))
+        let repo = GModStudioModelRepository(reader: try GModContentPackAssetSource(pack: pack))
+        let server = GMLuaRuntime(realm: .server, logger: { _ in })
+        defer { _ = server.close() }
+        let registry = try XCTUnwrap(server.entityRegistry)
+        final class Reads: @unchecked Sendable { var count = 0 }
+        let reads = Reads()
+        let trails = try SourceSpriteTrailRegistry.install(in: server, modelAsset: { model in
+            reads.count += 1
+            guard case let .loaded(asset) = repo.renderAsset(for: model) else { return nil }
+            return asset
+        })
+        let model = "models/weapons/w_pistol.mdl"
+        try registry.applyAuthoritativeSnapshot(prop(1, x: 10, model: model))
+        try server.execute("""
+            T = util.SpriteTrail(Entity(20), 1, {r=255,g=255,b=255}, false, 8, 0, 1, 1, "trails/lol.vmt")
+            assert(T:IsValid())
+            """)
+        // The supplied w_pistol has two attachments. Its first is on bone 1.
+        let first = try XCTUnwrap(trails.sample(time: 0).first?.points.last?.position)
+        XCTAssertEqual(first.x, 10.191848, accuracy: 0.001)
+        XCTAssertEqual(first.y, 5.870191, accuracy: 0.001)
+        XCTAssertEqual(first.z, 0.601400, accuracy: 0.001)
+        try registry.applyAuthoritativeSnapshot(prop(1, x: 20, revision: 1, yaw: 90, model: model))
+        let moved = try XCTUnwrap(trails.sample(time: 0.1).first?.points.last?.position)
+        XCTAssertEqual(moved.x, 20 - first.y, accuracy: 0.001)
+        XCTAssertEqual(moved.y, first.x - 10, accuracy: 0.001)
+        XCTAssertEqual(moved.z, first.z, accuracy: 0.001)
+        XCTAssertEqual(reads.count, 1)
+        // The barrel has no local attachments. Fall back to the moving origin.
+        try registry.applyAuthoritativeSnapshot(prop(1, x: 30, revision: 2))
+        XCTAssertEqual(trails.sample(time: 0.2).first?.points.last?.position, SourceVector3(30, 0, 0))
+        XCTAssertEqual(reads.count, 2)
     }
 
     func testStockTrailToolReplaceRightClickUndoAndOwnerRemoval() throws {

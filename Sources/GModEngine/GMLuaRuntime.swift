@@ -697,6 +697,7 @@ public final class GMLuaRuntime {
         // Lua-module search location without replacing Lua 5.1 require state.
         do {
             try GMLuaBitLibrary.install(into: state)
+            try GMLuaCompression.install(into: state)
             try state.execute(
                 #"""
             package.path = "lua/includes/modules/?.lua;lua/?.lua;lua/?/init.lua;" .. package.path

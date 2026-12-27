@@ -27,15 +27,15 @@ Garry's Mod の Lua とゲーム素材を、iPad の Swift / Metal 上で動か�
 
 </details>
 
-## 0.1.83　コンテンツZIPからPropを生成する
+## 0.1.84　コンテンツZIPからPropを生成する
 
 これまで使っていた **`GarrysPAD_Content_Playable.zip` をそのまま使えます**。物理 JSON の追加は不要です。
 
-1. Swift Playgrounds の既存の App では、`https://github.com/Ikaring45/GModCore.git` を **0.1.83** に更新し、製品 `GModApp` を使います。[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.1.83/Apps/GarrysPADPlayground/ContentView.swift) が `GModMainView()` を表示していれば、コードの変更は不要です。
+1. Swift Playgrounds の既存の App では、`https://github.com/Ikaring45/GModCore.git` を **0.1.84** に更新し、製品 `GModApp` を使います。[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.1.84/Apps/GarrysPADPlayground/ContentView.swift) が `GModMainView()` を表示していれば、コードの変更は不要です。
 2. ▶ を押して、初回は「ファイル」で **`GarrysPAD_Content_Playable.zip` を展開せずに選びます**。保存済みのアクセス権が有効なら自動で開きます。
 3. Home から新規ゲームを開き、`gm_construct` または `gm_flatgrass` を選んで開始します。ロード画面を経て、ゲーム内で Q と C を使えます。
 
-新しい App を開く場合は [Swift ソース同梱版](https://github.com/Ikaring45/GModCore/releases/download/0.1.83/GarrysPAD-0.1.83-Sources.swiftpm.zip) か [小容量の GitHub 依存版](https://github.com/Ikaring45/GModCore/releases/download/0.1.83/GarrysPAD-0.1.83-Playgrounds.swiftpm.zip) をダウンロードします。**アプリの .swiftpm.zip だけを展開**し、出てきた .swiftpm を開いて手順 2 に進みます。ソース同梱版なら Git の取得は不要です。
+新しい App を開く場合は [Swift ソース同梱版](https://github.com/Ikaring45/GModCore/releases/download/0.1.84/GarrysPAD-0.1.84-Sources.swiftpm.zip) か [小容量の GitHub 依存版](https://github.com/Ikaring45/GModCore/releases/download/0.1.84/GarrysPAD-0.1.84-Playgrounds.swiftpm.zip) をダウンロードします。**アプリの .swiftpm.zip だけを展開**し、出てきた .swiftpm を開いて手順 2 に進みます。ソース同梱版なら Git の取得は不要です。
 
 ### Prop と Physgun
 
@@ -55,14 +55,25 @@ Garry's Mod の Lua とゲーム素材を、iPad の Swift / Metal 上で動か�
 - 「色と材質」には色、材質、物理特性があります。設定は Q のツールパネルで選び、物体に FIRE で適用します。
 - 削除ツールは FIRE で衝突を切り、標準 Lua のタイマーで1秒後に削除します。
 
+- **ペイント**　Q で素材を選び、地面や Prop に FIRE または ALT。連続使用時の間隔は標準 Lua の指定どおり 0.05 秒と 0.2 秒です。Prop を動かすと貼った模様も追従します。Prop に RELOAD でその物体のデカールを消せます。
+- **トレイル**　Prop に FIRE で取り付けて Physgun で動かすと、色、幅、寿命に応じた軌跡を生成します。ALT で外せます。UNDO にも対応しました。
+- **ロープ**　追加長を増やし、両端を FIRE で指定してください。物理拘束の長さから描画用の節を計算し、重力とブラシ面の衝突を反映します。旧操作のロープが直線と二重に出る問題も修正しました。
+
+### Workshop
+
+Home → アドオン → Steam Workshop に公開アイテムの URL または ID を入れ「Workshop を照会」を押します。タイトルを確認して「取得して選択」を押すと、内容を検査してキャッシュに保存します。**自動では実行しません。** 信頼できる場合に「アドオンを有効にする」をオンにしてマップに入り直してください。選択先とコンテンツ ZIP 内の addons の Lua が対象です。
+
+- Steam の公式 API が配布 URL を返す GMod 用の公開単体アイテムに対応します。上限は圧縮時、展開後それぞれ 256 MiB です。GMAD の構造、サイズと CRC を検査します。
+- URL がないアイテムは、PC の Steam で取得した `.gma` や `*_legacy.bin` を「ファイル」から選択できます。[Windows 用の書き出し手順](https://github.com/Ikaring45/GModCore/blob/0.1.84/Tools/Workshop/README.md) もあります。コレクションと依存アドオンの自動取得には対応していません。
+
 ### 手元のアドオン
 
 Home 右上の「アドオン」から展開済みのアドオン、複数のアドオンを入れたフォルダ、または単独の `.gma` を選択します。選択後に「アドオンを有効にする」をオンにし、マップを開始します。次の起動では信頼できるものだけを有効にしてください。アドオンの Lua が実行されます。選択したフォルダの中身はアプリが読み取り専用でマウントします。
 
 - 物理形状から `PhysObj:GetMesh()`、`GetMeshConvexes()`、`GetVolume()`、`GetSurfaceArea()` を使えます。アドオン名を指定したファイル検索にも対応しました。
-- ロープは両端に追従する直線です。ロープのたるみ、ペイントのデカール、トレイルの描画、全 GLua・全ツール・全アドオンの互換性、ネイティブ拡張、Steam Workshop からの直接取得は未対応または未確認です。
+- `util.Decal`、`util.DecalMaterial`、`Entity:RemoveAllDecals`、`util.SpriteTrail`、`util.Compress` と `util.Decompress` を実装しました。モデルの取り付け位置には静止姿勢を使います。アニメーション中のボーン追従、すべてのマテリアル表現、すべての GLua API、ネイティブ拡張やマルチプレイの完全互換は未達です。アドオンの取得成功だけでは Lua の動作は保証できません。
 
-[0.1.82 の Lua とプレイ操作](RELEASE_NOTES_0.1.82.md) ・ [Source との比較](Docs/SourceParity.md)
+[0.1.84 の変更](RELEASE_NOTES_0.1.84.md) ・ [0.1.83 の変更](RELEASE_NOTES_0.1.83.md) ・ [0.1.82 の Lua とプレイ操作](RELEASE_NOTES_0.1.82.md) ・ [Source との比較](Docs/SourceParity.md)
 
 ### カメラの操作
 

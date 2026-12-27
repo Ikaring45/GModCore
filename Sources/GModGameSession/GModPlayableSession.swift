@@ -1537,7 +1537,10 @@ public final class GModPlayableSession {
                     host: sourceAdapter,
                     constraintSource: toolConstraintGraph
                 )
-            let loadedTrails = try SourceSpriteTrailRegistry.install(in: server)
+            let loadedTrails = try SourceSpriteTrailRegistry.install(in: server, modelAsset: { model in
+                guard case let .loaded(asset)? = loadedStudioModelRepository?.renderAsset(for: model) else { return nil }
+                return asset
+            })
             try paint.install(in: server)
             try SourceCanonicalPhysgunWeaponDefinition.install(
                 into: server,

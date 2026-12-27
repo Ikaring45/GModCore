@@ -1144,8 +1144,13 @@ public struct GModMainView: View {
         let ja = localizationSelection.snapshot.code == "ja"
         return NavigationStack {
             Form {
+                GModWorkshopSection(japanese: ja) { url in
+                    selectedAddonURL = url
+                    loadLocalAddons = false
+                    addonSelectionError = nil
+                }
                 Section {
-                    Button(ja ? "フォルダまたは .gma を選択" : "Choose a folder or .gma") {
+                    Button(ja ? "フォルダ、.gma、*_legacy.bin を選択" : "Choose a folder, .gma or *_legacy.bin") {
                         isChoosingAddon = true
                     }
                     .accessibilityIdentifier("garryspad.addons.choose")
@@ -1161,8 +1166,8 @@ public struct GModMainView: View {
                         Text(addonSelectionError).foregroundColor(.red)
                     }
                 } footer: {
-                    Text(ja ? "展開済みのアドオン、複数のアドオンを含むフォルダ、または .gma を選べます。"
-                            : "Select an unpacked add-on, a folder of add-ons, or one .gma file.")
+                    Text(ja ? "展開済みのアドオン、複数のアドオンを含むフォルダ、または .gma と *_legacy.bin を選べます。"
+                            : "Select an unpacked add-on, a folder of add-ons, or a .gma or *_legacy.bin file.")
                 }
                 Section {
                     Toggle(ja ? "アドオンを有効にする" : "Enable add-ons", isOn: $loadLocalAddons)
@@ -1177,12 +1182,13 @@ public struct GModMainView: View {
                 Button(ja ? "完了" : "Done") { showsAddonSettings = false }
             }
             .fileImporter(isPresented: $isChoosingAddon,
-                          allowedContentTypes: [.folder, UTType(filenameExtension: "gma") ?? .data]) { result in
+                          allowedContentTypes: [.folder, UTType(filenameExtension: "gma") ?? .data,
+                                                UTType(filenameExtension: "bin") ?? .data]) { result in
                 switch result {
                 case let .success(url):
-                    guard url.hasDirectoryPath || url.pathExtension.lowercased() == "gma" ||
+                    guard url.hasDirectoryPath || GMLuaAddonMounts.isArchiveName(url.lastPathComponent) ||
                             (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
-                        addonSelectionError = ja ? "フォルダまたは .gma を選択してください。" : "Choose a folder or a .gma file."
+                        addonSelectionError = ja ? "フォルダ、.gma、*_legacy.bin を選択してください。" : "Choose a folder, .gma or *_legacy.bin."
                         return
                     }
                     selectedAddonURL = url
