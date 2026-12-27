@@ -1109,7 +1109,8 @@ public final class GModPlayableSession {
         let clientFiles = try Self.makeMountedContentFileSystem(
             mapPakFileSystem: loadedMapPakFileSystem,
             contentPackFileSystem: loadedContentPackGameFileSystem,
-            addonMounts: addons
+            addonMounts: addons,
+            populateMountedProps: useMountedProps
         )
         let environment = try GMLuaGameEnvironmentConfiguration(
             maxPlayers: configuration.maxPlayers,
@@ -2616,6 +2617,7 @@ public final class GModPlayableSession {
         mapPakFileSystem: SourceBSPPakFileSystem,
         contentPackFileSystem: GModContentPackGameFileSystem? = nil,
         addonMounts: GMLuaAddonMounts? = nil,
+        populateMountedProps: Bool = false,
         bundledFileSystemForTesting: (any LuaVirtualFileSystem)? = nil
     ) throws
         -> GMLuaMountedFileSystem
@@ -2664,7 +2666,19 @@ public final class GModPlayableSession {
                 fileSystem: bundled
             )
         )
-        return GMLuaMountedFileSystem(mounts: mounts, addonMounts: addonMounts)
+        let files = GMLuaMountedFileSystem(mounts: mounts, addonMounts: addonMounts)
+        if populateMountedProps, let contentPackFileSystem {
+            let lists = (try? files.listDirectory(at: "settings/spawnlist")) ?? []
+            guard !lists.contains(where: { !$0.isDirectory && $0.name.lowercased().hasSuffix(".txt") })
+            else { return files }
+            let generated = contentPackFileSystem.mountedSpawnlists()
+            if !generated.isEmpty {
+                mounts.append(try GMLuaFileMount(name: "mounted-props", priority: -10, writable: false,
+                    fileSystem: LuaMemoryFileSystem(initialFiles: generated)))
+                return GMLuaMountedFileSystem(mounts: mounts, addonMounts: addonMounts)
+            }
+        }
+        return files
     }
 
     /// Canonical, read-only Source GAME search path used for engine-owned

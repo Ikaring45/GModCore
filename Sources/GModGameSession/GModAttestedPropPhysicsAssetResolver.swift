@@ -219,11 +219,16 @@ public final class GModAttestedPropPhysicsAssetResolver: @unchecked Sendable {
         if mountedMaterials != nil {
             // Body snapshots keep their own shared geometry while in use.
             // Bound even negative lookups from addon-provided spawnlists.
-            let bytes = resolution.asset?.bodyDefinition.shape.parts.reduce(0) { total, part in
-                total + part.vertices.count * MemoryLayout<SourceVector3>.stride
-                    + part.triangles.count * MemoryLayout<SourcePhysicsIndexedTriangle>.stride
-                    + part.triangles.count * 3 * MemoryLayout<SIMD2<Int>>.stride
-            } ?? 0
+            var bytes = 0
+            if let model = resolution.asset {
+                let vertexBytes = MemoryLayout<SourceVector3>.stride
+                let edgeBytes = MemoryLayout<SIMD2<Int>>.stride
+                let triangleBytes = MemoryLayout<SourcePhysicsIndexedTriangle>.stride
+                for part in model.bodyDefinition.shape.parts {
+                    bytes += part.vertices.count * vertexBytes
+                    bytes += part.triangles.count * (triangleBytes + 3 * edgeBytes)
+                }
+            }
             while !insertionOrder.isEmpty && (insertionOrder.count >= 256 || retainedBytes + bytes > 16_777_216) {
                 let oldest = insertionOrder.removeFirst()
                 retainedBytes -= cachedCosts.removeValue(forKey: oldest) ?? 0

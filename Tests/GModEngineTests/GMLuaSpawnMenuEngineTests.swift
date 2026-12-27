@@ -14,7 +14,7 @@ final class GMLuaSpawnMenuEngineTests: XCTestCase {
             "contents"
             {
                 "1" { "type" "header" "text" "Combine Props" }
-                "2" { "type" "model" "model" "models/props_combine/combinebutton.mdl" }
+                "2" { "type" "model" "model" "models/props_combine/combinebutton.mdl" "skin" "0" "body" "001" "wide" "64" }
             }
             "name" "Combine"
             "needsapp" "hl2"
@@ -43,6 +43,7 @@ final class GMLuaSpawnMenuEngineTests: XCTestCase {
                 assert(#contents == 2)
                 assert(contents[1].type == "header" and contents[1].text == "Combine Props")
                 assert(contents[2].type == "model")
+                assert(contents[2].skin == 0 and contents[2].wide == 64 and contents[2].body == "001")
                 assert(contents[2].model == "models/props_combine/combinebutton.mdl")
             end)
             assert(calls == 1)

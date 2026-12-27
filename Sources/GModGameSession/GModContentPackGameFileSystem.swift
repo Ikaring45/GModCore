@@ -126,7 +126,8 @@ public final class GModContentPackGameFileSystem:
             layers.append(CandidateLayer(records: layerRecords))
         }
 
-        for archive in source.archives {
+        let sources = source.archives + [source.spawnIconArchive].compactMap { $0 }
+        for (i, archive) in sources.enumerated() {
             var layerRecords: [FileRecord] = []
             layerRecords.reserveCapacity(archive.logicalFilePaths.count)
             for bytesPath in archive.logicalFilePaths {
@@ -143,6 +144,10 @@ public final class GModContentPackGameFileSystem:
                     bytes: bytesPath.bytes,
                     encoding: .utf8
                 ) else { continue }
+                if i == source.archives.count {
+                    let key = logicalPath.lowercased()
+                    guard key.hasPrefix("materials/spawnicons/"), key.hasSuffix(".png") else { continue }
+                }
                 guard let byteCount = try archive.byteCount(for: bytesPath) else {
                     continue
                 }
@@ -185,6 +190,53 @@ public final class GModContentPackGameFileSystem:
             directories: visibleDirectories
         )
         fileCount = visibleRecords.count
+    }
+
+    /// Some playable packs contain model archives but no settings/spawnlist.
+    /// Index companion filenames once. Geometry is decoded only at spawn time.
+    func mountedSpawnlists() -> [String: Data] {
+        let featured = [
+            "props_junk/wood_crate001a", "props_c17/oildrum001", "props_c17/furniturechair001a",
+            "props_c17/furnituretable001a", "props_junk/metal_paintcan001a", "props_c17/canister01a",
+            "props_junk/garbage_metalcan001a", "hunter/blocks/cube1x1x1",
+            "props_phx/construct/metal_plate1", "maxofs2d/button_06"
+        ]
+        var paths = Set<String>()
+        for path in records.keys.filter({ $0.hasPrefix("models/") && $0.hasSuffix(".phy") }).sorted() {
+            guard path.utf8.count < 260, paths.count < 8192,
+                  path.utf8.allSatisfy({ $0 >= 32 && $0 != 34 && $0 != 92 && $0 != 58 }) else { continue }
+            let stem = String(path.dropLast(4))
+            let root = stem.dropFirst(7).prefix { $0 != "/" }
+            guard root.hasPrefix("props_") || ["props","hunter","mechanics","xqm","maxofs2d","phxtended"].contains(String(root))
+            else { continue }
+            guard records[stem + ".mdl"] != nil, records[stem + ".vvd"] != nil,
+                  records[stem + ".dx90.vtx"] != nil else { continue }
+            paths.insert(stem + ".mdl")
+        }
+        var result = [String:Data]()
+        func add(_ name: String, models: [String]) {
+            guard !models.isEmpty else { return }
+            let id = result.count + 1
+            let file = String(format: "settings/spawnlist/%04d_mounted.txt", id)
+            var text = "\"TableToKeyValues\"\n{\n\"id\" \"\(id)\"\n\"name\" \"\(name)\"\n\"contents\"\n{\n"
+            for (i, path) in models.enumerated() {
+                text += "\"\(i + 1)\" { \"type\" \"model\" \"model\" \"\(path)\" }\n"
+            }
+            text += "}\n}\n"
+            result[file] = Data(text.utf8)
+        }
+        add("Props", models: featured.map { "models/" + $0 + ".mdl" }.filter { paths.contains($0) })
+        let groups = Dictionary(grouping: paths) { String($0.dropFirst(7).prefix { $0 != "/" }) }
+        for name in groups.keys.sorted() {
+            let items = (groups[name] ?? []).sorted()
+            let title = (name.hasPrefix("props_") ? String(name.dropFirst(6)) : name)
+                .replacingOccurrences(of: "_", with: " ").capitalized
+            for start in stride(from: 0, to: items.count, by: 64) {
+                let label = items.count > 64 ? "\(title) \(start / 64 + 1)" : title
+                add(label, models: Array(items[start..<min(start + 64, items.count)]))
+            }
+        }
+        return result
     }
 
     public func fileExists(at path: String) -> Bool {

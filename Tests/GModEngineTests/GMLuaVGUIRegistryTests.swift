@@ -1264,6 +1264,51 @@ final class GMLuaVGUIRegistryTests: XCTestCase {
         )
     }
 
+    func testModelImagePaintUsesOnlyVisibleMountedIcons() throws {
+        let icon = "spawnicons/models/props_c17/door03_left_skin1_030000000.png"
+        // The engine only checks membership. PNG decode belongs to the
+        // mounted surface material resolver, outside the VGUI Lua lane.
+        let files = try LuaMemoryFileSystem(initialFiles: [
+            "materials/" + icon: Data(),
+            "materials/spawnicons/models/crate.png": Data()
+        ])
+        let runtime = GMLuaRuntime(realm: .client, logger: { _ in },
+                                   virtualFileSystem: files, bootstrapMode: .strict)
+        defer { _ = runtime.close() }
+        try runtime.execute("""
+            door = vgui.Create("ModelImage")
+            door:SetPos(80, 10)
+            door:SetSize(64, 64)
+            door:SetModel("Models/Props_C17/Door03_Left.mdl", 1, "030000000")
+            crate = vgui.Create("ModelImage")
+            crate:SetPos(200, 0)
+            crate:SetSize(32, 32)
+            crate:SetModel("models/crate.mdl", 0, "000000000")
+            """)
+        let registry = try XCTUnwrap(runtime.vguiRegistry)
+        XCTAssertTrue(registry.modelImageStateSnapshots.allSatisfy { $0.previewState == .unavailable })
+        let frame = try runtime.renderVGUIFrame(viewportWidth: 100, viewportHeight: 100)
+        XCTAssertEqual(frame.commands.count, 1)
+        guard case let .texturedRectangle(rect, _, name, _, clip)? = frame.commands.first
+        else { return XCTFail("No native ModelImage paint") }
+        XCTAssertEqual(name, LuaString(icon))
+        XCTAssertEqual(rect, .init(x: 80, y: 10, width: 64, height: 64))
+        XCTAssertEqual(clip, .init(x: 80, y: 10, width: 20, height: 64))
+        XCTAssertEqual(registry.modelImageStateSnapshots.map(\.previewState),
+                       [.mountedPNG(LuaString(icon)), .unavailable])
+        try runtime.execute("""
+            door:SetModel("models/missing.mdl")
+            crate:SetPos(0, 0)
+            crate.Paint = function() return true end
+            """)
+        XCTAssertTrue(try runtime.renderVGUIFrame(viewportWidth: 100, viewportHeight: 100).commands.isEmpty)
+        try runtime.execute("crate.Paint = nil")
+        let visible = try runtime.renderVGUIFrame(viewportWidth: 100, viewportHeight: 100)
+        guard case let .texturedRectangle(_, _, crateName, _, _)? = visible.commands.first
+        else { return XCTFail("Newly visible default model missing") }
+        XCTAssertEqual(crateName, LuaString("spawnicons/models/crate.png"))
+    }
+
     func testBundledSpawnIconRetainsModelImageRequestWithoutFabricatingPreview() throws {
         let fileSystem = try GMLuaHostDirectoryFileSystem(
             rootURL: GModGameAssets.clientContentRootURL(),

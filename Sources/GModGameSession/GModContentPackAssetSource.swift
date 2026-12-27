@@ -12,6 +12,7 @@ public enum GModContentPackAssetSourceError: Error, Sendable, Equatable {
 public final class GModContentPackAssetSource: @unchecked Sendable {
     public let pack: GarrysPADContentPack
     public let archives: [GMLuaVPKArchive]
+    let spawnIconArchive: GMLuaVPKArchive?
     private let addonMounts: GMLuaAddonMounts?
 
     /// The GAME projection always indexes the unmodified pack, so an add-on
@@ -19,6 +20,7 @@ public final class GModContentPackAssetSource: @unchecked Sendable {
     init(base: GModContentPackAssetSource, addonMounts: GMLuaAddonMounts) {
         self.pack = base.pack
         self.archives = base.archives
+        spawnIconArchive = base.spawnIconArchive
         self.addonMounts = addonMounts
     }
 
@@ -33,6 +35,10 @@ public final class GModContentPackAssetSource: @unchecked Sendable {
                 try pack.data(for: path, offset: offset, count: count)
             }
         )
+        let iconPath = "garrysmod/fallbacks_dir.vpk"
+        spawnIconArchive = pack.contains(iconPath) ? try GMLuaVPKArchive(
+            directoryFilePath: iconPath, randomAccessSource: randomAccess
+        ) : nil
         let priority = [
             "garrysmod/garrysmod_dir.vpk",
             "platform/platform_misc_dir.vpk",
@@ -90,7 +96,10 @@ public final class GModContentPackAssetSource: @unchecked Sendable {
                 )
             }
         }
-        for archive in archives {
+        let useIcons = normalized.lowercased().hasPrefix("materials/spawnicons/")
+            && normalized.lowercased().hasSuffix(".png")
+        let sources = useIcons ? archives + [spawnIconArchive].compactMap { $0 } : archives
+        for archive in sources {
             if let byteCount = try archive.byteCount(for: normalized) {
                 guard byteCount <= maximumByteCount else {
                     throw GModContentPackAssetSourceError.assetTooLarge(

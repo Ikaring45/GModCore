@@ -704,6 +704,20 @@ public final class GMLuaSurfaceCommandState: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Native ModelImage uses the ordinary surface material path without
+    /// leaking Lua draw state or growing the persistent GetTextureID table.
+    func appendModelImage(_ panel: GMLuaPanelRenderSnapshot, texture: LuaString) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let context = contexts.last else { return }
+        let white = GMLuaSurfaceColor(red: 255, green: 255, blue: 255, alpha: 255)
+        _ = appendCommandsWithinBudget([.texturedRectangle(
+            frame: panel.frame, uv: GMLuaPanelRect(x: 0, y: 0, width: 1, height: 1),
+            textureName: texture, color: multipliedAlpha(white, context.alphaMultiplier),
+            clip: panel.clipRect
+        )])
+    }
+
     func appendPanelImage(_ panel: GMLuaPanelRenderSnapshot) throws {
         guard let imageName = panel.imageName else { return }
         try selectTexture(named: imageName)

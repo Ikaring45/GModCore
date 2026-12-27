@@ -196,7 +196,14 @@ public enum GMLuaSpawnMenuEngine {
             let value: LuaValue
             switch entry.value {
             case let .string(string):
-                value = .string(LuaString(string))
+                // Native SpawnIcon accepts a number for skin and dimensions.
+                // Preserve numeric-looking bodygroup masks and labels as text.
+                if ["skin", "wide", "tall"].contains(entry.key),
+                   let integer = Int32(string), integer >= 0 {
+                    value = .number(Double(integer))
+                } else {
+                    value = .string(LuaString(string))
+                }
             case let .object(children):
                 value = .table(try makeLuaTable(from: children, state: state))
             }

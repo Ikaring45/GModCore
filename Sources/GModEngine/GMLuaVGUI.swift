@@ -168,6 +168,8 @@ public struct GMLuaHTMLPanelStateSnapshot: Equatable, Sendable {
 /// not as evidence that a preview bitmap was generated.
 public enum GMLuaModelImagePreviewState: Equatable, Sendable {
     case unavailable
+    /// Mounted PNG selected by native paint. GPU upload happens later.
+    case mountedPNG(LuaString)
 }
 
 public struct GMLuaModelImageStateSnapshot: Equatable, Sendable {
@@ -397,6 +399,8 @@ private final class GMLuaPanelValue: @unchecked Sendable {
     var modelImageSkin = 0
     var modelImageBodyGroups: LuaString?
     var modelImageSpawnIconName: LuaString?
+    var modelImagePreview: GMLuaModelImagePreviewState = .unavailable
+    var modelImagePreviewChecked = false
     var htmlDocumentLoadState = GMLuaHTMLDocumentLoadState.idle
     var htmlDocumentRequestIdentifier: UInt64 = 0
     var htmlDocumentURL: LuaString?
@@ -1018,7 +1022,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
                 skin: descriptor.modelImageSkin,
                 bodyGroups: descriptor.modelImageBodyGroups,
                 spawnIconName: descriptor.modelImageSpawnIconName,
-                previewState: .unavailable
+                previewState: descriptor.modelImagePreview
             )
         }.sorted { $0.panelIdentifier < $1.panelIdentifier }
     }
@@ -2121,6 +2125,50 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         )
     }
 
+    /// Match the mounted SpawnIcon convention, including the requested skin
+    /// and body groups. Never substitute an unrelated default appearance.
+    private static func spawnIconPath(_ panel: GMLuaPanelValue) -> String? {
+        guard let raw = panel.modelImageSpawnIconName ?? panel.modelImagePath,
+              raw.count <= 512, LuaString(raw.utf8String) == raw else { return nil }
+        var path = raw.utf8String.replacingOccurrences(of: "\\", with: "/").lowercased()
+        guard !path.contains(":"), !path.unicodeScalars.contains(where: { $0.value < 32 }),
+              path.split(separator: "/", omittingEmptySubsequences: false)
+                .allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return nil }
+        if panel.modelImageSpawnIconName != nil {
+            if path.hasPrefix("materials/") { path.removeFirst("materials/".count) }
+            guard path.hasPrefix("spawnicons/"), path.hasSuffix(".png") else { return nil }
+            return path
+        }
+        guard path.hasPrefix("models/"), path.hasSuffix(".mdl"), panel.modelImageSkin >= 0 else { return nil }
+        path = "spawnicons/" + String(path.dropLast(4))
+        if panel.modelImageSkin != 0 { path += "_skin\(panel.modelImageSkin)" }
+        if let groups = panel.modelImageBodyGroups, !groups.isEmpty {
+            guard groups.count == 9, groups.utf8String.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+            if groups.utf8String != "000000000" { path += "_\(groups.utf8String)" }
+        }
+        return path + ".png"
+    }
+
+    /// Cache only names or misses over one live panel request. The surface
+    /// material resolver owns PNG decoding, epochs and bitmap budgets.
+    private func visibleSpawnIcon(_ identifier: Int, remaining: inout Int) -> LuaString? {
+        guard let files = state.virtualFileSystem else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let value = panels[identifier], let panel = panelDescriptor(from: value),
+              panel.engineClassName == "ModelImage", !panel.isMarkedForDeletion else { return nil }
+        if !panel.modelImagePreviewChecked {
+            guard remaining > 0 else { return nil }
+            remaining -= 1
+            panel.modelImagePreviewChecked = true
+            if let path = Self.spawnIconPath(panel), files.fileExists(at: "materials/" + path) {
+                panel.modelImagePreview = .mountedPNG(LuaString(path))
+            }
+        }
+        if case let .mountedPNG(path) = panel.modelImagePreview { return path }
+        return nil
+    }
+
     /// Executes Paint/PaintOver on the original Lua panels while the surface
     /// library records renderer-neutral draw commands for Metal.
     @discardableResult
@@ -2203,6 +2251,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             return try operation()
         }
 
+        var remainingSpawnIconLookups = 128
         func paint(_ panel: GMLuaPanelRenderSnapshot) throws {
             let paintResult = try withinPanelContext(panel, clip: panel.paintClipRect) {
                 do {
@@ -2225,7 +2274,12 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             }
             if !suppressesDefaultPaint {
                 try withinPanelContext(panel, clip: panel.clipRect) {
-                    try surface.appendPanelImage(panel)
+                    if panel.engineClassName == "ModelImage", panel.imageName == nil,
+                       let icon = visibleSpawnIcon(panel.identifier, remaining: &remainingSpawnIconLookups) {
+                        surface.appendModelImage(panel, texture: icon)
+                    } else {
+                        try surface.appendPanelImage(panel)
+                    }
                     if panel.engineClassName == "Label" {
                         surface.appendPanelText(
                             panel,
@@ -4723,6 +4777,9 @@ public enum GMLuaVGUI {
                 panel.modelImagePath = modelPath
                 panel.modelImageSkin = skin
                 panel.modelImageBodyGroups = bodyGroups
+                panel.modelImageSpawnIconName = nil
+                panel.modelImagePreviewChecked = false
+                panel.modelImagePreview = .unavailable
                 return []
             }),
             ("SetSpawnIcon", { arguments in
@@ -4732,6 +4789,8 @@ public enum GMLuaVGUI {
                     1,
                     "SetSpawnIcon"
                 )
+                panel.modelImagePreviewChecked = false
+                panel.modelImagePreview = .unavailable
                 return []
             }),
             ("SetVisible", { arguments in
