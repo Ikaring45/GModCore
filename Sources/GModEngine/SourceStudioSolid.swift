@@ -11,8 +11,21 @@ public struct SourceStudioSolid: Equatable, Sendable {
     public enum Failure: Error { case format, bounds, tree, geometry, budget }
 
     public init(serialized data: Data) throws {
-        typealias V = SourceVector3
         var parts: [SourcePhysicsMeshPartSnapshot] = []
+        let metadata = try Self.readCompact(data, mapSolid: false) { vertices, triangles in
+            try parts.append(.init(vertices: vertices, triangles: triangles))
+        }
+        shape = try .init(topology: .convexParts, parts: parts)
+        center = metadata.0
+        inertiaPerKilogram = metadata.1
+    }
+
+    // IVP_Compact_Surface, IVP_Compact_Ledgetree_Node and terminal ledges.
+    // World displacement surfaces can contain two opposite triangle faces.
+    static func readCompact(_ data: Data, mapSolid: Bool,
+        emit: ([SourceVector3], [SourcePhysicsIndexedTriangle]) throws -> Void
+    ) throws -> (SourceVector3, SourceVector3) {
+        typealias V = SourceVector3
         var massCenter = V.zero, inertia = V.zero
         guard data.count >= 104, data.count < 8_388_608 else { throw Failure.bounds }
         try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
@@ -24,11 +37,11 @@ public struct SourceStudioSolid: Equatable, Sendable {
                 guard p >= 0, p <= raw.count - 2 else { throw Failure.bounds }
                 return Int(UInt16(littleEndian: raw.loadUnaligned(fromByteOffset: p, as: UInt16.self)))
             }
-            func vector(_ p: Int) throws -> V {
+            func vector(_ p: Int, isInertia: Bool = false) throws -> V {
                 let v = try V(Float(bitPattern: UInt32(truncatingIfNeeded: int(p))),
                               Float(bitPattern: UInt32(truncatingIfNeeded: int(p+4))),
                               Float(bitPattern: UInt32(truncatingIfNeeded: int(p+8))))
-                guard v.lengthSquared.isFinite, v.lengthSquared < 10_000_000 else { throw Failure.geometry }
+                guard v.lengthSquared.isFinite, ((mapSolid && isInertia) || v.lengthSquared < 10_000_000) else { throw Failure.geometry }
                 return v
             }
             func position(_ p: Int) throws -> V {
@@ -40,7 +53,7 @@ public struct SourceStudioSolid: Equatable, Sendable {
                   try int(8) == raw.count-base, try int(base+44) == 0x53505649,
                   try int(base+28) >> 8 == raw.count-base else { throw Failure.format }
             massCenter = try position(base)
-            let moments = try vector(base+12)
+            let moments = try vector(base+12, isInertia: true)
             guard moments.x > 0, moments.y > 0, moments.z > 0 else { throw Failure.geometry }
             inertia = V(moments.x,moments.z,moments.y)
             let root = try base + int(base+32)
@@ -48,7 +61,7 @@ public struct SourceStudioSolid: Equatable, Sendable {
             var todo = [root], seen = Set<Int>(), leaves = Set<Int>()
             var total = 0
             while let node = todo.popLast() {
-                guard node >= root, node <= raw.count-28, seen.insert(node).inserted, seen.count <= 2047
+                guard node >= root, node <= raw.count-28, seen.insert(node).inserted, seen.count <= (mapSolid ? 32767 : 2047)
                     else { throw Failure.tree }
                 let right = try int(node)
                 if right != 0 {
@@ -63,7 +76,7 @@ public struct SourceStudioSolid: Equatable, Sendable {
                 let points = try leaf + int(leaf)
                 let count = try short(leaf+12)
                 total += count
-                guard (4...4096).contains(count), total <= 131_072,
+                guard ((4...4096).contains(count) || (mapSolid && count == 2)), total <= 131_072,
                       leaf+16+count*16 <= root, points >= base+48, points <= root-16,
                       (points-base)%16 == 0 else { throw Failure.budget }
                 var vertices: [V] = [], remap: [Int: Int] = [:], faces: [SourcePhysicsIndexedTriangle] = []
@@ -83,12 +96,10 @@ public struct SourceStudioSolid: Equatable, Sendable {
                     faces.append(try .init(first: triangle[0], second: triangle[1], third: triangle[2],
                                            materialIndex: (int(t) >> 24) & 127))
                 }
-                guard vertices.count >= 4 else { throw Failure.geometry }
-                parts.append(try SourcePhysicsMeshPartSnapshot(vertices: vertices, triangles: faces))
+                guard vertices.count >= 4 || (mapSolid && count == 2 && vertices.count == 3) else { throw Failure.geometry }
+                try emit(vertices, faces)
             }
         }
-        shape = try .init(topology: .convexParts, parts: parts)
-        center = massCenter
-        inertiaPerKilogram = inertia
+        return (massCenter, inertia)
     }
 }

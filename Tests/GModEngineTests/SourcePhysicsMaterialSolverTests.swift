@@ -236,6 +236,8 @@ struct SourcePhysicsMaterialSolverTests {
     func rotatedContactUsesLocalAngularState() throws {
         let velocity = SourceVector3(1, 2, -10)
         let angularVelocity = SourceVector3(75, -40, 30)
+        // 1 kg in² around each axis for this inch-scale spinning fixture.
+        let inertia = SourceVector3(1,1,1) * (0.0254 * 0.0254)
         let rotation = SourceEntityTransform(
             origin: .zero,
             angles: SourceQAngle(yaw: 47)
@@ -245,7 +247,7 @@ struct SourcePhysicsMaterialSolverTests {
             staticFriction: 0.7,
             dynamicFriction: 0.4,
             restitution: 0.25,
-            angularVelocity: angularVelocity
+            angularVelocity: angularVelocity, inertia: inertia
         )
         let rotated = try simulateImpact(
             velocity: rotation.transformDirectionFromLocal(velocity),
@@ -253,7 +255,7 @@ struct SourcePhysicsMaterialSolverTests {
             dynamicFriction: 0.4,
             restitution: 0.25,
             angularVelocity: angularVelocity,
-            sceneYaw: 47
+            sceneYaw: 47, inertia: inertia
         )
 
         // A rigid rotation of the whole fixture changes world vectors, not
@@ -279,7 +281,8 @@ struct SourcePhysicsMaterialSolverTests {
         dynamicFriction: Float,
         restitution: Float,
         angularVelocity: SourceVector3 = .zero,
-        sceneYaw: Float = 0
+        sceneYaw: Float = 0,
+        inertia: SourceVector3 = SourceVector3(1,1,1)
     ) throws -> (
         body: SourcePhysicsBodySnapshot,
         contact: SourceDeterministicPhysicsEnvironment.ContactSnapshot
@@ -307,7 +310,7 @@ struct SourcePhysicsMaterialSolverTests {
                 materialIndex: 7,
                 velocity: velocity,
                 angularVelocity: angularVelocity,
-                angles: SourceQAngle(yaw: sceneYaw)
+                angles: SourceQAngle(yaw: sceneYaw), inertia: inertia
             )
         ))
         return (
@@ -358,14 +361,15 @@ struct SourcePhysicsMaterialSolverTests {
         origin: SourceVector3 = SourceVector3(0, 0, 0.5),
         motionType: SourcePhysicsMotionType = .dynamicBody,
         angularVelocity: SourceVector3 = .zero,
-        angles: SourceQAngle = .zero
+        angles: SourceQAngle = .zero,
+        inertia: SourceVector3 = SourceVector3(1,1,1)
     ) throws -> SourcePhysicsBodyCreationCommand {
         try SourcePhysicsBodyCreationCommand(
             bodyID: bodyID,
             shape: makeTetrahedronShape(),
             massProperties: SourcePhysicsMassProperties(
                 massKilograms: 1,
-                principalInertia: SourceVector3(1, 1, 1)
+                principalInertia: inertia
             ),
             transform: SourceEntityTransform(
                 origin: origin,

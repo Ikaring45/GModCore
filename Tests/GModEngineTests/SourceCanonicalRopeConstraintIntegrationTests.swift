@@ -148,9 +148,14 @@ final class SourceCanonicalRopeConstraintIntegrationTests: XCTestCase {
         XCTAssertEqual(report.actionFailures, [])
         XCTAssertEqual(report.propPhysics.lengthConstraints.count, 1)
         let body = try XCTUnwrap(report.propPhysics.bodies.first { $0.bodyID.entityIdentity == second.identity })
-        let impulse: Float = 4 / (1 / 12 + 4 / 4)
-        XCTAssertEqual(body.linearVelocity.x, 4 - impulse / 12, accuracy: 0.0001)
-        XCTAssertEqual(body.angularVelocity.z, 2 * impulse / 4 * 180 / .pi, accuracy: 0.0001)
+        // Angular response includes the squared conversion from inches
+        // to metres. Air acts on the moving 12 kg solid before the rope.
+        let square: Float = 0.0254 * 0.0254
+        let launch: Float = 4 * (1 - 4 * 0.0254 * (16 * 22 * square) / 12 * 0.015)
+        let impulse: Float = launch / (1 / 12 + square * 4 / 4)
+        let expectedSpin = 2 * square * impulse / 4 * 180 / Float.pi
+        XCTAssertEqual(body.linearVelocity.x, launch - impulse / 12, accuracy: 0.0001)
+        XCTAssertEqual(body.angularVelocity.z, expectedSpin, accuracy: 0.0001)
         XCTAssertEqual(body.massProperties.massCenterLocal, SourceVector3(2, -3, 1))
         let server = try XCTUnwrap(session.sourceAdapter.canonicalSnapshot(for: second.identity))
         let client = try XCTUnwrap(session.clientCanonicalEntitySnapshots.first { $0.identity == second.identity })
@@ -161,7 +166,7 @@ final class SourceCanonicalRopeConstraintIntegrationTests: XCTestCase {
         try executeReportingLuaErrors(session.serverRuntime,
             """
             local phys = Entity(\(second.identity.entryIndex)):GetPhysicsObject()
-            assert(phys:GetAngleVelocity().z > 100, "rope angular velocity not published to PhysObj")
+            assert(math.abs(phys:GetAngleVelocity().z - \(expectedSpin)) < 0.0001, "rope angular velocity not published to PhysObj")
             local velocity = phys:GetVelocityAtPoint(phys:LocalToWorld(Vector(2, -1, 1)))
             assert(math.abs(velocity.x) < 0.001, "rope attachment still has outward speed")
             assert(constraint.RemoveConstraints(Entity(\(first.identity.entryIndex)), "Rope"), "rope removal failed")

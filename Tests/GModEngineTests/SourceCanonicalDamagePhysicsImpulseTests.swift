@@ -236,7 +236,11 @@ final class SourceCanonicalDamagePhysicsImpulseTests: XCTestCase {
             forceScale: 3,
             physicsPushScale: 1
         )
-        let expectedVelocityX = officialImpulse.x / mass
+        // Attested hull spans 16 by 22 inches across the +X path.
+        // The post-step snapshot includes the air controller (rho = 2).
+        let launch = officialImpulse.x / mass
+        let area: Float = (16 * 0.0254) * (22 * 0.0254)
+        let expectedVelocityX = launch * (1 - launch * 0.0254 * area / mass * 0.015)
         let body = try XCTUnwrap(
             session.sourceAdapter.primaryCanonicalPhysicsObject(
                 for: prop.identity

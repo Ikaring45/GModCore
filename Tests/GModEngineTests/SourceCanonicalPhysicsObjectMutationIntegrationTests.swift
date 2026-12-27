@@ -266,12 +266,15 @@ final class SourceCanonicalPhysicsObjectMutationIntegrationTests: XCTestCase {
         XCTAssertEqual(firstBody.transform.origin.z, 30)
         XCTAssertEqual(firstBody.damping.linear, 2)
         XCTAssertEqual(firstBody.damping.angular, 4)
-        XCTAssertEqual(firstBody.linearVelocity.x, 14.6955, accuracy: 0.000_01)
+        // ApplyForceCenter supplies an impulse once. The deterministic
+        // replay backend then damps the resulting speed over its 15 ms step.
+        let expectedSpeed: Float = (10 + 5 + 190 / 19) * (1 - 2 * 0.015)
+        XCTAssertEqual(firstBody.linearVelocity.x, expectedSpeed, accuracy: 0.000_01)
         XCTAssertEqual(
             firstBody.angularVelocity,
             SourceVector3(8.46, 6.58, 8.46)
         )
-        XCTAssertEqual(firstBody.transform.origin.x, 10.220_432, accuracy: 0.000_01)
+        XCTAssertEqual(firstBody.transform.origin.x, 10 + expectedSpeed * 0.015, accuracy: 0.000_01)
         // Independent Rodrigues projection of the local axis/twist vector.
         // Pitch is not simply angularVelocity.x * dt.
         let localOmega = SourceVector3(8.46, 6.58, 8.46)
@@ -295,7 +298,7 @@ final class SourceCanonicalPhysicsObjectMutationIntegrationTests: XCTestCase {
             assert(phys:IsGravityEnabled() == false)
             assert(phys:IsCollisionEnabled() == false)
             local velocity = phys:GetVelocity()
-            assert(math.abs(velocity.x - 14.6955) < 0.0001)
+            assert(math.abs(velocity.x - (10 + 5 + 190 / 19) * 0.97) < 0.0001)
             local angular = phys:GetAngleVelocity()
             assert(math.abs(angular.x - 8.46) < 0.0001)
             assert(math.abs(angular.y - 6.58) < 0.0001)

@@ -121,7 +121,18 @@ struct SourceIVPRigState {
     var figurePairs = Set<Int>()
     var car: Segment?
     var figure: [Segment] = []
-    var links: [Link] = []
+    var links: [Link] = [] {
+        didSet {
+            #if !canImport(PADIVP)
+            motorReference.removeAll(keepingCapacity: true)
+            separationTime = 0
+            #endif
+        }
+    }
+    #if !canImport(PADIVP)
+    var motorReference = [V]()
+    var separationTime: Float = 0
+    #endif
     var controls: (Float, Float, Float, Bool) = (0,0,0,false)
     var wheels: [PADIVPWheel] = []
     var gear: Int32 = 0

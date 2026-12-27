@@ -787,7 +787,9 @@ struct SourceDeterministicPhysicsEnvironmentTests {
         // r x F is (-10, 0, 0) in world space. At yaw 90 that axis maps to
         // body's LOCAL +Y inertia (4), then radians/s becomes degrees/s.
         // The public angular vector stays local, not world -X.
-        let expectedAngularY = (10 / Float(4)) * (180 / Float.pi)
+        // Convert the lever arm and the impulse to SI before dividing
+        // by the inertia in kg m².
+        let expectedAngularY = (10 / Float(4)) * (0.0254 * 0.0254) * (180 / Float.pi)
         // Float sin/cos at 90 degrees leave a small orthogonal residual.
         let angularTolerance = expectedAngularY * 2 * Float.ulpOfOne
         #expect(abs(body.angularVelocity.x) < angularTolerance)

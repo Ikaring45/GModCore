@@ -333,6 +333,13 @@ public final class SourceDeterministicPhysicsEnvironment:
         var settledTicks: UInt16
         var simulationTick: UInt64
 
+        #if !canImport(PADIVP)
+        var ivpFluid: SourceSwiftDynamics.FluidMemory?
+        var ivpCalm: SourceSwiftDynamics.CalmState?
+        var ivpPhase: SourceIVPPhase?
+        var ivpDrag: SourceSwiftDynamics.DragBasis?
+        #endif
+
         var bodyID: SourcePhysicsBodyID { creation.bodyID }
         var motionType: SourcePhysicsMotionType { creation.motionType }
         var worldMassCenter: SourceVector3 {
@@ -393,7 +400,22 @@ public final class SourceDeterministicPhysicsEnvironment:
         }
     }
 
+    // World.cpp configures a 0.2499" collision tolerance per surface.
+    // The two opposed IVP surfaces build one resting gap.
+    private var collisionGap: Float {
+        #if !canImport(PADIVP)
+        return ivp == nil ? 0 : 2 * 0.2499
+        #else
+        return 0
+        #endif
+    }
+
     private struct Bounds {
+        func expanded(_ distance: Float) -> Bounds {
+            let margin = SourceVector3(distance, distance, distance)
+            return Bounds(minimums: minimums - margin, maximums: maximums + margin)
+        }
+
         var minimums: SourceVector3
         var maximums: SourceVector3
 
@@ -543,14 +565,10 @@ public final class SourceDeterministicPhysicsEnvironment:
     public var supportsStudioPhysics: Bool { ivp != nil }
 
     public func updateBrushes(_ frame: SourceBrushFrame) {
-        #if canImport(PADIVP)
         ivp?.brushFrame = frame
-        #endif
     }
     package func buildInlineBrushGeometry(_ map: SourceBSP) throws {
-        #if canImport(PADIVP)
         try ivp?.buildInlineGeometry(map)
-        #endif
     }
 
     /// Called by the game-session loader only after hashing the actual BSP.
@@ -568,6 +586,13 @@ public final class SourceDeterministicPhysicsEnvironment:
         ivp?.studioMaterials = studioMaterials
         if let waterDensity, waterDensity > 0 { ivp?.waterDensity = waterDensity }
         #else
+        if let ivp, let scene = staticCollisionScene {
+            let solids = try ivp.importMap(lump.data, statics: solidCount, total: totalCount,
+                                           density: waterDensity, brushes: inlineBrushes)
+            let shape = makeWorldShape(geometry: solids, transform: scene.transform)
+            staticCollisionWorldShape = shape
+            staticCollisionBroadphase = Self.makeStaticBroadphase(parts: shape.parts)
+        }
         ivp?.worldProperties = worldMaterials
         ivp?.runtimeProperties = runtimeMaterials
         ivp?.studioMaterials = studioMaterials
@@ -824,11 +849,16 @@ public final class SourceDeterministicPhysicsEnvironment:
         // A later invalid command must not leave a speculative IVP world live.
         var committed = false
         let savedRig = ivp?.rig
+        #if !canImport(PADIVP)
+        let savedBrushes = ivp?.simulatedBrushes
+        #endif
         defer {
             if !committed {
                 if let savedRig { ivp?.rig = savedRig }
                 #if canImport(PADIVP)
                 ivp?.discardWorld()
+                #else
+                ivp?.simulatedBrushes = savedBrushes
                 #endif
             }
         }
@@ -1239,6 +1269,9 @@ public final class SourceDeterministicPhysicsEnvironment:
             // after SetMass. Keep that unresolved automatic state distinct
             // from a user-authored SetBuoyancyRatio override.
             body.buoyancyRatio = .automatic
+            #if !canImport(PADIVP)
+            body.ivpDrag = nil
+            #endif
         case let .setMaterialIndex(materialIndex):
             body.materialIndex = materialIndex
         case let .setDragEnabled(enabled):
@@ -1276,11 +1309,38 @@ public final class SourceDeterministicPhysicsEnvironment:
         ],
         simulationTick: UInt64
     ) throws -> [ContactSnapshot] {
-        let delta = SourcePhysicsContract.fixedTimeStepSeconds
+        #if !canImport(PADIVP)
+        let count = ivp?.rig.figureModel == nil ? 1 : 3
+        #else
+        let count = 1 // Native step() performs its own subdivision.
+        #endif
+        var contacts = [ContactSnapshot]()
+        for part in 0..<count {
+            contacts = try simulateSubstep(bodies: &bodies, fixedConstraints: &fixedConstraints,
+                lengthConstraints: &lengthConstraints, noCollideConstraints: &noCollideConstraints,
+                simulationTick: simulationTick, part: part, count: count)
+        }
+        return contacts
+    }
+
+    private func simulateSubstep(
+        bodies: inout [SourcePhysicsBodyID: BodyState],
+        fixedConstraints: inout [
+            SourcePhysicsConstraintID: FixedConstraintState
+        ],
+        lengthConstraints: inout [
+            SourcePhysicsConstraintID: LengthConstraintState
+        ],
+        noCollideConstraints: inout [
+            SourcePhysicsConstraintID: NoCollideConstraintState
+        ],
+        simulationTick: UInt64, part: Int, count: Int
+    ) throws -> [ContactSnapshot] {
+        let delta = SourcePhysicsContract.fixedTimeStepSeconds / Float(count)
         #if !canImport(PADIVP)
         // The same narrow phase and solver see Studio pieces and canonical props.
         // Keep the temporary slots outside the replicated entity snapshot.
-        let localIDs = try ivp?.insertSegments(into: &bodies, dt: delta) ?? []
+        let localIDs = try ivp?.insertSegments(into: &bodies, dt: delta, part: part, count: count) ?? []
         #endif
         let orderedIDs = bodies.keys.sorted(by: Self.bodyIDPrecedes)
         #if canImport(PADIVP)
@@ -1309,6 +1369,9 @@ public final class SourceDeterministicPhysicsEnvironment:
             return contacts
         }
         #endif
+        #if !canImport(PADIVP)
+        let before = ivp != nil && bodies.count > 1 ? bodies : [:]
+        #endif
         var continuousContacts: [Contact] = []
 
         for bodyID in orderedIDs {
@@ -1317,6 +1380,9 @@ public final class SourceDeterministicPhysicsEnvironment:
             case .staticBody:
                 break
             case .kinematicBody:
+                #if !canImport(PADIVP)
+                if ivp?.inlineSolids[bodyID] != nil { break }
+                #endif
                 guard body.isMotionEnabled else { break }
                 integratePose(&body, delta: delta)
             case .dynamicBody:
@@ -1325,7 +1391,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                 if body.accumulatedCenterForce != .zero {
                     let nextVelocity = body.linearVelocity +
                         body.accumulatedCenterForce *
-                        (delta / body.massProperties.massKilograms)
+                        (SourcePhysicsContract.fixedTimeStepSeconds / body.massProperties.massKilograms)
                     guard nextVelocity.x.isFinite,
                           nextVelocity.y.isFinite,
                           nextVelocity.z.isFinite else {
@@ -1344,7 +1410,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                     )
                     let nextAngularVelocity = body.angularVelocity +
                         angularAccelerationRadians *
-                        (delta * 180 / Float.pi)
+                        (SourcePhysicsContract.fixedTimeStepSeconds * 180 / Float.pi)
                     guard nextAngularVelocity.x.isFinite,
                           nextAngularVelocity.y.isFinite,
                           nextAngularVelocity.z.isFinite else {
@@ -1356,21 +1422,17 @@ public final class SourceDeterministicPhysicsEnvironment:
                     body.angularVelocity = nextAngularVelocity
                     body.accumulatedCenterTorque = .zero
                 }
-                if body.isGravityEnabled {
-                    body.linearVelocity += configuration.gravity * delta
+                #if !canImport(PADIVP)
+                if let ivp {
+                    try ivp.advanceCore(&body, dt: delta, bodies: bodies)
+                } else {
+                    integrateReplay(&body, dt: delta)
                 }
-                // VPhysics exposes independent speed and rotational damping
-                // coefficients. This deterministic backend advances them at
-                // the one representable fixed tick using a clamped explicit
-                // decay, preventing a large valid coefficient from reversing
-                // velocity direction.
-                let linearScale = max(0, 1 - body.damping.linear * delta)
-                let angularScale = max(0, 1 - body.damping.angular * delta)
-                body.linearVelocity *= linearScale
-                body.angularVelocity *= angularScale
-                integratePose(&body, delta: delta)
+                #else
+                integrateReplay(&body, dt: delta)
+                #endif
                 if body.isCollisionEnabled,
-                   let contact = continuousStaticContact(
+                   let contact = try continuousStaticContact(
                        body: body,
                        startTransform: startTransform
                    ) {
@@ -1390,6 +1452,10 @@ public final class SourceDeterministicPhysicsEnvironment:
                 $0.creation.secondBodyID
             )
         })
+        #if !canImport(PADIVP)
+        try sweepPairs(from: before, bodies: &bodies, ids: orderedIDs, ignored: excludedPairs,
+                       continuous: &continuousContacts, dt: delta)
+        #endif
         for iteration in 0 ..< configuration.contactSolverIterations {
             try solveFixedConstraints(
                 &fixedConstraints,
@@ -1401,9 +1467,6 @@ public final class SourceDeterministicPhysicsEnvironment:
                 bodies: &bodies,
                 supportedBodies: &supportedBodies
             )
-            #if !canImport(PADIVP)
-            if !localIDs.isEmpty { ivp?.solveJoints(in: &bodies, dt: delta) }
-            #endif
             var contacts = detectContacts(
                 bodies: bodies,
                 excludedPairs: excludedPairs
@@ -1413,11 +1476,17 @@ public final class SourceDeterministicPhysicsEnvironment:
                 // 0.015-second poses. Resolve the conservative convex-brush
                 // sweep first, then retain ordinary SAT contacts for resting
                 // and body/body behavior.
+                #if !canImport(PADIVP)
+                if ivp != nil {
+                    let swept = Set(continuousContacts.map { BodyPair($0.firstBodyID,$0.secondBodyID) })
+                    contacts.removeAll { swept.contains(BodyPair($0.firstBodyID,$0.secondBodyID)) }
+                }
+                #endif
                 contacts.insert(contentsOf: continuousContacts, at: 0)
             }
             if iteration == 0 { firstIterationContacts = contacts }
             guard !contacts.isEmpty else {
-                if fixedConstraints.isEmpty, lengthConstraints.isEmpty, ivp?.rig.links.isEmpty != false { break }
+                if fixedConstraints.isEmpty, lengthConstraints.isEmpty { break }
                 continue
             }
             for contact in contacts {
@@ -1427,6 +1496,12 @@ public final class SourceDeterministicPhysicsEnvironment:
                     supportedBodies: &supportedBodies
                 )
             }
+            #if !canImport(PADIVP)
+            if let ivp, let figure = ivp.rig.figure.first?.body.bodyID.entityIdentity,
+               contacts.contains(where: { $0.firstBodyID.entityIdentity == figure || $0.secondBodyID.entityIdentity == figure }) {
+                ivp.reconcileContacts(&bodies, reversed: iteration.isMultiple(of: 2))
+            }
+            #endif
         }
 
         for constraintID in fixedConstraints.keys {
@@ -1444,23 +1519,44 @@ public final class SourceDeterministicPhysicsEnvironment:
             body.simulationTick = simulationTick
             updateSleep(
                 body: &body,
-                isSupported: supportedBodies.contains(bodyID)
+                isSupported: supportedBodies.contains(bodyID), dt: delta
             )
             bodies[bodyID] = body
         }
 
         #if !canImport(PADIVP)
-        if !localIDs.isEmpty {
-            try ivp?.extractSegments(from: &bodies)
+        if let ivp {
+            try ivp.repairSeparation(&bodies, dt: delta) { id, direction in
+                firstIterationContacts.contains { c in
+                    if c.firstBodyID == id, c.secondBodyID.entityIdentity != id.entityIdentity {
+                        return c.normal.dot(direction) > 0
+                    }
+                    return c.secondBodyID == id && c.firstBodyID.entityIdentity != id.entityIdentity &&
+                        c.normal.dot(direction) < 0
+                }
+            }
+            try ivp.extractSegments(from: &bodies)
             firstIterationContacts.removeAll {
                 localIDs.contains($0.firstBodyID) || localIDs.contains($0.secondBodyID)
             }
         }
         #endif
         return firstIterationContacts.map {
-            ContactSnapshot(
-                firstBodyID: $0.firstBodyID,
-                secondBodyID: $0.secondBodyID,
+            #if !canImport(PADIVP)
+            if ivp != nil, visibleBodyID($0.firstBodyID) == staticCollisionScene?.bodyID {
+                // PADIVPContacts reports the moving slot before worldspawn.
+                return ContactSnapshot(
+                    firstBodyID: visibleBodyID($0.secondBodyID),
+                    secondBodyID: visibleBodyID($0.firstBodyID),
+                    firstMaterialIndex: $0.secondMaterialIndex, secondMaterialIndex: $0.firstMaterialIndex,
+                    normal: -$0.normal, position: $0.position, penetration: $0.penetration,
+                    simulationTick: simulationTick
+                )
+            }
+            #endif
+            return ContactSnapshot(
+                firstBodyID: visibleBodyID($0.firstBodyID),
+                secondBodyID: visibleBodyID($0.secondBodyID),
                 firstMaterialIndex: $0.firstMaterialIndex,
                 secondMaterialIndex: $0.secondMaterialIndex,
                 normal: $0.normal,
@@ -1855,6 +1951,173 @@ public final class SourceDeterministicPhysicsEnvironment:
         }
     }
 
+    #if !canImport(PADIVP)
+    // Bound the full relative path before testing each pair of compact
+    // ledges. A brush's prescribed endpoint is never changed by an impact.
+    private func sweepPairs(
+        from start: [SourcePhysicsBodyID: BodyState],
+        bodies: inout [SourcePhysicsBodyID: BodyState], ids: [SourcePhysicsBodyID],
+        ignored: Set<BodyPair>, continuous: inout [Contact], dt: Float
+    ) throws {
+        guard let ivp, start.count > 1 else { return }
+        typealias ID = SourcePhysicsBodyID
+        typealias V = SourceVector3
+        var origin = [ID: V]()
+        var travel = [ID: V]()
+        var moved = false
+        for id in ids {
+            guard let a = start[id], let b = bodies[id], b.isCollisionEnabled else { continue }
+            let delta = ivp.inlineSolids[id] == nil ? b.transform.origin - a.transform.origin : b.linearVelocity * dt
+            origin[id] = b.transform.origin - delta
+            travel[id] = delta
+            if delta.lengthSquared > 0.0625 { moved = true }
+        }
+        guard moved else { return }
+        var entries = [SourcePhysicsDynamicBroadphaseEntry]()
+        var finalBounds = [ID:Bounds]()
+        for (index,id) in ids.enumerated() {
+            guard let b = bodies[id], let d = travel[id] else { continue }
+            let box = makeWorldShape(body:b).bounds
+            finalBounds[id] = box
+            let swept = motionBounds(start: -d, end: .zero, minimums: box.minimums,
+                                     maximums: box.maximums).expanded(collisionGap * 0.5)
+            entries.append(.init(sourceOrder:index, minimums:swept.minimums, maximums:swept.maximums,
+                                 isMovable:b.isMovable, isDynamic:b.isDynamic))
+        }
+        let candidates = SourcePhysicsDynamicSweepAndPrune.candidates(from: entries)
+        var events = [(Float,ID,ID,V)]()
+        for pair in candidates.candidatePairs {
+            let i = ids[pair.firstSourceOrder], j = ids[pair.secondSourceOrder]
+            guard let a = start[i], let b = start[j], let da = travel[i], let db = travel[j],
+                  let boundsA = finalBounds[i], let boundsB = finalBounds[j],
+                  !boundsA.expanded(collisionGap).intersects(boundsB),
+                  (da-db).lengthSquared > collisionGap * collisionGap,
+                  !ignored.contains(BodyPair(i,j)), ivp.allows(i,j) else { continue }
+            var first = a, second = b
+            first.transform.origin = origin[i] ?? a.transform.origin
+            second.transform.origin = origin[j] ?? b.transform.origin
+            guard let hit = try sweepIVP(first, offset:.zero, delta:da-db, targets:[second],
+                                         group:ivp.group(of:i), clearance:collisionGap, ignoreInitial:true,
+                                         includeWorld:false), hit.fraction < 1 else { continue }
+            events.append((hit.fraction,i,j,hit.normal))
+        }
+        var handled = Set<ID>()
+        for (time,i,j,n) in events.sorted(by: { $0.0 < $1.0 }) {
+            guard !handled.contains(i), !handled.contains(j),
+                  var a = bodies[i], var b = bodies[j], let da = travel[i], let db = travel[j] else { continue }
+            let wa = inverseMass(a), wb = inverseMass(b), sum = wa + wb
+            guard sum > 0 else { continue }
+            // Remove only the remaining closing distance. Leave the carrier's
+            // motion, centre of mass and tangential displacement intact.
+            let correction = n * (max(0, -(da - db).dot(n)) * (1-time) / sum)
+            if wa > 0 {
+                a.transform.origin += correction * wa
+                a.ivpPhase = nil
+                handled.insert(i)
+                bodies[i] = a
+            }
+            if wb > 0 {
+                b.transform.origin -= correction * wb
+                b.ivpPhase = nil
+                handled.insert(j)
+                bodies[j] = b
+            }
+            let left = support(makeWorldShape(body:a).parts.flatMap(\.vertices), direction:-n)
+            let right = support(makeWorldShape(body:b).parts.flatMap(\.vertices), direction:n)
+            let point = wa == 0 ? right : wb == 0 ? left : (left + right) * 0.5
+            continuous.append(.init(firstBodyID:i, secondBodyID:j,
+                firstMaterialIndex:a.materialIndex, secondMaterialIndex:b.materialIndex,
+                normal:-n, position:point, penetration:0))
+        }
+    }
+
+    // Translate the actual convex pieces through the VPHY ledge tree. AABB
+    // overlap only prunes candidate pairs. Entry and exit are computed on
+    // both sets of face normals and every non-degenerate edge cross product.
+    func sweepIVP(_ body: BodyState, offset: SourceVector3, delta: SourceVector3,
+                  targets: [BodyState], group: Int32, clearance: Float = 0,
+                  ignoreInitial: Bool = false, includeWorld: Bool = true) throws -> SourcePhysicsQueryHitSnapshot? {
+        typealias V = SourceVector3
+        var initial = body.transform
+        initial.origin += offset
+        let shape = makeWorldShape(shape: body.creation.shape, transform: initial)
+        var best: SourcePhysicsQueryHitSnapshot?
+        let candidates = targets.filter { other in
+            other.isCollisionEnabled && other.bodyID != body.bodyID &&
+                SourceNativeRuntime.shouldCollide(group, ivp?.group(of: other.bodyID) ?? 0)
+        }.map { ($0, makeWorldShape(body: $0)) }
+        for part in shape.parts {
+            let bounds = motionBounds(start: .zero, end: delta, minimums: part.bounds.minimums,
+                                      maximums: part.bounds.maximums).expanded(clearance)
+            func visit(_ other: WorldPart, id: SourcePhysicsBodyID, material: Int?) throws {
+                guard bounds.intersects(other.bounds) else { return }
+                func leaf(_ vertices: [V], normals: [V], edges: [V], surface: Int?) throws {
+                    var near = -Float.infinity, far = Float.infinity
+                    var normal = V.zero, overlap = Float.infinity, initialNormal = V.zero
+                    func axis(_ raw: V) -> Bool {
+                        let d = raw.lengthSquared
+                        if d < 1e-12 { return true }
+                        let n = raw / d.squareRoot()
+                        let a = project(part.vertices, onto: n), b = project(vertices, onto: n)
+                        let low = b.minimum - a.maximum - clearance
+                        let high = b.maximum - a.minimum + clearance
+                        let speed = delta.dot(n)
+                        if min(-low,high) < overlap {
+                            overlap = min(-low,high)
+                            initialNormal = -low < high ? -n : n
+                        }
+                        if abs(speed) < 1e-9 { return low <= 0 && high >= 0 }
+                        let t0 = (speed > 0 ? low : high) / speed
+                        let t1 = (speed > 0 ? high : low) / speed
+                        if t0 > near { near = t0; normal = speed > 0 ? -n : n }
+                        far = min(far,t1)
+                        return near <= far && far >= 0 && near <= (best?.fraction ?? 1)
+                    }
+                    for n in normals { if !axis(n) { return } }
+                    for n in part.faceNormals { if !axis(n) { return } }
+                    for u in part.edges {
+                        for v in edges { if !axis(u.cross(v)) { return } }
+                    }
+                    let inside = near < 0 && overlap > 0
+                    if inside && ignoreInitial { return }
+                    if !inside && (far <= 0 || near < 0) { return }
+                    let fraction: Float = inside ? 0 : max(0,near)
+                    guard fraction < (best?.fraction ?? 1) else { return }
+                    let n = inside ? initialNormal : normal
+                    let index = surface ?? other.triangles.max { a,b in
+                        abs(a.normal.dot(n)) < abs(b.normal.dot(n))
+                    }?.materialIndex
+                    best = try .init(bodyID: visibleBodyID(id), fraction: fraction,
+                        position: initial.origin + delta*fraction, normal: n, materialIndex: index,
+                        startedSolid: inside, allSolid: inside && far >= 1)
+                }
+                if other.staticMeshTopology == .closedConvexVolume {
+                    try leaf(other.vertices, normals: other.faceNormals, edges: other.edges, surface: material)
+                } else {
+                    for triangle in other.triangles {
+                        try leaf(triangle.vertices, normals: [triangle.normal], edges: triangle.edges,
+                                 surface: material ?? triangle.materialIndex)
+                    }
+                }
+            }
+            if includeWorld, let scene = staticCollisionScene, let world = staticCollisionWorldShape {
+                prepareStaticCandidates(overlapping: bounds)
+                for i in staticCandidatePartIndices {
+                    try visit(world.parts[i], id: scene.bodyID, material: nil)
+                    if best?.fraction == 0 { return best }
+                }
+            }
+            for (target, candidate) in candidates where bounds.intersects(candidate.bounds) {
+                for other in candidate.parts {
+                    try visit(other, id: target.bodyID, material: target.materialIndex)
+                    if best?.fraction == 0 { return best }
+                }
+            }
+        }
+        return best
+    }
+    #endif
+
     private struct ContinuousStaticContact {
         let clampedOrigin: SourceVector3
         let contact: Contact
@@ -1866,7 +2129,26 @@ public final class SourceDeterministicPhysicsEnvironment:
     private func continuousStaticContact(
         body: BodyState,
         startTransform: SourceEntityTransform
-    ) -> ContinuousStaticContact? {
+    ) throws -> ContinuousStaticContact? {
+        #if !canImport(PADIVP)
+        if let ivp, let scene = staticCollisionScene {
+            var initial = body
+            initial.transform = startTransform
+            let delta = body.transform.origin - startTransform.origin
+            // The contact band handles slow motion without a second tree walk.
+            guard delta.lengthSquared > collisionGap * collisionGap,
+                  let hit = try sweepIVP(initial, offset: .zero, delta: delta, targets: [],
+                                         group: ivp.group(of: body.bodyID), clearance: collisionGap, ignoreInitial: true)
+                else { return nil }
+            initial.transform = body.transform
+            initial.transform.origin = hit.position
+            let supportPoint = support(makeWorldShape(body: initial).parts.flatMap(\.vertices), direction: -hit.normal)
+            return .init(clampedOrigin: hit.position, contact: Contact(
+                firstBodyID: scene.bodyID, secondBodyID: body.bodyID,
+                firstMaterialIndex: hit.materialIndex, secondMaterialIndex: body.materialIndex,
+                normal: hit.normal, position: supportPoint, penetration: 0))
+        }
+        #endif
         guard let scene = staticCollisionScene,
               let worldShape = staticCollisionWorldShape else { return nil }
         let start = body.massProperties.worldMassCenter(for: startTransform)
@@ -1956,8 +2238,8 @@ public final class SourceDeterministicPhysicsEnvironment:
             shapes[bodyID] = shape
             broadphaseEntries.append(SourcePhysicsDynamicBroadphaseEntry(
                 sourceOrder: sourceOrder,
-                minimums: shape.bounds.minimums,
-                maximums: shape.bounds.maximums,
+                minimums: shape.bounds.expanded(collisionGap * 0.5).minimums,
+                maximums: shape.bounds.expanded(collisionGap * 0.5).maximums,
                 isMovable: body.isMovable,
                 isDynamic: body.isDynamic
             ))
@@ -1995,7 +2277,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                   let secondShape = shapes[secondID],
                   first.isMovable || second.isMovable,
                   first.isDynamic || second.isDynamic,
-                  firstShape.bounds.intersects(secondShape.bounds),
+                  firstShape.bounds.expanded(collisionGap).intersects(secondShape.bounds),
                   let contact = contact(
                       firstID: firstID,
                       firstMaterialIndex: first.materialIndex,
@@ -2014,7 +2296,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                       body.isDynamic,
                       body.isCollisionEnabled,
                       let bodyShape = shapes[bodyID],
-                      sceneShape.bounds.intersects(bodyShape.bounds),
+                      sceneShape.bounds.expanded(collisionGap).intersects(bodyShape.bounds),
                       let sceneContact = staticSceneContact(
                           sceneID: scene.bodyID,
                           sceneShape: sceneShape,
@@ -2039,12 +2321,12 @@ public final class SourceDeterministicPhysicsEnvironment:
         // triangle-mesh dynamic body had no world contact in the pre-BVH path
         // and remains unsupported here rather than changing that contract.
         guard bodyShape.topology == .convexParts else { return nil }
-        prepareStaticCandidates(overlapping: bodyShape.bounds)
+        prepareStaticCandidates(overlapping: bodyShape.bounds.expanded(collisionGap))
         var best: Contact?
         for scenePartIndex in staticCandidatePartIndices {
             let scenePart = sceneShape.parts[scenePartIndex]
             for bodyPart in bodyShape.parts
-            where scenePart.bounds.intersects(bodyPart.bounds) {
+            where scenePart.bounds.expanded(collisionGap).intersects(bodyPart.bounds) {
                 for triangle in scenePart.triangles {
                     if let reversed = convexTriangleContact(
                         firstID: bodyID,
@@ -2084,7 +2366,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         case (.convexParts, .convexParts):
             for firstPart in firstShape.parts {
                 for secondPart in secondShape.parts
-                where firstPart.bounds.intersects(secondPart.bounds) {
+                where firstPart.bounds.expanded(collisionGap).intersects(secondPart.bounds) {
                     chooseDeeper(
                         convexContact(
                             firstID: firstID,
@@ -2102,7 +2384,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         case (.convexParts, .triangleMesh):
             for firstPart in firstShape.parts {
                 for secondPart in secondShape.parts
-                where firstPart.bounds.intersects(secondPart.bounds) {
+                where firstPart.bounds.expanded(collisionGap).intersects(secondPart.bounds) {
                     for triangle in secondPart.triangles {
                         chooseDeeper(
                             convexTriangleContact(
@@ -2122,7 +2404,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         case (.triangleMesh, .convexParts):
             for firstPart in firstShape.parts {
                 for secondPart in secondShape.parts
-                where firstPart.bounds.intersects(secondPart.bounds) {
+                where firstPart.bounds.expanded(collisionGap).intersects(secondPart.bounds) {
                     for triangle in firstPart.triangles {
                         if let reversed = convexTriangleContact(
                             firstID: secondID,
@@ -2175,7 +2457,7 @@ public final class SourceDeterministicPhysicsEnvironment:
             for axis in part.faceNormals where axis.lengthSquared > 1e-12 {
                 let a = project(firstPart.vertices, onto: axis)
                 let b = project(secondPart.vertices, onto: axis)
-                if a.maximum < b.minimum || b.maximum < a.minimum { return nil }
+                if a.maximum + collisionGap < b.minimum || b.maximum + collisionGap < a.minimum { return nil }
             }
         }
         var axes = firstPart.faceNormals + secondPart.faceNormals
@@ -2211,7 +2493,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         // Reject disjoint projections before constructing all edge axes.
         for axis in 0..<3 {
             let a = triangle.first[axis], b = triangle.second[axis], c = triangle.third[axis]
-            if max(a, b, c) < convex.bounds.minimums[axis] || min(a, b, c) > convex.bounds.maximums[axis] {
+            if max(a, b, c) + collisionGap < convex.bounds.minimums[axis] || min(a, b, c) - collisionGap > convex.bounds.maximums[axis] {
                 return nil
             }
         }
@@ -2283,8 +2565,8 @@ public final class SourceDeterministicPhysicsEnvironment:
             let axis = rawAxis.normalizedOrZero
             let firstProjection = project(firstVertices, onto: axis)
             let secondProjection = project(secondVertices, onto: axis)
-            guard firstProjection.maximum >= secondProjection.minimum,
-                  secondProjection.maximum >= firstProjection.minimum else {
+            guard firstProjection.maximum + collisionGap >= secondProjection.minimum,
+                  secondProjection.maximum + collisionGap >= firstProjection.minimum else {
                 return nil
             }
 
@@ -2313,8 +2595,9 @@ public final class SourceDeterministicPhysicsEnvironment:
             firstMaterialIndex: firstMaterialIndex,
             secondMaterialIndex: secondMaterialIndex,
             normal: minimumAxis,
-            position: (firstSupport + secondSupport) * 0.5,
-            penetration: max(0, minimumPenetration)
+            position: visibleBodyID(firstID) != firstID ? secondSupport
+                : (visibleBodyID(secondID) != secondID ? firstSupport : (firstSupport + secondSupport) * 0.5),
+            penetration: max(0, minimumPenetration + collisionGap)
         )
     }
 
@@ -2401,8 +2684,12 @@ public final class SourceDeterministicPhysicsEnvironment:
             let denominator = inverseMassSum +
                 firstAngularTerm + secondAngularTerm
             if denominator > 0, denominator.isFinite {
-                let magnitude = -(1 + materialCoefficients.restitution) *
-                    relativeNormalSpeed / denominator
+                // Persistent contacts absorb the acceleration from one
+                // fixed gravity interval rather than repeatedly bouncing.
+                let sustained = collisionGap > 0 && -relativeNormalSpeed <=
+                    configuration.gravity.length * SourcePhysicsContract.fixedTimeStepSeconds + configuration.impactWakeSpeed
+                let restitution: Float = sustained ? 0 : materialCoefficients.restitution
+                let magnitude = -(1 + restitution) * relativeNormalSpeed / denominator
                 guard magnitude.isFinite else {
                     throw Error.nonFiniteContactImpulse(
                         firstBodyID: contact.firstBodyID,
@@ -2601,11 +2888,29 @@ public final class SourceDeterministicPhysicsEnvironment:
     private func wake(_ body: inout BodyState) {
         guard body.isDynamic, body.isSleeping else { return }
         body.isSleeping = false
+        #if !canImport(PADIVP)
+        body.ivpCalm = nil
+        #endif
         body.settledTicks = 0
     }
 
-    private func updateSleep(body: inout BodyState, isSupported: Bool) {
+    private func updateSleep(body: inout BodyState, isSupported: Bool, dt: Float) {
         guard body.isDynamic, !body.isSleeping else { return }
+        #if !canImport(PADIVP)
+        if let ivp {
+            var state = body.ivpCalm ?? .init(body)
+            let wheels = body.bodyID == ivp.rig.car?.body.bodyID && ivp.rig.wheels.contains { $0.normalForce > 0 }
+            if state.calm(body, dt: dt),
+               isSupported || wheels || !body.isGravityEnabled {
+                body.isSleeping = true
+                body.linearVelocity = .zero
+                body.angularVelocity = .zero
+                body.ivpPhase = nil
+                body.ivpCalm = nil
+            } else { body.ivpCalm = state }
+            return
+        }
+        #endif
         let linearLimitSquared = configuration.sleepLinearSpeed *
             configuration.sleepLinearSpeed
         let angularLimitSquared = configuration.sleepAngularSpeedDegrees *
@@ -2625,6 +2930,13 @@ public final class SourceDeterministicPhysicsEnvironment:
         } else {
             body.settledTicks = 0
         }
+    }
+
+    private func visibleBodyID(_ id: SourcePhysicsBodyID) -> SourcePhysicsBodyID {
+        #if !canImport(PADIVP)
+        if ivp?.inlineSolids[id] != nil, let world = staticCollisionScene { return world.bodyID }
+        #endif
+        return id
     }
 
     private func executeQuery(
@@ -2697,6 +3009,25 @@ public final class SourceDeterministicPhysicsEnvironment:
            query.scope != .triggersOnly,
            !ignored.contains(scene.bodyID.entityIdentity),
            query.contentsMask & scene.contents.rawValue != 0 {
+            #if !canImport(PADIVP)
+            if let ivp {
+                for brush in ivp.brushBodies(dt: 0, forQuery: true) {
+                    guard ivp.inlineSolids[brush.bodyID]?.entity.blocks(query.collisionGroup) == true else { continue }
+                    let candidate: SourcePhysicsQueryHitSnapshot?
+                    switch query.geometry {
+                    case let .lineSegment(a, b):
+                        candidate = try lineHit(start: a, end: b, body: brush)
+                    case let .sweptHull(a, b, lo, hi):
+                        candidate = try sweptHullHit(start: a, end: b, minimums: lo, maximums: hi, body: brush)
+                    }
+                    if let h = candidate, h.fraction < (best?.fraction ?? 1) {
+                        best = try .init(bodyID: scene.bodyID, fraction: h.fraction, position: h.position,
+                                         normal: h.normal, materialIndex: h.materialIndex,
+                                         startedSolid: h.startedSolid, allSolid: h.allSolid)
+                    }
+                }
+            }
+            #endif
             let hit: SourcePhysicsQueryHitSnapshot?
             switch query.geometry {
             case let .lineSegment(start, end):
@@ -3521,6 +3852,13 @@ public final class SourceDeterministicPhysicsEnvironment:
         let denominator = 1 / (va + vb + vc)
         return triangle.first + ab * (vb * denominator) +
             ac * (vc * denominator)
+    }
+
+    private func integrateReplay(_ body: inout BodyState, dt: Float) {
+        if body.isGravityEnabled { body.linearVelocity += configuration.gravity * dt }
+        body.linearVelocity *= max(0, 1 - body.damping.linear * dt)
+        body.angularVelocity *= max(0, 1 - body.damping.angular * dt)
+        integratePose(&body, delta: dt)
     }
 
     private func integratePose(_ body: inout BodyState, delta: Float) {

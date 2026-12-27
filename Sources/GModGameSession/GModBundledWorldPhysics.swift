@@ -44,6 +44,6 @@ extension SourceDeterministicPhysicsEnvironment {
             waterDensity: named["water"]?.density, studioMaterials:named,
             inlineBrushes: SourceInlineBrush.read(bsp)
         )
-        return usesNativeIVP ? counts.statics : 0
+        return counts.statics
     }
 }

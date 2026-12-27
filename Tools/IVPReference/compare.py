@@ -1,0 +1,51 @@
+"""Compare native PADIVP and Swift CSV samples. Units are Source inches and degrees."""
+import csv
+import math
+import struct
+import sys
+from pathlib import Path
+
+def samples(path):
+    rows = {}
+    with Path(path).open(encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f):
+            # The native IVP allocator prints this diagnostic to stdout.
+            if row["case"] == "running out of space: block size 16" and row["step"] is None:
+                continue
+            key = int(row.pop("case")), int(row.pop("step"))
+            # Restore both CSV representations to the original Float32
+            # before subtracting. Swift emits the shortest round-trip string.
+            values = {k: struct.unpack("<f",struct.pack("<f",float(v)))[0] for k,v in row.items()}
+            if key in rows or not all(math.isfinite(v) for v in values.values()):
+                raise ValueError(f"{path} duplicate or invalid {key}")
+            rows[key] = values
+    return rows
+
+def rotation(a, b):
+    x = [a["q"+k] for k in "xyzw"]
+    y = [b["q"+k] for k in "xyzw"]
+    cosine = sum(s*t for s,t in zip(x,y)) / math.hypot(*x) / math.hypot(*y)
+    return math.degrees(2.0 * math.acos(min(1.0, abs(cosine))))
+
+def compare(native, swift, cases, ticks, extra):
+    a, b = samples(native), samples(swift)
+    expected = {(kind, n) for kind in cases for n in range(1, ticks + 1)}
+    if set(b) != expected or not expected.issubset(a):
+        raise ValueError(f"CSV coverage expected {len(expected)}, got {len(b)}")
+    print(f"{swift.name} {len(expected)} comparisons, maximum absolute errors")
+    print(f"case   |position|   |velocity|   |spin|   {'   '.join(extra)}")
+    for case in cases:
+        maxima = [0.0] * (3 + len(extra))
+        for n in range(1,ticks + 1):
+            first, second = a[case,n], b[case,n]
+            diff = [math.hypot(*(first[k+i] - second[k+i] for i in "xyz")) for k in "pvw"]
+            diff += [rotation(first,second) if k == "degrees" else abs(first[k] - second[k]) for k in extra]
+            maxima = [max(m,v) for m,v in zip(maxima,diff)]
+        print(f"{case:4d}", " ".join(f"{v:11.6g}" for v in maxima))
+
+if __name__ == "__main__":
+    path = Path(sys.argv[1])
+    compare(path/"reference.csv",path/"swift.csv",[0,1,5,6,7,8,9,10,11],160,["degrees","sleep","contacts"])
+    compare(path/"vehicle.csv",path/"car-swift.csv",range(3),290,["Fz","omega","angle","compression","rpm","gear"])
+    compare(path/"joint.csv",path/"joint-swift.csv",range(3),40,["degrees"])
+    compare(path/"reference.csv",path/"world-swift.csv",range(2,5),160,["degrees","sleep","contacts"])

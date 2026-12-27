@@ -112,6 +112,10 @@ struct SourcePhysicsLengthConstraintTests {
         }
     }
 
+    // Lever arms are specified in inches. Energy and the angular term
+    // of the effective inverse mass use metres and kg m².
+    private var square: Float { 0.0254 * 0.0254 }
+
     @Test("an off-center rope impulse matches analytical mass and inertia", arguments: [false, true])
     func offCenterImpulse(reverseEndpoints: Bool) throws {
         let fixed = try bodyCreation(bodyID: bodyID(entry: 121, serial: 1),
@@ -123,11 +127,11 @@ struct SourcePhysicsLengthConstraintTests {
             reverseEndpoints: reverseEndpoints
         )
         let result = try body(moving.bodyID, in: snapshot)
-        // K = 1/m + (r x n)^2 / Izz = 0.1 + 4/5. The endpoint,
+        // K = 1/m + (r x n)^2 / Izz = 0.1 + (2 * 0.0254)^2 / 5. The endpoint,
         // not its COM, must have zero outward speed after J = 4/K.
-        let impulse: Float = 4 / (0.1 + 4 / 5)
+        let impulse: Float = 4 / (0.1 + 4 * square / 5)
         expectVector(result.linearVelocity, SourceVector3(4 - impulse / 10, 0, 0))
-        expectVector(result.angularVelocity, SourceVector3(0, 0, 2 * impulse / 5 * 180 / .pi))
+        expectVector(result.angularVelocity, SourceVector3(0, 0, 2 * square * impulse / 5 * 180 / .pi))
         expectVector(anchorVelocity(result, localAnchor: SourceVector3(0, 2, 0)), .zero)
         expectVector(try body(fixed.bodyID, in: snapshot).transform.origin, .zero)
     }
@@ -145,9 +149,9 @@ struct SourcePhysicsLengthConstraintTests {
         let anchor = SourceVector3(2, -1, 1)
         let snapshot = try simulate(fixed, moving, attachedAnchor: anchor)
         let result = try body(moving.bodyID, in: snapshot)
-        let impulse: Float = 4 / (0.1 + 4 / 8)
+        let impulse: Float = 4 / (0.1 + 4 * square / 8)
         expectVector(result.linearVelocity, SourceVector3(4 - impulse / 10, 0, 0))
-        expectVector(result.angularVelocity, SourceVector3(0, 0, 2 * impulse / 8 * 180 / .pi))
+        expectVector(result.angularVelocity, SourceVector3(0, 0, 2 * square * impulse / 8 * 180 / .pi))
         expectVector(anchorVelocity(result, localAnchor: anchor), .zero)
         expectVector(result.massProperties.worldMassCenter(for: result.transform), SourceVector3(10, 0, -2))
         #expect(result.massProperties.massCenterLocal == moving.massProperties.massCenterLocal)
@@ -168,7 +172,7 @@ struct SourcePhysicsLengthConstraintTests {
         #expect(result.angularVelocity.z > -120)
         #expect(abs(anchorVelocity(result, localAnchor: anchor).dot(direction)) < 0.0001)
         let initialEnergy = Float(0.5 * 5) * pow2(120 * .pi / 180)
-        let energy = Float(0.5 * 10) * result.linearVelocity.lengthSquared +
+        let energy = Float(0.5 * 10) * square * result.linearVelocity.lengthSquared +
             Float(0.5 * 5) * pow2(result.angularVelocity.z * .pi / 180)
         #expect(energy < initialEnergy)
     }
@@ -185,12 +189,12 @@ struct SourcePhysicsLengthConstraintTests {
         let snapshot = try simulate(first, second, referenceAnchor: firstAnchor, attachedAnchor: secondAnchor)
         let a = try body(first.bodyID, in: snapshot)
         let b = try body(second.bodyID, in: snapshot)
-        let inverseEffectiveMass: Float = 0.5 + 0.1 + 0.25 + 0.8
+        let inverseEffectiveMass: Float = 0.5 + 0.1 + (0.25 + 0.8) * square
         let impulse: Float = 4 / inverseEffectiveMass
         expectVector(a.linearVelocity, SourceVector3(impulse / 2, 3, 0))
         expectVector(b.linearVelocity, SourceVector3(4 - impulse / 10, 3, 0))
-        expectVector(a.angularVelocity, SourceVector3(0, 0, -impulse / 4 * 180 / .pi))
-        expectVector(b.angularVelocity, SourceVector3(0, 0, 2 * impulse / 5 * 180 / .pi))
+        expectVector(a.angularVelocity, SourceVector3(0, 0, -square * impulse / 4 * 180 / .pi))
+        expectVector(b.angularVelocity, SourceVector3(0, 0, 2 * square * impulse / 5 * 180 / .pi))
         expectVector(a.linearVelocity * 2 + b.linearVelocity * 10, SourceVector3(40, 36, 0))
         expectVector(anchorVelocity(a, localAnchor: firstAnchor), anchorVelocity(b, localAnchor: secondAnchor))
         // Translation projection retains total COM, including free drift.

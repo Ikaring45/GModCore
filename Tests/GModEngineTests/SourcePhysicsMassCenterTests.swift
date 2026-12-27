@@ -47,7 +47,7 @@ final class SourcePhysicsMassCenterTests: XCTestCase {
         let center = definition.massProperties.worldMassCenter(for: definition.transform)
         for (point, expectedAngular) in [
             (center, SourceVector3.zero),
-            (definition.transform.origin, SourceVector3(0, 2 * 180 / Float.pi, 0))
+            (definition.transform.origin, SourceVector3(0, 2 * (0.0254 * 0.0254) * 180 / Float.pi, 0))
         ] {
             let environment = SourceDeterministicPhysicsEnvironment()
             let snapshot = try environment.execute(SourcePhysicsCommandBatch(commands: [
@@ -107,7 +107,10 @@ final class SourcePhysicsMassCenterTests: XCTestCase {
             )
             let body = try creation(
                 center: center, transform: transform, velocity: velocity,
-                angularVelocity: spin, shapeOffset: center, collisions: true
+                angularVelocity: spin, shapeOffset: center, collisions: true,
+                // The tetrahedron is one inch tall. Its test moments
+                // (2,4,8) are authored in kg in², then supplied in kg m².
+                inertia: SourceVector3(2,4,8) * (0.0254 * 0.0254)
             )
             let snapshot = try environment.execute(SourcePhysicsCommandBatch(commands: [
                 .init(sequence: 1, payload: .createBody(body)),
@@ -207,7 +210,8 @@ final class SourcePhysicsMassCenterTests: XCTestCase {
         center: SourceVector3, transform: SourceEntityTransform = .identity,
         velocity: SourceVector3 = .zero, angularVelocity: SourceVector3 = .zero,
         motion: SourcePhysicsMotionType = .dynamicBody,
-        shapeOffset: SourceVector3 = .zero, collisions: Bool = false
+        shapeOffset: SourceVector3 = .zero, collisions: Bool = false,
+        inertia: SourceVector3 = SourceVector3(2,4,8)
     ) throws -> SourcePhysicsBodyCreationCommand {
         let vertices = [SourceVector3(0, 0, -0.5), SourceVector3(1, 0, 0.5),
             SourceVector3(-0.5, 0.8660254, 0.5), SourceVector3(-0.5, -0.8660254, 0.5)]
@@ -219,7 +223,7 @@ final class SourcePhysicsMassCenterTests: XCTestCase {
             bodyID: id(), shape: SourcePhysicsShapeSnapshot(topology: .convexParts,
                 parts: [SourcePhysicsMeshPartSnapshot(vertices: vertices, triangles: triangles)]),
             massProperties: SourcePhysicsMassProperties(massKilograms: 10,
-                principalInertia: SourceVector3(2, 4, 8), massCenterLocal: center),
+                principalInertia: inertia, massCenterLocal: center),
             transform: transform, linearVelocity: velocity, angularVelocity: angularVelocity,
             damping: .zero, motionType: motion, materialIndex: 7,
             isGravityEnabled: false, isCollisionEnabled: collisions, startsAwake: true

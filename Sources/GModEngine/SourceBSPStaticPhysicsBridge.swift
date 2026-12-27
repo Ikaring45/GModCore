@@ -394,10 +394,14 @@ public enum SourceBSPStaticPhysicsBridge {
     // intersections are local to their own origin. Keep each convex piece
     // separate when creating the compound IVP surface for a moving brush.
     static func inlineHulls(in bsp: SourceBSP, model: Int) throws -> [[SourceVector3]] {
+        try inlineParts(in: bsp, model: model).map(\.vertices)
+    }
+
+    static func inlineParts(in bsp: SourceBSP, model: Int) throws -> [SourcePhysicsMeshPartSnapshot] {
         guard model > 0, bsp.models.indices.contains(model) else { return [] }
         let ids = try brushIndices(in:bsp,root:bsp.models[model].headNode)
         let limit = SourceBSPStaticPhysicsBridgeBudget.iPadValidated.maximumBrushSides
-        var hulls = [[SourceVector3]]()
+        var hulls = [SourcePhysicsMeshPartSnapshot]()
         for id in ids {
             let brush = bsp.brushes[id]
             let contents = SourceContents(rawValue:UInt32(bitPattern:brush.contents))
@@ -411,7 +415,18 @@ public enum SourceBSPStaticPhysicsBridge {
             guard hull.count >= 4 && hull.allSatisfy({ max(abs($0.x),abs($0.y),abs($0.z)) <= 65536 }) else {
                 throw SourceBSPStaticPhysicsBridgeError.brushDoesNotFormClosedVolume(id)
             }
-            hulls.append(hull)
+            var faces = [SourcePhysicsIndexedTriangle]()
+            for side in sides {
+                let plane = bsp.planes[Int(side.planeIndex)]
+                let ids = orderedFaceVertexIndices(vertices: hull, normal: vector(plane.normal), distance: plane.distance)
+                guard ids.count > 2 else { continue }
+                for i in 2..<ids.count {
+                    let a = hull[ids[i-1]] - hull[ids[0]], b = hull[ids[i]] - hull[ids[0]]
+                    guard cross(a,b).lengthSquared > 1e-12 else { continue }
+                    try faces.append(.init(first: ids[0], second: ids[i-1], third: ids[i], materialIndex: 0))
+                }
+            }
+            try hulls.append(.init(vertices: hull, triangles: faces))
         }
         return hulls
     }

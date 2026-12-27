@@ -1386,7 +1386,7 @@ public final class GModPlayableSession {
                 if loadedPhysicsEnvironment.usesNativeIVP {
                     logger(.server, "[Source] IVP 960c7228 + Havana, fixed step 15 ms, \(terrain)")
                 } else {
-                    logger(.server, "[Source] Swift Studio physics, fixed step 15 ms, BSP collision")
+                    logger(.server, "[Source] Swift IVP integration, fixed step 15 ms, \(terrain)")
                 }
             }
             let loadedPropPhysicsCoordinator =

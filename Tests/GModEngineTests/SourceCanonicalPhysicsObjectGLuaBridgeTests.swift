@@ -237,7 +237,7 @@ final class SourceCanonicalPhysicsObjectGLuaBridgeTests: XCTestCase {
             ),
             SourcePhysicsBodyMutationCommand(
                 bodyID: pending.bodyID,
-                mutation: .applyCenterForce(SourceVector3(100, 200, 300))
+                mutation: .applyCenterImpulse(SourceVector3(100, 200, 300))
             ),
             SourcePhysicsBodyMutationCommand(
                 bodyID: pending.bodyID,
@@ -347,14 +347,16 @@ final class SourceCanonicalPhysicsObjectGLuaBridgeTests: XCTestCase {
             assert(math.abs(linear.z) < 0.0001)
             assert(math.abs(angular.x) < 0.0001)
             assert(math.abs(angular.y) < 0.0001)
-            assert(math.abs(angular.z - 343.7747) < 0.001)
+            -- kg m^2 inertia requires conversion of distance and impulse.
+            local angularScale = 0.0254 * 0.0254 * 180 / math.pi
+            assert(math.abs(angular.z - 24 / 4 * angularScale) < 0.00001)
 
             -- World -Y torque maps to local -X at yaw 90. The return value
             -- feeds AddAngleVelocity and must therefore stay LOCAL.
             local _, localAngular = phys:CalculateVelocityOffset(
                 Vector(0, 0, 24), Vector(11, 20, 30)
             )
-            assert(math.abs(localAngular.x + 687.5494) < 0.002)
+            assert(math.abs(localAngular.x + 24 / 2 * angularScale) < 0.00001)
             assert(math.abs(localAngular.y) < 0.001)
             assert(math.abs(localAngular.z) < 0.001)
 
@@ -439,7 +441,7 @@ final class SourceCanonicalPhysicsObjectGLuaBridgeTests: XCTestCase {
             local _, angular = phys:CalculateVelocityOffset(Vector(0, 0, 4), worldCenter)
             assert(angular:Length() < 0.0001, "center impulse must not rotate")
             local _, offsetAngular = phys:CalculateVelocityOffset(Vector(0, 0, 4), origin)
-            assert(math.abs(offsetAngular.y - 8 / 3 * 180 / math.pi) < 0.001)
+            assert(math.abs(offsetAngular.y - 8 / 3 * 0.0254^2 * 180 / math.pi) < 0.00001)
             """)
         XCTAssertTrue(host.mutations.isEmpty)
     }

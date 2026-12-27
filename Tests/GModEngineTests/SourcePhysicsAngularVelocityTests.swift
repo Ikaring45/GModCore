@@ -27,7 +27,7 @@ final class SourcePhysicsAngularVelocityTests: XCTestCase {
         let angles = SourceQAngle(pitch: 0, yaw: 90, roll: 0)
         let offset = try simulate(angles: angles, velocity: .zero, ticks: 0,
             mutation: .applyForceOffset(force: SourceVector3(0, 0, 4), worldPosition: SourceVector3(0, 2, 0)))
-        assertVector(offset.angularVelocity, SourceVector3(0, -2 * 180 / Float.pi, 0), tolerance: 0.00002)
+        assertVector(offset.angularVelocity, SourceVector3(0, -2 * (0.0254 * 0.0254) * 180 / Float.pi, 0), tolerance: 0.00002)
         assertVector(offset.linearVelocity, SourceVector3(0, 0, 0.4))
         let torque = try simulate(angles: angles, velocity: .zero, ticks: 0,
             mutation: .applyTorqueCenter(SourceVector3(8, 0, 0)))
