@@ -27,7 +27,11 @@ Garry's Mod の Lua とゲーム素材を、iPad の Swift / Metal 上で動か�
 
 </details>
 
-## 0.1.86　Q から NPC・車両・ラグドールを生成する
+## 0.1.86　新しい起動画面とアイコン、Q からのスポーン
+
+青地に白い「i」のアイコンは、[ソース同梱版](https://github.com/Ikaring45/GModCore/releases/download/0.1.86/GarrysPAD-0.1.86-Sources.swiftpm.zip) と [GitHub 依存版](https://github.com/Ikaring45/GModCore/releases/download/0.1.86/GarrysPAD-0.1.86-Playgrounds.swiftpm.zip) に設定済みです。既存の App はパッケージの更新で新しい画面を利用できます。ホーム画面のアイコンは、その App 自身の設定に従います。
+
+ホーム右上の「コンテンツ」から ZIP の切り替えや全件検証ができます。アドオンの選択と有効化は「アドオン」で行います。
 
 これまで使っていた **`GarrysPAD_Content_Playable.zip` をそのまま使えます**。物理 JSON の追加は不要です。
 

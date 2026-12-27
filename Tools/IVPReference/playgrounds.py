@@ -28,7 +28,7 @@ let app: Product = .iOSApplication(
     bundleIdentifier: "org.example.GarrysPAD.SwiftIVP",
     displayVersion: "0.1.86",
     bundleVersion: "86",
-    appIcon: .placeholder(icon: .pencil),
+    appIcon: .asset("AppIcon"),
     accentColor: .presetColor(.blue),
     supportedDeviceFamilies: [.pad],
     supportedInterfaceOrientations: [.landscapeLeft, .landscapeRight, .portrait, .portraitUpsideDown]
@@ -49,12 +49,23 @@ manifest=app+'''let package = Package(
     platforms: [.iOS(.v16)],
     products: [app],
     targets: ['''+indent(first.rstrip(), '    ')+indent(dedent(apple.rstrip()),'        ')+'''
-        .executableTarget(name: "AppModule", dependencies: ["GModApp"], path: "AppModule")
+        .executableTarget(
+            name: "AppModule",
+            dependencies: ["GModApp"],
+            path: "AppModule",
+            resources: [.process("Assets.xcassets")]
+        )
     ]
 )'''
 assert manifest.count('.target(')==6 and '.binaryTarget(' not in manifest and 'PADIVP' not in manifest
 files={}
 files['Package.swift']=manifest.encode()+b'\n'
+# The executable owns AppIcon. Reuse the iPad host's original catalog.
+catalog = v / "Apps/GarrysPAD/Resources/Assets.xcassets"
+for entry in ["Contents.json", "AppIcon.appiconset/Contents.json", "AppIcon.appiconset/AppIcon.png"]:
+    files["AppModule/Assets.xcassets/" + entry] = (catalog / entry).read_bytes()
+mark = "Sources/GModApp/Resources/GarrysPADMark.png"
+files[mark] = (v / mark).read_bytes()
 files["AppModule/ContentView.swift"] = (v/"Apps/GarrysPADPlayground/ContentView.swift").read_bytes()
 files["AppModule/MyApp.swift"] = b"""import SwiftUI
 

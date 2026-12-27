@@ -132,6 +132,20 @@ private enum GModContentPackRuntimeValidationError: Error,
 private final class GModContentValidationCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
+    private var lastProgressTime: UInt64?
+
+    // Hundreds of tiny entries can complete between two display refreshes.
+    // Keep cancellation at every chunk, but only publish useful UI updates.
+    func shouldPublish(_ progress: GarrysPADContentVerificationProgress) -> Bool {
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        defer { lock.unlock() }
+        guard !cancelled else { return false }
+        if let lastProgressTime, now &- lastProgressTime < 80_000_000,
+           progress.completedFileCount != progress.totalFileCount { return false }
+        lastProgressTime = now
+        return true
+    }
 
     func cancel() {
         lock.lock()
@@ -194,6 +208,8 @@ private struct GModContentPackBookmarkStore {
         defaults.set(bookmark, forKey: key)
     }
 
+    var hasSelection: Bool { defaults.data(forKey: key) != nil }
+
     func clear() {
         defaults.removeObject(forKey: key)
     }
@@ -231,6 +247,7 @@ final class GModPlaygroundContentModel: ObservableObject {
     private let bookmarkStore: GModContentPackBookmarkStore
     private let propBookmarkStore: GModContentPackBookmarkStore
     private var propScope: GModSecurityScopedResourceLease?
+    var hasSavedSelection: Bool { bookmarkStore.hasSelection }
     var propPhysicsManifestURL: URL? { propScope?.url }
 
     private func clearBookmarks() {
@@ -648,11 +665,15 @@ final class GModPlaygroundContentModel: ObservableObject {
         stage: GModContentVerificationStage
     ) -> @Sendable (GarrysPADContentVerificationProgress) -> Void {
         { [weak self] progress in
+            guard cancellation.shouldPublish(progress) else { return }
             Task { @MainActor [weak self] in
                 guard let self,
                       generation == loadGeneration,
                       validationCancellation === cancellation,
                       !cancellation.isCancelled else { return }
+                if let old = verificationState?.progress,
+                   progress.completedByteCount < old.completedByteCount ||
+                   progress.completedFileCount < old.completedFileCount { return }
                 verificationState = GModContentVerificationState(
                     stage: stage,
                     progress: progress

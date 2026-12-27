@@ -62,8 +62,8 @@ struct GModWorkshopSection: View {
             Text("Steam Workshop")
         } footer: {
             Text(japanese
-                 ? "空白かカンマで複数指定できます。選択の合計は展開後256 MiBまで。信頼できるものだけを選び、取得後に下のスイッチで有効にしてください。"
-                 : "Separate IDs with spaces or commas. Up to 256 MiB unpacked in total. Choose trusted add-ons and enable manually below.")
+                 ? "空白かカンマで複数指定できます。選択の合計は展開後256 MiBまで。信頼できるものだけを選び、取得後に上のスイッチで有効にしてください。"
+                 : "Separate IDs with spaces or commas. Up to 256 MiB unpacked in total. Choose trusted add-ons and enable them with the switch above.")
         }
         .onDisappear { cancel() }
     }

@@ -1,11 +1,18 @@
-# GModCore 0.1.86　Sandbox のスポーン、武器、ツールと保存
+# GModCore 0.1.86　新しい起動画面とアイコン、Sandbox のスポーン・武器・ツール・保存
 
 ## iPad で試す
 
 1. 既存の Swift Playgrounds の App は [GModCore](https://github.com/Ikaring45/GModCore.git) を 0.1.86 に更新して GModApp を選びます。新規の場合は [ソース同梱 App](https://github.com/Ikaring45/GModCore/releases/download/0.1.86/GarrysPAD-0.1.86-Sources.swiftpm.zip) を展開し、出てきた .swiftpm を開きます。
-2. 以前と同じ GarrysPAD_Content_Playable.zip を展開せずに選択します。追加の物理マニフェストは不要です。
+2. 以前と同じ GarrysPAD_Content_Playable.zip を展開せずに選択します。日付付きの Playable 版 ZIP も使えます。追加の物理マニフェストは不要です。
 3. gm_flatgrass で少し下を向き、Q の NPCs、Vehicles、Props 内の Ragdolls からアイコンを選択します。天井用の NPC は天井を狙います。車の近くで車体を見ながら USE で乗り降りし、移動スティックで運転します。
 4. Toolgun は Q のツール設定と、左上のツール選択やテンキーを組み合わせます。Saves の Save game で保存し、同じマップで Load を選びます。
+
+## Garry’s PAD の画面とアイコン
+
+- 青地に白い「i」のアイコンを Swift Playgrounds の両配布版と Xcode 版に設定しました。既存の App で依存関係だけを更新した場合、その App のホーム画面アイコンは変わりません。
+- 初回は「ZIPを選択」、次回は「前回のZIPを開く」からコンテンツを読み込めます。自動読み込みが有効な場合は保存済みの選択を使います。
+- ホーム右上の「コンテンツ」で、使用中の ZIP と検証範囲を確認し、差し替え・全ファイル検証・読み込み解除ができます。切り替えに失敗した場合は使用中の ZIP を維持します。
+- 「アドオン」にはローカルファイルの選択と Workshop の取得をまとめました。選択を変えると実行スイッチがオフになります。信頼できるアドオンだけを有効にしてください。
 
 ## 変更内容
 

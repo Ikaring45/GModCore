@@ -152,6 +152,8 @@ public struct GModMainView: View {
     @State private var loadLocalAddons = false
     @State private var selectedAddonURL: URL?
     @State private var showsAddonSettings = false
+    @State private var showsContentLibrary = false
+    @State private var chooseInLibrary = false
     @State private var isChoosingAddon = false
     @State private var addonSelectionError: String?
     @State private var menuVolumeBeforeMute: Double
@@ -794,16 +796,9 @@ public struct GModMainView: View {
         .fileImporter(
             isPresented: $isChoosingContentPack,
             allowedContentTypes: attestedPropPhysicsManifestURL == nil ? [.zip, .json] : [.zip],
-            allowsMultipleSelection: attestedPropPhysicsManifestURL == nil
-        ) { result in
-            switch result {
-            case let .success(urls):
-                guard !urls.isEmpty else { return }
-                content.selectContentFiles(urls)
-            case let .failure(error):
-                content.reportSelectionFailure(error)
-            }
-        }
+            allowsMultipleSelection: attestedPropPhysicsManifestURL == nil,
+            onCompletion: receiveContentChoice
+        )
         .onChange(of: content.activeMountGeneration) { _ in
             // Consent for one pack never authorizes a replacement ZIP.
             loadLocalAddons = false
@@ -998,41 +993,10 @@ public struct GModMainView: View {
     @ViewBuilder
     private var contentOverlay: some View {
         switch content.state {
-        case .loading:
-            contentPackNotice(
-                title: localizationSelection.snapshot.phrase(
-                    "garryspad.content.opening-title"
-                ),
-                detail: localizationSelection.snapshot.phrase(
-                    "garryspad.content.opening-detail"
-                ),
-                primaryActionTitle: nil,
-                showsForgetAction: false
-            )
-        case .missing:
-            contentPackNotice(
-                title: localizationSelection.snapshot.phrase(
-                    "garryspad.content.choose-title"
-                ),
-                detail: localizationSelection.snapshot.phrase(
-                    "garryspad.content.choose-detail"
-                ),
-                primaryActionTitle: localizationSelection.snapshot.phrase(
-                    "garryspad.content.choose-action"
-                ),
-                showsForgetAction: false
-            )
-        case let .failed(message):
-            contentPackNotice(
-                title: localizationSelection.snapshot.phrase(
-                    "garryspad.content.failed-title"
-                ),
-                detail: message,
-                primaryActionTitle: localizationSelection.snapshot.phrase(
-                    "garryspad.content.choose-another"
-                ),
-                showsForgetAction: true
-            )
+        case .loading, .missing, .failed:
+            GModPackLanding(content: content, language: localizationSelection.snapshot) {
+                isChoosingContentPack = true
+            }
         case let .ready(pack, backgroundJPEG, logoPNG):
             if presentation.showsHomeMenu {
                 ZStack {
@@ -1081,14 +1045,9 @@ public struct GModMainView: View {
                 .ignoresSafeArea()
                 .overlay(alignment: .topTrailing) {
                     if activeHomeUtility == nil && !game.hasActiveSession {
-                        Button { showsAddonSettings = true } label: {
-                            Label(localizationSelection.snapshot.code == "ja" ? "アドオン" : "Add-ons",
-                                  systemImage: loadLocalAddons ? "puzzlepiece.extension.fill" : "puzzlepiece.extension")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .accessibilityIdentifier("garryspad.addons.settings")
-                        .padding()
-                        .sheet(isPresented: $showsAddonSettings) { addonSettings }
+                        libraryToolbar
+                            .padding(.horizontal,12)
+                            .padding(.top,8)
                     }
                 }
                 .transition(.opacity)
@@ -1152,55 +1111,160 @@ public struct GModMainView: View {
         }
     }
 
+    private func receiveContentChoice(_ result: Result<[URL], Error>) {
+        switch result {
+        case let .success(urls):
+            guard !urls.isEmpty else { return }
+            content.selectContentFiles(urls)
+        case let .failure(error):
+            guard (error as? CocoaError)?.code != .userCancelled else { return }
+            content.reportSelectionFailure(error)
+        }
+    }
+
+    private var libraryToolbar: some View {
+        let language = localizationSelection.snapshot
+        let ja = language.code == "ja"
+        return ViewThatFits(in: .horizontal) {
+            managementButtons(language: language, japanese: ja)
+            managementButtons(language: language, japanese: ja).labelStyle(.iconOnly)
+        }
+        .font(.subheadline.weight(.semibold))
+        .buttonStyle(.plain)
+        .foregroundStyle(.white)
+        .background(.ultraThinMaterial, in: Capsule())
+        .background(Color.black.opacity(0.45), in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1))
+        .sheet(isPresented: $showsContentLibrary) { packLibrary }
+        .sheet(isPresented: $showsAddonSettings) { addonSettings }
+    }
+
+    private func managementButtons(language: GModMenuLanguageSnapshot, japanese ja: Bool) -> some View {
+        HStack(spacing: 0) {
+            Button {
+                showsContentLibrary = true
+            } label: {
+                Label(language.phrase("garryspad.content.title"), systemImage: "folder")
+                    .frame(minWidth: 44, minHeight: 44)
+                    .padding(.horizontal, 12)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("garryspad.content.settings")
+            Divider().frame(height: 18).overlay(Color.white.opacity(0.2))
+            Button {
+                showsAddonSettings = true
+            } label: {
+                Label(
+                    ja ? "アドオン" : "Add-ons",
+                    systemImage: loadLocalAddons ? "puzzlepiece.extension.fill" : "puzzlepiece.extension"
+                )
+                .frame(minWidth: 44, minHeight: 44)
+                .padding(.horizontal, 12)
+                .contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("garryspad.addons.settings")
+        }
+    }
+
+    private var packLibrary: some View {
+        GModPackLibrary(
+            content: content, settings: contentSettings, language: localizationSelection.snapshot,
+            canChooseManifest: attestedPropPhysicsManifestURL == nil,
+            choose: { chooseInLibrary = true },
+            unmount: {
+                showsContentLibrary = false
+                requestContentManagementAction(.unmountZIP)
+            }
+        )
+        .fileImporter(
+            isPresented: $chooseInLibrary,
+            allowedContentTypes: attestedPropPhysicsManifestURL == nil ? [.zip, .json] : [.zip],
+            allowsMultipleSelection: attestedPropPhysicsManifestURL == nil,
+            onCompletion: receiveContentChoice)
+    }
+
     private var addonSettings: some View {
         let ja = localizationSelection.snapshot.code == "ja"
         return NavigationStack {
             Form {
-                GModWorkshopSection(japanese: ja) { url in
-                    selectedAddonURL = url
-                    loadLocalAddons = false
-                    addonSelectionError = nil
-                }
                 Section {
-                    Button(ja ? "フォルダ、.gma、*_legacy.bin を選択" : "Choose a folder, .gma or *_legacy.bin") {
-                        isChoosingAddon = true
+                    Toggle(isOn: $loadLocalAddons) {
+                        Label(
+                            ja ? "アドオンを有効にする" : "Enable add-ons",
+                            systemImage: loadLocalAddons
+                                ? "puzzlepiece.extension.fill" : "puzzlepiece.extension")
                     }
-                    .accessibilityIdentifier("garryspad.addons.choose")
+                    .accessibilityIdentifier("garryspad.addons.enabled")
                     if let selectedAddonURL {
-                        Text(selectedAddonURL.lastPathComponent)
-                        Button(ja ? "選択を解除" : "Clear selection") {
+                        Label(
+                            selectedAddonURL.lastPathComponent,
+                            systemImage: selectedAddonURL.hasDirectoryPath ? "folder.fill" : "doc.fill"
+                        )
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .accessibilityIdentifier("garryspad.addons.selected")
+                        Button(ja ? "選択を解除" : "Clear selection", role: .destructive) {
                             self.selectedAddonURL = nil
                             loadLocalAddons = false
                             addonSelectionError = nil
                         }
                     }
-                    if let addonSelectionError {
-                        Text(addonSelectionError).foregroundColor(.red)
-                    }
+                } header: {
+                    Text(ja ? "次のマップで使用" : "Next map")
                 } footer: {
-                    Text(ja ? "展開済みのアドオン、複数のアドオンを含むフォルダ、または .gma と *_legacy.bin を選べます。"
-                            : "Select an unpacked add-on, a folder of add-ons, or a .gma or *_legacy.bin file.")
+                    Text(
+                        ja
+                            ? "有効にすると、選択したファイルとコンテンツZIP内の addons にある Lua を実行します。信頼できるものだけを有効にしてください。"
+                            : "When enabled, Lua runs from your selection and the ZIP’s addons folder. Enable only trusted add-ons."
+                    )
                 }
                 Section {
-                    Toggle(ja ? "アドオンを有効にする" : "Enable add-ons", isOn: $loadLocalAddons)
-                        .accessibilityIdentifier("garryspad.addons.enabled")
+                    Button {
+                        isChoosingAddon = true
+                    } label: {
+                        Label(ja ? "アドオンを選択" : "Choose add-ons", systemImage: "folder.badge.plus")
+                    }
+                    .accessibilityIdentifier("garryspad.addons.choose")
+                    if let addonSelectionError {
+                        Label(addonSelectionError, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                    }
+                } header: {
+                    Text(ja ? "ファイル" : "Files")
                 } footer: {
-                    Text(ja ? "次のマップ起動時に、選択したファイルとコンテンツZIP内の addons の Lua を実行します。信頼できるものだけを有効にしてください。"
-                            : "Runs Lua from your selection and the ZIP’s addons folder at the next map start. Enable only trusted add-ons.")
+                    Text(
+                        ja
+                            ? "展開済みのフォルダ、.gma、*_legacy.bin に対応しています。選び直すとスイッチはオフになります。"
+                            : "Choose an unpacked folder, a .gma or a *_legacy.bin file. A new selection turns the switch off."
+                    )
+                }
+                GModWorkshopSection(japanese: ja) { url in
+                    selectedAddonURL = url
+                    loadLocalAddons = false
+                    addonSelectionError = nil
                 }
             }
             .navigationTitle(ja ? "アドオン" : "Add-ons")
             .toolbar {
                 Button(ja ? "完了" : "Done") { showsAddonSettings = false }
             }
-            .fileImporter(isPresented: $isChoosingAddon,
-                          allowedContentTypes: [.folder, UTType(filenameExtension: "gma") ?? .data,
-                                                UTType(filenameExtension: "bin") ?? .data]) { result in
+            .fileImporter(
+                isPresented: $isChoosingAddon,
+                allowedContentTypes: [
+                    .folder, UTType(filenameExtension: "gma") ?? .data,
+                    UTType(filenameExtension: "bin") ?? .data,
+                ]
+            ) { result in
                 switch result {
                 case let .success(url):
-                    guard url.hasDirectoryPath || GMLuaAddonMounts.isArchiveName(url.lastPathComponent) ||
-                            (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
-                        addonSelectionError = ja ? "フォルダ、.gma、*_legacy.bin を選択してください。" : "Choose a folder, .gma or *_legacy.bin."
+                    guard
+                        url.hasDirectoryPath || GMLuaAddonMounts.isArchiveName(url.lastPathComponent)
+                            || (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+                    else {
+                        addonSelectionError =
+                            ja
+                            ? "フォルダ、.gma、*_legacy.bin を選択してください。"
+                            : "Choose a folder, .gma or *_legacy.bin."
                         return
                     }
                     selectedAddonURL = url
@@ -1210,113 +1274,6 @@ public struct GModMainView: View {
                     addonSelectionError = error.localizedDescription
                 }
             }
-        }
-    }
-
-    private func contentPackNotice(
-        title: String,
-        detail: String,
-        primaryActionTitle: String?,
-        showsForgetAction: Bool
-    ) -> some View {
-        ZStack {
-            Color(red: 0.07, green: 0.08, blue: 0.09).ignoresSafeArea()
-            VStack(spacing: 16) {
-                Text("Garry's PAD")
-                    .font(.system(size: 46, weight: .black, design: .rounded))
-                Text(title)
-                    .font(.title2.weight(.semibold))
-                Text(detail)
-                    .font(.system(size: 14, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.72))
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 620)
-                    .accessibilityIdentifier("garryspad.content.status")
-                if let warning = content.persistenceWarning {
-                    Text(warning)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundColor(Color(red: 1.0, green: 0.76, blue: 0.30))
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 620)
-                }
-                if let primaryActionTitle {
-                    Button(primaryActionTitle) {
-                        isChoosingContentPack = true
-                    }
-                    .buttonStyle(GModButtonStyle())
-                    .accessibilityIdentifier("garryspad.content.choose")
-                } else if let verification = content.verificationState {
-                    VStack(alignment: .leading, spacing: 9) {
-                        Text(localizationSelection.snapshot.phrase(
-                            verification.stage.localizationKey
-                        ))
-                        .font(.system(size: 12, weight: .semibold))
-                        ProgressView(value: verification.fractionCompleted)
-                            .tint(Color(red: 0.2, green: 0.67, blue: 1))
-                        HStack {
-                            Text(
-                                "\(verification.progress.completedFileCount)/" +
-                                    "\(verification.progress.totalFileCount) " +
-                                    localizationSelection.snapshot.phrase(
-                                        "garryspad.content.verification.files"
-                                    )
-                            )
-                            Spacer()
-                            Text(
-                                "\(Int(verification.fractionCompleted * 100))%"
-                            )
-                            Text(
-                                "\(verification.progress.completedByteCount)/" +
-                                    "\(verification.progress.totalByteCount) " +
-                                    localizationSelection.snapshot.phrase(
-                                        "garryspad.content.verification.bytes"
-                                    )
-                            )
-                        }
-                        .font(.system(size: 10).monospacedDigit())
-                        if let path = verification.progress.currentPath {
-                            Text(path)
-                                .font(.system(size: 10, design: .monospaced))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                        Button(localizationSelection.snapshot.phrase(
-                            "garryspad.content.cancel-validation"
-                        )) {
-                            content.cancelValidation()
-                        }
-                        .buttonStyle(GModButtonStyle())
-                        .accessibilityIdentifier(
-                            "garryspad.content.cancel-validation"
-                        )
-                    }
-                    .frame(maxWidth: 620)
-                    .accessibilityIdentifier("garryspad.content.verification")
-                } else {
-                    VStack(spacing: 12) {
-                        ProgressView().tint(.white)
-                        Button(localizationSelection.snapshot.phrase(
-                            "garryspad.content.cancel-validation"
-                        )) {
-                            content.cancelValidation()
-                        }
-                        .buttonStyle(GModButtonStyle())
-                        .accessibilityIdentifier(
-                            "garryspad.content.cancel-validation"
-                        )
-                    }
-                }
-                if showsForgetAction {
-                    Button(localizationSelection.snapshot.phrase(
-                        "garryspad.content.forget"
-                    )) {
-                        content.forgetSelection()
-                    }
-                    .buttonStyle(GModButtonStyle())
-                    .accessibilityIdentifier("garryspad.content.forget")
-                }
-            }
-            .padding(30)
         }
     }
 
