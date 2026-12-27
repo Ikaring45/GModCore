@@ -75,6 +75,17 @@ final class GModWorldSceneAdapterTests: XCTestCase {
             textureResolver: resolver
         )
 
+        // One RGBA texel fits. A detail map must not evict the ground itself.
+        let limited = try GModGameSessionModel.makeWorldScene(
+            map: .construct, sessionGeneration: 22, mesh: mesh,
+            playerOrigin: .zero, viewAngles: .zero, textureResolver: resolver,
+            maximumRetainedBitmapByteCount: 4
+        )
+        let first = try XCTUnwrap(limited.materialRanges.first)
+        XCTAssertEqual(first.bitmap?.resourceIdentifier, "materials/terrain/base.vtf")
+        XCTAssertNil(first.terrainMaterial?.detail?.bitmap)
+        XCTAssertNil(first.terrainMaterial?.vertexTransition?.baseTexture2Bitmap)
+
         XCTAssertEqual(scene.sourceDisplacementAlphas, [0, 127.5, 255])
         let terrain = try XCTUnwrap(scene.materialRanges.first?.terrainMaterial)
         let detail = try XCTUnwrap(terrain.detail)

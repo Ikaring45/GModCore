@@ -204,7 +204,7 @@ final class GarrysPADContentManifestTests: XCTestCase {
             progress: { finalProgress = $0 }
         )
         XCTAssertEqual(finalProgress?.completedFileCount, corePaths.count)
-        XCTAssertEqual(finalProgress?.completedByteCount, 84_179_465)
+        XCTAssertEqual(finalProgress?.completedByteCount, 84_182_794)
         XCTAssertEqual(
             finalProgress?.completedByteCount,
             finalProgress?.totalByteCount

@@ -2812,27 +2812,43 @@ final class GModGameSessionModel: ObservableObject {
         var retentionBudget = GModMetalWorldBitmapRetentionBudget(
             maximumByteCount: maximumRetainedBitmapByteCount
         )
-        func resolveWorldMaterial(
-            named name: String
+        // The resolver's bounded LRU can evict a VTF while building one
+        // scene. Share the retained bytes across aliases as well as ranges.
+        var retainedBitmaps: [String: GModMetalSurfaceBitmap] = [:]
+        func retainWorldResolution(
+            _ resolution: GModMetalWorldMaterialResolution
         ) -> GModMetalWorldMaterialResolution {
+            guard case let .resolved(bitmap) = resolution else { return resolution }
+            if let existing = retainedBitmaps[bitmap.cacheIdentifier] {
+                return .resolved(existing)
+            }
+            guard retentionBudget.retain(bitmap) else {
+                return .retentionCapacityExceeded(
+                    requiredByteCount: bitmap.totalByteCount,
+                    retainedByteCount: retentionBudget.retainedByteCount,
+                    maximumByteCount: retentionBudget.maximumByteCount
+                )
+            }
+            retainedBitmaps[bitmap.cacheIdentifier] = bitmap
+            return resolution
+        }
+        func resolveWorldMaterial(named name: String) -> GModMetalWorldMaterialResolution {
             do {
-                if let resolved = try textureResolver.resolveWorldTexture(
-                    named: name
-                ) {
-                    let requiredByteCount = resolved.totalByteCount
-                    if retentionBudget.retain(resolved) {
-                        return .resolved(resolved)
-                    }
-                    return .retentionCapacityExceeded(
-                        requiredByteCount: requiredByteCount,
-                        retainedByteCount: retentionBudget.retainedByteCount,
-                        maximumByteCount: retentionBudget.maximumByteCount
-                    )
+                guard let bitmap = try textureResolver.resolveWorldTexture(named: name) else {
+                    return .sourceMissing
                 }
-                return .sourceMissing
+                return retainWorldResolution(.resolved(bitmap))
             } catch {
                 return .decodeFailed(GMLuaRuntime.describe(error))
             }
+        }
+
+        // Reserve each base map, including the six sky faces, before any
+        // detail, normal or blend map can consume the remaining budget.
+        var baseMaterials: [String: GModMetalWorldMaterialResolution] = [:]
+        for range in mesh.materialRanges where range.waterSurface == nil && !range.isReflectiveGlass {
+            guard let name = range.materialName, baseMaterials[name] == nil else { continue }
+            baseMaterials[name] = resolveWorldMaterial(named: name)
         }
         func resolveWorldWaterMaterial(
             named name: String
@@ -2865,22 +2881,6 @@ final class GModGameSessionModel: ObservableObject {
             }
             return (resolved, .notApplicable)
         }
-        func retainTerrainResolution(
-            _ resolution: GModMetalWorldMaterialResolution
-        ) -> GModMetalWorldMaterialResolution {
-            guard case let .resolved(bitmap) = resolution else {
-                return resolution
-            }
-            let requiredByteCount = bitmap.totalByteCount
-            guard retentionBudget.retain(bitmap) else {
-                return .retentionCapacityExceeded(
-                    requiredByteCount: requiredByteCount,
-                    retainedByteCount: retentionBudget.retainedByteCount,
-                    maximumByteCount: retentionBudget.maximumByteCount
-                )
-            }
-            return resolution
-        }
         var probeCache: [String:SourceStudioCube] = [:]
         // Eight 256-square RGBA16F probes, including their authored mip chains.
         var probeBudget = 32 * 1024 * 1024
@@ -2904,25 +2904,25 @@ final class GModGameSessionModel: ObservableObject {
             }
             let detail = resolved.detail.map {
                 $0.replacingTextureResolution(
-                    retainTerrainResolution($0.textureResolution)
+                    retainWorldResolution($0.textureResolution)
                 )
             }
             let transition = resolved.vertexTransition.map { transition in
                 transition.replacingResolutions(
-                    baseTexture2: retainTerrainResolution(
+                    baseTexture2: retainWorldResolution(
                         transition.baseTexture2Resolution
                     ),
                     blendModulate: transition.blendModulateResolution.map(
-                        retainTerrainResolution
+                        retainWorldResolution
                     )
                 )
             }
             return GModMetalWorldTerrainMaterial(
                 lighting: resolved.lighting,
-                bump: resolved.bump.map(retainTerrainResolution),
-                bump2: resolved.bump2.map(retainTerrainResolution),
-                mask: resolved.mask.map(retainTerrainResolution),
-                bumpMaskOrWarp: resolved.bumpMaskOrWarp.map(retainTerrainResolution),
+                bump: resolved.bump.map(retainWorldResolution),
+                bump2: resolved.bump2.map(retainWorldResolution),
+                mask: resolved.mask.map(retainWorldResolution),
+                bumpMaskOrWarp: resolved.bumpMaskOrWarp.map(retainWorldResolution),
                 probe: resolved.lighting?.environment == nil ? nil : probe(patch),
                 detail: detail,
                 vertexTransition: transition
@@ -2954,7 +2954,9 @@ final class GModGameSessionModel: ObservableObject {
             } else if waterSurface != nil {
                 materialResolution = waterResolution?.resolution ?? .notApplicable
             } else if let name = range.materialName {
-                materialResolution = resolveWorldMaterial(named: name)
+                // A reflective range whose glass shader could not be bound
+                // may still have a base texture.
+                materialResolution = baseMaterials[name] ?? resolveWorldMaterial(named: name)
             } else {
                 materialResolution = .notApplicable
             }
