@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 import GModEngine
+import GModLua
 import GModGameAssets
 @testable import GModGameSession
 
@@ -68,6 +69,7 @@ final class GModMountedPropGameplayTests: XCTestCase {
         let session = try GModPlayableSession(configuration: .init(map: .flatgrass, contentPackURL: packURL()),
                                                logger: { _, _ in })
         defer { _ = try? session.close() }
+        _ = try session.updateViewport(width: 1280, height: 920)
         let aim = SourceQAngle(pitch: 25, yaw: 0)
         _ = try session.runFixedTick(movementInput: .init(viewAngles: aim))
         XCTAssertEqual(try session.requestWeaponSelection(className: "weapon_physgun"), "weapon_physgun")
@@ -77,10 +79,42 @@ final class GModMountedPropGameplayTests: XCTestCase {
             assert(not util.IsValidProp('models/props_junk/never_existed.mdl'))
             """, sourceName: "=(mounted prop eligibility)")
         try session.setSpawnMenuOpen(true)
-        try session.clientRuntime.execute("""
-            local icon = assert(spawnmenu.CreateContentIcon("model", nil, {model='\(crate)', skin=0}))
-            icon:DoClick()
-            """, sourceName: "=(mounted SpawnIcon)")
+        for _ in 0..<16 {
+            let tick = try session.runFixedTick(movementInput: .init(viewAngles: aim))
+            XCTAssertTrue(tick.client.timerFailures.isEmpty)
+        }
+        let registry = try XCTUnwrap(session.clientRuntime.vguiRegistry)
+        for _ in 0..<8 { _ = try session.renderClientVGUIFrame() }
+        let view = try XCTUnwrap(session.clientRuntime.screenMetrics?.viewport)
+        let tree = registry.renderTree(viewportWidth: view.width, viewportHeight: view.height)
+        let icons = tree.filter {
+            $0.requestedClassName == "SpawnIcon" && $0.clipRect.width > 30 && $0.clipRect.height > 30
+        }
+        XCTAssertFalse(icons.isEmpty, "Mounted Props must be reachable from the visible Q tab")
+        let thumbnail = "spawnicons/models/props_junk/wood_crate001a.png"
+        XCTAssertTrue(registry.modelImageStateSnapshots.contains {
+            $0.previewState == .mountedPNG(LuaString(thumbnail))
+        })
+        let png = try session.clientMaterialResolver.resolve(named: thumbnail)
+        XCTAssertFalse(try XCTUnwrap(png.rgbaBytes).isEmpty)
+        var clicked = false
+        for (index, icon) in icons.enumerated() {
+            let x = icon.frame.x + icon.frame.width / 2
+            let y = icon.frame.y + icon.frame.height / 2
+            let t = Double(index + 1)
+            let hover = try session.dispatchClientVGUIPointerEvent(x: x, y: y, phase: .moved, timestamp: t)
+            guard hover.hitPanelIdentifier == icon.identifier else { continue }
+            let value = try session.clientRuntime.executeReturningValues(
+                "return vgui.GetHoveredPanel():GetModelName()", sourceName: "=(mounted pointer target)")
+            guard value.first?.printable == crate else { continue }
+            let press = try session.dispatchClientVGUIPointerEvent(x: x, y: y, phase: .began, timestamp: t + 0.1)
+            let release = try session.dispatchClientVGUIPointerEvent(x: x, y: y, phase: .ended, timestamp: t + 0.2)
+            XCTAssertTrue(press.callbackNames.contains("OnMousePressed"))
+            XCTAssertTrue(release.callbackNames.contains("OnMouseReleased"))
+            clicked = true
+            break
+        }
+        XCTAssertTrue(clicked)
         try session.setSpawnMenuOpen(false)
         let spawned = try session.runFixedTick(movementInput: .init(viewAngles: aim))
         XCTAssertEqual(spawned.actionFailures, [])
