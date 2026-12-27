@@ -45,6 +45,9 @@ private final class GMLuaEntityValue: @unchecked Sendable {
     let semanticValidity: Bool
     let sourceOwner: GMLuaSourceMirrorOwner?
     var className: String
+    // Target names belong to this exact realm-local EHANDLE generation.
+    // They are independent of the mutable Entity:GetTable() and Player:Nick().
+    var targetName = ""
     var inputButtons: SourceInputButtons = []
     var previousInputButtons: SourceInputButtons = []
     var luaTable: LuaTable? = LuaTable()
@@ -1132,7 +1135,47 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
         return bytes.next() == nil
     }
 
-    fileprivate func all(kind: GMLuaEntityKind? = nil, classQuery: LuaString? = nil) -> [LuaValue] {
+    func setTargetName(_ name: String, for value: LuaValue) throws {
+        guard !name.utf8.contains(0) else { throw LuaError.runtime("Entity:SetName embedded NUL") }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let payload = try Self.descriptor(value, method: "SetName"),
+              case let .userdata(input) = value, case let .userdata(current)? = values[payload.index],
+              input === current else { throw LuaError.runtime("Entity:SetName invalid Entity") }
+        payload.targetName = name
+    }
+
+    private enum SpatialQuery {
+        case box(SourceVector3, SourceVector3)
+        case sphere(SourceVector3, Float)
+
+        func matches(_ entity: SourceCanonicalEntitySnapshot) -> Bool {
+            guard entity.kind != .world, entity.lifecycle == .active || entity.lifecycle == .spawned else { return false }
+            var pose = entity.transform
+            var bounds = entity.collisionProperty
+            // SOLID_BBOX stays axis-aligned even when the player looks up.
+            if entity.solidType == .boundingBox { pose.angles = .zero }
+            if entity.kind == .player, bounds == nil {
+                let ducked = entity.motion.isDucked
+                bounds = try? SourceCollisionProperty(
+                    mins: ducked ? SourceWorldWalkSolver.duckHullMins : SourceWorldWalkSolver.standingHullMins,
+                    maxs: ducked ? SourceWorldWalkSolver.duckHullMaxs : SourceWorldWalkSolver.standingHullMaxs)
+            }
+            switch self {
+            case let .box(mins, maxs):
+                let box = try? bounds?.worldAxisAlignedBounds(transform: pose)
+                let low = box?.mins ?? pose.origin, high = box?.maxs ?? pose.origin
+                return low.x <= maxs.x && high.x >= mins.x && low.y <= maxs.y && high.y >= mins.y &&
+                    low.z <= maxs.z && high.z >= mins.z
+            case let .sphere(center, radius):
+                let closest = (try? bounds?.nearestPoint(to: center, transform: pose)) ?? pose.origin
+                return (closest - center).lengthSquared <= radius * radius
+            }
+        }
+    }
+
+    private func all(kind: GMLuaEntityKind? = nil, classQuery: LuaString? = nil,
+                     name: LuaString? = nil, spatial: SpatialQuery? = nil, bots: Bool? = nil) -> [LuaValue] {
         lock.lock()
         defer { lock.unlock() }
         return values.keys.sorted().compactMap { index in
@@ -1141,6 +1184,11 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
                   let entity = object.payload as? GMLuaEntityValue else { return nil }
             if let kind, entity.kind != kind { return nil }
             if let classQuery, !Self.classMatches(entity.className, query: classQuery) { return nil }
+            if let name, entity.targetName.isEmpty || !Self.classMatches(entity.targetName, query: name) { return nil }
+            if let spatial {
+                guard let snapshot = entity.canonicalSnapshot, spatial.matches(snapshot) else { return nil }
+            }
+            if let bots, (entity.canonicalSnapshot?.combat.isBot ?? false) != bots { return nil }
             return value
         }
     }
@@ -1369,6 +1417,21 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
         guard let entityMetatable = typeSystem.metatable(named: "Entity") else {
             throw LuaError.runtime("GLua Entity metatable was not installed")
         }
+        let getName = entityNativeFunction("Entity:GetName") { arguments in
+            [.string(LuaString(try descriptor(arguments.first, method: "GetName")?.targetName ?? ""))]
+        }
+        try state.setRawTableValue(getName, for: .string("GetName"), in: entityMetatable)
+        if realm == .server {
+            let setName = entityNativeFunction("Entity:SetName") { [weak registry] arguments in
+                guard arguments.count >= 2, case let .string(name) = arguments[1],
+                      LuaString(name.utf8String) == name else {
+                    throw LuaError.runtime("bad argument #1 to 'SetName' (UTF-8 string expected)")
+                }
+                try registry?.setTargetName(name.utf8String, for: arguments[0])
+                return []
+            }
+            try state.setRawTableValue(setName, for: .string("SetName"), in: entityMetatable)
+        }
         for metatableName in entityMetatableNames {
             guard let metatable = typeSystem.metatable(named: metatableName) else { continue }
             let methodTables = metatableName == "Entity"
@@ -1496,6 +1559,49 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
             for: .string("FindByClass"),
             in: ents
         )
+        let findByName = entityNativeFunction("ents.FindByName") { [weak registry, weak state] args in
+            guard case let .string(name)? = args.first else {
+                throw LuaError.runtime("bad argument #1 to 'FindByName' (string expected)")
+            }
+            guard let registry, let state else { return [.table(LuaTable())] }
+            return [.table(try valueArray(registry.all(name: name), state: state))]
+        }
+        try state.setRawTableValue(findByName, for: .string("FindByName"), in: ents)
+        for method in ["FindInBox", "FindInSphere"] {
+            let find = entityNativeFunction("ents.\(method)") { [weak registry, weak state] args in
+                guard let registry, let state else { return [.table(LuaTable())] }
+                guard args.count >= 2 else { throw LuaError.runtime("ents.\(method) requires two arguments") }
+                func vector(_ value: LuaValue) throws -> SourceVector3 {
+                    let c = try GMLuaVectorAngle.networkVectorComponents(from: value, function: method)
+                    let point = SourceVector3(Float(c.0), Float(c.1), Float(c.2))
+                    guard point.lengthSquared.isFinite else { throw LuaError.runtime("ents.\(method) invalid Vector") }
+                    return point
+                }
+                let first = try vector(args[0])
+                let query: SpatialQuery
+                if method == "FindInBox" {
+                    let second = try vector(args[1])
+                    guard first.x <= second.x, first.y <= second.y, first.z <= second.z else {
+                        return [.table(LuaTable())]
+                    }
+                    query = .box(first, second)
+                } else {
+                    guard case let .number(radius) = args[1], radius >= 0, Float(radius * radius).isFinite else {
+                        throw LuaError.runtime("bad argument #2 to 'FindInSphere' (nonnegative radius expected)")
+                    }
+                    query = .sphere(first, Float(radius))
+                }
+                return [.table(try valueArray(registry.all(spatial: query), state: state))]
+            }
+            try state.setRawTableValue(find, for: .string(LuaString(method)), in: ents)
+        }
+        for (method, bots) in [("GetHumans", false), ("GetBots", true)] {
+            let players = entityNativeFunction("player.\(method)") { [weak registry, weak state] _ in
+                guard let registry, let state else { return [.table(LuaTable())] }
+                return [.table(try valueArray(registry.all(kind: .player, bots: bots), state: state))]
+            }
+            try state.setRawTableValue(players, for: .string(LuaString(method)), in: player)
+        }
         try state.setRawTableValue(entityLookup, for: .string("GetByIndex"), in: ents)
         try state.setRawTableValue(
             .nativeFunction(

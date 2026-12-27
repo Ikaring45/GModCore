@@ -35,6 +35,48 @@ private final class LockedNetInvocationCount: @unchecked Sendable {
 }
 
 final class GMLuaNetTransportTests: XCTestCase {
+    func testSourceNetCoordinatesAndDouble() throws {
+        let transport = GMLuaNetTransport()
+        let server = GMLuaRuntime(realm: .server, logger: { _ in }, netTransport: transport)
+        let client = GMLuaRuntime(realm: .client, logger: { _ in }, netTransport: transport)
+        try client.execute("""
+            function net.Incoming()
+                assert(net.ReadHeader() == util.NetworkStringToID("typed"))
+                assert(net.ReadUInt(1) == 1)
+                assert(net.ReadDouble() == 1.0000000000000002)
+                local v = net.ReadVector()
+                assert(v.x == 10000 and v.y == 3616 and v.z == -3616.09375)
+                local a = net.ReadAngle()
+                assert(a.p == -0.03125 and a.y == 91.5 and a.r == 0)
+                -- Inspect the actual wire bits independently of the round trip.
+                assert(net.ReadUInt(3) == 0)
+                assert(net.ReadUInt(3) == 5)
+                assert(net.ReadUInt(3) == 5 and net.ReadUInt(14) == 1)
+                assert(net.ReadUInt(3) == 2 and net.ReadUInt(5) == 16)
+                assert(not pcall(net.ReadVector))
+                assert(not pcall(net.ReadDouble))
+                assert(net.ReadUInt(5) == 31)
+                received = true
+            end
+            """)
+        try server.execute("""
+            util.AddNetworkString("typed")
+            net.Start("typed")
+            assert(not pcall(net.WriteAngle, Vector()))
+            assert(not pcall(net.WriteVector, Angle()))
+            net.WriteUInt(1, 1)
+            net.WriteDouble(1.0000000000000002)
+            net.WriteVector(Vector(10000, 20000, -20000.123456789))
+            net.WriteAngle(Angle(-0.04, 91.5, 0.02))
+            net.WriteVector(Vector())
+            net.WriteAngle(Angle(-2, 0, 0.5))
+            net.WriteUInt(31, 5)
+            net.Broadcast()
+            """)
+        XCTAssertEqual(try transport.pump(), 1)
+        try client.execute("assert(received)")
+    }
+
     func testPhysicsCommandsReserveTheExistingGlobalSequenceClock() throws {
         let transport = GMLuaNetTransport()
 

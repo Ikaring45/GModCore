@@ -146,6 +146,7 @@ final class GMLuaLocalAddonTests: XCTestCase {
             try runtime.execute("""
                 assert(PAD_ADDON_RUNS == 1, 'runs '..tostring(PAD_ADDON_RUNS))
                 local addon = engine.GetAddons()[1]
+                assert(engine.ActiveGamemode() == "sandbox" and math.abs(engine.TickInterval() - 0.015) < 0.00001)
                 local json = util.TableToJSON({ title = addon.title, point = Vector(4, 2, 1) })
                 local wire = util.Base64Encode(util.Compress(json), true)
                 local restored = util.Decompress(util.Base64Decode(wire), 4096)

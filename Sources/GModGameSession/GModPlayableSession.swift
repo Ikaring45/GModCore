@@ -1127,7 +1127,8 @@ public final class GModPlayableSession {
             games: [],
             addons: addons?.addons ?? [],
             isPlayingDemo: false,
-            isRecordingDemo: false
+            isRecordingDemo: false,
+            activeGamemode: trimmedGamemode
         )
         let serverConVars = try GMLuaEngineConVarCatalog(descriptors: [
             GMLuaEngineConVarDescriptor(

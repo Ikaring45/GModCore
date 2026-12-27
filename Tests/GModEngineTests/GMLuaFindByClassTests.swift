@@ -3,6 +3,65 @@ import GModLua
 @testable import GModEngine
 
 final class GMLuaFindByClassTests: XCTestCase {
+    func testNamedEntitiesAndCanonicalSpatialQueries() throws {
+        let runtime = GMLuaRuntime(realm: .server, logger: { _ in })
+        defer { _ = runtime.close() }
+        let registry = try XCTUnwrap(runtime.entityRegistry)
+        func prop(_ serial: Int, _ y: Float, revision: UInt64 = 1) throws -> SourceCanonicalEntitySnapshot {
+            .init(identity: .init(handle: .init(entryIndex: 20, serialNumber: serial)),
+                  kind: .propPhysics, className: "prop_physics",
+                  transform: .init(origin: .init(100, y, 0), angles: .init(yaw: 90)),
+                  motion: .init(), model: nil,
+                  collisionProperty: try .init(mins: .init(-20,-2,-2), maxs: .init(20,2,2)),
+                  solidType: .vPhysics, moveType: .vPhysics, lifecycle: .active,
+                  isNetworkable: true, revision: revision)
+        }
+        try registry.applyAuthoritativeSnapshot(prop(1,0))
+        try runtime.execute("""
+            local e = Entity(20)
+            e:SetName("Door_A")
+            assert(e:GetName() == "Door_A" and ents.FindByName("door_a")[1] == e)
+            assert(ents.FindByName("DOOR_*")[1] == e and #ents.FindByName("Door") == 0)
+            assert(ents.FindInBox(Vector(99,19,-1),Vector(101,21,1))[1] == e)
+            assert(ents.FindInSphere(Vector(100,21,0),1.1)[1] == e)
+            assert(#ents.FindInSphere(Vector(100,21,0),0.9) == 0)
+            assert(#ents.FindInBox(Vector(115,-1,-1),Vector(125,1,1)) == 0)
+            assert(not pcall(ents.FindInSphere, Vector(), -1))
+            assert(not pcall(ents.FindInBox, Vector(), {}))
+            assert(not pcall(ents.FindByName, {}))
+            """)
+        try registry.applyAuthoritativeSnapshot(prop(1,80,revision: 2))
+        try runtime.execute("""
+            assert(ents.FindByName("door_a")[1] == Entity(20))
+            assert(#ents.FindInSphere(Vector(100,0,0),5) == 0)
+            """)
+        try registry.applyAuthoritativeSnapshot(prop(2,0))
+        try runtime.execute("assert(#ents.FindByName('*') == 0 and Entity(20):GetName() == '')")
+    }
+
+    func testPlayerHumanBotAndDuckedSpatialBounds() throws {
+        let runtime = GMLuaRuntime(realm: .server, logger: { _ in })
+        defer { _ = runtime.close() }
+        let registry = try XCTUnwrap(runtime.entityRegistry)
+        for index in [2,1] {
+            try registry.applyAuthoritativeSnapshot(.init(
+                identity: .init(handle: .init(entryIndex: index, serialNumber: 1)),
+                kind: .player, className: "player",
+                transform: .init(angles: .init(pitch: 89)), motion: .init(isDucked: index == 2),
+                model: nil, solidType: .boundingBox, moveType: .walk, lifecycle: .active,
+                isNetworkable: true, revision: 1, combat: .init(isBot: index == 2)))
+        }
+        try runtime.execute("""
+            assert(#player.GetAll() == 2)
+            assert(#player.GetHumans() == 1 and player.GetHumans()[1] == Entity(1))
+            assert(#player.GetBots() == 1 and player.GetBots()[1] == Entity(2))
+            local atHead = ents.FindInSphere(Vector(0,0,60), 1)
+            assert(#atHead == 1 and atHead[1] == Entity(1))
+            local both = ents.FindInBox(Vector(-1,-1,6), Vector(1,1,15))
+            assert(#both == 2 and both[1] == Entity(1) and both[2] == Entity(2))
+            """)
+    }
+
     func testExactSourcePrefixAndRealmLocalUserdata() throws {
         for realm in [GMLuaRealm.server, .client] {
             let runtime = GMLuaRuntime(realm: realm, logger: { _ in }, bootstrapMode: .strict)

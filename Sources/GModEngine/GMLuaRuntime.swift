@@ -702,6 +702,8 @@ public final class GMLuaRuntime {
             try GMLuaBitLibrary.install(into: state)
             try GMLuaCompression.install(into: state)
             try GMLuaBinaryUtilities.install(into: state)
+            try GMLuaKeyValuesUtilities.install(into: state)
+            try GMLuaGeometryUtilities.install(into: state, typeSystem: typeSystem)
             try GMLuaJSONUtilities.install(into: state, typeSystem: typeSystem)
             try state.execute(
                 #"""

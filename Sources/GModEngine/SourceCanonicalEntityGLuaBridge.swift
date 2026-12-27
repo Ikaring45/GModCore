@@ -1809,6 +1809,12 @@ public enum SourceCanonicalEntityGLuaBridge {
                 index: 1,
                 function: "Entity:SetKeyValue"
             )
+            if key.caseInsensitiveCompare("targetname") == .orderedSame {
+                _ = try requiredHost("Entity:SetKeyValue")
+                let name = try requiredString(arguments, index: 2, function: "Entity:SetKeyValue")
+                try registryBox.value?.setTargetName(name, for: arguments[0])
+                return []
+            }
             if snapshot.kind == .physicsConstraint,
                key.caseInsensitiveCompare("breaksound") == .orderedSame {
                 _ = try requiredHost("Entity:SetKeyValue")

@@ -111,6 +111,7 @@ public struct GMLuaMountedAddon: Sendable, Equatable {
 /// demo state are both facts of the live native engine connection; neither can
 /// be inferred faithfully from the installed Lua filesystem.
 public struct GMLuaEngineConfiguration: Sendable, Equatable {
+    public let activeGamemode: String?
     public let games: [GMLuaMountedGame]
     public let addons: [GMLuaMountedAddon]
     public let isPlayingDemo: Bool
@@ -120,8 +121,10 @@ public struct GMLuaEngineConfiguration: Sendable, Equatable {
         games: [GMLuaMountedGame],
         addons: [GMLuaMountedAddon] = [],
         isPlayingDemo: Bool,
-        isRecordingDemo: Bool
+        isRecordingDemo: Bool,
+        activeGamemode: String? = nil
     ) {
+        self.activeGamemode = activeGamemode
         self.games = games
         self.addons = addons
         self.isPlayingDemo = isPlayingDemo
@@ -317,6 +320,17 @@ public final class GMLuaEngineRegistry: @unchecked Sendable {
                 in: engineTable
             )
         }
+        let interval = LuaNativeFunctionBox({ _ in
+            [.number(Double(SourceGlobalVars.intervalPerTick))]
+        },debugName: "engine.TickInterval")
+        let gamemode = LuaNativeFunctionBox({ [registry] _ in
+            guard let name = registry.configuration?.activeGamemode else {
+                throw LuaError.runtime("engine.ActiveGamemode requires an active gamemode")
+            }
+            return [.string(LuaString(name))]
+        },debugName: "engine.ActiveGamemode")
+        try state.setRawTableValue(.nativeFunction(interval), for: .string("TickInterval"), in: engineTable)
+        try state.setRawTableValue(.nativeFunction(gamemode), for: .string("ActiveGamemode"), in: engineTable)
         state.setGlobal("engine", value: .table(engineTable))
         return registry
     }

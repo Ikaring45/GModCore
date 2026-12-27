@@ -19,4 +19,9 @@ Home → アドオン → Steam Workshop に公開アイテムの URL または 
 
 CLIENT / MENU の `steamworks.ShouldMountAddon` と `steamworks.FileInfo` は選択してマウントしたアドオンの情報を使います。アプリが直接取得したファイルでは Steam の公開メタデータも参照します。未登録の ID はコールバックに `nil` を返します。Lua からの任意 ID のネットワーク照会や購読処理は行いません。
 
+- スポーンリスト用の `util.TableToKeyValues`、Steam ID の相互変換、`engine.ActiveGamemode`、`engine.TickInterval` に対応しました。
+- `util.AimVector`、`util.DistanceToLine`、平面と向きのある箱へのレイ判定を追加しました。`DistanceToLine` は直線に投影した位置と始点からの符号付き距離を使います。
+- エンティティを名前、箱、球で検索できます。`player.GetHumans` と `player.GetBots` を追加しました。サーバー側で設定した名前のクライアントへの同期には未対応です。
+- 同一アプリ内の CLIENT と SERVER の間で、`net` の Vector、Angle、Double の読み書きに対応しました。
+
 モデルの取り付け位置には静止姿勢を使います。アニメーション中のボーン追従、すべてのマテリアル表現、すべての GLua API、ネイティブ拡張やマルチプレイの完全互換は未達です。アドオンの取得成功だけでは Lua の動作は保証できません。

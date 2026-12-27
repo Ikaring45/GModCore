@@ -344,6 +344,7 @@ public final class GMLuaNetEndpoint: @unchecked Sendable {
     }
 
     fileprivate func installBindings(into state: LuaState) throws {
+        try installNumericBindings(into: state)
         state.register("__gmod_net_Start") { [unowned self] arguments in
             let name = try self.requiredString(
                 arguments.first,
@@ -650,11 +651,101 @@ public final class GMLuaNetEndpoint: @unchecked Sendable {
         lock.unlock()
     }
 
+    private func installNumericBindings(into state: LuaState) throws {
+        let net: LuaTable
+        if case let .table(existing) = state.getGlobal("net") {
+            net = existing
+        } else {
+            net = LuaTable()
+            state.setGlobal("net", value: .table(net))
+        }
+        func bind(_ name: String, retaining values: [LuaValue] = [], _ body: @escaping LuaNativeFunction) throws {
+            let function = LuaNativeFunctionBox(body, debugName: "net." + name, gcReferences: { values })
+            try state.setRawTableValue(.nativeFunction(function), for: .string(LuaString(name)), in: net)
+        }
+        try bind("WriteDouble") { [unowned self] args in
+            let value = try self.requiredNumber(args.first, position: 1, function: "net.WriteDouble")
+            try self.writeUInt(value.bitPattern, bitCount: 64, function: "net.WriteDouble")
+            return []
+        }
+        try bind("ReadDouble") { [unowned self] _ in
+            let bits = try self.readUInt(bitCount: 64, function: "net.ReadDouble")
+            return [.number(Double(bitPattern: bits))]
+        }
+        for name in ["Vector", "Angle"] {
+            // Capture the realm's native constructor before addons replace globals.
+            let constructor = state.getGlobal(name)
+            try bind("Write" + name) { [unowned self] args in
+                let function = "net.Write" + name
+                let value = args.first ?? .nilValue
+                let xyz = try name == "Vector"
+                    ? GMLuaVectorAngle.networkVectorComponents(from: value, function: function)
+                    : GMLuaVectorAngle.networkAngleComponents(from: value, function: function)
+                try self.writeCoordinates([xyz.0, xyz.1, xyz.2], function: function)
+                return []
+            }
+            try bind("Read" + name, retaining: [constructor]) { [unowned self, unowned state] _ in
+                let args = try self.readCoordinates(function: "net.Read" + name)
+                return try state.call(constructor, arguments: args)
+            }
+        }
+    }
+
+    // Source bf_write::WriteBitAngles delegates to WriteBitVec3Coord. A three-bit
+    // presence mask precedes the signed, optional 14-bit whole and 5-bit fraction.
+    private func writeCoordinates(_ values: [Double], function: String) throws {
+        let units = try values.map { value -> UInt64 in
+            guard let n = UInt64(exactly: (abs(Float(value)) * 32).rounded(.towardZero)) else {
+                throw LuaError.runtime("\(function) invalid coordinate")
+            }
+            return n
+        }
+        var bits = GMLuaNetBitBuffer()
+        for n in units { bits.appendBit(n != 0) }
+        for (index, n) in units.enumerated() where n != 0 {
+            let whole = n >> 5, fraction = n & 31
+            bits.appendBit(whole != 0)
+            bits.appendBit(fraction != 0)
+            bits.appendBit(values[index] < 0)
+            if whole != 0 { bits.appendUInt(whole - 1, bitCount: 14) }
+            if fraction != 0 { bits.appendUInt(fraction, bitCount: 5) }
+        }
+        try writeBits(count: bits.bitCount, function: function) { $0.append(bits) }
+    }
+
+    private func readCoordinates(function: String) throws -> [LuaValue] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var input = reader else {
+            throw LuaError.runtime("\(function) called outside an incoming net message")
+        }
+        func take(_ bits: Int) throws -> UInt64 {
+            try input.readUInt(bitCount: bits, function: function)
+        }
+        let mask = try take(3)
+        var result = [LuaValue](repeating: .number(0), count: 3)
+        for i in 0..<3 where mask & (1 << i) != 0 {
+            let flags = try take(2)
+            guard flags != 0 else { continue }
+            let negative = try take(1) != 0
+            let whole = flags & 1 != 0 ? try take(14) + 1 : 0
+            let fraction = flags & 2 != 0 ? try take(5) : 0
+            let value = Double(whole) + Double(fraction) / 32
+            result[i] = .number(negative ? -value : value)
+        }
+        reader = input
+        return result
+    }
+
     private func writeUInt(
         _ value: UInt64,
         bitCount: Int,
         function: String
     ) throws {
+        try writeBits(count: bitCount, function: function) { $0.appendUInt(value, bitCount: bitCount) }
+    }
+
+    private func writeBits(count bitCount: Int, function: String, append: (inout GMLuaNetBitBuffer) -> Void) throws {
         lock.lock()
         defer { lock.unlock() }
         guard var activeWriter = writer else {
@@ -666,7 +757,7 @@ public final class GMLuaNetEndpoint: @unchecked Sendable {
                 "\(function) exceeded the 65,533-byte net message limit"
             )
         }
-        activeWriter.payload.appendUInt(value, bitCount: bitCount)
+        append(&activeWriter.payload)
         writer = activeWriter
     }
 
