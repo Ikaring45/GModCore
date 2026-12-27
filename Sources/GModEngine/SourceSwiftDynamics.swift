@@ -50,7 +50,7 @@ struct PADIVPWheel {
 
 /// Source Studio physics on the Swift command lane. The session supplies
 /// .phy hulls, bind-space joints, vehicle script and BSP collision scene.
-/// IVP's native contact islands are replaced by the host's fixed-step solver.
+/// Friction contacts and controllers define the simulation units for each PSI.
 final class SourceSwiftDynamics {
     typealias Host = SourceDeterministicPhysicsEnvironment
     typealias Body = Host.BodyState
@@ -61,6 +61,7 @@ final class SourceSwiftDynamics {
     unowned let host: Host
     init(_ host: Host) { self.host = host }
     var rig = SourceIVPRigState()
+    var movementClock = MovementClock()
     var terrainCounts = (closed: 0, open: 0)
     var inlineSolids: [ID:InlineSolid] = [:]
     var brushFrame = SourceBrushFrame()

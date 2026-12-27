@@ -152,7 +152,10 @@ final class SourceCanonicalRopeConstraintIntegrationTests: XCTestCase {
         // to metres. Air acts on the moving 12 kg solid before the rope.
         let square: Float = 0.0254 * 0.0254
         let launch: Float = 4 * (1 - 4 * 0.0254 * (16 * 22 * square) / 12 * 0.015)
-        let impulse: Float = launch / (1 / 12 + square * 4 / 4)
+        // hk_Stiff_Spring applies half the residual speed once in setup
+        // and eight times in the forward/backward iterations.
+        let residual = launch / 512
+        let impulse: Float = (launch - residual) / (1 / 12 + square * 4 / 4)
         let expectedSpin = 2 * square * impulse / 4 * 180 / Float.pi
         XCTAssertEqual(body.linearVelocity.x, launch - impulse / 12, accuracy: 0.0001)
         XCTAssertEqual(body.angularVelocity.z, expectedSpin, accuracy: 0.0001)
@@ -168,7 +171,7 @@ final class SourceCanonicalRopeConstraintIntegrationTests: XCTestCase {
             local phys = Entity(\(second.identity.entryIndex)):GetPhysicsObject()
             assert(math.abs(phys:GetAngleVelocity().z - \(expectedSpin)) < 0.0001, "rope angular velocity not published to PhysObj")
             local velocity = phys:GetVelocityAtPoint(phys:LocalToWorld(Vector(2, -1, 1)))
-            assert(math.abs(velocity.x) < 0.001, "rope attachment still has outward speed")
+            assert(math.abs(velocity.x - \(residual)) < 0.0001, "rope point residual differs from the nine Havana passes")
             assert(constraint.RemoveConstraints(Entity(\(first.identity.entryIndex)), "Rope"), "rope removal failed")
             -- Entity removal is finalized at the next fixed-tick boundary.
             """,

@@ -13,7 +13,7 @@ final class SourceSwiftIVPTests: XCTestCase {
                        buoyancy: SourcePhysicsBuoyancyRatio = .automatic,
                        extent: SourceVector3 = .init(8,8,8), inertia: SourceVector3 = .init(0.33,0.33,0.33),
                        center: SourceVector3 = .zero, damping: SourcePhysicsDamping = .zero, mass: Float = 12,
-                       index: Int = 0) throws -> SourcePhysicsBodyCreationCommand {
+                       index: Int = 0, immovable: Bool = false) throws -> SourcePhysicsBodyCreationCommand {
         let vertices = [
             SourceVector3(-8,-8,-8), .init(8,-8,-8), .init(8,8,-8), .init(-8,8,-8),
             .init(-8,-8,8), .init(8,-8,8), .init(8,8,8), .init(-8,8,8)
@@ -29,8 +29,8 @@ final class SourceSwiftIVPTests: XCTestCase {
             shape: .init(topology: .convexParts, parts: [part]),
             massProperties: .init(massKilograms: mass, principalInertia: inertia, massCenterLocal: center),
             transform: .init(origin: p), linearVelocity: velocity, angularVelocity: angular,
-            damping: damping, motionType: .dynamicBody, materialIndex: 0,
-            isGravityEnabled: gravity, isCollisionEnabled: collide, startsAwake: true, isDragEnabled: drag, buoyancyRatio: buoyancy
+            damping: damping, motionType: immovable ? .staticBody : .dynamicBody, materialIndex: 0,
+            isGravityEnabled: gravity, isCollisionEnabled: collide, startsAwake: !immovable, isDragEnabled: drag, buoyancyRatio: buoyancy
         )
     }
 
@@ -104,7 +104,12 @@ final class SourceSwiftIVPTests: XCTestCase {
     private func floor(halfWidth: Float = 4000) throws -> SourceDeterministicPhysicsStaticScene {
         let ground = try crate(at: .init(0,0,-8), extent: .init(halfWidth,halfWidth,8))
         let hull = ground.shape.parts[0]
-        let faces = try hull.triangles.map {
+        // The native convex builder triangulates the floor top from
+        // (+x,-y) to (-x,+y). A sliding contact can cross that diagonal.
+        var triangles = hull.triangles
+        triangles[2] = try .init(first:5,second:6,third:7,materialIndex:0)
+        triangles[3] = try .init(first:7,second:4,third:5,materialIndex:0)
+        let faces = try triangles.map {
             try SourceDeterministicPhysicsStaticTriangle(first: $0.first, second: $0.second,
                                                         third: $0.third, materialIndex: 0)
         }
@@ -282,11 +287,21 @@ final class SourceSwiftIVPTests: XCTestCase {
                     XCTAssertEqual(env.latestContacts.count,2)
                     XCTAssertEqual(w.z,-321.28839,accuracy:0.05)
                 }
+                if kind == 15 {
+                    XCTAssertEqual(a.isSleeping,tick >= 142)
+                    if tick == 7 { XCTAssertEqual(v.z,-0.5808,accuracy:0.001) }
+                    if tick == 8 {
+                        XCTAssertEqual(v.x,157.3309,accuracy:0.001)
+                        XCTAssertEqual(w.x,-44.4255,accuracy:0.002)
+                    }
+                }
                 if kind == 15 && tick == 3 {
                     XCTAssertEqual(env.latestContacts.count,3)
                     XCTAssertEqual(v.x,165.55533,accuracy:0.005)
                     XCTAssertEqual(w.x,74.42142,accuracy:0.02)
                 }
+                if kind == 2 { XCTAssertEqual(a.isSleeping,tick >= 112) }
+                if kind == 13 || kind == 14 { XCTAssertEqual(a.isSleeping,tick >= 94) }
                 if kind == 3 && tick == 71 { XCTAssertEqual(v.z,-300.84882,accuracy:0.01) }
                 if kind == 3 && tick == 72 { XCTAssertEqual(v.z,-251.7059,accuracy:0.01) }
                 if tick == 160 {
@@ -374,6 +389,118 @@ final class SourceSwiftIVPTests: XCTestCase {
             }
         }
         if let path = ProcessInfo.processInfo.environment["IVP_CONTACT_CSV"] {
+            try csv.write(toFile:path,atomically:true,encoding:.utf8)
+        }
+    }
+
+    func testNativeConstraintSystems() throws {
+        typealias V = SourceVector3
+        var csv = "case,step,px,py,pz,vx,vy,vz,wx,wy,wz,qx,qy,qz,qw,sleep,contacts\n"
+        for pass in 0..<9 {
+            let env = World(staticCollisionScene: pass == 6 ? try floor(halfWidth:2000) : nil, useNativeIVP:true)
+            var objects = [SourcePhysicsBodyCreationCommand]()
+            for k in 0..<(pass < 3 ? 2 : 3) {
+                var p = V(Float(24*k),0,48), v = V.zero, w = V.zero
+                switch (pass,k) {
+                case (0,1): v = V(0,70,-25); w = V(5,10,20)
+                case (1,1): v = V(60,25,0)
+                case (2,1): v.x = 75
+                case (3,2): v = V(80,20,-15)
+                case (5,_): p.x = Float(32*k); if k == 0 { v.x = 900 }
+                case (6,_): p = V(0,0,8.5 + 16.5*Float(k))
+                case (7,2): v = V(0,45,0)
+                default: break
+                }
+                let fixed = pass == 8 && k == 0
+                objects.append(try crate(at:p,velocity:v,angular:w,gravity:pass == 6 || (pass == 8 && k > 0),
+                                         drag:false,number:10+k,immovable:fixed))
+            }
+            var actions = objects.map { SourcePhysicsCommandPayload.createBody($0) }
+            func fix(_ i: Int) throws {
+                actions.append(.createFixedConstraint(try .init(constraintID:.init(rawValue:UInt64(i+1)),
+                    referenceBodyID:objects[i].bodyID, attachedBodyID:objects[i+1].bodyID)))
+            }
+            func rope(_ i: Int, _ low: Float, _ high: Float, _ a: V = .zero, _ b: V = .zero) throws {
+                actions.append(.createLengthConstraint(try .init(constraintID:.init(rawValue:UInt64(i+1)),
+                    reference:.init(bodyID:objects[i].bodyID,kind:.body,localAnchor:a),
+                    attached:.init(bodyID:objects[i+1].bodyID,kind:.body,localAnchor:b),
+                    minimumLength:low,maximumLength:high)))
+            }
+            switch pass {
+            case 0: try fix(0)
+            case 1: try rope(0,18,18,V(3,4,0),V(-3,4,0))
+            case 2: try rope(0,12,30)
+            case 3: try fix(0); try rope(1,24,24)
+            case 7: try fix(0); try fix(1)
+            case 8: try rope(0,24,24); try rope(1,24,24)
+            default: break
+            }
+            _ = try env.execute(.init(commands:actions.enumerated().map {
+                .init(sequence:UInt64($0.offset+1),payload:$0.element)
+            }))
+            for tick: UInt64 in 1...120 {
+                let frame = try env.execute(.init(commands:[
+                    .init(sequence:UInt64(actions.count)+tick,payload:.simulate(.init(simulationTick:tick)))
+                ]))
+                for (k,object) in objects.enumerated() {
+                    let b = try XCTUnwrap(frame.bodies.first { $0.bodyID == object.bodyID })
+                    let p = b.transform.origin, v = b.linearVelocity, w = b.angularVelocity
+                    let q = SourcePhysicsConstraintQuaternion(b.transform.angles)
+                    let values = [p.x,p.y,p.z,v.x,v.y,v.z,w.x,w.y,w.z,q.x,q.y,q.z,q.w]
+                    XCTAssertTrue(values.allSatisfy(\.isFinite))
+                    // Independent native checkpoints from systems.cpp.
+                    switch (pass,k,tick) {
+                    case (0,0,1):
+                        XCTAssertEqual(v.y,7.51562452,accuracy:0.001)
+                        XCTAssertEqual(w.z,131.228226,accuracy:0.001)
+                    case (1,0,1):
+                        XCTAssertEqual(v.x,21.769777,accuracy:0.001)
+                        XCTAssertEqual(w.z,-117.049965,accuracy:0.001)
+                    case (1,0,70):
+                        XCTAssertEqual(v.x,36.3323135,accuracy:0.01)
+                        XCTAssertEqual(v.y,-0.9582777,accuracy:0.01)
+                        XCTAssertEqual(env.latestContacts.count,2)
+                    case (2,0,5): XCTAssertEqual(v.x,0)
+                    case (2,0,6): XCTAssertEqual(v.x,37.4267616,accuracy:0.001)
+                    case (3,_,1): XCTAssertEqual(v.x,[Float(0),39.9218788,40.078125][k],accuracy:0.001)
+                    case (3,1,56):
+                        XCTAssertEqual(p.x,49.092,accuracy:0.005)
+                        XCTAssertEqual(v.x,28.985,accuracy:0.01)
+                        XCTAssertEqual(w.z,44.426,accuracy:0.02)
+                    case (4,_,_): XCTAssertEqual(b.isSleeping,tick >= [UInt64(32),88,40][k])
+                    case (5,0,2):
+                        XCTAssertEqual(p.x,19.24046,accuracy:0.001)
+                        XCTAssertEqual(v.x,279.9159,accuracy:0.2)
+                    case (5,2,3): XCTAssertEqual(v.x,430.56894,accuracy:0.3)
+                    case (6,_,_):
+                        XCTAssertEqual(b.isSleeping,frame.bodies.first?.isSleeping)
+                        XCTAssertEqual(p.z,8.5+16.5*Float(k),accuracy:1)
+                        if tick == 1 { XCTAssertEqual(env.latestContacts.count,2) }
+                        if tick == 2 { XCTAssertEqual(env.latestContacts.count,5) }
+                        if tick >= 57 { XCTAssertTrue(b.isSleeping) }
+                        if tick == 120 { XCTAssertEqual(env.latestContacts.count,10) }
+                    case (7,1,1):
+                        XCTAssertEqual(v.y,5.13898993,accuracy:0.001)
+                        XCTAssertEqual(w.z,82.8927231,accuracy:0.001)
+                    case (7,0,120):
+                        XCTAssertEqual(p.x,22.7421627,accuracy:0.001)
+                        XCTAssertEqual(p.y,3.02626109,accuracy:0.001)
+                    case (8,0,_): XCTAssertEqual(p,V(0,0,48))
+                    case (8,1,120), (8,2,120):
+                        XCTAssertEqual(p.x,k == 1 ? 23.61910 : 43.58016,accuracy:0.002)
+                        XCTAssertEqual(p.z,k == 1 ? 43.2282 : 29.90248,accuracy:0.002)
+                    default: break
+                    }
+                    if pass == 5 && k == 0 {
+                        let sum = frame.bodies.reduce(V.zero) { $0+$1.linearVelocity }
+                        XCTAssertLessThan((sum-V(900,0,0)).length,0.005)
+                    }
+                    csv += "\(pass*10+k),\(tick)," + values.map { String($0) }.joined(separator:",")
+                    csv += ",\(b.isSleeping ? 1 : 0),\(env.latestContacts.count)\n"
+                }
+            }
+        }
+        if let path = ProcessInfo.processInfo.environment["IVP_SYSTEMS_CSV"] {
             try csv.write(toFile:path,atomically:true,encoding:.utf8)
         }
     }
@@ -552,6 +679,64 @@ final class SourceSwiftIVPTests: XCTestCase {
         XCTAssertEqual(body.linearVelocity.x, 1000 * (1 - area / 12 * 25.4 * 0.015), accuracy: 0.001)
         XCTAssertLessThan(body.angularVelocity.z, 90)
         XCTAssertGreaterThan(body.angularVelocity.z, 89)
+    }
+
+    func testCoupledSleepRollbackAndWake() throws {
+        let env = World(useNativeIVP:true)
+        let a = try crate(at:.zero,gravity:false,drag:false,number:10)
+        let b = try crate(at:.init(24,0,0),gravity:false,drag:false,number:11)
+        let weld = try SourcePhysicsFixedConstraintCreationCommand(constraintID:.init(rawValue:1),
+            referenceBodyID:a.bodyID,attachedBodyID:b.bodyID)
+        _ = try env.execute(.init(commands:[
+            .init(sequence:1,payload:.createBody(a)), .init(sequence:2,payload:.createBody(b)),
+            .init(sequence:3,payload:.createFixedConstraint(weld))
+        ]))
+        for tick: UInt64 in 1...39 {
+            let frame = try env.execute(.init(commands:[
+                .init(sequence:3+tick,payload:.simulate(.init(simulationTick:tick)))
+            ]))
+            XCTAssertFalse(frame.bodies.contains(where:{ $0.isSleeping }))
+        }
+        XCTAssertThrowsError(try env.execute(.init(commands:[
+            .init(sequence:43,payload:.simulate(.init(simulationTick:40))),
+            .init(sequence:44,payload:.createBody(a))
+        ])))
+        let asleep = try env.execute(.init(commands:[
+            .init(sequence:43,payload:.simulate(.init(simulationTick:40)))
+        ]))
+        XCTAssertTrue(asleep.bodies.allSatisfy { $0.isSleeping })
+        let moving = try env.execute(.init(commands:[
+            .init(sequence:44,payload:.mutateBody(try .init(bodyID:b.bodyID,mutation:.setLinearVelocity(.init(20,0,0))))),
+            .init(sequence:45,payload:.simulate(.init(simulationTick:41)))
+        ]))
+        XCTAssertEqual(moving.bodies.count,2)
+        for core in moving.bodies {
+            XCTAssertFalse(core.isSleeping)
+            XCTAssertEqual(core.linearVelocity.x,10,accuracy:0.001)
+        }
+    }
+
+    func testRemovingSleepingSupportWakesPile() throws {
+        let env = World(staticCollisionScene:try floor(halfWidth:2000),useNativeIVP:true)
+        let boxes = try (0..<3).map { try crate(at:.init(0,0,8.5+16.5*Float($0)),drag:false,number:10+$0) }
+        _ = try env.execute(.init(commands:boxes.enumerated().map {
+            .init(sequence:UInt64($0.offset+1),payload:.createBody($0.element))
+        }))
+        for tick: UInt64 in 1...100 {
+            let frame = try env.execute(.init(commands:[
+                .init(sequence:3+tick,payload:.simulate(.init(simulationTick:tick)))
+            ]))
+            if tick == 100 { XCTAssertTrue(frame.bodies.allSatisfy { $0.isSleeping }) }
+        }
+        let fall = try env.execute(.init(commands:[
+            .init(sequence:104,payload:.deleteBody(.init(bodyID:boxes[0].bodyID))),
+            .init(sequence:105,payload:.simulate(.init(simulationTick:101)))
+        ]))
+        XCTAssertEqual(fall.bodies.count,2)
+        for b in fall.bodies {
+            XCTAssertFalse(b.isSleeping)
+            XCTAssertLessThan(b.linearVelocity.z,-10)
+        }
     }
 
     func testGravityToggleLocalSpinAndRollback() throws {

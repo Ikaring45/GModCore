@@ -210,6 +210,59 @@ extension SourceSwiftDynamics {
         return next.gap <= tolerance ? (t,next) : nil
     }
 
+    // IVP_3D_Solver_PK_KK. Follow the normal from a moving edge to a
+    // vertex. An adjacent edge of that vertex can become the new witness
+    // without either end of the sweep crossing real_coll_dist.
+    private static func edgeTransition(_ a: Ledge, _ b: Ledge, _ fa: Trajectory, _ fb: Trajectory,
+                                       _ initial: PairFeature) -> (Float,PairFeature)? {
+        let onB = initial.owner == 1
+        let vertex = onB ? b : a, edge = onB ? a : b
+        let fp = onB ? fb : fa, fk = onB ? fa : fb
+        let axis = onB ? initial.n : -initial.n
+        let p = fp.pose.inverse.rotate(initial.point-fp.center)
+        let k = fk.pose.inverse.rotate((initial.point-fk.center)-axis*initial.gap)
+        guard edge.radius > 0, initial.gap > 0,
+              let id = vertex.points.firstIndex(where:{ ($0-p).lengthSquared < 1e-6 }),
+              !edge.points.contains(where:{ ($0-k).lengthSquared < 1e-6 }) else { return nil }
+        let threshold = -0.3 * min(initial.gap,tolerance)/edge.radius
+        let corner = vertex.points[id]
+        var end: Float = 1
+        for (i,j) in edge.segments {
+            let origin = edge.points[i], line = edge.points[j]-origin
+            guard line.lengthSquared > 1e-12 else { continue }
+            let u = line/line.length
+            let along = u.dot(k-origin)
+            guard along > 0 && along < line.length,
+                  (k-origin-u*along).lengthSquared < 1e-6 else { continue }
+            for incident in vertex.adjacency[id] where incident.lengthSquared > 1e-12 {
+                let ray = incident/incident.length
+                func value(_ time: Float) -> Float {
+                    let qp = fp.orientation(time), qk = fk.orientation(time)
+                    let direction = qk.rotate(u)
+                    let delta = (fp.center-fk.center) + (fp.delta-fk.delta)*time
+                                + (qp.rotate(corner)-qk.rotate(origin))
+                    let normal = delta-direction*direction.dot(delta)
+                    guard normal.lengthSquared > 1e-12 else { return 0 }
+                    return normal.dot(qp.rotate(ray))/normal.length
+                }
+                guard value(0) > threshold, value(end) <= threshold else { continue }
+                var start: Float = 0
+                for _ in 0..<20 {
+                    let m = (start+end)*0.5
+                    if value(m) > threshold { start = m } else { end = m }
+                }
+            }
+        }
+        guard end < 1 else { return nil }
+        let next = feature(a,b,fa,fb,time:end,reach:tolerance+0.001)
+        let speed = fa.delta.length+fb.delta.length+a.deviation*fa.angle+b.deviation*fb.angle
+        guard next.gap <= tolerance, next.gap > 0, speed > 1e-8 else { return nil }
+        let time = end + 0.1*max(0,next.gap-tolerance*0.1)/speed + 1e-7
+        guard time < 1 else { return nil }
+        let hit = feature(a,b,fa,fb,time:time,reach:tolerance+0.001)
+        return hit.gap < next.gap ? (time,hit) : nil
+    }
+
     // The separating axis at the current time provides a conservative
     // lower bound for advancement. Include both tips' angular speeds, so a
     // rotating body with zero centre velocity can still schedule an event.
@@ -217,15 +270,18 @@ extension SourceSwiftDynamics {
                           previous: Bool) -> (Float,PairFeature)? {
         let rotational = a.radius * fa.angle + b.radius * fb.angle
         var initial: PairFeature?
+        var transition: (Float,PairFeature)?
         let relative = fb.delta - fa.delta
         var t: Float = 0
         let minGap = tolerance * 0.1
         var target = tolerance
         for _ in 0..<48 {
+            if let transition, transition.0 < t { return transition }
             let point = feature(a,b,fa,fb,time:t,reach:tolerance+0.001)
             if t == 0 && point.gap < tolerance + 0.0001 {
                 if !previous { return nil }
                 initial = point
+                transition = edgeTransition(a,b,fa,fb,point)
                 target = minGap
             }
             if point.gap <= target + 0.00003 {
@@ -234,12 +290,12 @@ extension SourceSwiftDynamics {
                 return (t,point)
             }
             let maxTravel = rotational - relative.dot(point.n)
-            guard maxTravel > 1e-7 else { return nil }
+            guard maxTravel > 1e-7 else { return transition }
             let advance = (point.gap - target) / maxTravel
             t += max(advance,0.000001)
             if t > 1 { break }
         }
-        return nil
+        return transition
     }
 
     // Preserve the local witnesses even while the bodies are separating.
@@ -265,7 +321,7 @@ extension SourceSwiftDynamics {
     // face is discarded once it leaves the face, even at a small plane gap.
     private static func retain(_ link: PairLink, _ a: [Ledge], _ b: [Ledge],
                                _ ca: V, _ cb: V, _ va: inout ImpactCore, _ vb: inout ImpactCore,
-                               _ dt: Float, _ material: SourcePhysicsContactMaterialCoefficients)
+                               _ dt: Float, _ material: SourcePhysicsContactMaterialCoefficients, gravity: Float)
                                -> ([PairAnchor],[PairFeature],Bool) {
         let qa = va.frame, qb = vb.frame
         var active = [PairAnchor](), hits = [PairFeature](), rows = [Row]()
@@ -286,12 +342,13 @@ extension SourceSwiftDynamics {
                 }
             }) else { continue }
             let n = (onB ? qa : qb).rotate(anchor.normal)
-            let middle = point - n * (offset * 0.5)
-            let impact = Impact(ra:qa.inverse.rotate(middle-ca)*inch,rb:qb.inverse.rotate(middle-cb)*inch,
+            // A point/face contact uses the actual vertex as the common
+            // application point, including its true lever arm for friction.
+            let impact = Impact(ra:qa.inverse.rotate(point-ca)*inch,rb:qb.inverse.rotate(point-cb)*inch,
                                 n:n,material:material)
             anchor.gap = gap
             active.append(anchor)
-            hits.append(.init(time:0,n:n,gap:gap,point:middle,owner:anchor.owner))
+            hits.append(.init(time:0,n:n,gap:gap,point:point,owner:anchor.owner))
             rows.append(.init(impact:impact,separation:gap))
         }
         let beforeA = va, beforeB = vb
@@ -306,14 +363,14 @@ extension SourceSwiftDynamics {
             _ = row.friction(&va,&vb,pressure:active[i].pressure * dt,spring:spring,
                              previous:&rows[i].tangent,dt:dt)
         }
-        solvePressure(&va,&vb,rows:&rows)
+        solvePressure(&va,&vb,rows:&rows,previous:active.map { $0.pressure },gravity:gravity)
         for i in rows.indices { active[i].pressure = rows[i].pressure / dt }
         return (active,hits,va.velocity != beforeA.velocity || vb.velocity != beforeB.velocity ||
                             va.spin != beforeA.spin || vb.spin != beforeB.spin)
     }
 
     static func pairStep(previousA: Body, previousB: Body, a: inout Body, b: inout Body,
-                         dt: Float, material: SourcePhysicsContactMaterialCoefficients) throws -> [PairFeature] {
+                         dt: Float, material: SourcePhysicsContactMaterialCoefficients, gravity: Float) throws -> [PairFeature] {
         func initial(_ old: Body) -> (V,Q) {
             if let p = old.ivpPhase, p.sampled == old.transform { return (p.center,p.orientation) }
             return (old.worldMassCenter,Q(old.transform.angles))
@@ -330,7 +387,7 @@ extension SourceSwiftDynamics {
         var changed = false
         if let link = previousA.ivpPair, link.first == a.bodyID, link.second == b.bodyID,
            previousB.ivpPair == link {
-            (anchors,result,changed) = retain(link,shapeA,shapeB,ca,cb,&va,&vb,dt,material)
+            (anchors,result,changed) = retain(link,shapeA,shapeB,ca,cb,&va,&vb,dt,material,gravity:gravity)
             if changed {
                 try va.store(&a)
                 try vb.store(&b)

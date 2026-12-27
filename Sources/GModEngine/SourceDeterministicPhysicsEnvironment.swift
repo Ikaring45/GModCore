@@ -338,6 +338,10 @@ public final class SourceDeterministicPhysicsEnvironment:
         var ivpPair: SourceSwiftDynamics.PairLink?
         var ivpFluid: SourceSwiftDynamics.FluidMemory?
         var ivpCalm: SourceSwiftDynamics.CalmState?
+        var ivpMovement: SourceSwiftDynamics.MovementSample?
+        var ivpFast = false
+        var ivpNeighbours = Set<SourcePhysicsBodyID>()
+        var ivpFriction: [SourcePhysicsBodyID:[SourceSwiftDynamics.ContactMemory]] = [:]
         var ivpPhase: SourceIVPPhase?
         var ivpDrag: SourceSwiftDynamics.DragBasis?
         #endif
@@ -853,6 +857,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         let savedRig = ivp?.rig
         #if !canImport(PADIVP)
         let savedBrushes = ivp?.simulatedBrushes
+        let savedClock = ivp?.movementClock
         #endif
         defer {
             if !committed {
@@ -861,6 +866,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                 ivp?.discardWorld()
                 #else
                 ivp?.simulatedBrushes = savedBrushes
+                if let savedClock { ivp?.movementClock = savedClock }
                 #endif
             }
         }
@@ -1055,6 +1061,20 @@ public final class SourceDeterministicPhysicsEnvironment:
                     removedNoCollide != nil else {
                     throw Error.missingConstraint(deletion.constraintID)
                 }
+                #if !canImport(PADIVP)
+                if ivp != nil {
+                    var endpoints = [SourcePhysicsBodyID]()
+                    if let c = removedFixed?.creation { endpoints = [c.referenceBodyID,c.attachedBodyID] }
+                    if let c = removedLength?.creation { endpoints = [c.reference.bodyID,c.attached.bodyID] }
+                    if let c = removedNoCollide?.creation { endpoints = [c.firstBodyID,c.secondBodyID] }
+                    for id in endpoints {
+                        if var b = candidateBodies[id] {
+                            wake(&b)
+                            candidateBodies[id] = b
+                        }
+                    }
+                }
+                #endif
                 candidateRetiredConstraintIDs.insert(deletion.constraintID)
 
             case let .simulate(simulate):
@@ -1174,7 +1194,7 @@ public final class SourceDeterministicPhysicsEnvironment:
             if body.isDynamic { wake(&body) }
         case let .setCollisionEnabled(enabled):
             #if !canImport(PADIVP)
-            if !enabled { body.ivpAnchors = []; body.ivpPair = nil; body.ivpFluid = nil }
+            if !enabled { body.ivpAnchors = []; body.ivpPair = nil; body.ivpNeighbours = []; body.ivpFriction = [:]; body.ivpFluid = nil }
             #endif
             body.isCollisionEnabled = enabled
             if body.isDynamic { wake(&body) }
@@ -1290,6 +1310,9 @@ public final class SourceDeterministicPhysicsEnvironment:
             #if !canImport(PADIVP)
             body.ivpAnchors = []
             body.ivpPair = nil
+            body.ivpNeighbours = []
+            body.ivpFriction = [:]
+            body.ivpCalm = nil
             body.ivpFluid = nil
             body.ivpPhase = nil
             #endif
@@ -1301,6 +1324,9 @@ public final class SourceDeterministicPhysicsEnvironment:
             #if !canImport(PADIVP)
             body.ivpAnchors = []
             body.ivpPair = nil
+            body.ivpNeighbours = []
+            body.ivpFriction = [:]
+            body.ivpCalm = nil
             body.ivpPhase = nil
             #endif
             body.transform.angles = angles
@@ -1381,6 +1407,54 @@ public final class SourceDeterministicPhysicsEnvironment:
         }
         #endif
         #if !canImport(PADIVP)
+        let excluded = Set(noCollideConstraints.values.map { BodyPair($0.creation.firstBodyID,$0.creation.secondBodyID) })
+        let bridges = try ivp?.bridges(bodies,ids:orderedIDs,dt:delta,allowed:{ !excluded.contains(BodyPair($0,$1)) }) ?? []
+        var connections = bridges.map { ($0.a,$0.b) }
+        if let ivp {
+            for id in orderedIDs {
+                guard let body = bodies[id], body.isCollisionEnabled else { continue }
+                // Removed, disabled and teleported supports can no longer
+                // carry a sleeping load. Wake its remaining component now.
+                for other in body.ivpNeighbours {
+                    guard let partner = bodies[other], partner.isDynamic, partner.isCollisionEnabled,
+                          partner.ivpNeighbours.contains(id), !excluded.contains(BodyPair(id,other)),
+                          ivp.allows(id,other) else {
+                        if var b = bodies[id], b.isSleeping {
+                            wake(&b)
+                            bodies[id] = b
+                        }
+                        continue
+                    }
+                    if Self.bodyIDPrecedes(id,other) { connections.append((id,other)) }
+                }
+            }
+        }
+        let units = ivp?.beginUnits(&bodies,ids:orderedIDs,fixed:fixedConstraints,length:lengthConstraints,
+                                    edges:connections,dt:delta) ?? []
+        var controlled = Set<SourcePhysicsBodyID>()
+        if let ivp, !fixedConstraints.isEmpty || !lengthConstraints.isEmpty {
+            for item in fixedConstraints.values {
+                controlled.insert(item.creation.referenceBodyID)
+                controlled.insert(item.creation.attachedBodyID)
+            }
+            for item in lengthConstraints.values {
+                controlled.insert(item.creation.reference.bodyID)
+                controlled.insert(item.creation.attached.bodyID)
+            }
+            for id in orderedIDs where controlled.contains(id) {
+                guard var b = bodies[id], b.isDynamic && !b.isSleeping else { continue }
+                b.linearVelocity += b.accumulatedCenterForce * (delta / b.massProperties.massKilograms)
+                b.angularVelocity += inverseInertiaLocalMultiply(body:b,worldVector:b.accumulatedCenterTorque)
+                    * (delta * 180 / Float.pi)
+                b.accumulatedCenterForce = .zero
+                b.accumulatedCenterTorque = .zero
+                let saved = b.ivpPhase.flatMap { $0.sampled == b.transform ? $0 : nil }
+                ivp.applyControllers(&b,center:saved?.center ?? b.worldMassCenter,
+                                     pose:saved?.orientation ?? .init(b.transform.angles),dt:delta)
+                bodies[id] = b
+            }
+            try ivp.solveHavana(&bodies,fixed:fixedConstraints,length:lengthConstraints,dt:delta)
+        }
         let before = ivp != nil && bodies.count > 1 ? bodies : [:]
         var resolvedFaces = [SourcePhysicsBodyID: [Contact]]()
         #endif
@@ -1451,7 +1525,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                 }
                 #if !canImport(PADIVP)
                 if let ivp {
-                    try ivp.advanceCore(&body, dt: delta, bodies: bodies)
+                    try ivp.advanceCore(&body, dt: delta, bodies: bodies, controlled:controlled.contains(bodyID))
                     if body.isCollisionEnabled, let hits = try integrateWorldFaces(&body, previous:initialBody, dt:delta) {
                         resolvedFaces[bodyID] = hits
                         body.simulationTick = simulationTick
@@ -1487,21 +1561,38 @@ public final class SourceDeterministicPhysicsEnvironment:
         })
         #if !canImport(PADIVP)
         var impactPairs = [Contact]()
-        try sweepPairs(from: before, bodies: &bodies, ids: orderedIDs, ignored: excludedPairs,
+        let shared = Set(bridges.map { BodyPair($0.a,$0.b) })
+        try sweepPairs(from: before, bodies: &bodies, ids: orderedIDs, ignored: excludedPairs.union(shared),
                        continuous: &continuousContacts, resolved:&impactPairs, dt: delta)
+        for id in orderedIDs where before[id]?.ivpFriction.isEmpty == false { bodies[id]?.ivpFriction = [:] }
+        if !bridges.isEmpty, let ivp {
+            func cell(_ i: SourcePhysicsBodyID,_ j: SourcePhysicsBodyID,
+                      _ p: SourceVector3,_ n: SourceVector3,_ surface: Int?) -> Contact {
+                Contact(firstBodyID:i,secondBodyID:j,firstMaterialIndex:before[i]?.materialIndex ?? surface,
+                        secondMaterialIndex:before[j]?.materialIndex,normal:n,position:p,penetration:0)
+            }
+            try ivp.solveBridges(bridges,bodies:&bodies,before:before,dt:delta,coefficients:{ i,j,surface in
+                guard let first = i ?? self.staticCollisionScene?.bodyID else { throw SourceSwiftDynamics.Failure.invalidStep }
+                return try self.contactMaterialCoefficients(for:cell(first,j,.zero,.zero,surface))
+            },record:{ i,j,face in
+                impactPairs.append(cell(i,j,face.position,face.normal,nil))
+            })
+        }
         let solvedPairs = Set(impactPairs.map { BodyPair($0.firstBodyID,$0.secondBodyID) })
         #endif
         for iteration in 0 ..< configuration.contactSolverIterations {
-            try solveFixedConstraints(
-                &fixedConstraints,
-                bodies: &bodies,
-                supportedBodies: &supportedBodies
-            )
-            try solveLengthConstraints(
-                &lengthConstraints,
-                bodies: &bodies,
-                supportedBodies: &supportedBodies
-            )
+            if ivp == nil {
+                try solveFixedConstraints(
+                    &fixedConstraints,
+                    bodies: &bodies,
+                    supportedBodies: &supportedBodies
+                )
+                try solveLengthConstraints(
+                    &lengthConstraints,
+                    bodies: &bodies,
+                    supportedBodies: &supportedBodies
+                )
+            }
             #if !canImport(PADIVP)
             // Feed world event corrections back through the articulation
             // even if this iteration has no body/body contact.
@@ -1532,6 +1623,16 @@ public final class SourceDeterministicPhysicsEnvironment:
             if !solvedPairs.isEmpty {
                 contacts.removeAll { solvedPairs.contains(BodyPair($0.firstBodyID,$0.secondBodyID)) }
             }
+            if let ivp {
+                // The broad phase uses friction_dist for carrying existing
+                // contacts. New free-core impacts start at min_coll_dists.
+                let figure = ivp.rig.figure.first?.body.bodyID.entityIdentity
+                contacts.removeAll { c in
+                    c.penetration > 0 && c.penetration < SourceSwiftDynamics.tolerance &&
+                    c.firstBodyID.entityIdentity != figure && c.secondBodyID.entityIdentity != figure &&
+                    bodies[c.firstBodyID]?.isDynamic == true && bodies[c.secondBodyID]?.isDynamic == true
+                }
+            }
             if ivp != nil, let world = staticCollisionScene?.bodyID {
                 contacts.removeAll { c in
                     guard c.firstBodyID == world else { return false }
@@ -1546,7 +1647,7 @@ public final class SourceDeterministicPhysicsEnvironment:
             #endif
             if iteration == 0 { firstIterationContacts = contacts }
             guard !contacts.isEmpty else {
-                if fixedConstraints.isEmpty, lengthConstraints.isEmpty { break }
+                if ivp != nil || (fixedConstraints.isEmpty && lengthConstraints.isEmpty) { break }
                 continue
             }
             for contact in contacts {
@@ -1566,6 +1667,23 @@ public final class SourceDeterministicPhysicsEnvironment:
 
         #if !canImport(PADIVP)
         firstIterationContacts.append(contentsOf:impactPairs)
+        if let ivp {
+            var linked = [SourcePhysicsBodyID:Set<SourcePhysicsBodyID>]()
+            for contact in firstIterationContacts {
+                let i = contact.firstBodyID, j = contact.secondBodyID
+                guard bodies[i]?.isDynamic == true, bodies[j]?.isDynamic == true else { continue }
+                linked[i,default:[]].insert(j)
+                linked[j,default:[]].insert(i)
+            }
+            for id in orderedIDs where bodies[id]?.isDynamic == true {
+                if bodies[id]?.isSleeping == true { continue }
+                let old = bodies[id]?.ivpNeighbours ?? []
+                let new = linked[id] ?? []
+                if !old.isSubset(of:new) { bodies[id]?.ivpCalm?.resetTime(ivp.movementClock.time) }
+                bodies[id]?.ivpNeighbours = new
+            }
+            ivp.finishUnits(units,bodies:&bodies)
+        }
         for id in orderedIDs {
             guard let cells = resolvedFaces[id] else { continue }
             firstIterationContacts.append(contentsOf: cells)
@@ -1585,10 +1703,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         for bodyID in orderedIDs {
             guard var body = bodies[bodyID] else { continue }
             body.simulationTick = simulationTick
-            updateSleep(
-                body: &body,
-                isSupported: supportedBodies.contains(bodyID), dt: delta
-            )
+            if ivp == nil { updateSleep(body:&body,isSupported:supportedBodies.contains(bodyID)) }
             bodies[bodyID] = body
         }
 
@@ -2068,7 +2183,7 @@ public final class SourceDeterministicPhysicsEnvironment:
             Contact(firstBodyID: scene.bodyID, secondBodyID:id, firstMaterialIndex:surface,
                     secondMaterialIndex:material, normal:normal, position:point, penetration:0)
         }
-        let active = try Solver.stepContacts(&body,start:previous,patches:patches,dt:dt) { surface in
+        let active = try Solver.stepContacts(&body,start:previous,patches:patches,gravity:configuration.gravity.length*Solver.inch,dt:dt) { surface in
             try contactMaterialCoefficients(for:contact(surface,.zero,.zero))
         }
         guard active else { return nil }
@@ -2100,7 +2215,7 @@ public final class SourceDeterministicPhysicsEnvironment:
             let delta = ivp.inlineSolids[id] == nil ? b.transform.origin - a.transform.origin : b.linearVelocity * dt
             origin[id] = b.transform.origin - delta
             travel[id] = delta
-            if a.ivpPair != nil || delta.lengthSquared > 0.0625 || b.angularVelocity.lengthSquared * dt * dt > 0.01 { moved = true }
+            if a.ivpPair != nil || delta.lengthSquared > 1e-8 || b.angularVelocity.lengthSquared * dt * dt > 1e-6 { moved = true }
         }
         guard moved else { return }
         var entries = [SourcePhysicsDynamicBroadphaseEntry]()
@@ -2126,27 +2241,29 @@ public final class SourceDeterministicPhysicsEnvironment:
                   let boundsA = finalBounds[i], let boundsB = finalBounds[j],
                   !ignored.contains(BodyPair(i,j)), ivp.allows(i,j) else { continue }
             let retained = a.ivpPair?.second == j && b.ivpPair?.first == i
+            let figure = ivp.rig.figure.first?.body.bodyID.entityIdentity
+            let free = i.entityIdentity != figure && j.entityIdentity != figure
+            let sweep = free && ((da-db).lengthSquared > 1e-8 ||
+                max(a.angularVelocity.lengthSquared,b.angularVelocity.lengthSquared)*dt*dt > 1e-6)
             // Free cores can rotate through each other with zero translation.
             // Contact islands already resting on another surface stay in the
             // coupled host solve below.
             if a.isDynamic, b.isDynamic, var x = bodies[i], var y = bodies[j],
                x.ivpAnchors.isEmpty, y.ivpAnchors.isEmpty,
                x.creation.shape.topology == .convexParts, y.creation.shape.topology == .convexParts,
-               retained || (da-db).lengthSquared > collisionGap * collisionGap ||
+               retained || sweep || (da-db).lengthSquared > collisionGap * collisionGap ||
                 max(x.angularVelocity.lengthSquared,y.angularVelocity.lengthSquared) * dt * dt > 1 {
                 let startA = makeWorldShape(body:a).bounds
                 let startB = makeWorldShape(body:b).bounds
                 let rotating = max(x.angularVelocity.lengthSquared,y.angularVelocity.lengthSquared) * dt * dt > 1
-                let figure = ivp.rig.figure.first?.body.bodyID.entityIdentity
-                let freeRotation = rotating && i.entityIdentity != figure && j.entityIdentity != figure
-                if retained || freeRotation || !startA.expanded(SourceSwiftDynamics.tolerance).intersects(startB) {
+                if retained || sweep || (rotating && free) || !startA.expanded(SourceSwiftDynamics.tolerance).intersects(startB) {
                     func cell(_ n: V, _ p: V) -> Contact {
                         Contact(firstBodyID:i,secondBodyID:j,firstMaterialIndex:a.materialIndex,
                                 secondMaterialIndex:b.materialIndex,normal:n,position:p,penetration:0)
                     }
                     let coeff = try contactMaterialCoefficients(for:cell(.zero,.zero))
                     let events = try SourceSwiftDynamics.pairStep(previousA:a,previousB:b,a:&x,b:&y,
-                        dt:dt,material:coeff)
+                        dt:dt,material:coeff,gravity:configuration.gravity.length*SourceSwiftDynamics.inch)
                     if let first = events.first {
                         impacts.append((first.time,i,j,x,y,events.map { cell($0.n,$0.point) }))
                         continue
@@ -3064,23 +3181,8 @@ public final class SourceDeterministicPhysicsEnvironment:
         body.settledTicks = 0
     }
 
-    private func updateSleep(body: inout BodyState, isSupported: Bool, dt: Float) {
+    private func updateSleep(body: inout BodyState, isSupported: Bool) {
         guard body.isDynamic, !body.isSleeping else { return }
-        #if !canImport(PADIVP)
-        if let ivp {
-            var state = body.ivpCalm ?? .init(body)
-            let wheels = body.bodyID == ivp.rig.car?.body.bodyID && ivp.rig.wheels.contains { $0.normalForce > 0 }
-            if state.calm(body, dt: dt),
-               isSupported || wheels || !body.isGravityEnabled {
-                body.isSleeping = true
-                body.linearVelocity = .zero
-                body.angularVelocity = .zero
-                body.ivpPhase = nil
-                body.ivpCalm = nil
-            } else { body.ivpCalm = state }
-            return
-        }
-        #endif
         let linearLimitSquared = configuration.sleepLinearSpeed *
             configuration.sleepLinearSpeed
         let angularLimitSquared = configuration.sleepAngularSpeedDegrees *

@@ -4,7 +4,7 @@ import Foundation
 extension SourceSwiftDynamics {
     // The narrow phase retains the two features, not the centre of a set
     // of equal support points. Arms are relative to the core's mass centre.
-    struct Facet {
+    struct Facet: Equatable {
         let a, b, c: V
         func contains(_ p: V, normal: V) -> Bool {
             let ab = cross(b-a,p-a).dot(normal)
@@ -30,6 +30,9 @@ extension SourceSwiftDynamics {
         let normal: V
         let distance: Float
         let surface: Int?
+        var facet: Facet?
+        var expired = false
+        var loadedSteps = 0
         var spring = V.zero
         var lastPressure: Float = 0
         var elapsed: Float?
@@ -50,32 +53,23 @@ extension SourceSwiftDynamics {
         var tangent = V.zero
     }
 
-    static func solvePressure(_ a: inout ImpactCore, _ b: inout ImpactCore, rows: inout [Row]) {
+    static func solvePressure(_ a: inout ImpactCore, _ b: inout ImpactCore,
+                              rows: inout [Row], previous: [Float], gravity: Float) {
         guard !rows.isEmpty else { return }
-        for _ in 0..<16 {
-            var change: Float = 0
-            for i in rows.indices {
-                let contact = rows[i].impact
-                let n = contact.n
-                let response = contact.response(a,b,n).dot(n)
-                guard response > 0 else { continue }
-                let gap = (frictionDistance - rows[i].separation) * inch
-                let desired = gap * (gap < 0 ? 20 : 1)
-                let speed = contact.velocity(a,b).dot(n)
-                let old = rows[i].pressure
-                let new = max(0,old + (desired - speed) / response)
-                rows[i].pressure = new
-                contact.push(&a,&b,n * (new - old))
-                change += abs(new - old)
-            }
-            if change < 1e-6 { break }
+        let contacts = rows.indices.map { i in
+            PressureRow(i:0,j:1,impact:rows[i].impact,gap:rows[i].separation,wasActive:previous[i] > 0)
         }
+        var cores = [a,b]
+        let solution = contactPressures(&cores,contacts,gravity:gravity)
+        a = cores[0]
+        b = cores[1]
+        for i in rows.indices { rows[i].pressure = solution[i] }
     }
 
     // Maintain nonnegative contact pressure and retain the displacement of
     // a stuck friction point across PSIs. A separating point cannot pull.
     static func maintain(_ motion: inout ImpactCore, _ contacts: inout [Anchor],
-                         rows: inout [Row], incoming: ImpactCore, dt: Float) {
+                         rows: inout [Row], incoming: ImpactCore, dt: Float, gravity: Float) {
         guard !rows.isEmpty else { return }
         var floor = ImpactCore()
         // IVP_Friction_System::fs_recalc_all_contact_points and the
@@ -125,7 +119,19 @@ extension SourceSwiftDynamics {
             contacts[i].storedEnergy = stored
         }
         excess += max(0,change)
-        solvePressure(&floor,&motion,rows:&rows)
+        // IVP applies the preceding PSI's tangential impulse before
+        // reorder_mindists_for_complex retires expired triangle contacts.
+        for i in contacts.indices.reversed() where contacts[i].expired {
+            contacts.remove(at:i)
+            rows.remove(at:i)
+        }
+        let order = contacts.indices.sorted { contacts[$0].loadedSteps > contacts[$1].loadedSteps }
+        var sorted = order.map { rows[$0] }
+        solvePressure(&floor,&motion,rows:&sorted,previous:order.map { contacts[$0].lastPressure },gravity:gravity)
+        for (k,i) in order.enumerated() {
+            rows[i].pressure = sorted[k].pressure
+            contacts[i].loadedSteps = rows[i].pressure > 0 ? contacts[i].loadedSteps+1 : 0
+        }
         for i in rows.indices {
             contacts[i].previousGap = rows[i].separation
             contacts[i].excess = 0
@@ -266,7 +272,7 @@ extension SourceSwiftDynamics {
     // Called with post-controller velocities and the unmodified start pose.
     // Return false for edge/edge candidates, so the host can run its SAT
     // sweep when no vertex intersects a finite face.
-    static func stepContacts(_ body: inout Body, start: Body, patches: [Patch],
+    static func stepContacts(_ body: inout Body, start: Body, patches: [Patch], gravity: Float,
                              dt: Float, coefficients: (Int?) throws -> SourcePhysicsContactMaterialCoefficients) throws -> Bool {
         let saved = start.ivpPhase.flatMap { $0.sampled == start.transform ? $0 : nil }
         let q = saved?.orientation ?? Q(start.transform.angles)
@@ -286,9 +292,12 @@ extension SourceSwiftDynamics {
             try Impact(ra:.zero,rb:anchor.arm * inch,n:anchor.normal,material:coefficients(anchor.surface))
         }
         if start.isCollisionEnabled {
-            for anchor in start.ivpAnchors {
+            for var anchor in start.ivpAnchors {
                 let point = center + q.rotate(anchor.arm)
                 let gap = point.dot(anchor.normal) - anchor.distance
+                // A vertex crossing the diagonal leaves this triangle.
+                // Rebuild its pressure and tangential history on the next hit.
+                anchor.expired = anchor.facet?.contains(point,normal:anchor.normal) == false
                 guard gap <= releaseDistance, gap >= -tolerance,
                       patches.contains(where: { anchor.matches($0) && $0.contains(point) }) else { continue }
                 contacts.append(anchor)
@@ -308,15 +317,19 @@ extension SourceSwiftDynamics {
                           !contacts.contains(where: { $0.arm == r && $0.matches(patch) }) else { continue }
                     let approach = motion.at(r * inch).dot(patch.normal)
                     guard approach < 0, approach > -keeperSpeed else { continue }
-                    let anchor = Anchor(arm:r,normal:patch.normal,distance:patch.distance,surface:patch.material)
+                    var anchor = Anchor(arm:r,normal:patch.normal,distance:patch.distance,surface:patch.material)
+                    anchor.facet = patch.facets.first { $0.contains(point,normal:patch.normal) }
                     contacts.append(anchor)
                     rows.append(try Row(impact:impact(anchor),separation:gap))
                 }
             }
         }
-        maintain(&motion,&contacts,rows:&rows,incoming:ImpactCore(start,orientation:q),dt:dt)
+        maintain(&motion,&contacts,rows:&rows,incoming:ImpactCore(start,orientation:q),dt:dt,gravity:gravity)
         var duration = dt
         var flight = try Trajectory(center,motion,duration:duration,inertia:inertia)
+        // The simulation unit samples movement before queued collisions
+        // alter the interpolation interval of the core.
+        body.ivpMovement = .init(point:center,start:q,end:flight.endPose)
         var count = 0
         let radius = vertices.reduce(Float(0)) { max($0,$1.length) }
         while duration > dt * 1e-6 && count < 12 {
@@ -340,6 +353,10 @@ extension SourceSwiftDynamics {
             if anchor.previousGap == nil && !contacts.isEmpty {
                 let average = contacts.reduce(V.zero) { $0 + $1.spring } / Float(contacts.count)
                 anchor.spring = average - anchor.normal * anchor.normal.dot(average)
+            }
+            let impactPoint = center+frame.rotate(anchor.arm)
+            if let patch = patches.first(where:anchor.matches) {
+                anchor.facet = patch.facets.first { $0.contains(impactPoint,normal:patch.normal) }
             }
             anchor.elapsed = duration
             contacts.insert(anchor,at:0)

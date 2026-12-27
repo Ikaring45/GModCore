@@ -19,12 +19,29 @@ extension SourceSwiftDynamics {
     static let sample: Float = 0.99
     static let inch: Float = 0.0254
 
-    // IVP_Core::calc_movement_state. Check translation and the swept
-    // distance at the outer radius. Keep the sampling stream per body so
-    // interleaved worlds and aborted batches cannot consume each other's RNG.
+    // IVP_Environment::must_perform_movement_check is shared by all active
+    // simulation units. An individual sleeping unit consumes no random value.
+    struct MovementClock: Equatable {
+        private var seed: UInt16 = 1
+        private var remaining = 10
+        var time: Double = 0
+        mutating func due() -> Bool {
+            remaining -= 1
+            guard remaining == 0 else { return false }
+            seed &*= 75
+            remaining = 15 + ((Int(seed) * 5) >> 16)
+            return true
+        }
+    }
+
+    struct MovementSample: Equatable {
+        let point: V
+        let start, end: Q
+    }
+
     struct CalmState: Equatable {
         struct Reference: Equatable {
-            let time: Double
+            var time: Double
             let point: V
             let q: Q
             func moved(_ other: Self, _ radius2: Float, _ distance: Float, _ angle: Float) -> Bool {
@@ -33,9 +50,6 @@ extension SourceSwiftDynamics {
                 return 2 * (1 - d*d) * radius2 > angle*angle
             }
         }
-        private var seed: UInt16 = 1
-        private var remaining = 10
-        private var time: Double = 0
         private var short: Reference?
         private var long: Reference?
         private let radius2: Float
@@ -49,26 +63,93 @@ extension SourceSwiftDynamics {
             radius2 = r * inch * inch
         }
 
-        mutating func calm(_ body: Body, dt: Float) -> Bool {
-            time += Double(dt)
-            remaining -= 1
-            if remaining != 0 { return false }
-            seed &*= 75
-            remaining = 15 + (Int(seed) * 5 >> 16)
-            // The native short reference pairs the last PSI position
-            // with the next PSI quaternion, before render interpolation.
-            let r: Reference
-            if let phase = body.ivpPhase, phase.sampled == body.transform {
-                r = Reference(time: time, point: (phase.center - body.linearVelocity * dt) * inch,
-                              q: phase.orientation)
-            } else {
-                r = Reference(time: time, point: body.worldMassCenter * inch, q: Q(body.transform.angles))
-            }
-            if let short, !short.moved(r, radius2, 0.01, 0.005) { return time - short.time > 0.3 }
-            short = r
-            if let long, !long.moved(r, radius2, 0.1, 0.2) { return time - long.time > 4 }
-            long = r
+        mutating func resetTime(_ time: Double) {
+            short?.time = time
+            long?.time = time
+        }
+
+        mutating func calm(_ b: Body, time: Double) -> Bool {
+            let p = b.ivpMovement
+            let point = (p?.point ?? b.worldMassCenter) * inch
+            let now = Reference(time:time,point:point,q:p?.end ?? Q(b.transform.angles))
+            if let short, !short.moved(now,radius2,0.01,0.005) { return time - short.time > 0.3 }
+            short = now
+            let previous = Reference(time:time,point:point,q:p?.start ?? now.q)
+            if let long, !long.moved(previous,radius2,0.1,0.2) { return time - long.time > 4 }
+            long = previous
             return false
+        }
+    }
+
+    // A static floor is a boundary, never an edge between two dynamic islands.
+    // Traverse in body order so the random check sequence is reproducible.
+    struct SimulationUnit {
+        var ids: [ID]
+        var check: Bool
+    }
+
+    func beginUnits(_ bodies: inout [ID:Body], ids: [ID],
+                    fixed: [CID:Host.FixedConstraintState], length: [CID:Host.LengthConstraintState],
+                    edges: [(ID,ID)], dt: Float) -> [SimulationUnit] {
+        movementClock.time += Double(dt)
+        var neighbours = [ID:[ID]]()
+        func connect(_ i: ID, _ j: ID) {
+            guard bodies[i]?.isDynamic == true, bodies[j]?.isDynamic == true else { return }
+            neighbours[i,default:[]].append(j)
+            neighbours[j,default:[]].append(i)
+        }
+        for c in fixed.values { connect(c.creation.referenceBodyID,c.creation.attachedBodyID) }
+        for c in length.values { connect(c.creation.reference.bodyID,c.creation.attached.bodyID) }
+        for link in rig.links { connect(link.parent,link.child) }
+        for (i,j) in edges { connect(i,j) }
+        var seen = Set<ID>()
+        var units = [SimulationUnit]()
+        for id in ids where bodies[id]?.isDynamic == true && seen.insert(id).inserted {
+            var group = [id], index = 0
+            while index < group.count {
+                for other in neighbours[group[index]] ?? [] where seen.insert(other).inserted {
+                    group.append(other)
+                }
+                index += 1
+            }
+            guard group.contains(where:{ bodies[$0]?.isSleeping == false }) else { continue }
+            let fast = group.contains { (bodies[$0]?.linearVelocity.lengthSquared ?? 0) * Self.inch * Self.inch > 1 }
+            let slowed = !fast && group.contains { bodies[$0]?.ivpFast == true }
+            for k in group {
+                guard var body = bodies[k] else { continue }
+                if body.isSleeping {
+                    body.isSleeping = false
+                    body.ivpCalm = nil
+                }
+                body.ivpFast = fast
+                if slowed { body.ivpCalm?.resetTime(movementClock.time) }
+                bodies[k] = body
+            }
+            units.append(.init(ids:group,check:movementClock.due()))
+        }
+        return units
+    }
+
+    func finishUnits(_ units: [SimulationUnit], bodies: inout [ID:Body]) {
+        for unit in units where unit.check {
+            var allCalm = true
+            for id in unit.ids {
+                guard var b = bodies[id] else { continue }
+                var state = b.ivpCalm ?? CalmState(b)
+                if !state.calm(b,time:movementClock.time) { allCalm = false }
+                b.ivpCalm = state
+                bodies[id] = b
+            }
+            if !allCalm { continue }
+            for id in unit.ids {
+                guard var b = bodies[id] else { continue }
+                b.isSleeping = true
+                b.linearVelocity = .zero
+                b.angularVelocity = .zero
+                b.ivpPhase = nil
+                b.ivpCalm = nil
+                bodies[id] = b
+            }
         }
     }
 
@@ -137,7 +218,7 @@ extension SourceSwiftDynamics {
         }
     }
 
-    func advanceCore(_ b: inout Body, dt: Float, bodies: [ID: Body]) throws {
+    func advanceCore(_ b: inout Body, dt: Float, bodies: [ID: Body], controlled: Bool) throws {
         var pose = Q(b.transform.angles)
         var center = b.worldMassCenter
         var exact = SIMD3<Double>(Double(center.x),Double(center.y),Double(center.z))
@@ -146,7 +227,7 @@ extension SourceSwiftDynamics {
             center = saved.center
             exact = saved.exactCenter
         }
-        if rig.links.isEmpty || b.bodyID.entityIdentity != rig.figure.first?.body.bodyID.entityIdentity {
+        if !controlled && (rig.links.isEmpty || b.bodyID.entityIdentity != rig.figure.first?.body.bodyID.entityIdentity) {
             applyControllers(&b, center: center, pose: pose, dt: dt)
         }
         if b.bodyID == rig.car?.body.bodyID {
@@ -184,6 +265,7 @@ extension SourceSwiftDynamics {
         guard b.transform.origin.lengthSquared.isFinite, b.angularVelocity.lengthSquared.isFinite else {
             throw Failure.invalidStep
         }
+        b.ivpMovement = .init(point:center,start:pose,end:next)
         b.ivpPhase = .init(sampled: b.transform, exactCenter: exact + displacement, orientation: next)
     }
 

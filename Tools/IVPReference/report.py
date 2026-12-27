@@ -1,0 +1,140 @@
+"""Render the paired IVP traces as a self-contained, offline Japanese report."""
+import json
+import sys
+from pathlib import Path
+from compare import samples, rotation
+
+SYSTEMS = ["固定拘束", "偏心ロープ", "たるみのあるロープ", "固定拘束とロープ",
+           "独立した静止物体", "高速の連鎖衝突", "3段積み", "2本の固定拘束", "二重振り子"]
+VEHICLE = ["標準", "追加重力", "操舵", "後退", "低摩擦路", "落下"]
+WORLD = {2:"箱の落下", 3:"水中・浮力あり", 4:"水中・浮力なし", 12:"摩擦なし",
+         13:"高摩擦", 14:"回転落下", 15:"滑走"}
+FREE = {0:"並進と回転", 1:"空気抵抗", 5:"減衰", 6:"強い減衰", 7:"偏心と慣性",
+        8:"速度上限", 9:"斜めの移動", 10:"異方性のある形状", 11:"静止判定"}
+
+def group(folder, native, swift, title, labels, steps):
+    a = samples(folder / (native+".csv"))
+    b = samples(folder / (swift+".csv"))
+    if set(b) != {(i,j) for i in labels for j in range(1,steps+1)}:
+        raise ValueError("Incomplete coverage in "+swift)
+    result = []
+    for i, label in labels.items():
+        rows = []
+        for j in range(1, steps+1):
+            x, y = a[i,j], b[i,j]
+            row = {}
+            for key in ("px","py","pz","vx","vy","vz","wx","wy","wz","sleep","contacts","Fz","rpm","gear"):
+                if key in x:
+                    row[key] = [x[key], y[key]]
+            if "qw" in x:
+                row["rotation"] = [0,rotation(x,y)]
+            rows.append(row)
+        result.append({"name":label, "id":i, "group":title, "file":swift+".csv", "rows":rows})
+    return result
+
+def render(folder):
+    sets = group(folder,"systems","systems-swift","連成・拘束",
+                 {10*i+k:f"{SYSTEMS[i]} ・ 物体 {k+1}" for i in [6,7,8,3,0,1,2,4,5]
+                  for k in range(2 if i<3 else 3)},120)
+    sets += group(folder,"reference","world-swift","床・水中",WORLD,160)
+    sets += group(folder,"vehicle","car-swift","車両",dict(enumerate(VEHICLE)),290)
+    sets += group(folder,"pairs","contact-swift","2物体の衝突",
+                  {i:["高速","低速","回転"][i//2]+" ・ 物体 "+str(1+i%2) for i in range(6)},24)
+    sets += group(folder,"joint","joint-swift","関節",{i:f"条件 {i}" for i in range(3)},40)
+    sets += group(folder,"reference","swift","単体",FREE,160)
+    payload = json.dumps(sets,ensure_ascii=False,allow_nan=False,separators=(",",":"))
+    output = folder/"trajectories.html"
+    output.write_text(PAGE.replace("__SAMPLES__",payload),encoding="utf-8")
+    print(output, len(sets), "traces,", sum(len(s["rows"]) for s in sets), "samples")
+
+PAGE = r"""<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IVP 物理比較</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f7fa;color:#142941;font-family:system-ui,sans-serif}
+main{max-width:1040px;margin:auto;padding:clamp(14px,4vw,42px)}h1{font-size:clamp(23px,4vw,35px);margin:.3em 0}
+small,p,footer{color:#4f627a;line-height:1.65}small{font-weight:650;letter-spacing:.05em}
+p{font-size:14px;margin:6px 0 18px}section{padding:20px;background:white;border:1px solid #d6e0ee;border-radius:14px}
+.controls,.metrics,.legend{display:flex;gap:14px;flex-wrap:wrap}.controls label{flex:1 1 170px;min-width:0}
+label,footer{font-size:13px}select{display:block;font:inherit;font-size:16px;border:1px solid #adc0d4;border-radius:7px;padding:10px;width:100%;margin-top:5px;color:#142941;background:white}
+.metrics{margin:20px 0;gap:8px}.metrics div{background:#eff4fa;border-radius:9px;flex:1 1 175px;padding:12px;color:#354e69;font-size:13px}
+strong{display:block;font-size:clamp(18px,3vw,24px);letter-spacing:-.03em;color:#0f233d;margin-top:3px}
+.legend{font-size:14px;justify-content:space-between;margin-top:10px;align-items:center}
+#native{color:#1152bc}#swift{color:#ac4407}#diff{color:#006458}
+main{font-variant-numeric:tabular-nums}canvas{display:block;width:100%;height:265px;touch-action:pan-y}
+input{width:100%;margin:7px 0 13px;accent-color:#154ca1}#step{font-weight:650}
+footer{margin-top:14px;overflow-wrap:anywhere} @media(max-width:540px){section{padding:12px}.metrics div{flex:1 1 144px;min-width:0}.metrics div:last-child{flex-basis:100%}}
+</style></head><body><main>
+<small>Garry’s PAD　/　Swift IVP</small><h1>物理シミュレーションの比較</h1>
+<p id="summary"></p><section>
+<div class="controls">
+<label>試験区分<select id="group"></select></label>
+<label>条件と物体<select id="case"></select></label>
+<label>表示する値<select id="metric"></select></label>
+</div><div class="metrics"><div>最大位置差（インチ）<strong id="position"></strong></div><div>最大速度差（インチ毎秒）<strong id="velocity"></strong></div><div>最初の静止ステップ（C++ / Swift）<strong id="sleep"></strong></div></div>
+<div class="legend"><b id="native"></b><b id="swift"></b><b id="diff"></b></div>
+<canvas aria-label="2つの時系列の折れ線グラフ" id="chart"></canvas>
+<label for="slider" id="step"></label>
+<input type="range" min="1" step="1" id="slider">
+<footer id="meta"></footer></section>
+<p>横軸はステップ数です。スライダーを動かすと各時点の値を読めます。青い実線は手元の C++ 版、橙色の破線は Swift 版です。姿勢差は四元数から求めた相対角で、青線は基準の 0 度です。位置差と速度差は 3 軸を合わせた距離です。</p>
+<footer>Windows 上で同じ初期条件から比較しました。車両の軌跡は試験用の車体を使っています。実モデルの走行試験と iPad 実機の動作確認は別項目です。</footer>
+</main><script>
+"use strict";
+const traces=__SAMPLES__;
+const el=id=>document.getElementById(id), g=el("group"), c=el("case"), m=el("metric"), slider=el("slider"), chart=el("chart");
+const metrics={pz:"高さ Z（インチ）",px:"位置 X（インチ）",py:"位置 Y（インチ）",vx:"速度 X（in/s）",vy:"速度 Y（in/s）",vz:"速度 Z（in/s）",wx:"角速度 X（度/s）",wy:"角速度 Y（度/s）",wz:"角速度 Z（度/s）",rotation:"姿勢差（度）",sleep:"静止フラグ",contacts:"接触点数",Fz:"車輪合計荷重（N）",rpm:"回転数（rpm）",gear:"ギア"};
+const groups=[...new Set(traces.map(t=>t.group))];
+const fmt=x=>Number(x.toPrecision(7)).toString();
+let series;
+function fill(s,items){s.replaceChildren();for(const [k,v] of items)s.add(new Option(v,k))}
+function difference(row,field){return Math.hypot(...["x","y","z"].map(k=>row[field+k][1]-row[field+k][0]))}
+function refresh(){
+ const trace=traces[Number(c.value)];series=trace.rows;
+ const options=Object.entries(metrics).filter(([k])=>k in series[0]);
+ const prior=m.value;fill(m,options);if(prior in series[0])m.value=prior;
+ const pos=series.map(r=>difference(r,"p")), speed=series.map(r=>difference(r,"v"));
+ el("position").textContent=fmt(Math.max(...pos));el("velocity").textContent=fmt(Math.max(...speed));
+ el("sleep").textContent="sleep" in series[0]?[0,1].map(i=>series.findIndex(r=>r.sleep[i]===1)+1||"なし").join(" / "):"記録対象外";
+ el("meta").textContent=trace.file+"　条件 "+trace.id+"　"+series.length+" ステップ";
+ slider.max=series.length;slider.value=1+pos.indexOf(Math.max(...pos));draw()
+}
+function category(){
+ const list=traces.map((t,i)=>[i,t.name,t.group]).filter(t=>t[2]===g.value);fill(c,list);
+ if(g.value==="連成・拘束")c.value=2;
+ refresh()
+}
+function draw(){
+ const idx=Number(slider.value)-1, values=series.map(r=>r[m.value]), now=values[idx];
+ const w=chart.clientWidth,h=chart.clientHeight,ratio=window.devicePixelRatio||1;
+ chart.width=w*ratio;chart.height=h*ratio;
+ const ctx=chart.getContext("2d");ctx.scale(ratio,ratio);
+ let min=Math.min(...values.flat()),max=Math.max(...values.flat());
+ if(max===min){max+=.5;min-=.5}
+ const X=i=>70+i*(w-85)/(series.length-1), Y=v=>h-29-(v-min)*(h-52)/(max-min);
+ ctx.font="12px system-ui";ctx.fillStyle="#536781";ctx.lineWidth=1;
+ for(let i=0;i<=4;i++){
+  const y=min+(max-min)*i/4;
+  ctx.strokeStyle="#dbe4ed";ctx.beginPath();ctx.moveTo(X(0),Y(y));ctx.lineTo(w-15,Y(y));ctx.stroke();
+  ctx.fillText(Number(y.toPrecision(5)),0,Y(y)+4,65)
+ }
+ ctx.textAlign="center";
+ for(let i=0;i<=4;i++){const at=Math.round((series.length-1)*i/4);ctx.fillText(at+1,X(at),h-6)}
+ for(const n of [0,1]){
+  ctx.lineWidth=2.4;ctx.strokeStyle=n?"#cf580f":"#1152bc";ctx.setLineDash(n?[6,4]:[]);ctx.beginPath();
+  values.forEach((r,i)=>{if(i&&["sleep","contacts","gear"].includes(m.value))ctx.lineTo(X(i),Y(values[i-1][n]));ctx.lineTo(X(i),Y(r[n]))});ctx.stroke()
+ }
+ ctx.setLineDash([]);ctx.lineWidth=1;ctx.strokeStyle="#344761";ctx.beginPath();ctx.moveTo(X(idx),14);ctx.lineTo(X(idx),h-26);ctx.stroke();
+ now.forEach((v,n)=>{ctx.fillStyle=n?"#cf580f":"#1152bc";ctx.beginPath();ctx.arc(X(idx),Y(v),n?3:5,0,2*Math.PI);ctx.fill()});
+ el("native").textContent="C++　"+fmt(now[0]);el("swift").textContent="Swift　"+fmt(now[1]);
+ el("diff").textContent="絶対差　"+fmt(Math.abs(now[1]-now[0]));
+ el("step").textContent="ステップ "+(idx+1)+" / "+series.length+"　"+((idx+1)*15)+" ms";
+}
+el("summary").textContent=traces.reduce((n,t)=>n+t.rows.length,0).toLocaleString("ja-JP")+" サンプル　"+traces.length+" 本の軌跡　1 ステップ 15 ms";
+fill(g,groups.map(x=>[x,x]));g.onchange=category;c.onchange=refresh;m.onchange=draw;slider.oninput=draw;
+chart.onpointerdown=e=>{slider.value=Math.round(1+(series.length-1)*(e.offsetX-70)/(chart.clientWidth-85));draw()};
+window.addEventListener("resize",draw);category();
+</script></body></html>"""
+
+if __name__ == "__main__":
+    render(Path(sys.argv[1]))

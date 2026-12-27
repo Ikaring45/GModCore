@@ -35,6 +35,7 @@ def compare(native, swift, cases, ticks, extra):
     print(f"{swift.name} {len(expected)} comparisons, maximum absolute errors")
     print(f"case   |position|   |velocity|   |spin|   {'   '.join(extra)}")
     mismatches = []
+    sleep_steps = []
     for case in cases:
         counts = {k: 0 for k in extra if k in ("contacts", "sleep", "gear")}
         maxima = [0.0] * (3 + len(extra))
@@ -45,11 +46,20 @@ def compare(native, swift, cases, ticks, extra):
             maxima = [max(m,v) for m,v in zip(maxima,diff)]
             for k in counts:
                 counts[k] += int(first[k] != second[k])
+        if "sleep" in counts:
+            def first_sleep(table):
+                return next((i for i in range(1, ticks+1) if table[case,i]["sleep"]), None)
+            start_a, start_b = first_sleep(a), first_sleep(b)
+            if start_a is not None or start_b is not None:
+                sleep_steps.append(f"  case {case}: {start_a} / {start_b}")
         if any(counts.values()):
             fields = ", ".join(f"{k} {v}/{ticks}" for k,v in counts.items() if v)
             mismatches.append(f"  case {case}: {fields}")
         print(f"{case:4d}", " ".join(f"{v:11.6g}" for v in maxima))
 
+    if sleep_steps:
+        print("First sleeping step, native / Swift")
+        print(*sleep_steps, sep="\n")
     if mismatches:
         print("Discrete differences, number of steps")
         print(*mismatches, sep="\n")
@@ -61,3 +71,5 @@ if __name__ == "__main__":
     compare(path/"joint.csv",path/"joint-swift.csv",range(3),40,["degrees"])
     compare(path/"reference.csv",path/"world-swift.csv",[2,3,4,12,13,14,15],160,["degrees","sleep","contacts"])
     compare(path/"pairs.csv",path/"contact-swift.csv",range(6),24,["degrees","sleep","contacts"])
+    systems = [10*i+k for i in range(9) for k in range(2 if i < 3 else 3)]
+    compare(path/"systems.csv",path/"systems-swift.csv",systems,120,["degrees","sleep","contacts"])
