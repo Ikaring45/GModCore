@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-import GModEngine
+@testable import GModEngine
 import GModGameAssets
 import GModGameSession
 
@@ -417,6 +417,44 @@ final class GarrysPADContentPackTests: XCTestCase {
             source.data(for: "sound/garrysmod/ui_click.wav")
         )
         XCTAssertEqual(Array(click.prefix(4)), Array("RIFF".utf8))
+    }
+
+    func testConfiguredRealPackMountsPhysicalSurfacesIntoIVP() throws {
+        guard let path = ProcessInfo.processInfo.environment[
+            "GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"
+        ], !path.isEmpty else {
+            throw XCTSkip("GMOD_CONTENT_PACK_DIAGNOSTIC_PATH is not configured")
+        }
+        let session = try GModPlayableSession(configuration: .init(
+            map: .construct, contentPackURL: URL(fileURLWithPath: path)
+        ), logger: { _, _ in })
+        defer { _ = try? session.close() }
+        let properties = try XCTUnwrap(session.surfacePropertiesAttestation)
+        XCTAssertEqual(properties.files.map(\.logicalPath), [
+            "scripts/surfaceproperties.txt", "scripts/surfaceproperties_hl2.txt"
+        ])
+        XCTAssertEqual(properties.materials.count, 91)
+        let ivp = try XCTUnwrap(session.physicsEnvironment.ivp)
+        XCTAssertEqual(ivp.studioMaterials.count, properties.materials.count)
+        for material in properties.materials {
+            XCTAssertEqual(ivp.studioMaterials[material.name.lowercased()],
+                           material.resolvedPhysics, material.name)
+        }
+        // Wood_Box inherits from Wood. Gunship changes only metal's friction
+        // in the second script, preserving the sheet thickness and density.
+        XCTAssertEqual(ivp.studioMaterials["wood_box"]?.density, 700)
+        let gunship = try XCTUnwrap(ivp.studioMaterials["gunship"])
+        XCTAssertEqual(gunship.friction, 0.3)
+        XCTAssertEqual(gunship.thickness, 0.1)
+        XCTAssertEqual(gunship.density, 2700)
+        XCTAssertEqual(ivp.studioMaterials["ice"]?.friction, 0.1)
+        // gm_construct's model-zero material table and the fluid volume.
+        XCTAssertEqual(ivp.worldProperties[4]?.density, 2400)
+        XCTAssertEqual(ivp.worldProperties[5]?.elasticity, 0.01)
+        XCTAssertEqual(ivp.studioMaterials["water"]?.density, 1000)
+        #if !canImport(PADIVP)
+        XCTAssertEqual(ivp.water?.density, 1000)
+        #endif
     }
 
     func testConfiguredRealPackStartsSandboxAndAdvancesMovement() throws {

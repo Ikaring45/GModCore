@@ -342,7 +342,12 @@ enum MetalPipelineSmoke {
         gradient.withUnsafeBytes {
             color.replace(region: area, mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: 64)
         }
-        func render(_ u: UInt8, _ mode: Float) throws -> [Int] {
+        guard let post = GModMetalPostProcess(device: device, library: library) else {
+            throw SmokeError.waterPixels
+        }
+        func render(_ u: UInt8, _ mode: Float, scale: Float = 1, bloom: Float = 0,
+                    bounds: SIMD2<Float> = SIMD2(0.3,6), time: Float = 0,
+                    rate: Float = 0) throws -> [Int] {
             let pixel: [UInt8] = [u, 128, 0, 255]
             let offsets = Array(repeating: pixel, count: 64).flatMap { $0 }
             offsets.withUnsafeBytes {
@@ -353,6 +358,8 @@ enum MetalPipelineSmoke {
             pass.colorAttachments[0].loadAction = .clear
             pass.colorAttachments[0].storeAction = .store
             guard let command = queue.makeCommandBuffer(),
+                  let result = post.encode(command, source: color, mapID: "test", time: time,
+                                           limits: SIMD4(bounds.x, bounds.y, rate, bloom), fixed: scale),
                   let encoder = command.makeRenderCommandEncoder(descriptor: pass) else {
                 throw SmokeError.waterPixels
             }
@@ -361,6 +368,8 @@ enum MetalPipelineSmoke {
             encoder.setFragmentBytes(&warp, length: MemoryLayout<SIMD4<Float>>.stride, index: 2)
             encoder.setFragmentTexture(color, index: 2)
             encoder.setFragmentTexture(normal, index: 4)
+            encoder.setFragmentBuffer(result.exposure, offset: 0, index: 3)
+            encoder.setFragmentTexture(result.bloom, index: 5)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             encoder.endEncoding()
             if target.storageMode == .managed {
@@ -386,6 +395,18 @@ enum MetalPipelineSmoke {
             throw SmokeError.waterPixels
         }
         print("Water pixel readback passed for neutral, negative, positive UV88 and blurred normal")
+        // The input gradient is linear red. Verify gain, histogram, map
+        // bounds, paused time and the two blur dispatches in the actual pass.
+        let half = try render(128, 0, scale: 0.5)
+        let auto = try render(128, 0, scale: 0, bounds: SIMD2(0.7,1.8))
+        let clamped = try render(128, 0, scale: 1.8)
+        let paused = try render(128, 0, scale: 0, rate: 0.2)
+        let glow = try render(128, 0, bloom: 1)
+        guard abs(half[8] - reference[4]) <= 1, auto == clamped, paused == clamped,
+              clamped[6] > reference[6], glow[0] > reference[0], glow[4] > reference[4] else {
+            throw SmokeError.waterPixels
+        }
+        print("HDR pixel readback passed: gain, 16-bin metering, limits, pause, downsample and two-axis bloom")
     }
 
     private static func writeStandardError(_ message: String) {

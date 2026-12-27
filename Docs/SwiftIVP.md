@@ -2,7 +2,7 @@
 
 滑車、スライダー、AdvBallsocket を Swift の物理ステップと GLua に接続し、四方向から衝突する物体の接触順を修正した。参照は手元の `PADIVP` の C++ 実装。同一条件で Windows 上の Swift 版と比較した。
 
-[軌跡の比較と破断音の試聴を開く](results/trajectories.html) ・ [場面別の比較表](results/conditions.csv) ・ [最大誤差と静止ステップ](results/comparison.txt)
+このページは 0.1.78 当時の試験記録です。現在の操作手順は [README](../README.md)、0.1.82 の新しい比較は [IVP の計測結果](Source82/IVP.md)、[場面別の比較表](Source82/conditions.csv)、[最大誤差と静止ステップ](Source82/comparison.txt) を参照してください。
 
 ## 起動手順
 

@@ -414,7 +414,11 @@ final class SourceStudioDynamicsTests: XCTestCase {
         XCTAssertGreaterThan(abs(try XCTUnwrap(report.dynamics.wheels.first?.steer)), 10)
         XCTAssertLessThan(report.dynamics.velocity.length, 35)
         XCTAssertEqual(try session.executeClientConsoleCommandLine("pad_clear"), 1)
-        XCTAssertEqual(try session.runFixedTick().dynamics, .empty)
+        var cleared = try session.runFixedTick().dynamics
+        // Clearing the simulation leaves the map and its eye lighting in place.
+        XCTAssertNotNil(cleared.viewModelAmbient)
+        cleared.viewModelAmbient = nil
+        XCTAssertEqual(cleared, .empty)
     }
 }
 #endif

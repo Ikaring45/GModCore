@@ -5,6 +5,74 @@ import GModGameAssets
 import GModLua
 
 final class GMLuaVGUIRegistryTests: XCTestCase {
+    func testOptionalPanelReadsAvoidDebugCallsAndPreserveWrappedDiagnosticHistory() throws {
+        let state = LuaState(output: { _ in })
+        let types = try GMLuaTypeSystem.install(into: state, utilityLayer: .bundledFallback)
+        let registry = try GMLuaVGUI.install(into: state, typeSystem: types)
+        try state.execute("""
+            local panel = vgui.Create("Panel")
+            local old = debug.getinfo
+            DEBUG_PROBES = 0
+            debug.getinfo = function(...) DEBUG_PROBES = DEBUG_PROBES + 1; return old(...) end
+            panel:SetPos(23, 41)
+            assert(panel.x == 23 and panel.y == 41)
+            for i = 1, 2100 do assert(panel.OptionalField == nil) end
+            function panel:PerformLayout()
+                self:UnknownLayoutMethod()
+            end
+            panel:InvalidateLayout()
+            """, sourceName: "@WrappedDiagnostic.lua")
+        XCTAssertTrue(registry.missingMethodDiagnostics.isEmpty)
+        XCTAssertThrowsError(try registry.performPendingLayouts())
+        let diagnostic = try XCTUnwrap(registry.missingMethodDiagnostics.last)
+        XCTAssertEqual(diagnostic.methodName, "UnknownLayoutMethod")
+        XCTAssertEqual(diagnostic.source, "WrappedDiagnostic.lua")
+        XCTAssertEqual(diagnostic.line, 9)
+        try state.execute("assert(DEBUG_PROBES == 0)")
+    }
+
+    func testWheelBubblesThroughChildrenUntilHandledWithoutChangingHover() throws {
+        let state = LuaState(output: { _ in })
+        let types = try GMLuaTypeSystem.install(into: state, utilityLayer: .bundledFallback)
+        let registry = try GMLuaVGUI.install(into: state, typeSystem: types)
+        try state.execute("""
+            Outer = vgui.Create("Panel")
+            Scroll = vgui.Create("Panel", Outer)
+            Tile = vgui.Create("Panel", Scroll)
+            for _, p in ipairs({Outer, Scroll, Tile}) do p:SetSize(100, 100) end
+            Wheel = ""
+            function Outer:OnMouseWheeled(d) Wheel = Wheel .. "O"; return true end
+            function Scroll:OnMouseWheeled(d) Wheel = Wheel .. "S"; return d < 0 end
+            """)
+        func wheel(_ delta: Double) throws {
+            _ = try registry.dispatchPointerEvent(x: 8, y: 10, phase: .scroll(delta: delta),
+                timestamp: 1, viewportWidth: 320, viewportHeight: 240)
+        }
+        try wheel(-2)
+        try state.execute("""
+            assert(Wheel == "S" and vgui.GetHoveredPanel() == Tile)
+            function Tile:OnMouseWheeled(d) Wheel = Wheel .. "T"; return false end
+            """)
+        try wheel(1)
+        try state.execute("""
+            assert(Wheel == "STSO")
+            function Tile:OnMouseWheeled(d) Wheel = Wheel .. "X"; return true end
+            """)
+        try wheel(1)
+        try state.execute("""
+            assert(Wheel == "STSOX")
+            Tile.OnMouseWheeled = nil
+            Scroll:MakePopup()
+            """)
+        try wheel(1)
+        try state.execute("""
+            assert(Wheel == "STSOXS")
+            function Tile:OnMouseWheeled(d) self:SetParent(Outer); return false end
+            """)
+        try wheel(1)
+        try state.execute("assert(Wheel == 'STSOXS')")
+    }
+
     func testNativeTextEntryNumericAndMaximumInputLimitsRetainCaretAndCallbacks() throws {
         let state = LuaState(output: { _ in })
         let types = try GMLuaTypeSystem.install(into: state, utilityLayer: .bundledFallback)

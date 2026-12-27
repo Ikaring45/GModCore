@@ -3,6 +3,23 @@ import GModEngine
 import XCTest
 
 final class GModMetalFirstPersonViewModelSceneTests: XCTestCase {
+    func testSeparateHandsRetainWeaponIdentityAfterResourceSorting() throws {
+        let weapon = resourceInput()
+        let hands = resourceInput(path: "models/weapons/c_arms_citizen.mdl")
+        let scene = try GModMetalFirstPersonViewModelScene(
+            generation: generation(), revision: 4,
+            playerIdentity: identity(index: 1, serial: 2),
+            weaponIdentity: identity(index: 18, serial: 4),
+            weaponClassName: "gmod_tool", sourceWeaponRevision: 9,
+            normalizedViewModelPath: weapon.id.normalizedModelPath,
+            sourceFieldOfViewDegrees: 62, weaponColor: .zero,
+            resource: weapon, hands: hands)
+        XCTAssertEqual(scene.resource.id, weapon.id)
+        XCTAssertEqual(scene.hands?.id, hands.id)
+        XCTAssertEqual(scene.retainedGeometryByteCount,
+                       scene.resource.geometryByteCount + (scene.hands?.geometryByteCount ?? 0))
+    }
+
     func testConvertsActualStudioResourceWithoutWorldInstance() throws {
         let source = resourceInput()
         let scene = try GModMetalFirstPersonViewModelScene(
@@ -151,9 +168,9 @@ final class GModMetalFirstPersonViewModelSceneTests: XCTestCase {
         ))
     }
 
-    private func resourceInput() -> GModMetalDynamicEntityResourceInput {
+    private func resourceInput(path: String = "models/weapons/c_toolgun.mdl") -> GModMetalDynamicEntityResourceInput {
         let id = GModMetalDynamicEntityResourceID(
-            normalizedModelPath: "models/weapons/c_toolgun.mdl",
+            normalizedModelPath: path,
             checksum: 44,
             bodyValue: 0,
             skinFamilyIndex: 0
@@ -161,7 +178,7 @@ final class GModMetalFirstPersonViewModelSceneTests: XCTestCase {
         return GModMetalDynamicEntityResourceInput(
             id: id,
             checksum: 44,
-            modelName: "models/weapons/c_toolgun.mdl",
+            modelName: path,
             lodIndex: 0,
             bodyValue: 0,
             skinFamilyIndex: 0,

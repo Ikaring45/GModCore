@@ -369,7 +369,7 @@ public struct GModMainView: View {
                         }
                     }
 
-                    if game.isClientMenuOpen && !game.isInputSuspended {
+                    if game.isClientMenuOpen && game.acceptsMenuInput {
                         GModSpawnMenuPointerSurface {
                             x, y, width, height, phase, timestamp in
                             game.submitClientMenuPointer(
@@ -381,11 +381,11 @@ public struct GModMainView: View {
                                 timestamp: timestamp
                             )
                         }
+                        .id(game.activeClientMenu?.rawValue)
                     }
 
                     GModDermaMenuTextInputBridge(
-                        wantsFocus: game.isReady && game.isClientMenuOpen &&
-                            !game.isInputSuspended && !game.isClientMenuTransitioning &&
+                        wantsFocus: game.acceptsMenuInput && game.isClientMenuOpen &&
                             game.focusedClientTextEntry != nil,
                         focusIdentifier: game.focusedClientTextEntry,
                         onText: game.insertClientMenuText,
@@ -428,7 +428,8 @@ public struct GModMainView: View {
                                                     label: localizedFireButton,
                                                     diameter: layout.heldActionDiameter,
                                                     accessibilityIdentifier:
-                                                        "garryspad.control.attack"
+                                                        "garryspad.control.attack",
+                                                    onCancel: { game.cancelPendingPress(.attack) }
                                                 ) { pressed in
                                                     game.setWorldActionButton(
                                                         .attack,
@@ -439,7 +440,8 @@ public struct GModMainView: View {
                                                     label: localizedAlternateFireButton,
                                                     diameter: layout.heldActionDiameter,
                                                     accessibilityIdentifier:
-                                                        "garryspad.control.attack2"
+                                                        "garryspad.control.attack2",
+                                                    onCancel: { game.cancelPendingPress(.attack2) }
                                                 ) { pressed in
                                                     game.setWorldActionButton(
                                                         .attack2,
@@ -450,7 +452,8 @@ public struct GModMainView: View {
                                                     label: localizedUseButton,
                                                     diameter: layout.heldActionDiameter,
                                                     accessibilityIdentifier:
-                                                        "garryspad.control.use"
+                                                        "garryspad.control.use",
+                                                    onCancel: { game.cancelPendingPress(.use) }
                                                 ) { pressed in
                                                     game.setWorldActionButton(
                                                         .use,
@@ -464,7 +467,8 @@ public struct GModMainView: View {
                                                     label: localizedReloadButton,
                                                     diameter: layout.heldActionDiameter,
                                                     accessibilityIdentifier:
-                                                        "garryspad.control.reload"
+                                                        "garryspad.control.reload",
+                                                    onCancel: { game.cancelPendingPress(.reload) }
                                                 ) { pressed in
                                                     game.setWorldActionButton(
                                                         .reload,
@@ -497,7 +501,8 @@ public struct GModMainView: View {
                                                     label: localizedJumpButton,
                                                     diameter: layout.jumpDiameter,
                                                     accessibilityIdentifier:
-                                                        "garryspad.control.jump"
+                                                        "garryspad.control.jump",
+                                                    onCancel: { game.cancelPendingPress(.jump) }
                                                 ) { pressed in
                                                     game.setJumpPressed(pressed)
                                                 }
@@ -583,15 +588,12 @@ public struct GModMainView: View {
                                     Button("Q") {
                                         game.toggleSpawnMenu()
                                     }
+                                    .keyboardShortcut(game.acceptsMenuShortcuts ? KeyboardShortcut("q", modifiers: []) : nil)
                                     .buttonStyle(GModInGameButtonStyle(
                                         size: layout.utilityButtonSize,
                                         isActive: game.isSpawnMenuOpen
                                     ))
-                                    .disabled(
-                                        !game.isReady ||
-                                            game.isClientMenuTransitioning ||
-                                            game.isInputSuspended
-                                    )
+                                    .disabled(!game.acceptsMenuInput)
                                     .accessibilityLabel(
                                         Text(localizedSpawnMenuButton)
                                     )
@@ -602,15 +604,12 @@ public struct GModMainView: View {
                                     Button("C") {
                                         game.toggleContextMenu()
                                     }
+                                    .keyboardShortcut(game.acceptsMenuShortcuts ? KeyboardShortcut("c", modifiers: []) : nil)
                                     .buttonStyle(GModInGameButtonStyle(
                                         size: layout.utilityButtonSize,
                                         isActive: game.isContextMenuOpen
                                     ))
-                                    .disabled(
-                                        !game.isReady ||
-                                            game.isClientMenuTransitioning ||
-                                            game.isInputSuspended
-                                    )
+                                    .disabled(!game.acceptsMenuInput)
                                     .accessibilityLabel(
                                         Text(localizedContextMenuButton)
                                     )
@@ -631,11 +630,7 @@ public struct GModMainView: View {
                                         size: layout.utilityButtonSize,
                                         isActive: false
                                     ))
-                                    .disabled(
-                                        !game.isReady ||
-                                            game.isClientMenuTransitioning ||
-                                            game.isInputSuspended
-                                    )
+                                    .disabled(!game.acceptsMenuInput)
                                     .accessibilityLabel(
                                         Text(localizedPauseButton)
                                     )
@@ -648,9 +643,7 @@ public struct GModMainView: View {
                                 Spacer(minLength: 0)
                             }
                             .opacity(game.isReady ? 1 : 0)
-                            .allowsHitTesting(
-                                game.isReady && !game.isInputSuspended
-                            )
+                            .allowsHitTesting(game.acceptsMenuInput)
                         }
                     }
 
@@ -1927,7 +1920,7 @@ private struct GModSpawnMenuPointerSurface: View {
     let onPointer: Handler
 
     var body: some View {
-        GModTouchInputBridge { sample in
+        GModTouchInputBridge(menuPointer: true) { sample in
             onPointer(
                 sample.x,
                 sample.y,
@@ -1939,7 +1932,8 @@ private struct GModSpawnMenuPointerSurface: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
-        .accessibilityLabel("Spawn Menu single-touch pointer surface")
+        .accessibilityLabel("VGUI")
+        .accessibilityHint("Tap to select. Scroll with two fingers.")
     }
 }
 
@@ -2106,6 +2100,7 @@ private struct GModTouchActionButton: View {
     let label: String
     let diameter: Double
     let accessibilityIdentifier: String
+    var onCancel: (() -> Void)? = nil
     let onPressedChanged: (Bool) -> Void
     @State private var isPressed = false
 
@@ -2134,6 +2129,7 @@ private struct GModTouchActionButton: View {
                 case .ended, .cancelled:
                     guard isPressed else { return }
                     isPressed = false
+                    if sample.phase == .cancelled { onCancel?() }
                     onPressedChanged(false)
                 case .moved, .scroll:
                     break

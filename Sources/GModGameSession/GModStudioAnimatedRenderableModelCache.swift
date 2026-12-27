@@ -639,7 +639,8 @@ public final class GModStudioAnimatedRenderableModelCache:
     public func resolveFollowing(
         owner: GModStudioBoneMergeModelRequest,
         followed: GModStudioBoneMergeModelRequest,
-        boneMask: Int32
+        boneMask: Int32,
+        requireMatchedVertexBone: Bool = false
     ) throws -> GModStudioBoneMergedRenderableModelResource {
         func required(_ request: GModStudioBoneMergeModelRequest, isOwner: Bool)
             throws -> GModStudioPreparedAnimatedRenderableModel {
@@ -662,6 +663,12 @@ public final class GModStudioAnimatedRenderableModelCache:
         }
         let ownerModel = try required(owner, isOwner: true)
         let followedModel = try required(followed, isOwner: false)
+        if requireMatchedVertexBone {
+            let names = Set(followedModel.studioModel.bones.map { $0.name.lowercased() })
+            guard ownerModel.studioModel.bones.contains(where: {
+                $0.flags & boneMask & 0x0003fc00 != 0 && names.contains($0.name.lowercased())
+            }) else { throw GModFirstPersonViewModelAnimationError.projectionMismatch }
+        }
         return try ownerModel.snapshotFollowing(followedModel,
             ownerSelection: owner.selection, followedSelection: followed.selection, boneMask: boneMask)
     }

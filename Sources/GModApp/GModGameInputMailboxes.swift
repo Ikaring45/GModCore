@@ -28,6 +28,27 @@ enum GModGameClientMenu: String, Sendable, Equatable {
     }
 }
 
+/// A tap can start and end between two simulation ticks. Retain its rising
+/// edge until one positive tick while leaving continuously held axes intact.
+struct GModGameTouchButtons: Sendable {
+    private var pending: SourceInputButtons = []
+    private var held: SourceInputButtons = []
+
+    mutating func update(_ buttons: SourceInputButtons) {
+        let actions = buttons.intersection([.attack, .attack2, .use, .reload, .jump])
+        pending.formUnion(actions.subtracting(held))
+        held = actions
+    }
+
+    mutating func cancel(_ button: SourceInputButtons) { pending.subtract(button) }
+
+    mutating func takePulse(ticks: Int) -> SourceInputButtons {
+        guard ticks > 0 else { return [] }
+        defer { pending = [] }
+        return pending.subtracting(held)
+    }
+}
+
 enum GModGameWorldInputPolicy {
     static func accepts(
         isReady: Bool,

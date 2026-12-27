@@ -19,6 +19,7 @@ public struct GModMetalFirstPersonViewModelScene: Sendable, Equatable {
     /// draw ranges carrying the exact supported material-proxy binding.
     public let weaponColor: SourceVector3
     public let resource: GModMetalDynamicEntityResource
+    public let hands: GModMetalDynamicEntityResource?
     public let retainedGeometryByteCount: Int
     public let retainedMetadataUTF8ByteCount: Int
 
@@ -33,6 +34,7 @@ public struct GModMetalFirstPersonViewModelScene: Sendable, Equatable {
         sourceFieldOfViewDegrees: Float,
         weaponColor: SourceVector3,
         resource sourceResource: GModMetalDynamicEntityResourceInput,
+        hands: GModMetalDynamicEntityResourceInput? = nil,
         policy: GModMetalDynamicEntityScenePolicy = .initialIpadPropScene
     ) throws {
         guard revision > 0 else {
@@ -72,12 +74,12 @@ public struct GModMetalFirstPersonViewModelScene: Sendable, Equatable {
         let validated = try GModMetalDynamicEntityScene(
             generation: generation,
             revision: revision,
-            resources: [sourceResource],
+            resources: [sourceResource] + (hands.map { [$0] } ?? []),
             instances: [],
             policy: policy
         )
-        guard let resource = validated.resources.first,
-              validated.resources.count == 1 else {
+        guard let resource = validated.resources.first(where: { $0.id == sourceResource.id }),
+              validated.resources.count == (hands == nil ? 1 : 2) else {
             throw GModMetalFirstPersonViewModelSceneError
                 .validatedResourceUnavailable
         }
@@ -92,6 +94,7 @@ public struct GModMetalFirstPersonViewModelScene: Sendable, Equatable {
         self.sourceFieldOfViewDegrees = sourceFieldOfViewDegrees
         self.weaponColor = weaponColor
         self.resource = resource
+        self.hands = validated.resources.first { $0.id != sourceResource.id }
         retainedGeometryByteCount = validated.retainedGeometryByteCount
         retainedMetadataUTF8ByteCount =
             validated.retainedMetadataUTF8ByteCount

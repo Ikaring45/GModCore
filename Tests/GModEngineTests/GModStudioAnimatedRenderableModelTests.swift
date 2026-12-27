@@ -4,6 +4,35 @@ import XCTest
 @testable import GModGameSession
 
 final class GModStudioAnimatedRenderableModelTests: XCTestCase {
+    func testOnlyCoincidentIdenticallyWeightedVerticesCanRestoreASeamNormal() {
+        let bone = SourceStudioBoneInfluence(boneIndex: 0, weight: 1)
+        var vertices = [
+            makeVertex(index: 0, position: .zero, normal: .zero, influences: [bone]),
+            makeVertex(index: 1, position: .zero, normal: SourceVector3(0, 1, 0), influences: [bone]),
+            makeVertex(index: 2, position: .zero, normal: .zero, influences: [.init(boneIndex: 1, weight: 1)]),
+            makeVertex(index: 3, position: SourceVector3(1, 0, 0), normal: .zero, influences: [bone])
+        ]
+        SourceStudioMeshVertexSnapshot.restoreSeamNormals(&vertices)
+        XCTAssertEqual(vertices[0].normal, SourceVector3(0, 1, 0))
+        XCTAssertEqual(vertices[2].normal, .zero)
+        XCTAssertEqual(vertices[3].normal, .zero)
+    }
+
+    func testUVSeamWithoutTangentKeepsPositionAndNormal() throws {
+        let zero = SourceStudioTangent(x: 0, y: 0, z: 0, w: 1)
+        let vertex = makeVertex(index: 0, position: SourceVector3(1, 2, 3),
+            tangent: zero, influences: [.init(boneIndex: 0, weight: 1)])
+        let result = try GModStudioAnimatedRenderableModelCompiler.skin(
+            vertex, vertexIndex: 0, matrices: [.identity])
+        XCTAssertNil(result.tangent)
+        XCTAssertEqual(result.position, vertex.position)
+        XCTAssertEqual(result.normal, vertex.normal)
+        let invalid = makeVertex(index: 0, position: .zero, normal: .zero,
+            tangent: zero, influences: [.init(boneIndex: 0, weight: 1)])
+        XCTAssertThrowsError(try GModStudioAnimatedRenderableModelCompiler.skin(
+            invalid, vertexIndex: 0, matrices: [.identity]))
+    }
+
     private let checksum: Int32 = 0x2468_1357
     private let modelName = "models/codex/skinning_golden.mdl"
 
@@ -579,6 +608,7 @@ private extension GModStudioAnimatedRenderableModelTests {
         index: Int,
         position: SourceVector3,
         normal: SourceVector3 = SourceVector3(1, 0, 0),
+        tangent: SourceStudioTangent = SourceStudioTangent(x: 0, y: 1, z: 0, w: -1),
         influences: [SourceStudioBoneInfluence]
     ) -> SourceStudioMeshVertexSnapshot {
         SourceStudioMeshVertexSnapshot(
@@ -592,7 +622,7 @@ private extension GModStudioAnimatedRenderableModelTests {
                 u: Float(index) / 2,
                 v: Float(index) / 4
             ),
-            tangent: SourceStudioTangent(x: 0, y: 1, z: 0, w: -1),
+            tangent: tangent,
             boneInfluences: influences,
             optimizedBoneReferences: []
         )

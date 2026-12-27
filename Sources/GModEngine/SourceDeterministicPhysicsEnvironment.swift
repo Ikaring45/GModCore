@@ -1304,6 +1304,10 @@ public final class SourceDeterministicPhysicsEnvironment:
             body.accumulatedCenterTorque = .zero
         case let .setMotionEnabled(enabled):
             try requireMotionSupport()
+            // CPhysicsObject::EnableMotion returns before touching the core
+            // when its motion state already matches. A sleeping prop can
+            // still be motion-enabled.
+            if ivp != nil && body.isMotionEnabled == enabled { return }
             body.isMotionEnabled = enabled
             body.settledTicks = 0
             if enabled {
@@ -1415,18 +1419,18 @@ public final class SourceDeterministicPhysicsEnvironment:
                 angular: angular
             )
         case let .setMassKilograms(massKilograms):
-            // The public boundary guarantees the authored VPhysics mass. This
-            // proportional inertia update is deliberately a policy of this
-            // deterministic backend, not a claim about undocumented
-            // IPhysicsObject::SetMass internals. The immutable creation ratio
-            // retains the shape-authored principal-inertia proportions and
-            // avoids compounding round-off across repeated mass changes.
-            let authored = body.creation.massProperties
-            let scale = massKilograms / authored.massKilograms
+            // vphysics/physics_object.cpp permits 0.1 kg on creation but
+            // CPhysicsObject::SetMass clamps to [1, VPHYSICS_MAX_MASS].
+            // IVP_Core::set_mass scales the current inertia by new/old mass.
+            // Retain the creation-based ratio and range for legacy replays.
+            let source = ivp != nil
+            let mass = source ? max(1, massKilograms) : massKilograms
+            let previous = source ? body.massProperties : body.creation.massProperties
+            let scale = mass / previous.massKilograms
             body.massProperties = try SourcePhysicsMassProperties(
-                massKilograms: massKilograms,
-                principalInertia: authored.principalInertia * scale,
-                massCenterLocal: authored.massCenterLocal
+                massKilograms: mass,
+                principalInertia: previous.principalInertia * scale,
+                massCenterLocal: previous.massCenterLocal
             )
             // Garry's Mod recalculates the material/object-density buoyancy
             // after SetMass. Keep that unresolved automatic state distinct
@@ -3320,7 +3324,14 @@ public final class SourceDeterministicPhysicsEnvironment:
         for contact: Contact
     ) throws -> SourcePhysicsContactMaterialCoefficients {
         #if !canImport(PADIVP)
-        if let ivp, materialTable == .unconfigured {
+        // PADIVP Materials::find excludes per-object Studio materials.
+        // Inline brushes also have their own surface, not the runtime
+        // material index 0 carried by the Swift kinematic body.
+        if let ivp, materialTable.interactionCount == 0 ||
+            ivp.inlineSolids[contact.firstBodyID] != nil ||
+            ivp.inlineSolids[contact.secondBodyID] != nil ||
+            ivp.studioSurface(for: contact.firstBodyID) != nil ||
+            ivp.studioSurface(for: contact.secondBodyID) != nil {
             return try ivp.contact(contact.firstBodyID, contact.firstMaterialIndex,
                                    contact.secondBodyID, contact.secondMaterialIndex)
         }
@@ -3335,10 +3346,26 @@ public final class SourceDeterministicPhysicsEnvironment:
                 bodyID: contact.secondBodyID
             )
         }
-        return try materialTable.coefficients(
+        let pair = try materialTable.coefficients(
             firstMaterialIndex: firstMaterialIndex,
             secondMaterialIndex: secondMaterialIndex
         )
+        #if !canImport(PADIVP)
+        if ivp != nil {
+            // SourceIVPSimulation registers only dynamicFriction with
+            // PADIVPSetPair. The material manager bounds that single value
+            // for compression and for the retained two-axis contact spring.
+            guard pair.restitution <= 1 else {
+                throw SourcePhysicsMaterialTableError.invalidCoefficient(
+                    field: "restitution", value: pair.restitution
+                )
+            }
+            let friction = min(pair.dynamicFriction, 1)
+            return try .init(staticFriction: friction, dynamicFriction: friction,
+                             restitution: pair.restitution)
+        }
+        #endif
+        return pair
     }
 
     private func inverseMass(_ body: BodyState) -> Float {

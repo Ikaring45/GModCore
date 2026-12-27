@@ -3,6 +3,33 @@ import XCTest
 import GModEngine
 
 final class GModTouchInputTests: XCTestCase {
+    func testShortTapSurvivesDrawOnlyFrameOnceAndCancelsOnInterrupt() {
+        var buttons = GModGameTouchButtons()
+        buttons.update([.attack, .jump, .use, .speed, .forward])
+        buttons.cancel(.use)
+        buttons.update([])
+        XCTAssertTrue(buttons.takePulse(ticks: 0).isEmpty)
+        XCTAssertEqual(buttons.takePulse(ticks: 5), [.attack, .jump])
+        XCTAssertTrue(buttons.takePulse(ticks: 1).isEmpty)
+        buttons.update([.attack2, .reload])
+        XCTAssertTrue(buttons.takePulse(ticks: 1).isEmpty)
+        buttons.update([])
+        XCTAssertTrue(buttons.takePulse(ticks: 1).isEmpty)
+    }
+
+    func testMenuPanAccumulatesSignedNotchesAndResetsAtBoundary() {
+        var state = GModMenuWheelState()
+        XCTAssertNil(state.consume(points: -24))
+        XCTAssertEqual(state.consume(points: -12), -1)
+        XCTAssertNil(state.consume(points: 32))
+        XCTAssertEqual(state.consume(points: 4), 1)
+        XCTAssertNil(state.consume(points: .infinity))
+        XCTAssertNil(state.consume(points: 31))
+        state.reset()
+        XCTAssertNil(state.consume(points: 1))
+        XCTAssertEqual(state.consume(points: 4096), 8)
+    }
+
     func testSingleTouchLifecycleAcceptsExactlyOneTerminalPhase() {
         var lifecycle = GModSingleTouchLifecycle()
 

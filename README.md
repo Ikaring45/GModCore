@@ -27,15 +27,23 @@ Garry's Mod の Lua とゲーム素材を、iPad の Swift / Metal 上で動か�
 
 </details>
 
-## 0.1.81　カメラと水面・水中の描画
+## 0.1.82　Lua・VGUI とプレイ操作
 
 これまで使っていた **`GarrysPAD_Content_Playable.zip` をそのまま使えます**。ゲーム本体の素材はリリースに含まれません。
 
-1. Swift Playgrounds の既存の App では、`https://github.com/Ikaring45/GModCore.git` を **0.1.81** に更新し、製品 `GModApp` を使います。[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.1.81/Apps/GarrysPADPlayground/ContentView.swift) が `GModMainView()` を表示していれば、コードの変更は不要です。
+1. Swift Playgrounds の既存の App では、`https://github.com/Ikaring45/GModCore.git` を **0.1.82** に更新し、製品 `GModApp` を使います。[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.1.82/Apps/GarrysPADPlayground/ContentView.swift) が `GModMainView()` を表示していれば、コードの変更は不要です。
 2. ▶ を押して、初回は「ファイル」で **`GarrysPAD_Content_Playable.zip` を展開せずに選びます**。保存済みのアクセス権が有効なら自動で開きます。
 3. Home から新規ゲームを開き、`gm_construct` または `gm_flatgrass` を選んで開始します。ロード画面を経て、ゲーム内で Q と C を使えます。
 
-新しい App を開く場合は [Swift ソース同梱版](https://github.com/Ikaring45/GModCore/releases/download/0.1.81/GarrysPAD-0.1.81-Sources.swiftpm.zip) か [小容量の GitHub 依存版](https://github.com/Ikaring45/GModCore/releases/download/0.1.81/GarrysPAD-0.1.81-Playgrounds.swiftpm.zip) をダウンロードします。**アプリの .swiftpm.zip だけを展開**し、出てきた .swiftpm を開いて手順 2 に進みます。ソース同梱版なら Git の取得は不要です。
+新しい App を開く場合は [Swift ソース同梱版](https://github.com/Ikaring45/GModCore/releases/download/0.1.82/GarrysPAD-0.1.82-Sources.swiftpm.zip) か [小容量の GitHub 依存版](https://github.com/Ikaring45/GModCore/releases/download/0.1.82/GarrysPAD-0.1.82-Playgrounds.swiftpm.zip) をダウンロードします。**アプリの .swiftpm.zip だけを展開**し、出てきた .swiftpm を開いて手順 2 に進みます。ソース同梱版なら Git の取得は不要です。
+
+### 変更点
+
+- Q・C は既存の Sandbox Lua とパネルを使います。外部キーボードの Q・C、2本指スクロール、トラックパッドのホイール、ホバー入力を追加しました。入力欄の編集中は Q・C を文字として扱います。
+- パネルの未定義フィールドを調べる際に Lua の debug.getinfo を呼び出す処理を省きました。押してすぐ離した FIRE、ALT、USE、RELOAD、JUMP を次の固定ステップまで保持します。
+- 立ちジャンプ、空中摩擦、足場と水際、剛体の摩擦と四方向衝突を修正しました。手・袖と武器のボーンを合わせ、マップの HDR 指定を読み込みます。
+
+[Source との比較、実測値、残る差](Docs/SourceParity.md) ・ [0.1.81 のカメラと水面](RELEASE_NOTES_0.1.81.md)
 
 ### カメラの操作
 

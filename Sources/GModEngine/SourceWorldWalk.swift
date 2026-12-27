@@ -230,6 +230,9 @@ public struct SourceWorldWalkState: Equatable, Sendable {
     /// currents do not set `FL_BASEVELOCITY`, so the next command transfers
     /// this value into player velocity before PlayerMove and clears it.
     public var waterCurrentBaseVelocity: SourceVector3
+    /// Horizontal water-exit impulse from the waist trace. The remaining
+    /// time in movement.waterJumpTime uses Source milliseconds.
+    public var waterJumpVelocity: SourceVector3 = .zero
     /// True only while the short collision hull is active. Progress is the
     /// normalized, pre-spline eye transition, nil at either settled endpoint.
     public var isDucked: Bool
@@ -248,6 +251,7 @@ public struct SourceWorldWalkState: Equatable, Sendable {
         moveType: SourceMoveType = .walk,
         waterLevel: SourcePlayerWaterLevel = .notInWater,
         waterCurrentBaseVelocity: SourceVector3 = .zero,
+        waterJumpVelocity: SourceVector3 = .zero,
         isDucked: Bool = false,
         duckProgress: Float? = nil,
         jumpHeld: Bool = false,
@@ -259,6 +263,7 @@ public struct SourceWorldWalkState: Equatable, Sendable {
         self.moveType = moveType
         self.waterLevel = waterLevel
         self.waterCurrentBaseVelocity = waterCurrentBaseVelocity
+        self.waterJumpVelocity = waterJumpVelocity
         self.isDucked = isDucked
         self.duckProgress = duckProgress
         self.jumpHeld = jumpHeld
@@ -367,7 +372,6 @@ public struct SourceWorldWalkSolver: Sendable {
 
     public static let unsupportedFeatures: [SourceWorldWalkUnsupportedFeature] = [
         .verticalMove,
-        .waterJump,
         .dynamicWaterVolume,
         .dynamicEntityCollision,
         .movingGround,
@@ -538,6 +542,7 @@ public struct SourceWorldWalkSolver: Sendable {
         _ = try categorizeGround(
             move: &next.movement,
             hull: activeHull,
+            onLadder: next.moveType == .ladder,
             allowEmbedded: next.moveType == .noClip
         )
 
@@ -552,6 +557,22 @@ public struct SourceWorldWalkSolver: Sendable {
         // fully ducked and grounded receives the SDK's exact one-third input
         // crop, including the command that successfully stands up.
         var movementCommand = command
+        // CheckParameters limits the entire command before Duck scales it.
+        // Capping only the resulting wish velocity lets a diagonal or an
+        // oversized analog command bypass the crouched speed limit.
+        if next.moveType != .noClip {
+            let speedSquared = command.forwardMove * command.forwardMove +
+                command.sideMove * command.sideMove + command.upMove * command.upMove
+            let limit = configuration.clientMaximumSpeed > 0
+                ? min(configuration.maximumSpeed, configuration.clientMaximumSpeed)
+                : configuration.maximumSpeed
+            if speedSquared.isFinite, speedSquared > limit * limit {
+                let scale = limit / sqrt(speedSquared)
+                movementCommand.forwardMove *= scale
+                movementCommand.sideMove *= scale
+                movementCommand.upMove *= scale
+            }
+        }
         if next.isDucked, next.isOnGround {
             // Garry's Mod exposes this as a multiplier and documents values
             // above one as having no effect, so retain the authored value in
@@ -572,6 +593,7 @@ public struct SourceWorldWalkSolver: Sendable {
             _ = try categorizeGround(
                 move: &next.movement,
                 hull: activeHull,
+                onLadder: next.moveType == .ladder,
                 allowEmbedded: next.moveType == .noClip
             )
         }
@@ -621,7 +643,8 @@ public struct SourceWorldWalkSolver: Sendable {
             try slideMove(
                 move: &next.movement,
                 hull: activeHull,
-                diagnostics: &diagnostics
+                diagnostics: &diagnostics,
+                isLadder: true
             )
             #endif
             _ = try checkWater(state: &next, hull: activeHull)
@@ -641,10 +664,45 @@ public struct SourceWorldWalkSolver: Sendable {
         // each call adds another 50 * waterLevel directional base velocity.
         initialWater = try checkWater(state: &next, hull: activeHull)
 
+        if !initialWater.level.isSwimming {
+            SourceGameMovement.startGravity(
+                move: &next.movement, parameters: configuration.movement
+            )
+            next.waterCurrentBaseVelocity.z = 0
+        }
+
+        if next.movement.waterJumpTime > 0 {
+            let remaining = min(10_000, next.movement.waterJumpTime) -
+                1_000 * configuration.movement.frameTime
+            next.movement.waterJumpTime = initialWater.level == .notInWater ? 0 : max(0, remaining)
+            // WaterJump still applies the stored horizontal velocity on its
+            // last tick, even when the new water sample is dry.
+            next.velocity.x = next.waterJumpVelocity.x
+            next.velocity.y = next.waterJumpVelocity.y
+            #if canImport(PADSourceRuntime)
+            try nativeTravel(PADLadderSlide, move: &next.movement, command: movementCommand,
+                             hull: activeHull, diagnostics: &diagnostics)
+            #else
+            try slideMove(move: &next.movement, hull: activeHull, diagnostics: &diagnostics)
+            #endif
+            _ = try checkWater(state: &next, hull: activeHull)
+            try validate(state: next)
+            return SourceWorldWalkTick(commandNumber: command.commandNumber, state: next,
+                bumpCount: diagnostics.bumpCount, collisionCount: diagnostics.collisionCount,
+                didSnapToGround: false)
+        }
+
         if initialWater.level.isSwimming {
+            if initialWater.level == .waist {
+                try checkWaterJump(state: &next, hull: activeHull)
+            }
             // Base `CheckJumpButton` detaches from ground and authors the
             // initial swim-up velocity before `WaterMove` adds jump intent.
-            if movementCommand.buttons.contains(.jump) {
+            if movementCommand.buttons.contains(.jump), next.movement.waterJumpTime > 0 {
+                // CheckJumpButton subtracts frametime here, unlike WaterJump's
+                // millisecond countdown on subsequent ticks.
+                next.movement.waterJumpTime = max(0, next.movement.waterJumpTime - configuration.movement.frameTime)
+            } else if movementCommand.buttons.contains(.jump) {
                 next.isOnGround = false
                 if initialWater.waterType == .water {
                     next.velocity.z = Self.waterJumpSpeed
@@ -690,19 +748,20 @@ public struct SourceWorldWalkSolver: Sendable {
             throw SourceWorldWalkError.unsupported(.verticalMove)
         }
 
-        // CGameMovement applies a ground jump before the split gravity step.
-        // The SDK's default jump height is 21 Source units; deriving the
-        // impulse keeps custom gravity values coherent.
-        if jumpPressed, next.isOnGround {
-            next.velocity.z = jumpPower
+        // FullWalkMove starts gravity before CheckJumpButton. A standing
+        // jump adds to this velocity, a ducking jump replaces it. Both get
+        // the extra FinishGravity *inside* CheckJumpButton before AirMove.
+        let unDucking = next.isDucked && next.duckProgress != nil && !command.buttons.contains(.duck)
+        if jumpPressed, next.isOnGround, !unDucking {
             next.isOnGround = false
+            if next.isDucked || next.duckProgress != nil {
+                next.velocity.z = jumpPower
+            } else {
+                next.velocity.z += jumpPower
+            }
+            SourceGameMovement.finishGravity(move: &next.movement, parameters: configuration.movement)
+            diagnostics.stepHeight += 0.15
         }
-
-        SourceGameMovement.startGravity(
-            move: &next.movement,
-            parameters: configuration.movement
-        )
-        next.waterCurrentBaseVelocity.z = 0
 
         if next.isOnGround {
             next.velocity.z = 0
@@ -931,6 +990,32 @@ public struct SourceWorldWalkSolver: Sendable {
         return true
     }
 
+    /// CheckWaterJump (game/shared/gamemovement.cpp). A submerged wall alone
+    /// is insufficient. The player must clear the lip and land on a floor.
+    private func checkWaterJump(state: inout SourceWorldWalkState, hull: PlayerHull) throws {
+        guard state.velocity.z >= -180 else { return }
+        let forward = try viewBasis(for: state.viewAngles, flatten: true).forward
+        guard state.velocity.dot(forward) >= 0 else { return }
+        let waist = state.origin + (hull.mins + hull.maxs) * Float(0.5)
+        let reach = forward * 24
+        let wall = try traceHull(start: waist, end: waist + reach, hull: hull, allowEmbedded: true)
+        // Restrict the exit to world ledges. A held prop must never launch a
+        // player and a raw dynamic handle cannot establish its held status.
+        guard wall.fraction < 1, wall.entityHandle?.entryIndex == 0,
+              !wall.startSolid, !wall.allSolid else { return }
+        let eye = state.origin + SourceVector3(0, 0, state.viewOffset.z + 8)
+        let over = try traceHull(start: eye, end: eye + reach, hull: hull, allowEmbedded: true)
+        guard over.fraction == 1, !over.startSolid, !over.allSolid else { return }
+        let top = eye + reach
+        let landing = try traceHull(start: top, end: top - SourceVector3(0, 0, 1024),
+                                    hull: hull, allowEmbedded: true)
+        guard landing.fraction < 1, !landing.startSolid, !landing.allSolid,
+              landing.plane.normal.z >= Self.walkableNormalZ else { return }
+        state.waterJumpVelocity = wall.plane.normal * -50
+        state.velocity.z = 256
+        state.movement.waterJumpTime = 2_000
+    }
+
     #if canImport(PADSourceRuntime)
     private func nativeTravel(_ mode: PADTravelMode, move: inout SourceMoveData,
                               command: SourceUserCommand, hull: PlayerHull,
@@ -1102,9 +1187,8 @@ public struct SourceWorldWalkSolver: Sendable {
     }
 
     /// Source SDK 2013 `CGameMovement::WaterMove`, bounded to BSP world
-    /// collision. BSP currents use Source base velocity; water-jump ledge
-    /// probing and dynamic volumes stay explicit capability misses rather than
-    /// being approximated.
+    /// collision. BSP currents use Source base velocity. FullWalkMove handles
+    /// water-exit ledges before this ordinary swimming step.
     private func waterMove(
         move: inout SourceMoveData,
         command: SourceUserCommand,
@@ -1234,6 +1318,7 @@ public struct SourceWorldWalkSolver: Sendable {
         move: inout SourceMoveData,
         hull: PlayerHull,
         diagnostics: inout MovementDiagnostics,
+        isLadder: Bool = false,
         firstDestination: SourceVector3? = nil,
         firstTrace: SourceGameTrace? = nil
     ) throws {
@@ -1264,6 +1349,16 @@ public struct SourceWorldWalkSolver: Sendable {
             allFraction += trace.fraction
 
             if trace.fraction > 0 {
+                // TryPlayerMove verifies a clear sweep with a stationary
+                // hull. Terrain roundoff can otherwise embed the player.
+                if trace.fraction == 1 {
+                    let fit = try traceHull(start: trace.endPosition, end: trace.endPosition,
+                                            hull: hull, allowEmbedded: true)
+                    if fit.startSolid || fit.allSolid || fit.fraction != 1 {
+                        move.velocity = .zero
+                        break
+                    }
+                }
                 move.origin = trace.endPosition
                 originalVelocity = move.velocity
                 planes.removeAll(keepingCapacity: true)
@@ -1281,6 +1376,14 @@ public struct SourceWorldWalkSolver: Sendable {
                 break
             }
             planes.append(trace.plane.normal)
+
+            // The first airborne impact resets original_velocity before
+            // a second, zero-fraction plane is considered (sv_bounce = 0).
+            if planes.count == 1, !move.isOnGround, !isLadder {
+                move.velocity = clipVelocity(originalVelocity, against: trace.plane.normal)
+                originalVelocity = move.velocity
+                continue
+            }
 
             var acceptedVelocity: SourceVector3?
             for (planeIndex, plane) in planes.enumerated() {
@@ -1364,25 +1467,47 @@ public struct SourceWorldWalkSolver: Sendable {
     private func categorizeGround(
         move: inout SourceMoveData,
         hull: PlayerHull,
+        onLadder: Bool = false,
         allowEmbedded: Bool = false
     ) throws -> SourceGameTrace? {
         // CGameMovement::CategorizePosition clears any previous surface's
         // friction before determining the current ground. Missing material
         // metadata retains the neutral value.
         move.surfaceFriction = 1
-        if move.velocity.z > Self.nonJumpUpwardVelocity {
+        if move.velocity.z > Self.nonJumpUpwardVelocity || (onLadder && move.velocity.z > 0) {
             move.isOnGround = false
             return nil
         }
 
-        let trace = try traceHull(
-            start: move.origin,
-            end: move.origin - SourceVector3(0, 0, Self.groundProbeDistance),
-            hull: hull,
-            allowEmbedded: allowEmbedded
-        )
-        move.isOnGround = trace.didHit &&
-            trace.plane.normal.z >= Self.walkableNormalZ
+        let end = move.origin - SourceVector3(0, 0, Self.groundProbeDistance)
+        var trace = try traceHull(start: move.origin, end: end, hull: hull, allowEmbedded: allowEmbedded)
+        if !allowEmbedded, !trace.didHit || trace.plane.normal.z < Self.walkableNormalZ {
+            // TryTouchGroundInQuadrants: a steep face can mask the walkable
+            // ledge under a different corner. Keep the full-hull travel so
+            // recovering support never snaps the player into that face.
+            for (positiveX, positiveY) in [(false, false), (true, true), (false, true), (true, false)] {
+                var mins = hull.mins
+                var maxs = hull.maxs
+                if positiveX { mins.x = 0 } else { maxs.x = 0 }
+                if positiveY { mins.y = 0 } else { maxs.y = 0 }
+                var support = try traceHull(start: move.origin, end: end,
+                    hull: PlayerHull(mins: mins, maxs: maxs), allowEmbedded: true)
+                guard support.didHit, support.plane.normal.z >= Self.walkableNormalZ else { continue }
+                support.fraction = trace.fraction
+                support.endPosition = trace.endPosition
+                trace = support
+                break
+            }
+        }
+        // A recovered support has the original sweep fraction, which may
+        // be 1. Source checks m_pEnt here, not DidHit().
+        move.isOnGround = trace.entityHandle != nil && trace.plane.normal.z >= Self.walkableNormalZ
+        if move.isOnGround {
+            move.waterJumpTime = 0
+            if !allowEmbedded { move.velocity.z = 0 }
+        } else if !allowEmbedded, move.velocity.z > 0 {
+            move.surfaceFriction = 0.25
+        }
         if move.isOnGround,
            let friction = try collisionProvider.worldWalkSurfaceFriction(for: trace.surface) {
             guard friction.isFinite, friction >= 0 else {
@@ -1890,9 +2015,11 @@ public struct SourceWorldWalkSolver: Sendable {
         if state.movement.isDead {
             throw SourceWorldWalkError.unsupported(.deadPlayer)
         }
-        if state.movement.waterJumpTime != 0 {
-            throw SourceWorldWalkError.unsupported(.waterJump)
+        guard state.movement.waterJumpTime >= 0 else {
+            throw SourceWorldWalkError.invalidConfiguration("waterJumpTime")
         }
+        try requireFinite(state.waterJumpVelocity, includingLengthSquared: true,
+                          field: "state waterJumpVelocity")
         if state.movement.baseVelocity != state.waterCurrentBaseVelocity {
             throw SourceWorldWalkError.unsupported(.movingGround)
         }

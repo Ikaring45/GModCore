@@ -3,6 +3,40 @@ import XCTest
 @testable import GModEngine
 
 final class SourceStudioAnimationTests: XCTestCase {
+    func testSectionedInlineAnimationUsesLocalFramesAndSeparateTerminalPose() throws {
+        var data = bytes(of: makeAnimationModel())
+        let start = (data.count + 3) & ~3
+        data += [UInt8](repeating: 0, count: start - data.count + 32)
+        putInt32(61, at: 840 + 16, into: &data)
+        putInt32(Int32(start - 840), at: 840 + 80, into: &data)
+        putInt32(30, at: 840 + 84, into: &data)
+        // The third record is deliberately different from the fourth:
+        // frame 60 in a 61-frame clip is in section 3, not 2.
+        for (index, x) in [UInt16(0x3c00), 0x4000, 0x4200, 0x4400].enumerated() {
+            let at = data.count
+            putInt32(Int32(at - 840), at: start + index * 8 + 4, into: &data)
+            data += [0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+            putVector48(x: x, y: 0, z: 0, at: at + 4, into: &data)
+        }
+        putInt32(Int32(data.count), at: 76, into: &data)
+        let model = try SourceStudioAnimationDecoder.decode(mdlData: Data(data))
+        for (frame, x) in [(29, 1), (30, 2), (59, 2), (60, 4)] {
+            let pose = try model.pose(animationIndex: 0, frame: frame)
+            XCTAssertEqual(pose.frame, frame)
+            XCTAssertEqual(pose.bones[0].position.x, Float(x))
+        }
+        putInt32(2, at: start + 8, into: &data)
+        let external = try SourceStudioAnimationDecoder.decode(mdlData: Data(data))
+        XCTAssertThrowsError(try external.pose(animationIndex: 0, frame: 30)) { error in
+            XCTAssertEqual(error as? SourceStudioAnimationError,
+                           .unsupported(.externalAnimationBlock(animation: 0, block: 2)))
+        }
+        XCTAssertNoThrow(try external.pose(animationIndex: 0, frame: 29))
+        putInt32(Int32.max, at: start + 4, into: &data)
+        let truncated = try SourceStudioAnimationDecoder.decode(mdlData: Data(data))
+        XCTAssertThrowsError(try truncated.pose(animationIndex: 0, frame: 0))
+    }
+
     func testActivitySelectionUsesAuthoredWeightsAndRetainsNegativeCurrentSequence() throws {
         let library = SourceViewModelSequenceLibrary(model: try SourceStudioAnimationDecoder.decode(
             mdlData: makeActivityAnimation(weights: [1, 3])))

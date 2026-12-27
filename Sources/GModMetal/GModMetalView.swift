@@ -695,9 +695,9 @@ public struct GModMetalView:
         }
 
         private struct FirstPersonViewModelMaterialUniforms {
-            /// Raw linear multiplier written by the supported Source material
-            /// proxy. This is intentionally distinct from Entity color32.
+            /// Source linear tint in RGB, UnlitGeneric bypass in W.
             let playerWeaponColorMultiplier: SIMD4<Float>
+            let appearance: DynamicEntityAppearanceUniforms
         }
 
         private struct DynamicEntityPipelinePair {
@@ -1063,6 +1063,7 @@ public struct GModMetalView:
 
         private var cachedFirstPersonViewModelGeometry:
             CachedDynamicEntityGeometry?
+        private var cachedFirstPersonHandsGeometry: CachedDynamicEntityGeometry?
 
         private var cachedFirstPersonViewModelTextures:
             [DynamicEntityTextureKey: CachedDynamicEntityTexture] = [:]
@@ -1120,6 +1121,7 @@ public struct GModMetalView:
 
         /// Full-resolution Source water views. These are rebuilt only when the
         /// physical drawable or attachment formats change.
+        private var postProcess: GModMetalPostProcess?
         private var linearScene: MTLTexture?
         private func sceneTarget(device: MTLDevice, width: Int, height: Int) -> MTLTexture? {
             if let cached = linearScene, cached.width == width && cached.height == height { return cached }
@@ -1295,6 +1297,8 @@ public struct GModMetalView:
                             Self.shaderSource,
                         options: nil
                     )
+
+                postProcess = GModMetalPostProcess(device: device, library: library)
 
                 guard
                 let worldVertexFunction =
@@ -2117,6 +2121,14 @@ public struct GModMetalView:
                         "ignored stale first-person viewmodel generation"
                     return
                 }
+                // A merged hand pose is keyed by both its owner and the
+                // followed weapon frame. The owner alone stays at frame zero.
+                if active.resource.id != scene.resource.id || active.hands?.id != scene.hands?.id {
+                    cachedFirstPersonHandsGeometry = nil
+                }
+                if active.hands?.id != scene.hands?.id {
+                    cachedFirstPersonViewModelTextures.removeAll(keepingCapacity: true)
+                }
                 if active.resource.id != scene.resource.id {
                     // A new authored frame replaces only immutable geometry.
                     // Material bitmaps are appearance-owned and remain valid
@@ -2382,6 +2394,7 @@ public struct GModMetalView:
         }
 
         private func resetFirstPersonViewModelCaches() {
+            cachedFirstPersonHandsGeometry = nil
             cachedFirstPersonViewModelGeometry = nil
             cachedFirstPersonViewModelTextures.removeAll(
                 keepingCapacity: true
@@ -3889,6 +3902,17 @@ public struct GModMetalView:
                 compositeEncoder.endEncoding()
             }
 
+            let hdr: GModMetalPostProcess.Result?
+            if let scene = worldPair?.scene, let tone = scene.toneMap, let linearScene {
+                hdr = postProcess?.encode(commandBuffer, source: linearScene, mapID: scene.meshIdentifier,
+                                          time: scene.sourceFixedTime,
+                                          limits: SIMD4(tone.minimum, tone.maximum, tone.rate, tone.bloom),
+                                          fixed: tone.fixedScale ?? 0)
+            } else {
+                postProcess?.reset()
+                hdr = nil
+            }
+
             // Viewmodels have a camera-space projection and a fresh depth
             // lifetime after the completed world/water image. VGUI remains
             // last and uses its depth-disabled surface contract.
@@ -3934,6 +3958,13 @@ public struct GModMetalView:
                 foregroundEncoder.setFragmentBytes(&warp, length: MemoryLayout<SIMD4<Float>>.stride, index: 2)
                 foregroundEncoder.setFragmentTexture(linearScene, index: 2)
                 foregroundEncoder.setFragmentTexture(overlayTexture, index: 4)
+                if let hdr {
+                    foregroundEncoder.setFragmentBuffer(hdr.exposure, offset: 0, index: 3)
+                } else {
+                    var identity = SIMD4<Float>(1,0,0,0)
+                    foregroundEncoder.setFragmentBytes(&identity, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+                }
+                foregroundEncoder.setFragmentTexture(hdr?.bloom ?? linearScene, index: 5)
                 foregroundEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                 foregroundEncoder.setFragmentTexture(nil, index: 4)
                 foregroundEncoder.setFragmentTexture(nil, index: 2)
@@ -5269,8 +5300,30 @@ public struct GModMetalView:
             depthState: MTLDepthStencilState,
             encoder: MTLRenderCommandEncoder
         ) {
-            let resource = scene.resource
-            if let cached = cachedFirstPersonViewModelGeometry,
+            lastFirstPersonViewModelRangeDrawCount = 0
+            func draw(_ resource: GModMetalDynamicEntityResource, hands: Bool) {
+                drawFirstPersonStudioResource(
+                    resource: resource, hands: hands, scene: scene,
+                    sourceFixedTime: sourceFixedTime, viewport: viewport, device: device,
+                    texturedPipeline: texturedPipeline, depthState: depthState, encoder: encoder)
+            }
+            draw(scene.resource, hands: false)
+            if let hands = scene.hands { draw(hands, hands: true) }
+        }
+
+        private func drawFirstPersonStudioResource(
+            resource: GModMetalDynamicEntityResource,
+            hands: Bool,
+            scene: GModMetalFirstPersonViewModelScene,
+            sourceFixedTime: Float,
+            viewport: SIMD2<Int>,
+            device: MTLDevice,
+            texturedPipeline: MTLRenderPipelineState,
+            depthState: MTLDepthStencilState,
+            encoder: MTLRenderCommandEncoder
+        ) {
+            var current = hands ? cachedFirstPersonHandsGeometry : cachedFirstPersonViewModelGeometry
+            if let cached = current,
                !GModMetalStudioGeometryCacheContract.canReuseGeometry(
                    cachedID: cached.resourceID,
                    cachedVertexCount: cached.vertexCount,
@@ -5279,20 +5332,22 @@ public struct GModMetalView:
                    publishedVertexCount: resource.vertices.count,
                    publishedIndexCount: resource.indices.count
                ) {
-                cachedFirstPersonViewModelGeometry = nil
+                current = nil
             }
-            if cachedFirstPersonViewModelGeometry == nil {
-                cachedFirstPersonViewModelGeometry =
+            if current == nil {
+                current =
                     makeFirstPersonViewModelGeometry(
                         resource: resource,
                         device: device
                     )
+                if hands { cachedFirstPersonHandsGeometry = current }
+                else { cachedFirstPersonViewModelGeometry = current }
             }
             uploadNextFirstPersonViewModelTexture(
                 resource: resource,
                 device: device
             )
-            guard let geometry = cachedFirstPersonViewModelGeometry,
+            guard let geometry = current,
                   GModMetalStudioGeometryCacheContract.canReuseGeometry(
                       cachedID: geometry.resourceID,
                       cachedVertexCount: geometry.vertexCount,
@@ -5304,7 +5359,6 @@ public struct GModMetalView:
                   let verticalFOV =
                     GModMetalFirstPersonViewModelRenderContract
                         .verticalFieldOfViewRadians(for: scene) else {
-                lastFirstPersonViewModelRangeDrawCount = 0
                 return
             }
 
@@ -5316,11 +5370,20 @@ public struct GModMetalView:
                 near: 1,
                 far: 65_536
             )
+            let lighting = activeWorldScene?.environmentLighting
+            // Geometry stays in camera space. Rotate only its normals into
+            // world axes to sample the same sun and BSP ambient cube as props.
+            var cameraToWorld = matrix_identity_float4x4
+            if let world = activeWorldScene {
+                cameraToWorld = Self.makeViewMatrix(eye: .zero, forward: world.metalCameraForward,
+                                                    up: world.metalCameraUp).transpose
+            }
+            encoder.setVertexBytes(&cameraToWorld, length: MemoryLayout<simd_float4x4>.stride, index: 3)
             var uniforms = WorldUniforms(
                 viewProjection: projection,
-                lightDirection: .zero,
-                directLinearRGB: .zero,
-                ambientLinearRGB: .zero,
+                lightDirection: SIMD4<Float>(lighting?.metalDirectionToLight ?? .zero, lighting == nil ? 0 : 1),
+                directLinearRGB: SIMD4<Float>(lighting?.directLinearRGB ?? .zero, 0),
+                ambientLinearRGB: SIMD4<Float>(lighting?.ambientLinearRGB ?? .zero, 0),
                 clipPlane: GModMetalWaterClipPlaneContract.disabled
             )
             withUnsafeBytes(of: &uniforms) { bytes in
@@ -5354,7 +5417,10 @@ public struct GModMetalView:
                         ) ?? SIMD3<Float>(repeating: 1)
                     : SIMD3<Float>(repeating: 1)
                 var materialUniforms = FirstPersonViewModelMaterialUniforms(
-                    playerWeaponColorMultiplier: SIMD4<Float>(multiplier, 1)
+                    playerWeaponColorMultiplier: SIMD4<Float>(multiplier, range.usesUnlitShader ? 1 : 0),
+                    appearance: DynamicEntityAppearanceUniforms(
+                        displayRGBAndAlpha: SIMD4<Float>(repeating: 1),
+                        ambient: activeDynamics.viewModelAmbient)
                 )
                 withUnsafeBytes(of: &materialUniforms) { bytes in
                     guard let address = bytes.baseAddress else { return }
@@ -5382,7 +5448,7 @@ public struct GModMetalView:
                 )
                 drawnRanges += 1
             }
-            lastFirstPersonViewModelRangeDrawCount = drawnRanges
+            lastFirstPersonViewModelRangeDrawCount += drawnRanges
         }
 
         private func makeFirstPersonViewModelGeometry(
@@ -7516,6 +7582,7 @@ public struct GModMetalView:
         struct FirstPersonViewModelMaterial
         {
             float4 playerWeaponColorMultiplier;
+            DynamicEntityAppearance appearance;
         };
 
         struct WorldUniforms
@@ -7655,6 +7722,7 @@ public struct GModMetalView:
         vertex WorldVertexOutput firstPersonViewModelVertexMain(
             const device DynamicEntityVertex *vertices
                 [[buffer(0)]],
+            constant float4x4 &cameraToWorld [[buffer(3)]],
 
             constant WorldUniforms &uniforms
                 [[buffer(1)]],
@@ -7671,7 +7739,7 @@ public struct GModMetalView:
             WorldVertexOutput output;
             output.position = uniforms.viewProjection * sourceVertex.position;
             output.worldPosition = sourceVertex.position.xyz;
-            output.normal = normalize(sourceVertex.normal.xyz);
+            output.normal = normalize((cameraToWorld * float4(sourceVertex.normal.xyz, 0.0f)).xyz);
             output.uv = sourceVertex.uv;
             output.lightmapUV = float2(0.0);
             output.seamlessWeights = float3(0.0f);
@@ -8562,6 +8630,9 @@ public struct GModMetalView:
             );
         }
 
+        float3 padStudioLight(float3 normal, constant WorldUniforms &uniforms,
+                             constant DynamicEntityAppearance &a);
+
         fragment float4 firstPersonViewModelTexturedFragmentMain(
             WorldVertexOutput input [[stage_in]],
 
@@ -8579,7 +8650,9 @@ public struct GModMetalView:
             gmodApplyWorldClip(input, uniforms);
             float4 sample = baseTexture.sample(baseSampler, input.uv);
             return gmodWorldOutput(
-                sample.rgb * material.playerWeaponColorMultiplier.rgb,
+                sample.rgb * material.playerWeaponColorMultiplier.rgb *
+                    (material.playerWeaponColorMultiplier.w > 0.5f ? float3(1.0f) :
+                     padStudioLight(input.normal, uniforms, material.appearance)),
                 sample.a
             );
         }
@@ -9193,6 +9266,93 @@ public struct GModMetalView:
             );
         }
 
+        // viewpostprocess: sixteen nonlinear luminance ranges, measured in
+        // the central 90% x 85%. A single threadgroup owns the reduction.
+        float padBrightBorder(threadgroup uint *bins, float fraction, float snap)
+        {
+            float remaining = 4096.0f * fraction;
+            for (int i = 15; i >= 0; --i) {
+                float n = float(bins[i]);
+                if (n > 0.0f && n >= remaining) {
+                    float lo = pow(float(i) * 0.0625f, 1.5f);
+                    float hi = pow(float(i + 1) * 0.0625f, 1.5f);
+                    if (lo <= snap && snap <= hi) return snap;
+                    return mix(hi, lo, saturate(remaining / n));
+                }
+                remaining -= n;
+            }
+            return 0.0f;
+        }
+
+        kernel void padExposureMeter(texture2d<float, access::read> image [[texture(0)]],
+                                      device float4 *state [[buffer(0)]],
+                                      constant float4 &limits [[buffer(1)]],
+                                      constant float2 &timing [[buffer(2)]],
+                                      uint lane [[thread_index_in_threadgroup]])
+        {
+            threadgroup uint bins[128 * 16];
+            float previous = state[0].x;
+            for (uint j = 0; j < 16; ++j) bins[16*lane+j] = 0u;
+            float2 size = float2(image.get_width(), image.get_height());
+            for (uint i = lane; i < 4096; i += 128) {
+                float2 uv = (float2(i % 64u, i / 64u) + 0.5f) / 64.0f;
+                uv = (uv - 0.5f) * float2(0.90f, 0.85f) + 0.5f;
+                float3 rgb = image.read(uint2(uv * size)).rgb;
+                float luma = dot(rgb, float3(0.2125f,0.7154f,0.0721f)) * previous;
+                uint bin = min(15u, uint(16.0f * pow(saturate(luma), 2.0f / 3.0f)));
+                bins[16*lane+bin] += 1u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane < 16u) {
+                uint count = 0;
+                for (uint i = lane; i < 2048; i += 16) count += bins[i];
+                bins[lane] = count;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0) {
+                float bright = padBrightBorder(bins, 0.02f, 0.60f);
+                float median = padBrightBorder(bins, 0.50f, -1.0f);
+                float change = max(0.60f / max(bright, 0.0001f), 0.03f / max(median, 0.0001f));
+                float goal = clamp(max(0.001f, previous * change), limits.x, limits.y);
+                float rate = 2.0f * limits.z * (1.0f + 2.0f * saturate((previous-goal)/1.5f));
+                float alpha = rate == 0.0f ? 1.0f : min(1.0f/64.0f, rate*timing.x);
+                float exposure = timing.y > 0.0f ? timing.y : mix(previous, goal, alpha);
+                state[0] = float4(exposure, limits.w, bright, median);
+            }
+        }
+
+        kernel void padBloomDownsample(texture2d<float> image [[texture(0)]],
+                                       texture2d<float, access::write> dst [[texture(1)]],
+                                       uint2 p [[thread_position_in_grid]])
+        {
+            if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;
+            constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+            float2 uv = (float2(p) + 0.5f) / float2(dst.get_width(),dst.get_height());
+            float2 d = 1.0f / float2(image.get_width(),image.get_height());
+            float2 e = float2(d.x,-d.y);
+            float4 sum = image.sample(s,uv+d,level(0)) + image.sample(s,uv-d,level(0))
+                       + image.sample(s,uv+e,level(0)) + image.sample(s,uv-e,level(0));
+            dst.write(0.25f * sum, p);
+        }
+
+        kernel void padBloomBlur(texture2d<float> image [[texture(0)]],
+                                texture2d<float, access::write> dst [[texture(1)]],
+                                constant float2 &axis [[buffer(0)]],
+                                uint2 p [[thread_position_in_grid]])
+        {
+            if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;
+            constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+            float2 uv = (float2(p) + 0.5f) / float2(dst.get_width(),dst.get_height());
+            const float offsets[] = {1.3366f,3.4295f,5.4264f,7.4359f,9.4436f,11.4401f};
+            const float weights[] = {0.2185f,0.0821f,0.0461f,0.0262f,0.0162f,0.0102f};
+            float4 c = image.sample(s,uv,level(0)) * 0.2013f;
+            for (uint i = 0; i < 6; ++i) {
+                float2 d = axis * offsets[i];
+                c += weights[i] * (image.sample(s,uv+d,level(0)) + image.sample(s,uv-d,level(0)));
+            }
+            dst.write(c,p);
+        }
+
         struct WorldSceneCopyVertexOutput
         {
             float4 position [[position]];
@@ -9216,6 +9376,8 @@ public struct GModMetalView:
             WorldSceneCopyVertexOutput input [[stage_in]],
             texture2d<float> sceneColor [[texture(2)]],
             texture2d<float> warpMap [[texture(4)]],
+            texture2d<float> glow [[texture(5)]],
+            constant float4 &hdr [[buffer(3)]],
             constant float4 &warp [[buffer(2)]]
         )
         {
@@ -9245,6 +9407,13 @@ public struct GModMetalView:
                 }
                 else { warped = sceneColor.sample(sceneSampler, p).rgb; }
                 scene.rgb = mix(scene.rgb, warped, strength);
+            }
+            // FloatCombine with the default sharpness, vignette and bloom exponent.
+            scene.rgb *= hdr.x;
+            if (hdr.y > 0.0f) {
+                float3 bloom = saturate(glow.sample(sceneSampler, uv).rgb * sqrt(hdr.x));
+                float lum = dot(bloom, float3(0.30f, 0.59f, 0.11f));
+                scene.rgb += hdr.y * lum * lum * bloom;
             }
             return gmodWorldOutput(scene.rgb, scene.a);
         }

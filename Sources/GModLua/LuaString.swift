@@ -18,6 +18,12 @@ public struct LuaString: Hashable, Comparable, Sendable, ExpressibleByStringLite
         self.init(value)
     }
 
+    // GLua field names are looked up at every paint and Think callback.
+    // Hash the exact byte span, including embedded NUL and invalid UTF-8.
+    public func hash(into hasher: inout Hasher) {
+        bytes.withUnsafeBytes { hasher.combine(bytes: $0) }
+    }
+
     public var count: Int { bytes.count }
     public var utf8: [UInt8] { bytes }
     public var isEmpty: Bool { bytes.isEmpty }

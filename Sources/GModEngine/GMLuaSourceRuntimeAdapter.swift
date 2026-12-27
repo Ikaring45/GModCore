@@ -1003,6 +1003,39 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
         }
     }
 
+    /// Reserve all messages before removing ownership. A strip destroys
+    /// the matching full handles, a drop returns the same handles to the map.
+    func stripWeapons(from player: SourceCanonicalEntityIdentity, named name: String?) throws -> Bool {
+        try withMutationBoundary {
+            try requireCanonicalServerProjectionLocked(player)
+            guard let owner = canonicalEntities.snapshot(for: player), owner.kind == .player else { return false }
+            let targets = owner.weaponInventory.weapons.filter { record in
+                name.map { record.className.caseInsensitiveCompare($0) == .orderedSame } ?? true
+            }
+            guard !targets.isEmpty else { return false }
+            for record in targets {
+                try requireCanonicalServerProjectionLocked(record.identity)
+                guard let weapon = canonicalEntities.snapshot(for: record.identity),
+                      weapon.kind == .weapon, weapon.lifecycle != .pendingRemoval else { return false }
+            }
+            try preflightCanonicalMutationJournalLocked(
+                additionalOperations: 1 + targets.count * (isRunningCanonicalServerTick ? 2 : 1))
+            _ = try canonicalEntities.update(player, { state in
+                for item in targets { state.weaponInventory.remove(identity: item.identity) }
+            }, publishing: { [unowned self] snapshot in
+                _ = try self.requiredServerRegistryLocked().applyAuthoritativeSnapshot(snapshot)
+                self.canonicalMutationJournal.append(.update(snapshot))
+            })
+            for record in targets { _ = try markCanonicalEntityForRemovalLocked(record.identity) }
+            return true
+        }
+    }
+
+    func droppedWeaponBounds(_ model: SourceEntityModelReference) -> SourceCollisionProperty? {
+        if case let .valid(bounds) = canonicalModelCollisionPropertyResolver(model, .weapon) { return bounds }
+        return nil
+    }
+
     /// Implements Player:Give as one engine-owned Weapon allocation followed
     /// by one Player inventory snapshot update. Every step uses the canonical
     /// SourceEntityList EHANDLE and the ordinary SERVER replication journal;

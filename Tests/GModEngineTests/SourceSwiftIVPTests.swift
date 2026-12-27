@@ -233,6 +233,47 @@ final class SourceSwiftIVPTests: XCTestCase {
         }
     }
 
+    func testNativePairOverridesUseOneBoundedFrictionCoefficient() throws {
+        // Tools/IVPReference/reference.cpp, case 13 without PADIVPSetSurface.
+        // PADIVPSetPair(scene,0,0,mu,0.25f) gives identical native traces
+        // at mu=1 and mu=2. Check both the impact and the later stick phase.
+        let box = try crate(at: .init(0,0,48), velocity: .init(120,45,0), drag: false)
+        func run(_ friction: Float, _ staticValue: Float,
+                 elasticity: Float = 0.25) throws -> [SourceVector3] {
+            let table = try SourcePhysicsMaterialTable(interactions: [
+                .init(firstMaterialIndex: 0, secondMaterialIndex: 0,
+                      coefficients: .init(staticFriction: staticValue, dynamicFriction: friction,
+                                          restitution: elasticity))
+            ])
+            let env = World(staticCollisionScene: try floor(halfWidth: 2000),
+                            materialTable: table, useNativeIVP: true)
+            _ = try env.execute(.init(commands: [.init(sequence: 1, payload: .createBody(box))]))
+            var trace = [SourceVector3]()
+            for tick: UInt64 in 1...100 {
+                let frame = try env.execute(.init(commands: [
+                    .init(sequence: tick+1, payload: .simulate(.init(simulationTick: tick)))
+                ]))
+                let body = try XCTUnwrap(frame.bodies.first)
+                if tick == 21 {
+                    XCTAssertEqual(env.latestContacts.count, 2)
+                    XCTAssertEqual(body.linearVelocity.x, 8.101507, accuracy: 0.005)
+                    XCTAssertEqual(body.linearVelocity.y, -38.425964, accuracy: 0.005)
+                    XCTAssertEqual(body.linearVelocity.z, 62.06501, accuracy: 0.005)
+                    XCTAssertEqual(body.angularVelocity.y, 358.11743, accuracy: 0.02)
+                }
+                trace += [body.transform.origin, body.linearVelocity, body.angularVelocity]
+            }
+            return trace
+        }
+        let reference = try run(1, 1)
+        XCTAssertEqual(try run(2, 2), reference)
+        XCTAssertEqual(try run(1, 0), reference)
+        XCTAssertThrowsError(try run(1, 1, elasticity: 1.01)) { error in
+            XCTAssertEqual(error as? SourcePhysicsMaterialTableError,
+                           .invalidCoefficient(field: "restitution", value: 1.01))
+        }
+    }
+
     func testNativeFloorAndWaterTrajectories() throws {
         var csv = "case,step,px,py,pz,vx,vy,vz,wx,wy,wz,qx,qy,qz,qw,sleep,contacts\n"
         for kind in [2,3,4,12,13,14,15] {
@@ -815,6 +856,11 @@ final class SourceSwiftIVPTests: XCTestCase {
                                      V(16.62051,0.53237,48.01437),V(-0.41991,-16.36955,48.02208),
                                      V(0.21902,16.05171,47.98235)]
                         XCTAssertLessThan((p-first[k]).length,0.005)
+                    case (4,3,60):
+                        // Native coupled.cpp case 43. Choosing the face over
+                        // the tied edge at the first PSI drifts by 2.23 inches.
+                        XCTAssertLessThan((p-V(-181.15738,-178.13763,60.40196)).length,0.1)
+                        XCTAssertLessThan((v-V(-204.22315,-182.78932,13.98857)).length,0.1)
                     case (9,1,60):
                         XCTAssertLessThan((p-V(22.93051,0,42.89902)).length,0.001)
                     case (7...17,0,60):
@@ -1204,6 +1250,34 @@ final class SourceSwiftIVPTests: XCTestCase {
             XCTAssertFalse(b.isSleeping)
             XCTAssertLessThan(b.linearVelocity.z,-10)
         }
+    }
+
+    func testSourceMassMutationMinimumAndRedundantMotionEnable() throws {
+        let env = World(useNativeIVP: true)
+        let box = try crate(at: .zero, gravity: false, drag: false,
+                            inertia: .init(1, 2, 3), mass: 0.1)
+        let created = try env.execute(.init(commands: [.init(sequence: 1, payload: .createBody(box))]))
+        XCTAssertEqual(created.bodies.first?.massProperties.massKilograms, 0.1)
+        let asleep = try env.execute(.init(commands: [
+            .init(sequence: 2, payload: .mutateBody(try .init(bodyID: box.bodyID, mutation: .sleep))),
+            .init(sequence: 3, payload: .mutateBody(try .init(bodyID: box.bodyID, mutation: .setMotionEnabled(true))))
+        ]))
+        XCTAssertEqual(asleep.bodies.first?.isSleeping, true)
+        let updated = try env.execute(.init(commands: [
+            .init(sequence: 4, payload: .mutateBody(try .init(bodyID: box.bodyID, mutation: .setMotionEnabled(false)))),
+            .init(sequence: 5, payload: .mutateBody(try .init(bodyID: box.bodyID, mutation: .setMassKilograms(0.1))))
+        ]))
+        let frozen = try XCTUnwrap(updated.bodies.first)
+        XCTAssertFalse(frozen.isMotionEnabled)
+        XCTAssertEqual(frozen.massProperties.massKilograms, 1)
+        XCTAssertEqual(frozen.massProperties.principalInertia, .init(10,20,30))
+        let moved = try env.execute(.init(commands: [
+            .init(sequence: 6, payload: .mutateBody(try .init(bodyID: box.bodyID, mutation: .setMotionEnabled(true)))),
+            .init(sequence: 7, payload: .mutateBody(try .init(bodyID: box.bodyID, mutation: .applyCenterImpulse(.init(5,0,0))))),
+            .init(sequence: 8, payload: .mutateBody(try .init(bodyID: box.bodyID, mutation: .applyTorqueCenter(.init(0,40,0)))))
+        ]))
+        XCTAssertEqual(moved.bodies.first?.linearVelocity, SourceVector3(5,0,0))
+        XCTAssertEqual(moved.bodies.first?.angularVelocity, SourceVector3(0,2,0))
     }
 
     func testGravityToggleLocalSpinAndRollback() throws {

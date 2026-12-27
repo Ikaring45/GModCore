@@ -274,6 +274,7 @@ public struct GModMetalDynamicEntityDrawRange: Sendable, Equatable {
     /// `resultvar "$color2"`. Viewmodel rendering evaluates that exact
     /// proxy; ordinary ranges remain untinted.
     public let usesPlayerWeaponColor: Bool
+    public let usesUnlitShader: Bool
 
     public init(
         bodyPartIndex: Int,
@@ -284,7 +285,8 @@ public struct GModMetalDynamicEntityDrawRange: Sendable, Equatable {
         material: GModMetalDynamicEntityMaterialBinding,
         materialResolution: GModMetalDynamicEntityMaterialResolution =
             .unresolved,
-        usesPlayerWeaponColor: Bool = false
+        usesPlayerWeaponColor: Bool = false,
+        usesUnlitShader: Bool = false
     ) {
         self.bodyPartIndex = bodyPartIndex
         self.submodelIndex = submodelIndex
@@ -294,6 +296,7 @@ public struct GModMetalDynamicEntityDrawRange: Sendable, Equatable {
         self.material = material
         self.materialResolution = materialResolution
         self.usesPlayerWeaponColor = usesPlayerWeaponColor
+        self.usesUnlitShader = usesUnlitShader
     }
 }
 

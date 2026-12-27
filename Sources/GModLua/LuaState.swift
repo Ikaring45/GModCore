@@ -200,6 +200,10 @@ public final class LuaState {
     var dumpSerial: UInt64 = 0
     var randomState: UInt64 = 0x4D595DF4D0F33173
     let mainDebugHookState = LuaDebugHookState()
+    // Until a hook has been set on this state or one of its coroutines
+    // we can record the PC without asking Foundation for a TLS dictionary
+    // at every instruction. Never turn this off on a per-coroutine clear.
+    private var hasConfiguredDebugHooks = false
     private let output: (String) -> Void
     private let hexadecimalStringEscapes: Bool
     private static let maxMetatableChainDepth = 100
@@ -380,6 +384,14 @@ public final class LuaState {
     /// functions use this to resolve paths without exposing interpreter frames.
     public func luaCallerSourceName(level: Int = 2) -> String? {
         currentLuaFunction(level: level)?.sourceName
+    }
+
+    /// Source coordinates for host diagnostics. Reads the current Lua frame
+    /// directly, without calling a script-provided debug handler or making a table.
+    public func luaCallerSourceLocation(level: Int = 2) -> (source: String, line: Int?)? {
+        guard let frame = currentLuaCallFrame(level: level), !frame.isTailCall,
+              case let .luaFunction(function) = frame.callable else { return nil }
+        return (function.sourceName, frame.currentLine > 0 ? frame.currentLine : nil)
     }
 
     /// Returns the source of the innermost root chunk that is still executing.
@@ -705,7 +717,7 @@ public final class LuaState {
         for statement in statements {
             let control: LuaControl
             do {
-                control = try execute(statement, environment: environment)
+                control = try execute(statement, environment: environment, stack: stack)
             } catch let LuaError.runtime(message) {
                 let frame = currentCallStack().frames.last
                 let source = frame.flatMap { frame -> String? in
@@ -727,12 +739,12 @@ public final class LuaState {
         return .normal
     }
 
-    private func execute(_ statement: LuaStatement, environment: LuaEnvironment) throws -> LuaControl {
+    private func execute(_ statement: LuaStatement, environment: LuaEnvironment, stack: LuaCallStackBox) throws -> LuaControl {
         switch statement {
         case let .localDeclaration(names, expressions, line):
             // A declaration without initializers emits no VM instruction in
             // Lua 5.1, so it must not generate a line/count hook event.
-            if !expressions.isEmpty { try traceInstruction(line: line) }
+            if !expressions.isEmpty { try traceInstruction(stack, line: line) }
             let values = try evaluateExpressionList(expressions, environment: environment)
             for (index, name) in names.enumerated() {
                 environment.define(name, value: index < values.count ? values[index] : .nilValue)
@@ -740,14 +752,14 @@ public final class LuaState {
             return .normal
 
         case let .localFunction(name, prototype, line):
-            try traceInstruction(line: line)
+            try traceInstruction(stack, line: line)
             environment.define(name, value: .nilValue)
             let function = makeLuaFunction(from: prototype, closure: environment)
             _ = environment.assignExisting(name, value: .luaFunction(function))
             return .normal
 
         case let .assignment(targets, expressions, line):
-            try traceInstruction(line: line)
+            try traceInstruction(stack, line: line)
             // Resolve all indexed LHS expressions before writing anything.
             let resolved = try targets.map { try resolveTarget($0, environment: environment) }
             let values = try evaluateExpressionList(expressions, environment: environment)
@@ -758,7 +770,7 @@ public final class LuaState {
             return .normal
 
         case let .functionDeclaration(target, prototype, line):
-            try traceInstruction(line: line)
+            try traceInstruction(stack, line: line)
             let function = makeLuaFunction(from: prototype, closure: environment)
             let resolved = try resolveTarget(target, environment: environment)
             try assignResolved(resolved, value: .luaFunction(function), environment: environment)
@@ -766,26 +778,26 @@ public final class LuaState {
 
         case let .ifStatement(branches, elseBody, endLine):
             for branch in branches {
-                try traceInstruction(line: branch.conditionLine)
+                try traceInstruction(stack, line: branch.conditionLine)
                 if try evaluateSingle(branch.condition, environment: environment).isTruthy {
                     let control = try executeBlock(branch.body, environment: environment.child())
-                    if case .normal = control { try traceInstruction(line: endLine) }
+                    if case .normal = control { try traceInstruction(stack, line: endLine) }
                     return control
                 }
             }
             if let elseBody {
                 let control = try executeBlock(elseBody, environment: environment.child())
-                if case .normal = control { try traceInstruction(line: endLine) }
+                if case .normal = control { try traceInstruction(stack, line: endLine) }
                 return control
             }
-            try traceInstruction(line: endLine)
+            try traceInstruction(stack, line: endLine)
             return .normal
 
         case let .whileLoop(condition, body, conditionLine, endLine):
             while true {
-                try traceInstruction(line: conditionLine, forceLineEvent: true)
+                try traceInstruction(stack, line: conditionLine, forceLineEvent: true)
                 guard try evaluateSingle(condition, environment: environment).isTruthy else {
-                    try traceInstruction(line: endLine)
+                    try traceInstruction(stack, line: endLine)
                     return .normal
                 }
                 let control = try executeBlock(body, environment: environment.child())
@@ -805,13 +817,13 @@ public final class LuaState {
                 case .returned, .tailCall: return control
                 case .normal, .continueLoop: break
                 }
-                try traceInstruction(line: conditionLine, forceLineEvent: true)
+                try traceInstruction(stack, line: conditionLine, forceLineEvent: true)
                 if try evaluateSingle(condition, environment: loopEnvironment).isTruthy { break }
             } while true
             return .normal
 
         case let .numericFor(name, startExpression, limitExpression, stepExpression, body, line, controlLine, endLine):
-            try traceInstruction(line: controlLine, forceLineEvent: true)
+            try traceInstruction(stack, line: controlLine, forceLineEvent: true)
             var current = try numericValue(evaluateSingle(startExpression, environment: environment))
             let limit = try numericValue(evaluateSingle(limitExpression, environment: environment))
             let step = try stepExpression.map { try numericValue(evaluateSingle($0, environment: environment)) } ?? 1.0
@@ -830,13 +842,13 @@ public final class LuaState {
                 case .normal, .continueLoop: break
                 }
                 current += step
-                try traceInstruction(line: line, forceLineEvent: true)
+                try traceInstruction(stack, line: line, forceLineEvent: true)
             }
-            try traceInstruction(line: endLine)
+            try traceInstruction(stack, line: endLine)
             return .normal
 
         case let .genericFor(names, expressions, body, line, expressionLine, endLine):
-            try traceInstruction(line: expressionLine, forceLineEvent: true)
+            try traceInstruction(stack, line: expressionLine, forceLineEvent: true)
             let values = try evaluateExpressionList(expressions, environment: environment)
             let iterator = values.indices.contains(0) ? values[0] : .nilValue
             let state = values.indices.contains(1) ? values[1] : .nilValue
@@ -848,7 +860,6 @@ public final class LuaState {
             // the triple in the active frame for the lifetime of the loop;
             // stock SortedPairsByMemberValue otherwise loses its ephemeral
             // iterator-state table between iterations.
-            let stack = currentCallStack()
             let frameIndex = stack.frames.count - 1
             let temporaryIndex = stack.frames[frameIndex].temporaries.count
             stack.frames[frameIndex].temporaries.append(contentsOf: [
@@ -880,24 +891,24 @@ public final class LuaState {
                 case .returned, .tailCall: return control
                 case .normal, .continueLoop: break
                 }
-                try traceInstruction(line: line, forceLineEvent: true)
+                try traceInstruction(stack, line: line, forceLineEvent: true)
             }
-            try traceInstruction(line: endLine)
+            try traceInstruction(stack, line: endLine)
             return .normal
 
         case let .doBlock(body):
             return try executeBlock(body, environment: environment.child())
 
         case let .breakLoop(line):
-            try traceInstruction(line: line)
+            try traceInstruction(stack, line: line)
             return .breakLoop
 
         case let .continueLoop(line):
-            try traceInstruction(line: line)
+            try traceInstruction(stack, line: line)
             return .continueLoop
 
         case let .returnValues(expressions, line):
-            try traceInstruction(line: line)
+            try traceInstruction(stack, line: line)
             if expressions.count == 1,
                let tailCall = try prepareCall(expressions[0], environment: environment) {
                 return .tailCall(tailCall)
@@ -905,7 +916,7 @@ public final class LuaState {
             return .returned(try evaluateExpressionList(expressions, environment: environment))
 
         case let .expression(expression, line):
-            try traceInstruction(line: line)
+            try traceInstruction(stack, line: line)
             _ = try evaluateMulti(expression, environment: environment)
             return .normal
         }
@@ -940,21 +951,38 @@ public final class LuaState {
 
     // MARK: - Expressions
 
-    private func evaluateExpressionList(_ expressions: [LuaExpression], environment: LuaEnvironment) throws -> [LuaValue] {
-        guard !expressions.isEmpty else { return [] }
+    // Only the last expression of a list can supply multiple results.
+    // Build method arguments with self in place so receivers, nested calls
+    // and varargs are evaluated once, left-to-right, without array joins.
+    private func evaluateExpressionList(_ expressions: [LuaExpression], environment: LuaEnvironment,
+                                        receiver: LuaValue? = nil) throws -> [LuaValue] {
+        if receiver == nil && expressions.count == 1 {
+            return try evaluateMulti(expressions[0], environment: environment)
+        }
         var values: [LuaValue] = []
-        for index in expressions.indices {
-            if index == expressions.count - 1 {
-                values.append(contentsOf: try evaluateMulti(expressions[index], environment: environment))
-            } else {
-                values.append(try evaluateSingle(expressions[index], environment: environment))
+        values.reserveCapacity(expressions.count + (receiver == nil ? 0 : 1))
+        if let receiver { values.append(receiver) }
+        for i in expressions.indices {
+            switch expressions[i] {
+            case .vararg, .call, .methodCall:
+                if i == expressions.count - 1 {
+                    values.append(contentsOf: try evaluateMulti(expressions[i], environment: environment))
+                    continue
+                }
+            default: break
             }
+            values.append(try evaluateSingle(expressions[i], environment: environment))
         }
         return values
     }
 
     private func evaluateSingle(_ expression: LuaExpression, environment: LuaEnvironment) throws -> LuaValue {
-        try evaluateMulti(expression, environment: environment).first ?? .nilValue
+        switch expression {
+        case .vararg, .call, .methodCall:
+            return try evaluateMulti(expression, environment: environment).first ?? .nilValue
+        default:
+            return try evaluateNonMulti(expression, environment: environment)
+        }
     }
 
     private func callSite(
@@ -1020,10 +1048,10 @@ public final class LuaState {
                     environment: environment
                 )
             }
-            let arguments = try evaluateExpressionList(argumentExpressions, environment: environment)
+            let arguments = try evaluateExpressionList(argumentExpressions, environment: environment, receiver: receiver)
             return LuaPreparedCall(
                 callable: callable,
-                arguments: [receiver] + arguments,
+                arguments: arguments,
                 name: name,
                 nameWhat: "method"
             )
@@ -1427,7 +1455,6 @@ public final class LuaState {
                     callEnvironment.define("arg", value: .nilValue)
                 }
             }
-            let stack = currentCallStack()
             stack.frames.append(LuaCallFrame(
                 callable: .luaFunction(function),
                 environment: callEnvironment,
@@ -1974,6 +2001,7 @@ public final class LuaState {
     }
 
     func setDebugHook(function: LuaValue, mask: String, count: Int, thread: LuaThread? = nil) {
+        hasConfiguredDebugHooks = true
         let hookState = debugHookState(for: thread)
         hookState.function = function
         hookState.mask = ["c", "r", "l"].filter { mask.contains($0) }.joined()
@@ -1995,12 +2023,12 @@ public final class LuaState {
         setDebugHook(function: .nilValue, mask: "", count: 0, thread: thread)
     }
 
-    func traceInstruction(line: Int, forceLineEvent: Bool = false) throws {
-        let stack = currentCallStack()
+    private func traceInstruction(_ stack: LuaCallStackBox, line: Int, forceLineEvent: Bool = false) throws {
         guard !stack.frames.isEmpty else { return }
         let frameIndex = stack.frames.count - 1
         stack.frames[frameIndex].currentLine = line
 
+        guard hasConfiguredDebugHooks else { return }
         let hookState = debugHookState()
         guard hookState.depth == 0, !isNil(hookState.function) else { return }
 
@@ -2020,18 +2048,21 @@ public final class LuaState {
     }
 
     private func traceCallHook() throws {
+        guard hasConfiguredDebugHooks else { return }
         let hookState = debugHookState()
         guard hookState.depth == 0, hookState.mask.contains("c"), !isNil(hookState.function) else { return }
         try invokeDebugHook(event: "call", line: nil, state: hookState)
     }
 
     private func traceReturnHook() throws {
+        guard hasConfiguredDebugHooks else { return }
         let hookState = debugHookState()
         guard hookState.depth == 0, hookState.mask.contains("r"), !isNil(hookState.function) else { return }
         try invokeDebugHook(event: "return", line: nil, state: hookState)
     }
 
     private func traceTailReturnHook() throws {
+        guard hasConfiguredDebugHooks else { return }
         let hookState = debugHookState()
         guard hookState.depth == 0, hookState.mask.contains("r"), !isNil(hookState.function) else { return }
         try invokeDebugHook(event: "tail return", line: nil, state: hookState)

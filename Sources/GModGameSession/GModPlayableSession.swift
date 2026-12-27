@@ -1971,6 +1971,58 @@ public final class GModPlayableSession {
         return SourceEntityTransform(origin: nearest.endPosition, angles: angles)
     }
 
+    /// The weapon part of CBasePlayer::FindUseEntity. Do this only on
+    /// IN_USE's rising edge. The registry and GLua controller still approve
+    /// pickup and replicate ownership of the existing entity.
+    private func findWeaponForUse(eye: SourceVector3, angles: SourceQAngle,
+                                  walk: SourceWorldWalkState) throws -> SourceCanonicalEntityIdentity? {
+        let entities = sourceAdapter.canonicalEntitySnapshots
+        let players = entities.filter { $0.kind == .player }
+        var weapons = SourceCollisionWorld()
+        var handles: [SourceBaseHandle: SourceCanonicalEntityIdentity] = [:]
+        for item in entities where item.kind == .weapon && !item.isNotSolid &&
+            (item.lifecycle == .spawned || item.lifecycle == .active) {
+            guard let hull = item.collisionProperty, item.model != nil,
+                  !players.contains(where: { $0.weaponInventory.weapon(identity: item.identity) != nil })
+            else { continue }
+            // Keep the Studio hull oriented even when the dropped item has
+            // inherited the player's view angles.
+            let transform = item.transform
+            var planes: [SourcePlane] = []
+            for (basis, lo, hi) in [(SourceVector3(1,0,0), hull.mins.x, hull.maxs.x),
+                                    (SourceVector3(0,1,0), hull.mins.y, hull.maxs.y),
+                                    (SourceVector3(0,0,1), hull.mins.z, hull.maxs.z)] {
+                let axis = transform.transformDirectionFromLocal(basis)
+                let d = axis.dot(transform.origin)
+                planes.append(SourcePlane(normal: axis, distance: d + hi, type: 3))
+                planes.append(SourcePlane(normal: -axis, distance: -d - lo, type: 3))
+            }
+            weapons.addConvexBrush(.init(planes: planes, entityHandle: item.identity.handle))
+            handles[item.identity.handle] = item.identity
+        }
+        guard !handles.isEmpty else { return nil }
+        let basis = angles.sourceBasis
+        let origin = walk.movement.origin
+        let height = walk.isDucked ? SourceWorldWalkSolver.duckHullMaxs.z : SourceWorldWalkSolver.standingHullMaxs.z
+        let extents = SourceVector3(16,16,16)
+        let slopes: [Float] = [0, 1, 0.57735027, 0.36397023, 0.26794919, 0.17632698, -0.17632698, -0.26794919]
+        for slope in slopes {
+            let direction = basis.forward - basis.up * slope
+            let ray = slope == 0 ? SourceRay(start: eye, end: eye + direction * 1024)
+                : SourceRay(start: eye, end: eye + direction * (72 / direction.length), mins: -extents, maxs: extents)
+            let hit = weapons.trace(ray)
+            guard hit.didHit, let handle = hit.entityHandle else { continue }
+            var separation = hit.endPosition - eye
+            separation.z = hit.endPosition.z - min(max(origin.z, hit.endPosition.z), origin.z + height)
+            guard separation.lengthSquared < 80 * 80 else { continue }
+            let moving = try physicsEnvironment.clipDynamicBodies(ray)
+            let obstruction = try brushController.useObstruction(ray, in: bsp, maximumFraction: moving.fraction)
+            if hit.fraction < obstruction.fraction { return handles[handle] }
+            if obstruction.button != nil { break }
+        }
+        return nil
+    }
+
     /// Runs one Source SERVER fixed tick, drains its queued realm traffic, and
     /// then advances the CLIENT fixed tick. Render-frame Think stays separate.
     @discardableResult
@@ -2014,6 +2066,7 @@ public final class GModPlayableSession {
         try worldWalkSolver.validate(command: command)
         let inputButtons = try updateCurrentPlayerInputButtons(movementInput.buttons)
         let movement: GModPlayableMovementResult
+        var requestedWeapon = weaponPickupUseTarget
         do {
             let time = Float(sourceAdapter.serverGlobals.tickCount) * SourceGlobalVars.intervalPerTick
             lastMoveHookFailures.removeAll(keepingCapacity: true)
@@ -2021,9 +2074,15 @@ public final class GModPlayableSession {
             previousMoveButtons = command.buttons
             if command.buttons.contains(.use), !oldButtons.contains(.use), !stateBeforeMovement.movement.isDead {
                 let eye = stateBeforeMovement.movement.origin + stateBeforeMovement.viewOffset
-                let ray = SourceRay(start:eye,end:eye + command.viewAngles.sourceBasis.forward * 80)
-                let obstacle = try physicsEnvironment.clipDynamicBodies(ray)
-                try brushController.use(ray,in:bsp,maximumFraction:obstacle.fraction)
+                if requestedWeapon == nil && !piloting {
+                    requestedWeapon = try findWeaponForUse(eye: eye, angles: command.viewAngles,
+                                                            walk: stateBeforeMovement)
+                    if requestedWeapon == nil {
+                        let ray = SourceRay(start:eye,end:eye + command.viewAngles.sourceBasis.forward * 80)
+                        let obstacle = try physicsEnvironment.clipDynamicBodies(ray)
+                        try brushController.use(ray,in:bsp,maximumFraction:obstacle.fraction)
+                    }
+                }
             }
             var pushed = stateBeforeMovement
             let outputs = try brushController.advance(seconds:SourceGlobalVars.intervalPerTick,in:bsp,player:&pushed) {
@@ -2087,7 +2146,7 @@ public final class GModPlayableSession {
         let weaponPickup = try weaponPickupController.runServerTick(
             playerIdentity: playerIdentity,
             contactCandidates: weaponPickupContactCandidates,
-            useTarget: weaponPickupUseTarget
+            useTarget: requestedWeapon
         )
         serverRuntime.fireBulletsBridge?.endAuthoritativeCommand(
             commandNumber: command.commandNumber
@@ -2147,6 +2206,9 @@ public final class GModPlayableSession {
         frame.brushes = brushController.frame
         frame.projectors = projectors.active
         let camera = try chaseCamera(frame)
+        let studioEye = camera?.origin ?? movement.state.movement.origin + movement.state.viewOffset
+        frame.viewModelAmbient = bsp.studioAmbient(at: studioEye, hdr: true)
+            ?? bsp.studioAmbient(at: studioEye)
         if var controller = flashlight {
             let walk = movement.state
             if canUseFlashlight && !walk.movement.isDead {

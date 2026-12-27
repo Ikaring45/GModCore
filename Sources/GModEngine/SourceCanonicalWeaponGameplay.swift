@@ -500,6 +500,25 @@ public enum SourceCanonicalWeaponGameplayBridge {
             in: entityMetatable
         )
 
+        if realm == .server {
+            for (method, all) in [("StripWeapon", false), ("StripWeapons", true)] {
+                try state.setRawTableValue(native("Player:\(method)") { args in
+                    let player = try requiredSnapshot(args.first, function: method, kind: .player)
+                    guard let adapter = hostBox.value as? GMLuaSourceRuntimeAdapter else {
+                        throw LuaError.runtime("Player:\(method) requires a SERVER inventory")
+                    }
+                    if all {
+                        _ = try adapter.stripWeapons(from: player.identity, named: nil)
+                        return []
+                    }
+                    guard args.count > 1, case let .string(name) = args[1] else {
+                        throw LuaError.runtime("bad argument #1 to 'StripWeapon' (string expected)")
+                    }
+                    return [.boolean(try adapter.stripWeapons(from: player.identity, named: name.utf8String))]
+                }, for: .string(LuaString(method)), in: playerMetatable)
+            }
+        }
+
         try state.setRawTableValue(
             native("Player:DropWeapon") { arguments in
                 guard realm == .server, let host = hostBox.value else {
@@ -542,7 +561,11 @@ public enum SourceCanonicalWeaponGameplayBridge {
                     velocity = player.motion.linearVelocity
                 }
 
+                let bounds = weapon.collisionProperty ?? weapon.model.flatMap {
+                    (host as? GMLuaSourceRuntimeAdapter)?.droppedWeaponBounds($0)
+                }
                 _ = try host.updateCanonicalEntity(weapon.identity) { candidate in
+                    candidate.collisionProperty = bounds
                     candidate.transform.origin = target
                     candidate.transform.angles = player.transform.angles
                     candidate.motion.linearVelocity = velocity

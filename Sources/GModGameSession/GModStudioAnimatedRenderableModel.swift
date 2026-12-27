@@ -408,7 +408,11 @@ extension GModStudioAnimatedRenderableModelCompiler {
             direction: .normal
         )
         let skinnedTangent: SourceStudioTangent?
-        if let sourceTangent = source.tangent {
+        // Stock VVDs include zero tangent vectors on UV-degenerate vertices.
+        // They have no tangent basis. Preserve the independently skinned
+        // position and normal while still rejecting invalid nonzero inputs.
+        if let sourceTangent = source.tangent,
+           sourceTangent.x != 0 || sourceTangent.y != 0 || sourceTangent.z != 0 {
             let normalizedTangent = try normalized(
                 tangent,
                 vertexIndex: vertexIndex,

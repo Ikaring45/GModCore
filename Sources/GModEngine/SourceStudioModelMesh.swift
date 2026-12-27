@@ -192,11 +192,37 @@ public struct SourceStudioMeshVertexSnapshot: Sendable, Equatable {
     /// Index into the raw on-disk VVD vertex block.
     public let sourceVVDVertexIndex: Int
     public let position: SourceVector3
-    public let normal: SourceVector3
+    public fileprivate(set) var normal: SourceVector3
     public let textureCoordinate: SourceStudioTextureCoordinate
     public let tangent: SourceStudioTangent?
     public let boneInfluences: [SourceStudioBoneInfluence]
     public let optimizedBoneReferences: [SourceStudioOptimizedBoneReference]
+
+    /// Stock c_toolgun has collapsed seam triangles whose normals are zero.
+    /// Use an authored coincident vertex in the same strip group, and only
+    /// when skinning will keep the two positions identical for every pose.
+    static func restoreSeamNormals(_ vertices: inout [Self]) {
+        guard vertices.contains(where: { $0.normal == .zero }) else { return }
+        struct Key: Hashable {
+            let position: SourceVector3
+            let influences: [SourceStudioBoneInfluence]
+            init(_ vertex: SourceStudioMeshVertexSnapshot) {
+                position = vertex.position
+                influences = vertex.boneInfluences
+            }
+        }
+        var normals = [Key: SourceVector3]()
+        for vertex in vertices where vertex.normal == .zero {
+            normals[Key(vertex)] = .zero
+        }
+        for vertex in vertices where vertex.normal != .zero {
+            let key = Key(vertex)
+            if normals[key] == .zero { normals[key] = vertex.normal }
+        }
+        for i in vertices.indices where vertices[i].normal == .zero {
+            if let normal = normals[Key(vertices[i])] { vertices[i].normal = normal }
+        }
+    }
 }
 
 public struct SourceStudioMeshRange: Sendable, Equatable, Hashable {
@@ -1483,6 +1509,7 @@ private extension SourceStudioModelMeshDecoder {
                 accounting: &accounting
             ))
         }
+        SourceStudioMeshVertexSnapshot.restoreSeamNormals(&vertices)
         return SourceStudioStripGroupSnapshot(
             index: groupIndex,
             flags: flags,

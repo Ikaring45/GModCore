@@ -77,6 +77,8 @@ extension SourceCanonicalEntityState {
         motion.isDucked = false
         motion.duckProgress = nil
         motion.jumpHeld = false
+        motion.waterJumpTime = 0
+        motion.waterJumpVelocity = .zero
         isNotSolid = true
         isNoDraw = true
         combat.takeDamageMode = 0

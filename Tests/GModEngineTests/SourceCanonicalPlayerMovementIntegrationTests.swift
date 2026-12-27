@@ -4,6 +4,40 @@ import XCTest
 import GModLua
 
 final class SourceCanonicalPlayerMovementIntegrationTests: XCTestCase {
+    func testMountedSandboxWalkSprintAndJumpReplicateToClient() throws {
+        guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"],
+              !path.isEmpty else { throw XCTSkip("Real content ZIP not configured") }
+        let session = try GModPlayableSession(configuration: .init(
+            map: .flatgrass, contentPackURL: URL(fileURLWithPath: path), spawnLocalPlayer: true
+        ), logger: { _, _ in })
+        defer { _ = try? session.close() }
+        XCTAssertNil(session.initialSpawnFailure)
+        for _ in 0..<128 {
+            _ = try session.runFixedTick()
+            if session.playerWalkState.isOnGround { break }
+        }
+        XCTAssertTrue(session.playerWalkState.isOnGround)
+        let origin = session.playerWalkState.origin
+        for sprint in [false, true] {
+            for _ in 0..<16 {
+                let report = try session.runFixedTick(movementInput: .init(
+                    viewAngles: .zero, forwardMove: 1,
+                    buttons: sprint ? [.forward, .speed] : [.forward], normalizedAxes: true))
+                XCTAssertNil(report.movement.rejection)
+            }
+            XCTAssertEqual(session.playerWalkState.velocity.x, sprint ? 400 : 200, accuracy: 0.01)
+        }
+        XCTAssertGreaterThan(session.playerWalkState.origin.x, origin.x)
+        _ = try session.runFixedTick(movementInput: .init(buttons: [.jump]))
+        let airborne = session.playerWalkState
+        XCTAssertFalse(airborne.isOnGround)
+        XCTAssertEqual(airborne.velocity.z, 182, accuracy: 0.001)
+        let player = try XCTUnwrap(session.clientRuntime.entityRegistry?.canonicalSnapshot(
+            at: session.configuration.playerEntityIndex))
+        XCTAssertEqual(player.motion.linearVelocity, airborne.velocity)
+        XCTAssertEqual(player.transform.origin, airborne.origin)
+    }
+
     func testPlayerMovementGLuaMutationsAreValidatedAndTransactional() throws {
         let runtime = GMLuaRuntime(
             realm: .server,
@@ -266,7 +300,10 @@ final class SourceCanonicalPlayerMovementIntegrationTests: XCTestCase {
         try resetPlayer()
         let jumped = try movedSpeed(forwardMove: 0, buttons: [.jump])
         XCTAssertFalse(jumped.isOnGround)
-        XCTAssertEqual(jumped.velocity.z, 188, accuracy: 0.001)
+        // StartGravity, CheckJumpButton's FinishGravity and the final
+        // FullWalkMove FinishGravity each subtract 6 from a standing jump.
+        XCTAssertEqual(jumped.velocity.z, 182, accuracy: 0.001)
+        XCTAssertEqual(jumped.origin.z - groundedOrigin.z, 2.82, accuracy: 0.001)
         XCTAssertEqual(session.sharedSession.netTransport.pendingDeliveryCount, 0)
     }
 }

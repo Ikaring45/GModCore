@@ -42,4 +42,4 @@ jobs:
           # sessions require PNG decoding and are covered by the Apple job.
           # Stock notification skin icons also need the native image decoder.
           # The image-free overlay tests still prove bounded Think/layout work.
-          swift test --jobs 2 --filter 'SourceWorldWalkTests|GMLuaLanguageTests|GMLuaNotificationVGUIFrameTests/testOverlayFrameDoesNotLayoutOrThinkLargeWorldPanelTree|GMLuaNotificationVGUIFrameTests/testVisiblePanelAnimationAndThinkAdvanceOnLiveVGUIFrames'
+          swift test --jobs 2 --filter 'SourceWorldWalkTests|SourceToneMapTests|SourceSwiftIVPTests/testNativePairOverridesUseOneBoundedFrictionCoefficient|SourceSwiftIVPTests/testSourceMassMutationMinimumAndRedundantMotionEnable|LuaStateHostCallTests|GMLuaVGUIRegistryTests/testOptionalPanelReadsAvoidDebugCallsAndPreserveWrappedDiagnosticHistory|GMLuaVGUIRegistryTests/testWheelBubblesThroughChildrenUntilHandledWithoutChangingHover|GMLuaLanguageTests|GMLuaNotificationVGUIFrameTests/testOverlayFrameDoesNotLayoutOrThinkLargeWorldPanelTree|GMLuaNotificationVGUIFrameTests/testVisiblePanelAnimationAndThinkAdvanceOnLiveVGUIFrames'

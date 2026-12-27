@@ -434,17 +434,25 @@ public struct SourceStudioAnimationModel: Sendable {
     public let skeleton: SourceStudioAnimationSkeleton
     public let animations: [SourceStudioAnimationDescriptor]
     public let sequences: [SourceStudioAnimationSequenceDescriptor]
+    // Keep one shared immutable byte buffer only for sectioned files. Read
+    // just the selected records, never expand untrusted numframes into poses.
+    private let sectionReader: SourceStudioAnimationReader?
+    private let animationTableStart: Int
 
     fileprivate init(
         header: SourceStudioHeader,
         skeleton: SourceStudioAnimationSkeleton,
         animations: [SourceStudioAnimationDescriptor],
-        sequences: [SourceStudioAnimationSequenceDescriptor]
+        sequences: [SourceStudioAnimationSequenceDescriptor],
+        reader: SourceStudioAnimationReader,
+        animationTableStart: Int
     ) {
         self.header = header
         self.skeleton = skeleton
         self.animations = animations
         self.sequences = sequences
+        self.sectionReader = animations.contains { $0.framesPerSection > 0 } ? reader : nil
+        self.animationTableStart = animationTableStart
     }
 
     public func animationIndex(sequenceIndex: Int, blendIndex: Int) throws -> Int {
@@ -506,24 +514,47 @@ public struct SourceStudioAnimationModel: Sendable {
                 .movementBlocks(animation: animationIndex, count: animation.movementCount)
             )
         }
-        if animation.animationBlock == -1 {
+        var block = animation.animationBlock
+        var localFrame = frame
+        var channels = animation.boneChannels
+        if animation.framesPerSection > 0 {
+            // public/studio.cpp mstudioanimdesc_t::pAnim. Long sequences
+            // have a separately packed final pose, even on an exact boundary.
+            let span = animation.framesPerSection
+            guard let reader = sectionReader, animation.sectionOffset != 0 else {
+                throw SourceStudioAnimationError.unsupported(
+                    .animationSections(animation: animationIndex, framesPerSection: span))
+            }
+            let base = animationTableStart + animationIndex * SourceStudioAnimationDecoder.animationDescriptorSize
+            let count = animation.frameCount / span + 2
+            let table = try reader.tableStart(base: base, relativeOffset: animation.sectionOffset,
+                count: count, stride: 8, alignment: 4, field: "animation[\(animationIndex)].sections")
+            let terminal = animation.frameCount > span && frame == animation.frameCount - 1
+            let index = terminal ? count - 1 : frame / span
+            localFrame = terminal ? 0 : frame % span
+            let entry = table + index * 8
+            block = try reader.int32(at: entry, field: "section.animblock")
+            if block == 0 {
+                let offset = try reader.int32(at: entry + 4, field: "section.animindex")
+                guard offset != 0 else {
+                    throw SourceStudioAnimationError.invalidInlineAnimationOffset(
+                        animation: animationIndex, value: offset)
+                }
+                channels = try SourceStudioAnimationDecoder.decodeAnimationRecords(
+                    reader: reader, descriptorBase: base, relativeOffset: offset,
+                    animationIndex: animationIndex, boneCount: skeleton.bones.count)
+            }
+        }
+        if block < 0 {
             throw SourceStudioAnimationError.unsupported(
                 .animationNeedsRecompile(animation: animationIndex)
             )
         }
-        if animation.animationBlock > 0 {
+        if block > 0 {
             throw SourceStudioAnimationError.unsupported(
                 .externalAnimationBlock(
                     animation: animationIndex,
-                    block: Int(animation.animationBlock)
-                )
-            )
-        }
-        if animation.framesPerSection > 0 {
-            throw SourceStudioAnimationError.unsupported(
-                .animationSections(
-                    animation: animationIndex,
-                    framesPerSection: animation.framesPerSection
+                    block: Int(block)
                 )
             )
         }
@@ -552,7 +583,8 @@ public struct SourceStudioAnimationModel: Sendable {
         var positions = delta ? Array(repeating: SourceVector3.zero, count: skeleton.bones.count) : skeleton.bones.map(\.bindPosition)
         var rotations = delta ? Array(repeating: SourceStudioQuaternion.identity, count: skeleton.bones.count) : skeleton.bones.map(\.bindRotation)
 
-        for channel in animation.boneChannels {
+        for channel in channels {
+            let frame = localFrame
             if let constantRotation = channel.constantRotation {
                 rotations[channel.boneIndex] = constantRotation
             } else if channel.flags.contains(.animatedRotation) {
@@ -621,7 +653,7 @@ public struct SourceStudioAnimationModel: Sendable {
 }
 
 public enum SourceStudioAnimationDecoder {
-    private static let animationDescriptorSize = 100
+    fileprivate static let animationDescriptorSize = 100
 
     public static func decode(
         mdlData: Data,
@@ -718,7 +750,9 @@ public enum SourceStudioAnimationDecoder {
             header: studio.header,
             skeleton: SourceStudioAnimationSkeleton(bones: bones),
             animations: animations,
-            sequences: sequences
+            sequences: sequences,
+            reader: reader,
+            animationTableStart: animationStart
         )
     }
 
@@ -876,7 +910,7 @@ public enum SourceStudioAnimationDecoder {
         )
     }
 
-    private static func decodeAnimationRecords(
+    fileprivate static func decodeAnimationRecords(
         reader: SourceStudioAnimationReader,
         descriptorBase: Int,
         relativeOffset: Int32,
@@ -1160,7 +1194,7 @@ public enum SourceStudioAnimationDecoder {
     }
 }
 
-private struct SourceStudioAnimationReader {
+fileprivate struct SourceStudioAnimationReader: Sendable {
     let bytes: [UInt8]
     var length: Int { bytes.count }
 

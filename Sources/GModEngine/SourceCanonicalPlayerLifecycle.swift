@@ -332,6 +332,7 @@ public final class SourceCanonicalPlayerLifecycleController {
             state.motion.outputWishVelocity = .zero
             state.motion.isOnGround = false
             state.motion.waterJumpTime = 0
+            state.motion.waterJumpVelocity = .zero
             state.motion.waterLevel = .notInWater
             state.motion.isDucked = false
             state.motion.duckProgress = nil

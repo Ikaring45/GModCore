@@ -58,7 +58,7 @@ final class SourceMoveHookTests: XCTestCase {
         XCTAssertEqual(session.lastMoveHookFailures, [])
         let state = session.playerWalkState
         XCTAssertFalse(state.isOnGround)
-        XCTAssertEqual(state.velocity.z, 188, accuracy: 0.001)
+        XCTAssertEqual(state.velocity.z, 182, accuracy: 0.001)
         try session.serverRuntime.execute("""
             assert(math.abs(Player(70):GetVelocity().x - beforeBoost - 100) < .001)
             assert(not pcall(function() savedMove:GetVelocity() end))

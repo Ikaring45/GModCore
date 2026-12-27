@@ -11,6 +11,7 @@ on:
       - "Tools/iPadValidation/**"
       - ".github/workflows/validate-ipados.yml"
   push:
+    branches: ["**"]
     paths:
       - "Apps/GarrysPAD/**"
       - "Package.swift"

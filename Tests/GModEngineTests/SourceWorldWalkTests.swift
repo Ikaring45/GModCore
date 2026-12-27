@@ -888,7 +888,7 @@ final class SourceWorldWalkTests: XCTestCase {
         XCTAssertFalse(SourceWorldWalkSolver.unsupportedFeatures.contains(.duckTransition))
         XCTAssertFalse(SourceWorldWalkSolver.unsupportedFeatures.contains(.duckJump))
         XCTAssertFalse(SourceWorldWalkSolver.unsupportedFeatures.contains(.stuckRecovery))
-        XCTAssertTrue(SourceWorldWalkSolver.unsupportedFeatures.contains(.waterJump))
+        XCTAssertFalse(SourceWorldWalkSolver.unsupportedFeatures.contains(.waterJump))
         XCTAssertFalse(SourceWorldWalkSolver.unsupportedFeatures.contains(.waterCurrent))
         XCTAssertTrue(
             SourceWorldWalkSolver.unsupportedFeatures.contains(.dynamicWaterVolume)
@@ -916,6 +916,97 @@ final class SourceWorldWalkTests: XCTestCase {
             try solver.simulate(state: nonWalk, command: SourceUserCommand(commandNumber: 1))
         ) {
             XCTAssertEqual($0 as? SourceWorldWalkError, .unsupported(.nonWalkMoveType))
+        }
+    }
+
+    func testStandingAndDuckedJumpsApplyGravityInSourceOrder() throws {
+        let solver = makeSolver(world: floorWorld(), maximumSpeed: 200)
+        for ducked in [false, true] {
+            let start = SourceVector3(0, 0, SourceCollisionConstants.distanceEpsilon)
+            var state = SourceWorldWalkState(origin: start, isOnGround: true)
+            state.isDucked = ducked
+            let tick = try solver.simulate(
+                state: state,
+                command: .init(commandNumber: 1, buttons: ducked ? [.jump, .duck] : [.jump]),
+                maximumSpeed: 200, crouchedWalkSpeed: 0.3, jumpPower: 200
+            )
+            XCTAssertEqual(tick.state.velocity.z, ducked ? 188 : 182, accuracy: 0.0001)
+            XCTAssertEqual(tick.state.origin.z - start.z, ducked ? 2.91 : 2.82, accuracy: 0.0001)
+            XCTAssertEqual(tick.stepHeight, 0.15, accuracy: 0.0001)
+        }
+    }
+
+    func testOversizedDiagonalGetsCappedBeforeDuckCrop() throws {
+        let solver = makeSolver(world: floorWorld(), maximumSpeed: 200)
+        var state = SourceWorldWalkState(origin: SourceVector3(0, 0, 1), isOnGround: true)
+        state.isDucked = true
+        let tick = try solver.simulate(
+            state: state, command: .init(commandNumber: 1, forwardMove: 300, sideMove: 400, buttons: [.duck]),
+            maximumSpeed: 200, crouchedWalkSpeed: 0.3, jumpPower: 200
+        )
+        XCTAssertEqual(tick.state.velocity.x, 5.4, accuracy: 0.0001)
+        XCTAssertEqual(tick.state.velocity.y, -7.2, accuracy: 0.0001)
+        XCTAssertEqual(tick.state.velocity.length, 9, accuracy: 0.0001)
+    }
+
+    func testRisingAirAccelerationUsesSourceQuarterFriction() throws {
+        let solver = makeSolver(world: floorWorld(), maximumSpeed: 200)
+        let tick = try solver.simulate(
+            state: .init(origin: .init(0, 0, 32), velocity: .init(0, 0, 100)),
+            command: .init(commandNumber: 1, forwardMove: 200)
+        )
+        XCTAssertEqual(tick.state.movement.surfaceFriction, 0.25)
+        XCTAssertEqual(tick.state.velocity.x, 7.5, accuracy: 0.0001)
+        XCTAssertEqual(tick.state.velocity.z, 88, accuracy: 0.0001)
+    }
+
+    func testGroundQuadrantRecoversSupportWithoutMovingIntoSteepFace() throws {
+        struct Corner: SourceWorldWalkCollisionProvider {
+            func traceWorldWalk(_ ray: SourceRay, mask: SourceContents) throws -> SourceGameTrace {
+                var hit = SourceGameTrace(ray: ray)
+                guard ray.delta.z == -2 else { return hit }
+                let supported = ray.startOffset.x == 8 && ray.startOffset.y == -8
+                hit.fraction = supported ? 0.75 : 0
+                hit.endPosition = ray.actualStart + ray.delta * hit.fraction
+                hit.plane = SourcePlane(normal: supported ? .init(0, 0, 1) : .init(1, 0, 0))
+                hit.surface = SourceTraceSurface(name: supported ? "floor" : "wall")
+                hit.entityHandle = SourceBaseHandle(entryIndex: 0, serialNumber: 0)
+                return hit
+            }
+            func worldWalkPointContents(at point: SourceVector3, mask: SourceContents) throws -> SourceContents { .empty }
+        }
+        let solver = SourceWorldWalkSolver(collisionProvider: Corner())
+        let tick = try solver.simulate(state: .init(origin: .zero), command: .init(commandNumber: 1))
+        XCTAssertTrue(tick.state.isOnGround)
+        XCTAssertEqual(tick.state.origin, .zero)
+        XCTAssertEqual(tick.groundSurface?.name, "floor")
+    }
+
+    func testWaterExitRequiresClearanceAndCarriesImpulseThroughCanonicalState() throws {
+        func solver(wallHeight: Float) -> SourceWorldWalkSolver {
+            var world = waterWorld(maximumZ: 45)
+            world.addAxisAlignedBox(SourceAABBCollider(mins: .init(30, -100, -20),
+                maxs: .init(80, 100, wallHeight), contents: .solid, entityHandle: worldHandle))
+            return makeSolver(world: world, maximumSpeed: 200)
+        }
+        let low = solver(wallHeight: 56)
+        let blocked = solver(wallHeight: 118)
+        let input = SourceUserCommand(commandNumber: 1)
+        var canonical = SourceCanonicalEntityState.defaults(for: .player)
+        let start = SourceWorldWalkState(origin: .zero)
+        let exit = try low.simulate(state: start, command: input)
+        XCTAssertEqual(exit.state.movement.waterJumpTime, 2000)
+        XCTAssertEqual(exit.state.velocity.z, 240.64, accuracy: 0.001)
+        XCTAssertEqual(exit.state.waterJumpVelocity, .init(50, 0, 0))
+        canonical.applyPlayerWalkState(exit.state)
+        let second = try low.simulate(state: canonical.playerWalkState, command: .init(commandNumber: 2))
+        XCTAssertEqual(second.state.movement.waterJumpTime, 1985)
+        XCTAssertEqual(second.state.velocity.x, 50)
+        XCTAssertEqual(second.state.origin.x, 0.75, accuracy: 0.0001)
+        XCTAssertEqual(try blocked.simulate(state: start, command: input).state.movement.waterJumpTime, 0)
+        for velocity in [SourceVector3(-1, 0, 0), SourceVector3(0, 0, -181)] {
+            let retreat = try low.simulate(state: .init(origin: .zero, velocity: velocity), command: input)
+            XCTAssertEqual(retreat.state.movement.waterJumpTime, 0)
         }
     }
 

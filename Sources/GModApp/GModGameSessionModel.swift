@@ -210,11 +210,13 @@ private final class GModGameFrameMailbox: @unchecked Sendable {
     private var fixedTickCatchUp = GModGameFixedTickCatchUpAccumulator()
     private var pendingViewport = GMLuaViewportSize.logicalDesktopDefault
     private var movementInput = GModPlayableMovementInput.idle
+    private var touchButtons = GModGameTouchButtons()
     private var hasPendingFrame = false
 
     func disable() {
         lock.lock()
         enabled = false
+        touchButtons = GModGameTouchButtons()
         fixedTickCatchUp.reset()
         hasPendingFrame = false
         lock.unlock()
@@ -224,6 +226,7 @@ private final class GModGameFrameMailbox: @unchecked Sendable {
         lock.lock()
         if token != replacement {
             // Never relabel a frame admitted under an older input boundary.
+            touchButtons = GModGameTouchButtons()
             fixedTickCatchUp.reset()
             hasPendingFrame = false
         }
@@ -234,7 +237,18 @@ private final class GModGameFrameMailbox: @unchecked Sendable {
 
     func setMovementInput(_ replacement: GModPlayableMovementInput) {
         lock.lock()
+        if enabled, replacement.viewAngles != nil {
+            touchButtons.update(replacement.buttons)
+        } else {
+            touchButtons = GModGameTouchButtons()
+        }
         movementInput = replacement
+        lock.unlock()
+    }
+
+    func cancelButton(_ button: SourceInputButtons) {
+        lock.lock()
+        touchButtons.cancel(button)
         lock.unlock()
     }
 
@@ -276,13 +290,25 @@ private final class GModGameFrameMailbox: @unchecked Sendable {
             drainScheduled = false
             return nil
         }
+        let ticks = fixedTickCatchUp.takePendingTicks()
+        let pulse = touchButtons.takePulse(ticks: ticks)
+        var input = movementInput
+        if !pulse.isEmpty {
+            input = GModPlayableMovementInput(viewAngles: input.viewAngles,
+                forwardMove: input.forwardMove, sideMove: input.sideMove, upMove: input.upMove,
+                buttons: input.buttons.union(pulse), normalizedAxes: input.normalizedAxes,
+                physgunManipulation: input.physgunManipulation)
+        }
+        // A one-tick tap must not become an eight-tick burst on slow frames.
+        let split = !pulse.isEmpty && ticks > 1
         let batch = GModGameFrameBatch(
             token: token,
-            fixedTickCount: fixedTickCatchUp.takePendingTicks(),
+            fixedTickCount: split ? 1 : ticks,
             viewport: pendingViewport,
-            movementInput: movementInput
+            movementInput: input
         )
-        hasPendingFrame = false
+        hasPendingFrame = split
+        if split { fixedTickCatchUp.submit(ticks - 1) }
         return batch
     }
 }
@@ -443,7 +469,7 @@ final class GModGameSessionModel: ObservableObject {
     let pointerCapability =
         "UIKit single-touch with native cancellation; " +
         "stock DButton enabled/capture callbacks active; " +
-        "hover/wheel/keyboard pending"
+        "menu hover, two-finger/trackpad wheel and Q/C shortcuts"
 
     private let lane: GModPlayableSessionLane
     private nonisolated let runtimeFactory: GModAppRuntimeFactory
@@ -470,7 +496,7 @@ final class GModGameSessionModel: ObservableObject {
     private var cameraView: GModCameraWeaponView?
     private var cameraMouseDelta = SIMD2<Float>.zero
     private var touchLookFrameState = GModTouchLookFrameState()
-    private var isHostPopupPresented = false
+    @Published private var isHostPopupPresented = false
     private var sessionGeneration: UInt64 = 0
     private var laneGeneration: UInt64?
     private var mapPakMountToken: GModMapPakMountToken?
@@ -484,7 +510,7 @@ final class GModGameSessionModel: ObservableObject {
     private var pendingForegroundSurfaceBuild:
         GModForegroundSurfaceBuildRequest?
     private var foregroundSurfaceBuildTask: Task<Void, Never>?
-    private var initialForegroundSurfaceCaptureInFlight = false
+    @Published private var initialForegroundSurfaceCaptureInFlight = false
     private var foregroundSurfaceRetryBudget =
         GModGameForegroundSurfaceRetryBudget()
     private var lastForegroundSurfaceCompletionTime: TimeInterval?
@@ -497,6 +523,7 @@ final class GModGameSessionModel: ObservableObject {
     private var dynamicEntitySceneBuildRevision: UInt64 = 0
     private var lastFirstPersonViewModelSourceRevision: UInt64?
     private var lastFirstPersonViewModelAnimationState: SourceCanonicalWeaponRuntimeState?
+    private var lastFirstPersonHandsRevision: UInt64?
     private var lastFirstPersonViewModelBuildFailure: String?
     private var lastFirstPersonViewModelEmptyModel: SourceEntityModelReference?
     private var pendingFirstPersonViewModelSceneBuild:
@@ -504,7 +531,7 @@ final class GModGameSessionModel: ObservableObject {
     private var firstPersonViewModelSceneBuildTask: Task<Void, Never>?
     private var firstPersonViewModelSceneBuildEpoch: UInt64 = 0
     private var firstPersonViewModelSceneBuildRevision: UInt64 = 0
-    private var inputSuspensionInFlight = false
+    @Published private var inputSuspensionInFlight = false
     private var pauseMenuNotificationPending = false
     private var lastSurfaceFailure: String?
     private var lastPointerFailure: String?
@@ -538,8 +565,16 @@ final class GModGameSessionModel: ObservableObject {
     var isContextMenuTransitioning: Bool {
         transitioningClientMenu == .context
     }
+    var acceptsMenuInput: Bool {
+        isReady && !isInputSuspended && !isHostPopupPresented &&
+            !inputSuspensionInFlight && !isClientMenuTransitioning
+    }
+    var acceptsMenuShortcuts: Bool {
+        acceptsMenuInput && focusedClientTextEntry == nil
+    }
     var acceptsWorldInput: Bool {
-        GModGameWorldInputPolicy.accepts(
+        !inputSuspensionInFlight && !initialForegroundSurfaceCaptureInFlight &&
+            GModGameWorldInputPolicy.accepts(
             isReady: isReady,
             isInputSuspended: isInputSuspended,
             activeMenu: activeClientMenu,
@@ -911,6 +946,10 @@ final class GModGameSessionModel: ObservableObject {
         publishMovementInput()
     }
 
+    func cancelPendingPress(_ button: SourceInputButtons) {
+        frameMailbox.cancelButton(button)
+    }
+
     func setJumpPressed(_ pressed: Bool) {
         guard acceptsWorldInput else {
             rejectLateWorldInput()
@@ -1098,6 +1137,7 @@ final class GModGameSessionModel: ObservableObject {
     /// stock CLIENT pause notification so Sandbox closes Q/C-owned panels.
     func presentPauseMenu() {
         activeClientMenu = nil
+        focusedClientTextEntry = nil
         surfaceScene = nil
         surfaceDiagnostics = nil
         requestInputSuspension(notifyPauseMenuWillShow: true)
@@ -1337,8 +1377,7 @@ final class GModGameSessionModel: ObservableObject {
     }
 
     private func editClientMenuText(_ edit: GModPlayableClientTextEdit) {
-        guard isReady, isClientMenuOpen, !isInputSuspended,
-              !inputSuspensionInFlight, !isClientMenuTransitioning,
+        guard acceptsMenuInput, isClientMenuOpen,
               let focus = focusedClientTextEntry,
               let laneGeneration, let pointerEpoch, let inputEpoch else { return }
         let generation = sessionGeneration
@@ -1347,8 +1386,7 @@ final class GModGameSessionModel: ObservableObject {
             await previous?.value
             guard let self, generation == sessionGeneration,
                   self.pointerEpoch == pointerEpoch, self.inputEpoch == inputEpoch,
-                  isReady, isClientMenuOpen, !isInputSuspended,
-                  !isClientMenuTransitioning else { return }
+                  acceptsMenuInput, isClientMenuOpen else { return }
             do {
                 _ = try await lane.editClientVGUIText(
                     edit,
@@ -1376,9 +1414,7 @@ final class GModGameSessionModel: ObservableObject {
         _ menu: GModGameClientMenu,
         open replacement: Bool
     ) {
-        guard isReady,
-              !isInputSuspended,
-              !isClientMenuTransitioning,
+        guard acceptsMenuInput,
               replacement
                 ? activeClientMenu != menu
                 : activeClientMenu == menu,
@@ -1461,7 +1497,7 @@ final class GModGameSessionModel: ObservableObject {
                         ? "VGUI input suspended"
                         : activeClientMenu != nil
                         ? "Single-touch VGUI; native cancel active; " +
-                            "hover/wheel/keyboard pending"
+                            "hover and wheel active"
                         : "VGUI pointer idle"
                     surfaceStatus = activeClientMenu.map {
                         "\($0.statusName) open; awaiting VGUI frame"
@@ -1567,7 +1603,8 @@ final class GModGameSessionModel: ObservableObject {
         phase: GMLuaPointerPhase,
         timestamp: TimeInterval
     ) {
-        guard isReady, !isInputSuspended,
+        guard isReady, !isInputSuspended, !inputSuspensionInFlight,
+              !isHostPopupPresented || phase == .cancelled,
               isClientMenuOpen, !isClientMenuTransitioning,
               let laneGeneration,
               let pointerEpoch,
@@ -2097,8 +2134,10 @@ final class GModGameSessionModel: ObservableObject {
                   isReady,
                   let renderInput, let snapshot = renderInput.frame.viewModel else { return }
             guard snapshot.revision != lastFirstPersonViewModelSourceRevision ||
+                  renderInput.frame.hands?.revision != lastFirstPersonHandsRevision ||
                   renderInput.frame.animation != lastFirstPersonViewModelAnimationState else { return }
             lastFirstPersonViewModelSourceRevision = snapshot.revision
+            lastFirstPersonHandsRevision = renderInput.frame.hands?.revision
             lastFirstPersonViewModelAnimationState = renderInput.frame.animation
             scheduleFirstPersonViewModelSceneBuild(
                 snapshot: snapshot,
@@ -2146,14 +2185,17 @@ final class GModGameSessionModel: ObservableObject {
             let builder = firstPersonViewModelSceneBuilder
             let result = await Task.detached(priority: .userInitiated) {
                 do {
-                    let animation = try request.renderInput.resolveAnimation()
+                    // An unsupported authored animation still has a drawable
+                    // weapon. Never leave stale hands from an earlier pose.
+                    let animation = try? request.renderInput.resolveAnimation()
+                    let hands = animation.flatMap { try? request.renderInput.resolveHands(following: $0) }
                     return GModFirstPersonViewModelSceneBuildResult(
                         scene: try builder.build(
                             from: request.snapshot,
                             applicationGeneration:
                                 request.applicationGeneration,
                             laneGeneration: request.laneGeneration,
-                            animatedPublication: .init(revision: request.requestRevision, resource: animation)
+                            animatedPublication: .init(revision: request.requestRevision, resource: animation, hands: hands)
                         ),
                         failure: nil
                     )
@@ -2205,6 +2247,7 @@ final class GModGameSessionModel: ObservableObject {
         pendingFirstPersonViewModelSceneBuild = nil
         lastFirstPersonViewModelSourceRevision = nil
         lastFirstPersonViewModelAnimationState = nil
+        lastFirstPersonHandsRevision = nil
         lastFirstPersonViewModelBuildFailure = nil
         lastFirstPersonViewModelEmptyModel = nil
         firstPersonViewModelSceneBuilder.reset()
@@ -2392,7 +2435,8 @@ final class GModGameSessionModel: ObservableObject {
     }
 
     private func consumePointer(_ sample: GModGamePointerSample) async {
-        guard isReady, !isInputSuspended,
+        guard isReady, !isInputSuspended, !inputSuspensionInFlight,
+              !isHostPopupPresented || sample.phase == .cancelled,
               isClientMenuOpen, !isClientMenuTransitioning,
               sample.pointerEpoch == pointerEpoch,
               sample.generation.matches(
@@ -2748,7 +2792,7 @@ final class GModGameSessionModel: ObservableObject {
         pointerMailbox.setEnabled(isClientMenuOpen)
         pointerStatus = isClientMenuOpen
             ? "Single-touch VGUI; native cancel active; " +
-                "hover/wheel/keyboard pending"
+                "hover and wheel active"
             : "VGUI pointer idle"
         // A Q/C lifecycle transition temporarily disables the host-frame
         // mailbox. Do not make the first visible VGUI frame depend on a later
@@ -3196,6 +3240,7 @@ final class GModGameSessionModel: ObservableObject {
                 clampedChannelCount: mesh.lightmapAtlas?.clampedChannelCount ?? 0
             ),
             shadowControl: mesh.shadowControl,
+            toneMap: mesh.toneMap,
             environmentLighting: environmentLighting,
             sunSprites: sunSprites,
             worldFog: metalSky3DFog(mesh.worldFog),

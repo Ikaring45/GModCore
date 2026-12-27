@@ -440,7 +440,10 @@ public struct SourceBrushController: Sendable {
         return accepted
     }
 
-    public mutating func use(_ ray: SourceRay, in bsp: SourceBSP, maximumFraction: Float = 1) throws {
+    /// Find the first world/inline obstruction without activating it. USE
+    /// must not also press a button behind a nearer weapon.
+    public func useObstruction(_ ray: SourceRay, in bsp: SourceBSP, maximumFraction: Float = 1) throws
+        -> (fraction: Float, button: Int?) {
         let mask = SourceMasks.solid
         var fraction = min(maximumFraction,try bsp.traceWorld(ray,mask:mask).fraction)
         var target: Int?
@@ -451,7 +454,13 @@ public struct SourceBrushController: Sendable {
                 target = movers.contains { $0.brush.modelIndex == b.modelIndex && $0.acceptsUse } ? b.modelIndex : nil
             }
         }
-        if let target { _ = send("*\(target)","use",activator:ray.actualStart) }
+        return (fraction, target)
+    }
+
+    public mutating func use(_ ray: SourceRay, in bsp: SourceBSP, maximumFraction: Float = 1) throws {
+        if let target = try useObstruction(ray, in: bsp, maximumFraction: maximumFraction).button {
+            _ = send("*\(target)", "use", activator: ray.actualStart)
+        }
     }
 
     /// Return unhandled entity I/O to the session (projected textures).

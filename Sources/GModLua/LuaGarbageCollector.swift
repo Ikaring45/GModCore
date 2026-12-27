@@ -87,10 +87,14 @@ final class LuaGarbageCollector {
     }
 
     func adopt(_ value: LuaValue) {
+        guard value.collectableObjectIdentifier != nil else { return }
         adopt([value])
     }
 
     func adopt(_ values: [LuaValue]) {
+        // Most surface calls return nothing, numbers or booleans. Only
+        // collectable references participate in this reachability walk.
+        guard values.contains(where: { $0.collectableObjectIdentifier != nil }) else { return }
         lock.lock(); defer { lock.unlock() }
         guard closeReport == nil else { return }
         var seenObjects = Set<ObjectIdentifier>()

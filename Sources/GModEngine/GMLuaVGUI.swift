@@ -428,6 +428,12 @@ private struct GMLuaPendingMissingMemberLookup {
     let methodName: String
     let source: String
     let line: Int?
+
+    // Match LuaError.runtimeAt only when a call actually failed. Ordinary
+    // optional member reads need no source-string allocation.
+    var diagnosticSource: String {
+        source.hasPrefix("@") || source.hasPrefix("=") ? String(source.dropFirst()) : source
+    }
 }
 
 private struct GMLuaPendingPanelSizeChange {
@@ -558,6 +564,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
     private var pendingDependentLayoutIdentifiers = GMLuaVGUILayoutWorklist()
     private var missingMethodDiagnosticsStorage: [GMLuaVGUIMissingMethodDiagnostic] = []
     private var pendingMissingMemberLookups: [GMLuaPendingMissingMemberLookup] = []
+    private var oldestMissingMemberLookup = 0
 
     fileprivate init(
         state: LuaState,
@@ -1885,13 +1892,28 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
                 }
             }
         case let .scroll(delta):
-            if let hitIdentifier,
-               try callPanelMethod(
-                    identifier: hitIdentifier,
-                    name: "OnMouseWheeled",
-                    arguments: [.number(delta)]
-               ) {
-                callbacks.append("OnMouseWheeled")
+            // DVScrollBar returns false at a limit so an enclosing scroll
+            // panel can consume the same wheel notch. Keep hover on the
+            // original hit, and never scroll a window behind a popup.
+            var target = hitIdentifier
+            var visited: Set<Int> = []
+            while let id = target, visited.insert(id).inserted, let panel = treeByIdentifier[id] {
+                if panel.mouseInputEnabled, let values = try callPanelMethodReturningValues(
+                    identifier: id, name: "OnMouseWheeled", arguments: [.number(delta)]
+                ) {
+                    callbacks.append("OnMouseWheeled")
+                    if values.first?.isTruthy == true { break }
+                }
+                guard !panel.isPopup, id != modal, let parent = panel.parentIdentifier else { break }
+                // Lua can hide, remove, or reparent the hit. Do not carry the
+                // current event onto a new hierarchy or a stale ancestor.
+                lock.lock()
+                let stillAttached = panels[id].flatMap { panelDescriptor(from: $0) }.map {
+                    !$0.isMarkedForDeletion && $0.parentIdentifier == parent && isVisibleInHierarchyLocked($0)
+                } ?? false
+                lock.unlock()
+                guard stillAttached else { break }
+                target = parent
             }
         }
         return GMLuaPointerDispatchResult(
@@ -2611,20 +2633,25 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         panel: GMLuaPanelValue,
         methodName: String
     ) {
-        let location = currentLuaSourceLocation()
+        // __index is the current native frame. Inspect its Lua caller
+        // directly: a normal nil field read must never execute an addon's
+        // debug.getinfo override or allocate a debug table in the VM.
+        let location = state.luaCallerSourceLocation(level: 2)
         let lookup = GMLuaPendingMissingMemberLookup(
             panelIdentifier: panel.identifier,
             engineClassName: panel.engineClassName,
             requestedClassName: panel.requestedClassName,
             methodName: methodName,
-            source: location.source,
-            line: location.line
+            source: location?.source ?? "[unknown]",
+            line: location?.line
         )
         lock.lock()
         if pendingMissingMemberLookups.count == 1_024 {
-            pendingMissingMemberLookups.removeFirst()
+            pendingMissingMemberLookups[oldestMissingMemberLookup] = lookup
+            oldestMissingMemberLookup = (oldestMissingMemberLookup + 1) % 1_024
+        } else {
+            pendingMissingMemberLookups.append(lookup)
         }
-        pendingMissingMemberLookups.append(lookup)
         lock.unlock()
     }
 
@@ -2665,9 +2692,17 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
 
         let lookup: GMLuaPendingMissingMemberLookup?
         lock.lock()
+        // Rotate only on the diagnostic path so lastIndex selects the most
+        // recent matching source and line, even after the history wrapped.
+        if oldestMissingMemberLookup != 0 {
+            let split = oldestMissingMemberLookup
+            pendingMissingMemberLookups = Array(pendingMissingMemberLookups[split...]) +
+                pendingMissingMemberLookups[..<split]
+            oldestMissingMemberLookup = 0
+        }
         if let index = pendingMissingMemberLookups.lastIndex(where: { candidate in
             candidate.methodName == methodName &&
-                (source == "[unknown]" || candidate.source == source) &&
+                (source == "[unknown]" || candidate.diagnosticSource == source) &&
                 (line == nil || candidate.line == nil || candidate.line == line)
         }) {
             lookup = pendingMissingMemberLookups.remove(at: index)
@@ -2682,7 +2717,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             engineClassName: lookup.engineClassName,
             requestedClassName: lookup.requestedClassName,
             methodName: methodName,
-            source: source == "[unknown]" ? lookup.source : source,
+            source: source == "[unknown]" ? lookup.diagnosticSource : source,
             line: line ?? lookup.line
         )
         lock.lock()
@@ -2699,45 +2734,6 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             )
         }
         return LuaError.runtime(diagnostic.logLine)
-    }
-
-    private func currentLuaSourceLocation() -> (source: String, line: Int?) {
-        var sourceName = state.luaCallerSourceName(level: 2)
-        var line: Int?
-        do {
-            guard case let .table(debugTable) = state.getGlobal("debug") else {
-                throw LuaError.runtime("debug table unavailable")
-            }
-            let getInfo = try state.rawTableValue(for: .string("getinfo"), in: debugTable)
-            guard case let .table(info) = try state.call(
-                getInfo,
-                arguments: [.number(2), .string("Sl")]
-            ).first ?? .nilValue else {
-                throw LuaError.runtime("debug.getinfo caller unavailable")
-            }
-            if case let .string(source) = try state.rawTableValue(
-                for: .string("source"),
-                in: info
-            ) {
-                sourceName = source.utf8String
-            }
-            if case let .number(currentLine) = try state.rawTableValue(
-                for: .string("currentline"),
-                in: info
-            ), currentLine.isFinite, currentLine > 0, currentLine < Double(Int.max) {
-                line = Int(currentLine.rounded(.towardZero))
-            }
-        } catch {
-            // Source names are still available directly from the active Lua
-            // caller even when a script replaced or removed debug.getinfo.
-        }
-        let normalizedSource: String
-        if let sourceName, sourceName.hasPrefix("@") || sourceName.hasPrefix("=") {
-            normalizedSource = String(sourceName.dropFirst())
-        } else {
-            normalizedSource = sourceName ?? "[unknown]"
-        }
-        return (normalizedSource, line)
     }
 
     fileprivate var references: [LuaValue] {
@@ -3866,10 +3862,10 @@ public enum GMLuaVGUI {
                   let descriptor = panelDescriptor(from: arguments[0]) else {
                 return [.nilValue]
             }
-            if case let .string(key) = arguments[1] {
-                switch key.utf8String {
-                case "x": return [.number(descriptor.x)]
-                case "y": return [.number(descriptor.y)]
+            if case let .string(key) = arguments[1], key.count == 1 {
+                switch key[0] {
+                case UInt8(ascii: "x"): return [.number(descriptor.x)]
+                case UInt8(ascii: "y"): return [.number(descriptor.y)]
                 default: break
                 }
             }
@@ -3878,7 +3874,7 @@ public enum GMLuaVGUI {
             let nativeValue = try state.rawTableValue(for: arguments[1], in: panelMetatable)
             if !isNil(nativeValue) { return [nativeValue] }
             guard case let .string(key) = arguments[1],
-                  isLikelyVGUIMethodName(key.utf8String) else {
+                  isLikelyVGUIMethodName(key) else {
                 return [.nilValue]
             }
             registry.noteMissingMemberLookup(
@@ -4963,7 +4959,7 @@ private func normalizedCursorName(_ name: String) -> String {
     validCursorNames.contains(name) ? name : "none"
 }
 
-private func isLikelyVGUIMethodName(_ name: String) -> Bool {
+private func isLikelyVGUIMethodName(_ name: LuaString) -> Bool {
     guard let first = name.utf8.first, first >= 65, first <= 90 else { return false }
     return name.utf8.dropFirst().allSatisfy { byte in
         (byte >= 65 && byte <= 90) ||

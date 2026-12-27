@@ -9,6 +9,20 @@ import SwiftUI
 import UIKit
 #endif
 
+/// Derma expects wheel notches. Keep sub-notch trackpad movement during
+/// one pan, and never share a remainder between two different menu owners.
+struct GModMenuWheelState: Sendable {
+    private var remainder = 0.0
+    mutating func reset() { remainder = 0 }
+    mutating func consume(points: Double) -> Double? {
+        guard points.isFinite else { return nil }
+        remainder += points / 32
+        let notches = remainder.rounded(.towardZero)
+        remainder -= notches
+        return notches == 0 ? nil : max(-8, min(8, notches))
+    }
+}
+
 struct GModTouchSample: Sendable, Equatable {
     let x: Double
     let y: Double
@@ -163,10 +177,12 @@ struct GModLookTouchState: Sendable, Equatable {
 #if canImport(UIKit)
 @MainActor
 struct GModTouchInputBridge: UIViewRepresentable {
+    var menuPointer = false
     let onTouch: (GModTouchSample) -> Void
 
     func makeUIView(context: Context) -> GModSingleTouchCaptureView {
         let view = GModSingleTouchCaptureView()
+        if menuPointer { view.enableMenuPointer() }
         view.onTouch = onTouch
         return view
     }
@@ -195,6 +211,9 @@ final class GModSingleTouchCaptureView: UIView {
 
     private var lifecycle = GModSingleTouchLifecycle()
     private var activeTouch: UITouch?
+    private var wheel = GModMenuWheelState()
+    private var isMenuPointer = false
+    private var scrolling = false
     private var lastX: Double = 0
     private var lastY: Double = 0
 
@@ -214,10 +233,60 @@ final class GModSingleTouchCaptureView: UIView {
         isAccessibilityElement = false
     }
 
+    func enableMenuPointer() {
+        guard !isMenuPointer else { return }
+        isMenuPointer = true
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleMenuPan(_:)))
+        pan.minimumNumberOfTouches = 2
+        pan.maximumNumberOfTouches = 2
+        pan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        addGestureRecognizer(pan)
+
+        let trackpad = UIPanGestureRecognizer(target: self, action: #selector(handleMenuPan(_:)))
+        trackpad.allowedTouchTypes = []
+        trackpad.allowedScrollTypesMask = .all
+        addGestureRecognizer(trackpad)
+        addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(handleMenuHover(_:))))
+    }
+
+    @objc private func handleMenuHover(_ hover: UIHoverGestureRecognizer) {
+        guard activeTouch == nil, !scrolling,
+              hover.state == .began || hover.state == .changed else { return }
+        sendMenuEvent(hover.location(in: self), phase: .moved)
+    }
+
+    @objc private func handleMenuPan(_ pan: UIPanGestureRecognizer) {
+        switch pan.state {
+        case .began:
+            scrolling = true
+            wheel.reset()
+            cancelActiveTouch(timestamp: ProcessInfo.processInfo.systemUptime)
+        case .changed: break
+        default:
+            scrolling = false
+            wheel.reset()
+            return
+        }
+        let delta = Double(pan.translation(in: self).y)
+        pan.setTranslation(.zero, in: self)
+        guard let ticks = wheel.consume(points: delta) else { return }
+        sendMenuEvent(pan.location(in: self), phase: .scroll(delta: ticks))
+    }
+
+    private func sendMenuEvent(_ point: CGPoint, phase: GMLuaPointerPhase) {
+        onTouch?(.init(x: Double(point.x), y: Double(point.y),
+            viewWidth: Double(bounds.width), viewHeight: Double(bounds.height),
+            phase: phase, timestamp: ProcessInfo.processInfo.systemUptime))
+    }
+
     override func touchesBegan(
         _ touches: Set<UITouch>,
         with event: UIEvent?
     ) {
+        if isMenuPointer && (scrolling || touches.count > 1 || activeTouch != nil) {
+            cancelActiveTouch(timestamp: event?.timestamp ?? ProcessInfo.processInfo.systemUptime)
+            return
+        }
         guard activeTouch == nil,
               let touch = touches.first,
               lifecycle.accept(.began) else {
@@ -382,6 +451,7 @@ struct GModLookTouchInputBridge: UIViewRepresentable {
 /// iPad target always takes the native UIView path above.
 @MainActor
 struct GModTouchInputBridge: View {
+    var menuPointer = false
     let onTouch: (GModTouchSample) -> Void
     @State private var lifecycle = GModSingleTouchLifecycle()
 

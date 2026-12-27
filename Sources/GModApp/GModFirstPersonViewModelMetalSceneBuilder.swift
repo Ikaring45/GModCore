@@ -1,5 +1,6 @@
 import Foundation
 import GModEngine
+import GModGameAssets
 import GModGameSession
 import GModMetal
 
@@ -20,7 +21,9 @@ public struct GModFirstPersonViewModelMetalSceneBuilderPolicy:
 
     public static let initialIpadViewModel = Self(
         metalScene: .initialIpadPropScene,
-        maximumRetainedBitmapByteCount: 16 * 1_024 * 1_024
+        // The two stock citizen arm textures alone occupy 16 MiB with
+        // their authored mip levels. Share a bounded budget with the weapon.
+        maximumRetainedBitmapByteCount: 32 * 1_024 * 1_024
     )
 }
 
@@ -33,13 +36,16 @@ public struct GModFirstPersonViewModelAnimatedMetalPublication:
 {
     public let revision: UInt64
     public let resource: GModStudioAnimatedRenderableModelResource?
+    public let hands: GModFirstPersonMergedHands?
 
     public init(
         revision: UInt64,
-        resource: GModStudioAnimatedRenderableModelResource?
+        resource: GModStudioAnimatedRenderableModelResource?,
+        hands: GModFirstPersonMergedHands? = nil
     ) {
         self.revision = revision
         self.resource = resource
+        self.hands = hands
     }
 }
 
@@ -119,12 +125,15 @@ public final class GModFirstPersonViewModelMetalSceneBuilder:
         let bindPoseResource: GModStudioRenderableModelResource
         let resolvedBindPoseInput: GModMetalDynamicEntityResourceInput
         let animatedResource: GModStudioAnimatedRenderableModelResource?
+        let handsID: GModStudioBoneMergedRenderableModelResourceID?
+        let resolvedHandsInput: GModMetalDynamicEntityResourceInput?
     }
 
     private let lock = NSLock()
     private let policy: GModFirstPersonViewModelMetalSceneBuilderPolicy
     private let resolveMaterial: MaterialResolver
     private let resolveEntityColorProxies: EntityColorProxyResolver
+    private let resolveUnlit: @Sendable (String) -> Bool
     private var epoch: UInt64 = 0
     private var state: State?
 
@@ -132,7 +141,8 @@ public final class GModFirstPersonViewModelMetalSceneBuilder:
         policy: GModFirstPersonViewModelMetalSceneBuilderPolicy =
             .initialIpadViewModel,
         resolveMaterial: @escaping MaterialResolver,
-        resolveEntityColorProxies: @escaping EntityColorProxyResolver = { _ in [] }
+        resolveEntityColorProxies: @escaping EntityColorProxyResolver = { _ in [] },
+        resolveUnlit: @escaping @Sendable (String) -> Bool = { _ in false }
     ) throws {
         guard policy.maximumRetainedBitmapByteCount >= 0 else {
             throw GModFirstPersonViewModelMetalSceneBuilderError
@@ -143,6 +153,7 @@ public final class GModFirstPersonViewModelMetalSceneBuilder:
         self.policy = policy
         self.resolveMaterial = resolveMaterial
         self.resolveEntityColorProxies = resolveEntityColorProxies
+        self.resolveUnlit = resolveUnlit
     }
 
     public convenience init(
@@ -153,14 +164,25 @@ public final class GModFirstPersonViewModelMetalSceneBuilder:
         try self.init(
             policy: policy,
             resolveMaterial: { [textureResolver] candidate in
-                try textureResolver.resolveStudioMaterialCandidate(
-                    named: candidate
-                )
+                let path = candidate.lowercased()
+                do {
+                    return try textureResolver.resolveStudioMaterialCandidate(named: path)
+                } catch let GModGameAssetError.invalidContentPath(missing)
+                    where missing == path && path.hasPrefix("materials/models/") && path.hasSuffix(".vmt") {
+                    // A valid CDMaterials candidate can be absent in the
+                    // mount and outside the bundled whitelist. Continue to
+                    // the next authored directory without opening it locally.
+                    return .materialMissing
+                }
             },
             resolveEntityColorProxies: { [textureResolver] candidate in
                 try textureResolver.resolveStudioEntityColorProxies(
-                    named: candidate
+                    named: candidate.lowercased()
                 )
+            },
+            resolveUnlit: { [textureResolver] candidate in
+                (try? textureResolver.sourceMaterialResolver.resolve(
+                    named: candidate.lowercased(), mipPolicy: .authoredChain).surfaceLighting?.unlit) == true
             }
         )
     }
@@ -246,6 +268,10 @@ public final class GModFirstPersonViewModelMetalSceneBuilder:
                 )
         }
         let animatedResource = animatedPublication?.resource
+        let hands = animatedPublication?.hands
+        if let hands, hands.merged.id.followed != animatedResource?.id {
+            throw GModFirstPersonViewModelMetalSceneBuilderError.animatedProjectionUnavailable
+        }
         if let animatedResource {
             try GModStudioAnimatedMetalResourceAdapter.validate(
                 animated: animatedResource,
@@ -291,7 +317,7 @@ public final class GModFirstPersonViewModelMetalSceneBuilder:
                     .conflictingAnimatedResource(effectiveResourceID)
             }
 
-            if Self.matches(
+            if previous.handsID == hands?.merged.id, Self.matches(
                 scene: previous.scene,
                 projection: projection,
                 resourceID: effectiveResourceID
@@ -305,7 +331,9 @@ public final class GModFirstPersonViewModelMetalSceneBuilder:
                     bindPoseResource: projection.resource,
                     resolvedBindPoseInput:
                         previous.resolvedBindPoseInput,
-                    animatedResource: animatedResource
+                    animatedResource: animatedResource,
+                    handsID: previous.handsID,
+                    resolvedHandsInput: previous.resolvedHandsInput
                 )
             } else {
                 guard snapshot.revision > previous.sourceRevision ||
@@ -332,6 +360,7 @@ public final class GModFirstPersonViewModelMetalSceneBuilder:
                     animationRevision: animationRevision,
                     projection: projection,
                     animatedResource: animatedResource,
+                    hands: hands,
                     reusableState: previous
                 )
             }
@@ -343,6 +372,7 @@ public final class GModFirstPersonViewModelMetalSceneBuilder:
                 animationRevision: animationRevision,
                 projection: projection,
                 animatedResource: animatedResource,
+                hands: hands,
                 reusableState: nil
             )
         }
@@ -368,14 +398,18 @@ private extension GModFirstPersonViewModelMetalSceneBuilder {
         animationRevision: UInt64?,
         projection: GModFirstPersonViewModelProjection,
         animatedResource: GModStudioAnimatedRenderableModelResource?,
+        hands: GModFirstPersonMergedHands?,
         reusableState: State?
     ) throws -> State {
         let resolvedBindPoseInput: GModMetalDynamicEntityResourceInput
+        let resolvedHandsInput: GModMetalDynamicEntityResourceInput?
         let retainedBitmapByteCount: Int
         if let reusableState,
            reusableState.scene.generation == generation,
+           reusableState.handsID?.owner == hands?.merged.id.owner,
            reusableState.bindPoseResource == projection.resource {
             resolvedBindPoseInput = reusableState.resolvedBindPoseInput
+            resolvedHandsInput = reusableState.resolvedHandsInput
             retainedBitmapByteCount = reusableState.retainedBitmapByteCount
         } else {
             var retentionBudget = GModMetalWorldBitmapRetentionBudget(
@@ -384,9 +418,14 @@ private extension GModFirstPersonViewModelMetalSceneBuilder {
             resolvedBindPoseInput = Self.resourceInput(
                 projection.resource,
                 retentionBudget: &retentionBudget,
+                resolveUnlit: resolveUnlit,
                 resolveMaterial: resolveMaterial,
                 resolveEntityColorProxies: resolveEntityColorProxies
             )
+            resolvedHandsInput = hands.map {
+                Self.resourceInput($0.bindPose, retentionBudget: &retentionBudget, resolveUnlit: resolveUnlit,
+                    resolveMaterial: resolveMaterial, resolveEntityColorProxies: resolveEntityColorProxies)
+            }
             retainedBitmapByteCount = retentionBudget.retainedByteCount
         }
         let resourceInput: GModMetalDynamicEntityResourceInput
@@ -399,6 +438,13 @@ private extension GModFirstPersonViewModelMetalSceneBuilder {
                 )
         } else {
             resourceInput = resolvedBindPoseInput
+        }
+        let handGeometry: GModMetalDynamicEntityResourceInput?
+        if let hands, let resolvedHandsInput {
+            handGeometry = try GModStudioAnimatedMetalResourceAdapter.resourceInput(
+                animated: hands.animated, bindPose: hands.bindPose, resolvedBindPose: resolvedHandsInput)
+        } else {
+            handGeometry = nil
         }
         return State(
             scene: try GModMetalFirstPersonViewModelScene(
@@ -414,6 +460,7 @@ private extension GModFirstPersonViewModelMetalSceneBuilder {
                     projection.viewModelFieldOfViewDegrees,
                 weaponColor: projection.weaponColor,
                 resource: resourceInput,
+                hands: handGeometry,
                 policy: policy.metalScene
             ),
             retainedBitmapByteCount: retainedBitmapByteCount,
@@ -421,7 +468,9 @@ private extension GModFirstPersonViewModelMetalSceneBuilder {
             animationRevision: animationRevision,
             bindPoseResource: projection.resource,
             resolvedBindPoseInput: resolvedBindPoseInput,
-            animatedResource: animatedResource
+            animatedResource: animatedResource,
+            handsID: hands?.merged.id,
+            resolvedHandsInput: resolvedHandsInput
         )
     }
 
@@ -491,6 +540,7 @@ private extension GModFirstPersonViewModelMetalSceneBuilder {
     static func resourceInput(
         _ source: GModStudioRenderableModelResource,
         retentionBudget: inout GModMetalWorldBitmapRetentionBudget,
+        resolveUnlit: @Sendable (String) -> Bool,
         resolveMaterial: MaterialResolver,
         resolveEntityColorProxies: EntityColorProxyResolver
     ) -> GModMetalDynamicEntityResourceInput {
@@ -512,6 +562,10 @@ private extension GModFirstPersonViewModelMetalSceneBuilder {
                 resolveMaterial: resolveMaterial,
                 resolveEntityColorProxies: resolveEntityColorProxies
             )
+            let unlit: Bool
+            if case let .resolved(candidate, _) = resolved.resolution {
+                unlit = resolveUnlit(candidate)
+            } else { unlit = false }
             return GModMetalDynamicEntityDrawRange(
                 bodyPartIndex: range.bodyPartIndex,
                 submodelIndex: range.submodelIndex,
@@ -526,7 +580,8 @@ private extension GModFirstPersonViewModelMetalSceneBuilder {
                     vmtCandidates: range.material.vmtCandidates
                 ),
                 materialResolution: resolved.resolution,
-                usesPlayerWeaponColor: resolved.usesPlayerWeaponColor
+                usesPlayerWeaponColor: resolved.usesPlayerWeaponColor,
+                usesUnlitShader: unlit
             )
         }
         return GModMetalDynamicEntityResourceInput(

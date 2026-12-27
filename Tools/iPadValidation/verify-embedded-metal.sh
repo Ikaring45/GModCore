@@ -176,6 +176,9 @@ required_pipeline_contract = {
     "uvTexture.sample(uvSampler, animatedUV).rg",
     "texel = (texel + extraA + extraB) * 0.33",
     "scene.underwaterOverlay(at: scene.cameraEye)",
+    "postProcess?.encode(commandBuffer, source: linearScene, mapID: scene.meshIdentifier,",
+    "foregroundEncoder.setFragmentBuffer(hdr.exposure, offset: 0, index: 3)",
+    "foregroundEncoder.setFragmentTexture(hdr?.bloom ?? linearScene, index: 5)",
     "float2 d = float2(-0.5, 1.0) / 512.0",
     "usesWorldVisibility: true",
     "usesWorldVisibility: false",
@@ -278,7 +281,7 @@ xcrun --sdk macosx swiftc \
   -warnings-as-errors \
   -framework Foundation \
   -framework Metal \
-  "$runtime_source" \
+  "$repo_root/Sources/GModMetal/GModMetalPostProcess.swift" "$runtime_source" \
   -o "$runtime_binary"
 
 set +e

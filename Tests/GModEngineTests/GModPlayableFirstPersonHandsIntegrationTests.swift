@@ -4,6 +4,44 @@ import Foundation
 import XCTest
 
 final class GModPlayableFirstPersonHandsIntegrationTests: XCTestCase {
+    func testMountedHandsFollowRealViewModelsAndClearForCamera() throws {
+        guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"],
+              !path.isEmpty else { throw XCTSkip("Mounted content pack not configured") }
+        let session = try GModPlayableSession(
+            configuration: .init(map: .flatgrass, contentPackURL: URL(fileURLWithPath: path)),
+            logger: { _, _ in })
+        defer { _ = try? session.close() }
+        _ = try session.runFixedTick()
+        var previous: GModFirstPersonMergedHands?
+        for name in ["weapon_357", "weapon_pistol", "weapon_physgun", "gmod_tool"] {
+            _ = try session.requestWeaponSelection(className: name)
+            // The first tick drains selection; the next advances the new owner.
+            _ = try session.runFixedTick()
+            _ = try session.runFixedTick()
+            let input = try XCTUnwrap(session.clientFirstPersonViewModelRenderInput())
+            let weapon = try XCTUnwrap(input.resolveAnimation(), name)
+            let hands = try XCTUnwrap(input.resolveHands(following: weapon), name)
+            XCTAssertEqual(hands.merged.id.followed, weapon.id)
+            XCTAssertEqual(hands.merged.id.owner.normalizedModelPath, "models/weapons/c_arms_citizen.mdl")
+            XCTAssertFalse(hands.animated.model.indices.isEmpty)
+            XCTAssertEqual(hands.animated.model.vertices.count, hands.bindPose.model.vertices.count)
+            XCTAssertNotEqual(hands.animated.model.boneModelTransforms, previous?.animated.model.boneModelTransforms)
+            previous = hands
+        }
+        let old = try XCTUnwrap(session.clientFirstPersonViewModelRenderInput())
+        _ = try session.runFixedTick()
+        let next = try XCTUnwrap(session.clientFirstPersonViewModelRenderInput())
+        let pose = try XCTUnwrap(next.resolveAnimation())
+        XCTAssertTrue(old.hasSameAnimationTarget(as: next))
+        XCTAssertNotEqual(try next.resolveHands(following: pose)?.merged.id, previous?.merged.id)
+        _ = try session.requestWeaponSelection(className: "gmod_camera")
+        _ = try session.runFixedTick()
+        let camera = try XCTUnwrap(session.clientFirstPersonViewModelRenderInput())
+        XCTAssertFalse(camera.hasSameAnimationTarget(as: next))
+        XCTAssertNil(camera.frame.hands)
+        XCTAssertNil(try camera.resolveHands(following: pose))
+    }
+
     func testStockSetupHandsPublishesAndReplacesThroughClientFIFO() throws {
         let playerModel = SourceEntityModelReference(
             "models/player/kleiner.mdl"

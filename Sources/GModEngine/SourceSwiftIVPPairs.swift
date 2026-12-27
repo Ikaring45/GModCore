@@ -151,6 +151,19 @@ extension SourceSwiftDynamics {
         let ap = a.points.map { qa.rotate($0) }
         let bp = b.points.map { qb.rotate($0) }
         var depth = -Float.infinity, n = V.zero, da: Float = 0, db: Float = 0
+        // Subtracting both supports from the centre projection can round
+        // different axes to the same Float clearance. A vertex against a
+        // face and two crossing edges schedule different follow-up events.
+        // Reproject only the tied candidates, including axis normalization.
+        func preciseGap(_ axis: V) -> Double {
+            func project(_ p: V) -> Double {
+                Double(p.x)*Double(axis.x) + Double(p.y)*Double(axis.y) + Double(p.z)*Double(axis.z)
+            }
+            var high = -Double.infinity, low = Double.infinity
+            for p in ap { high = max(high,project(p)) }
+            for p in bp { low = min(low,project(p)) }
+            return ((project(cb)-project(ca)) + low - high) / sqrt(project(axis))
+        }
         func test(_ axis: V) -> Bool {
             guard axis.lengthSquared > 1e-10 else { return false }
             let u = axis / axis.length
@@ -164,7 +177,9 @@ extension SourceSwiftDynamics {
             // For near-parallel candidate axes in an island keep the
             // actual separating gap, even if the difference is submicron.
             let epsilon: Float = a.coupled && abs(n.dot(u)) > 0.99999 ? 0 : 1e-5
-            if max(pos,neg) > depth + epsilon {
+            let candidate = pos > neg ? u : -u
+            let tied = epsilon == 0 && depth.isFinite && max(pos,neg) == depth && candidate != n
+            if max(pos,neg) > depth + epsilon || (tied && preciseGap(candidate) > preciseGap(n)) {
                 if pos > neg { n = u; da = ahi; db = blo; depth = pos }
                 else { n = -u; da = -alo; db = -bhi; depth = neg }
             }

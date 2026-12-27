@@ -196,7 +196,7 @@ final class GModWorldRenderMeshTests: XCTestCase {
         let expectations: [
             (map: GModBundledMap, worldIndices: Int, sky3DIndices: Int)
         ] = [
-            (.construct, 92_922, 31_074),
+            (.construct, 93_312, 31_074),
             (.flatgrass, 11_466, 24_630),
         ]
 
@@ -227,8 +227,14 @@ final class GModWorldRenderMeshTests: XCTestCase {
         )
         let mesh = try GModWorldRenderMesh.build(from: bsp)
 
-        XCTAssertEqual(mesh.diagnostics.sourceFaceCount, 9_363)
-        XCTAssertEqual(mesh.diagnostics.emittedFaceCount, 6_952)
+        // Include the visible inline brushes as well as worldspawn.
+        XCTAssertEqual(Int(bsp.models[0].faceCount), 9_363)
+        XCTAssertEqual(mesh.diagnostics.sourceFaceCount, 9_363 + 57)
+        XCTAssertEqual(mesh.toneMap?.minimum, 0.7)
+        XCTAssertEqual(mesh.toneMap?.maximum, 1.8)
+        XCTAssertEqual(mesh.toneMap?.rate, 0.2)
+        XCTAssertEqual(mesh.toneMap?.bloom, 0.3)
+        XCTAssertEqual(mesh.diagnostics.emittedFaceCount, 7_009)
         XCTAssertEqual(mesh.diagnostics.degenerateFaceCount, 0)
         XCTAssertEqual(mesh.diagnostics.displacementBaseFaceCount, 110)
         XCTAssertEqual(mesh.diagnostics.skippedToolOrSkyFaceCount, 2_411)
@@ -237,13 +243,13 @@ final class GModWorldRenderMeshTests: XCTestCase {
         XCTAssertEqual(mesh.diagnostics.cubemapBaseFallbackFaceCount, 2_402)
         XCTAssertEqual(mesh.diagnostics.cubemapBaseFallbackMaterialCount, 152)
         XCTAssertEqual(mesh.diagnostics.cubemapBaseFallbackTargetMaterialCount, 16)
-        XCTAssertEqual(mesh.diagnostics.lightmappedFaceCount, 6_887)
-        XCTAssertEqual(mesh.diagnostics.unlightmappedFaceCount, 65)
-        XCTAssertEqual(mesh.diagnostics.ignoredAdditionalLightStyleFaceCount, 2_438)
-        XCTAssertEqual(mesh.diagnostics.ignoredBumpLightFaceCount, 2_767)
-        XCTAssertEqual(mesh.vertices.count, 46_686)
-        XCTAssertEqual(mesh.triangleCount, 41_344)
-        XCTAssertEqual(mesh.indices.count, 124_032)
+        XCTAssertEqual(mesh.diagnostics.lightmappedFaceCount, 6_891)
+        XCTAssertEqual(mesh.diagnostics.unlightmappedFaceCount, 118)
+        XCTAssertEqual(mesh.diagnostics.ignoredAdditionalLightStyleFaceCount, 0)
+        XCTAssertEqual(mesh.diagnostics.ignoredBumpLightFaceCount, 0)
+        XCTAssertEqual(mesh.vertices.count, 46_930)
+        XCTAssertEqual(mesh.triangleCount, 41_474)
+        XCTAssertEqual(mesh.indices.count, 124_422)
         XCTAssertEqual(bsp.displacementInfo.count, 110)
         XCTAssertEqual(bsp.displacementVertices.count, 12_638)
         XCTAssertEqual(bsp.displacementTriangles.count, 20_992)
@@ -316,8 +322,8 @@ final class GModWorldRenderMeshTests: XCTestCase {
         assertLightmapAtlas(
             mesh,
             width: 2_048,
-            height: 1_410,
-            byteCount: 23_101_440
+            height: 1_462,
+            byteCount: 23_953_408
         )
         assertAllIndicesAreInBounds(mesh)
         assertFiniteOrderedBounds(mesh)
@@ -351,10 +357,14 @@ final class GModWorldRenderMeshTests: XCTestCase {
         XCTAssertEqual(mesh.diagnostics.cubemapBaseFallbackFaceCount, 160)
         XCTAssertEqual(mesh.diagnostics.cubemapBaseFallbackMaterialCount, 9)
         XCTAssertEqual(mesh.diagnostics.cubemapBaseFallbackTargetMaterialCount, 2)
+        XCTAssertEqual(mesh.toneMap?.minimum, 0.3)
+        XCTAssertEqual(mesh.toneMap?.maximum, 6)
+        XCTAssertEqual(mesh.toneMap?.rate, 0.1)
+        XCTAssertEqual(mesh.toneMap?.bloom, 0.2)
         XCTAssertEqual(mesh.diagnostics.lightmappedFaceCount, 1_648)
         XCTAssertEqual(mesh.diagnostics.unlightmappedFaceCount, 9)
         XCTAssertEqual(mesh.diagnostics.ignoredAdditionalLightStyleFaceCount, 0)
-        XCTAssertEqual(mesh.diagnostics.ignoredBumpLightFaceCount, 319)
+        XCTAssertEqual(mesh.diagnostics.ignoredBumpLightFaceCount, 0)
         XCTAssertEqual(mesh.vertices.count, 11_770)
         XCTAssertEqual(mesh.triangleCount, 12_044)
         XCTAssertEqual(mesh.indices.count, 36_132)
@@ -400,8 +410,8 @@ final class GModWorldRenderMeshTests: XCTestCase {
         assertLightmapAtlas(
             mesh,
             width: 2_048,
-            height: 351,
-            byteCount: 5_750_784
+            height: 228,
+            byteCount: 3_735_552
         )
         assertAllIndicesAreInBounds(mesh)
         assertFiniteOrderedBounds(mesh)
@@ -467,7 +477,7 @@ final class GModWorldRenderMeshTests: XCTestCase {
         throws
     {
         let expectations: [(map: GModBundledMap, indexCount: Int)] = [
-            (.construct, 92_514),
+            (.construct, 92_904),
             (.flatgrass, 11_466),
         ]
         for expectation in expectations {
@@ -540,8 +550,8 @@ final class GModWorldRenderMeshTests: XCTestCase {
             visibleIndices: Int,
             drawSpans: Int
         )] = [
-            (.construct, 6_400, 92_514, 988, 26_898, 245),
-            (.flatgrass, 1_632, 11_466, 363, 2_718, 44),
+            (.construct, 6_457, 92_904, 1_010, 27_060, 276),
+            (.flatgrass, 1_632, 11_466, 363, 2_718, 49),
         ]
         let verticalFOV = 2 * atan(
             tan(Float(75) * .pi / 360) / (Float(4) / 3)
@@ -896,9 +906,12 @@ final class GModWorldRenderMeshTests: XCTestCase {
             line: line
         )
         let plane = bsp.planes[Int(face.planeIndex)]
-        XCTAssertEqual(mesh.vertices[0].normal.x, -plane.normal.x, file: file, line: line)
-        XCTAssertEqual(mesh.vertices[0].normal.y, -plane.normal.y, file: file, line: line)
-        XCTAssertEqual(mesh.vertices[0].normal.z, -plane.normal.z, file: file, line: line)
+        // VBSP WriteFace stores the already oriented plane index. The side
+        // field repeats its low bit. A second flip points into the surface.
+        XCTAssertEqual(Int(face.planeIndex) & 1, Int(face.side), file: file, line: line)
+        XCTAssertEqual(mesh.vertices[0].normal.x, plane.normal.x, file: file, line: line)
+        XCTAssertEqual(mesh.vertices[0].normal.y, plane.normal.y, file: file, line: line)
+        XCTAssertEqual(mesh.vertices[0].normal.z, plane.normal.z, file: file, line: line)
         XCTAssertEqual(mesh.vertices[0].textureCoordinate.u, -12, accuracy: 0.0001)
         XCTAssertEqual(mesh.vertices[0].textureCoordinate.v, -1, accuracy: 0.0001)
 

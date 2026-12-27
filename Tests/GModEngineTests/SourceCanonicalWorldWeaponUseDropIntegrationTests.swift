@@ -4,6 +4,54 @@ import GModLua
 @testable import GModGameSession
 
 final class SourceCanonicalWorldWeaponUseDropIntegrationTests: XCTestCase {
+    func testUseAimsAtMountedWorldWeaponAndRunsPermissionOncePerPress() throws {
+        guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
+            throw XCTSkip("Missing mounted pack")
+        }
+        let session = try GModPlayableSession(configuration: .init(map: .flatgrass,
+            contentPackURL: URL(fileURLWithPath: path)), logger: { _, _ in })
+        defer { _ = try? session.close() }
+        _ = try session.runFixedTick()
+        let player = try XCTUnwrap(session.sourceAdapter.canonicalEntitySnapshots.first { $0.kind == .player })
+        let eye = player.transform.origin + player.viewOffset
+        try session.serverRuntime.execute("""
+            local ply = Player(\(session.configuration.playerUserID))
+            if ply:HasWeapon("gmod_tool") then assert(ply:StripWeapon("gmod_tool")) end
+            assert(not ply:StripWeapon("gmod_tool") and not ply:HasWeapon("gmod_tool"))
+            local w = assert(ents.Create("gmod_tool"))
+            w:SetPos(Vector(\(eye.x+48), \(eye.y), \(eye.z)))
+            w:Spawn()
+            WORLD_PICKUP = w
+            ALLOW_USE = false
+            USE_CALLS = 0
+            hook.Add("PlayerUse", "MountedUse", function(p, item)
+                if item == w then USE_CALLS = USE_CALLS + 1 return ALLOW_USE end
+            end)
+            """, sourceName: "=(mounted aim pickup)")
+        let ahead = GModPlayableMovementInput(viewAngles: .zero, buttons: [.use])
+        let away = GModPlayableMovementInput(viewAngles: .init(pitch: 0, yaw: 180, roll: 0), buttons: [.use])
+        XCTAssertTrue(try session.runFixedTick(movementInput: away).weaponPickup.attempts.isEmpty)
+        _ = try session.runFixedTick()
+        let denied = try session.runFixedTick(movementInput: ahead)
+        XCTAssertEqual(denied.weaponPickup.attempts.map(\.disposition), [.deniedByPlayerUse])
+        XCTAssertTrue(try session.runFixedTick(movementInput: ahead).weaponPickup.attempts.isEmpty)
+        _ = try session.runFixedTick()
+        try session.serverRuntime.execute("ALLOW_USE = true", sourceName: "=(allow use)")
+        let acquired = try session.runFixedTick(movementInput: ahead)
+        XCTAssertEqual(acquired.weaponPickup.attempts.map(\.disposition), [.pickedUp])
+        try session.serverRuntime.execute("""
+            assert(USE_CALLS == 2 and Player(\(session.configuration.playerUserID)):GetWeapon("gmod_tool") == WORLD_PICKUP)
+            """, sourceName: "=(check use ownership)")
+        let inventory = session.clientCanonicalEntitySnapshots.first { $0.identity == player.identity }?.weaponInventory
+        XCTAssertNotNil(inventory?.weapon(className: "gmod_tool"))
+        try session.serverRuntime.execute("Player(\(session.configuration.playerUserID)):StripWeapons()",
+                                          sourceName: "=(clear inventory)")
+        _ = try session.runFixedTick()
+        let cleared = try XCTUnwrap(session.clientCanonicalEntitySnapshots.first { $0.identity == player.identity })
+        XCTAssertTrue(cleared.weaponInventory.weapons.isEmpty)
+        XCTAssertNil(cleared.weaponInventory.activeWeapon)
+    }
+
     func testStockSpawnWeaponPublishesCanonicalCreatorAndAuthoredOBB() throws {
         let model = SourceEntityModelReference("models/weapons/w_toolgun.mdl")
         let authoredWeaponHull = try SourceCollisionProperty(

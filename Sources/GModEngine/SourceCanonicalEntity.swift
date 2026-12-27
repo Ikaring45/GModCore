@@ -84,6 +84,7 @@ public struct SourceEntityMotionState: Equatable, Sendable {
     public var entityGravity: Float
     public var surfaceFriction: Float
     public var waterJumpTime: Float
+    public var waterJumpVelocity: SourceVector3 = .zero
     public var waterLevel: SourcePlayerWaterLevel
     /// The collision hull and the eye transition are independent while ducking.
     public var isDucked: Bool
@@ -152,6 +153,7 @@ public struct SourceEntityMotionState: Equatable, Sendable {
             Self.isFinite(angularVelocity) &&
             Self.isFinite(baseVelocity) &&
             Self.isFinite(waterCurrentBaseVelocity) &&
+            Self.isFinite(waterJumpVelocity) &&
             Self.isFinite(outputWishVelocity) &&
             Self.isFinite(ladderNormal) &&
             (duckProgress.map { (0 ... 1).contains($0) } ?? true) &&
@@ -855,6 +857,7 @@ public struct SourceCanonicalEntityState: Equatable, Sendable {
             moveType: moveType,
             waterLevel: motion.waterLevel,
             waterCurrentBaseVelocity: motion.waterCurrentBaseVelocity,
+            waterJumpVelocity: motion.waterJumpVelocity,
             isDucked: motion.isDucked,
             duckProgress: motion.duckProgress,
             jumpHeld: motion.jumpHeld,
@@ -878,6 +881,7 @@ public struct SourceCanonicalEntityState: Equatable, Sendable {
         motion.waterJumpTime = walkState.movement.waterJumpTime
         motion.waterLevel = walkState.waterLevel
         motion.waterCurrentBaseVelocity = walkState.waterCurrentBaseVelocity
+        motion.waterJumpVelocity = walkState.waterJumpVelocity
         motion.isDucked = walkState.isDucked
         motion.duckProgress = walkState.duckProgress
         motion.jumpHeld = walkState.jumpHeld

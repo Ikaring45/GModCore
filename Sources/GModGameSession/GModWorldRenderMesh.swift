@@ -990,6 +990,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
     public let sky3DVisibility: GModWorldSky3DVisibility?
     public let lightmapAtlas: GModWorldLightmapAtlas?
     public let shadowControl: SourceShadowControl?
+    public let toneMap: SourceToneMap?
     public let environmentLighting: GModWorldEnvironmentLighting?
     public let sunSprites: [GModWorldSunSprite]
     public let diagnostics: GModWorldRenderMeshDiagnostics
@@ -1008,6 +1009,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
         sky3DVisibility: GModWorldSky3DVisibility? = nil,
         lightmapAtlas: GModWorldLightmapAtlas? = nil,
         shadowControl: SourceShadowControl? = nil,
+        toneMap: SourceToneMap? = nil,
         environmentLighting: GModWorldEnvironmentLighting? = nil,
         sunSprites: [GModWorldSunSprite] = [],
         diagnostics: GModWorldRenderMeshDiagnostics
@@ -1025,6 +1027,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
         self.sky3DVisibility = sky3DVisibility
         self.lightmapAtlas = lightmapAtlas
         self.shadowControl = shadowControl
+        self.toneMap = toneMap
         self.environmentLighting = environmentLighting
         self.sunSprites = sunSprites
         self.diagnostics = diagnostics
@@ -1779,6 +1782,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             sky3DVisibility: sky3DVisibility,
             lightmapAtlas: lightmapAtlas,
             shadowControl: .init(map: bsp),
+            toneMap: bsp.facesHDR.isEmpty || bsp.lightingHDR.isEmpty ? nil : SourceToneMap(entities: mapEntities),
             environmentLighting: environmentLightingResult.lighting,
             sunSprites: sunSpriteResult.sprites,
             diagnostics: GModWorldRenderMeshDiagnostics(

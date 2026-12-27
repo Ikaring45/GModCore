@@ -2,6 +2,51 @@ import XCTest
 import GModLua
 
 final class LuaStateHostCallTests: XCTestCase {
+    func testMethodResultsAndCallerLineStayLiveAcrossNestedCalls() throws {
+        let lua = LuaState(output: { _ in })
+        defer { _ = lua.close() }
+        lua.register("inspectCaller") { [weak lua] _ in
+            guard let lua, let site = lua.luaCallerSourceLocation() else {
+                XCTFail("missing caller")
+                return []
+            }
+            XCTAssertEqual(site.source, "@menu.lua")
+            XCTAssertEqual(site.line, 3)
+            XCTAssertNil(lua.luaCallerSourceLocation(level: 1))
+            return []
+        }
+        try lua.execute("""
+            local menu = {}
+            function menu:draw(...)
+                inspectCaller()
+                assert(self == menu and select('#', ...) == 4)
+                local a,b,c,d = ...
+                assert(a == 10 and b == 20 and c == nil and d == 30)
+                return ...
+            end
+            local i = 0
+            local function f() i = i+1 return i*10,nil,30 end
+            local a,b,c,d = menu:draw(f(), f())
+            assert(a == 10 and b == 20 and c == nil and d == 30 and i == 2)
+            """, sourceName: "@menu.lua")
+        XCTAssertNil(lua.luaCallerSourceLocation())
+    }
+
+    func testHooksInstalledWithinAnActiveFunctionStillSeeLineEvents() throws {
+        let lua = LuaState(output: { _ in })
+        defer { _ = lua.close() }
+        try lua.execute("""
+            local hits = 0
+            local function start()
+                debug.sethook(function(ev) if ev == "line" then hits = hits+1 end end, "l")
+                hits = hits+1
+                debug.sethook()
+            end
+            start()
+            assert(hits > 1)
+            """, sourceName: "@hooks.lua")
+    }
+
     func testHexadecimalStringEscapesAreOptInAndRemainBytes() throws {
         let lua51 = LuaState(output: { _ in })
         defer { _ = lua51.close() }

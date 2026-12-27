@@ -2176,6 +2176,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
     public let lightmapAtlas: GModMetalWorldLightmapAtlas?
     public let lightmapDiagnostics: GModMetalWorldLightmapDiagnostics
     public let shadowControl: SourceShadowControl?
+    public let toneMap: SourceToneMap?
     public let environmentLighting: GModMetalWorldEnvironmentLighting?
     public let sunSprites: [GModMetalWorldSunSprite]
     public let worldFog: GModMetalWorldSky3DFog?
@@ -2219,6 +2220,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         lightmapAtlas: GModMetalWorldLightmapAtlas? = nil,
         lightmapDiagnostics: GModMetalWorldLightmapDiagnostics = .init(),
         shadowControl: SourceShadowControl? = nil,
+        toneMap: SourceToneMap? = nil,
         environmentLighting: GModMetalWorldEnvironmentLighting? = nil,
         sunSprites: [GModMetalWorldSunSprite] = [],
         worldFog: GModMetalWorldSky3DFog? = nil,
@@ -2254,6 +2256,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         self.lightmapAtlas = lightmapAtlas
         self.lightmapDiagnostics = lightmapDiagnostics
         self.shadowControl = shadowControl
+        self.toneMap = toneMap
         self.environmentLighting = environmentLighting
         self.sunSprites = sunSprites
         self.worldFog = worldFog
@@ -2295,6 +2298,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
             lightmapAtlas: lightmapAtlas,
             lightmapDiagnostics: lightmapDiagnostics,
             shadowControl: shadowControl,
+            toneMap: toneMap,
             environmentLighting: environmentLighting,
             sunSprites: sunSprites,
             worldFog: worldFog,
@@ -2333,6 +2337,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         lightmapAtlas: GModMetalWorldLightmapAtlas?,
         lightmapDiagnostics: GModMetalWorldLightmapDiagnostics,
         shadowControl: SourceShadowControl?,
+        toneMap: SourceToneMap?,
         environmentLighting: GModMetalWorldEnvironmentLighting?,
         sunSprites: [GModMetalWorldSunSprite],
         worldFog: GModMetalWorldSky3DFog?,
@@ -2360,6 +2365,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         self.lightmapAtlas = lightmapAtlas
         self.lightmapDiagnostics = lightmapDiagnostics
         self.shadowControl = shadowControl
+        self.toneMap = toneMap
         self.environmentLighting = environmentLighting
         self.sunSprites = sunSprites
         self.worldFog = worldFog
