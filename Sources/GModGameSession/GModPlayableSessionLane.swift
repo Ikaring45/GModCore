@@ -413,6 +413,10 @@ public actor GModPlayableSessionLane {
         let clientVGUIFrame = renderClientVGUIFrame
             ? try session.renderClientVGUIFrame()
             : nil
+        if renderClientFrame, !fixedTicks.isEmpty {
+            let lastIndex = fixedTicks.count - 1
+            session.finishLuaRenderFrame(&fixedTicks[lastIndex].dynamics.sandbox)
+        }
         // Drain only after every requested CLIENT boundary has completed. The
         // command-state queue owns total order and does not collapse repeats.
         let clientSurfaceSounds = try session.drainClientSurfaceSoundRequests()
@@ -1089,6 +1093,34 @@ public actor GModPlayableSessionLane {
         case .context:
             try session.setContextMenuOpen(isOpen)
         }
+    }
+
+    public func clientGUIController(expectedGeneration: UInt64) throws -> GMLuaGUIController? {
+        dedicatedExecutor.preconditionIsCurrentWorker()
+        guard let session else { throw GModPlayableSessionLaneError.notStarted }
+        try validate(expectedGeneration: expectedGeneration)
+        return session.clientRuntime.vguiRegistry?.guiController
+    }
+
+    /// Take both decisions on the same Lua lane turn. An add-on can open a
+    /// popup without first opening the Sandbox spawn or context menus.
+    public func clientSurfaceVisibility(expectedGeneration: UInt64) throws -> (overlay: Bool, popup: Bool) {
+        dedicatedExecutor.preconditionIsCurrentWorker()
+        guard let session else { throw GModPlayableSessionLaneError.notStarted }
+        try validate(expectedGeneration: expectedGeneration)
+        let overlay = try hasVisibleClientOverlayPanels(includeHUD: true, expectedGeneration: expectedGeneration)
+        return (overlay, session.clientRuntime.vguiRegistry?.hasMouseEnabledPopup == true)
+    }
+
+    public func cancelClientGUIPointer(expectedGeneration: UInt64, expectedPointerEpoch: UInt64) throws -> String? {
+        dedicatedExecutor.preconditionIsCurrentWorker()
+        guard let session else { throw GModPlayableSessionLaneError.notStarted }
+        try validate(expectedGeneration: expectedGeneration)
+        try validate(expectedPointerEpoch: expectedPointerEpoch)
+        let result = cancelPointerIfNeeded(in: session, timestamp: ProcessInfo.processInfo.systemUptime)
+        pointerGestureActive = false
+        lastPointerLocation = nil
+        return result.failure
     }
 
     private func validate(expectedGeneration: UInt64?) throws {

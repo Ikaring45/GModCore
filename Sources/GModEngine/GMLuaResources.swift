@@ -477,7 +477,7 @@ public final class GMLuaResourceRegistry: @unchecked Sendable {
         lock.unlock()
     }
 
-    fileprivate func boundTexture(
+    func boundTexture(
         parameter: LuaString,
         for material: GMLuaMaterialDescriptor
     ) -> LuaValue? {
@@ -492,7 +492,7 @@ public final class GMLuaResourceRegistry: @unchecked Sendable {
         return value
     }
 
-    fileprivate func engineRenderTarget(
+    func engineRenderTarget(
         name: LuaString
     ) throws -> LuaValue {
         let key = Self.canonicalResourceName(name)
@@ -666,14 +666,14 @@ public final class GMLuaResourceRegistry: @unchecked Sendable {
         ))
     }
 
-    fileprivate static func materialDescriptor(from value: LuaValue?) -> GMLuaMaterialDescriptor? {
+    static func materialDescriptor(from value: LuaValue?) -> GMLuaMaterialDescriptor? {
         guard let value,
               let object = GMLuaTypeSystem.typedObject(from: value),
               object.metaName == "IMaterial" else { return nil }
         return object.payload as? GMLuaMaterialDescriptor
     }
 
-    fileprivate static func textureDescriptor(from value: LuaValue?) -> GMLuaTextureDescriptor? {
+    static func textureDescriptor(from value: LuaValue?) -> GMLuaTextureDescriptor? {
         guard let value,
               let object = GMLuaTypeSystem.typedObject(from: value),
               object.metaName == "ITexture" else { return nil }

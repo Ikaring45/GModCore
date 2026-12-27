@@ -1,6 +1,23 @@
 import GModLua
 
 extension GMLuaRuntime {
+    // Only dispatch registered world passes. Default gamemode render methods
+    // may require a full native CViewRender and must not re-enter RenderView.
+    public func dispatchWorldRenderHooks() {
+        guard realm == .client, !isClosed,
+              case let .table(hooks) = state.getGlobal("hook"),
+              let get = try? state.rawTableValue(for:.string("GetTable"),in:hooks),
+              let result = try? state.call(get), case let .table(table)? = result.first else { return }
+        for event in ["PreRender","PreDrawOpaqueRenderables","PostDrawOpaqueRenderables",
+                      "PreDrawTranslucentRenderables","PostDrawTranslucentRenderables",
+                      "PreDrawEffects","PostDrawEffects","RenderScreenspaceEffects","PostRender"] {
+            guard case let .table(entries)? = try? state.rawTableValue(for:.string(LuaString(event)),in:table),
+                  let pairs = try? state.rawTablePairs(in:entries), !pairs.isEmpty else { continue }
+            let args: [LuaValue] = event.hasSuffix("Renderables") ? [.boolean(false),.boolean(false),.boolean(false)] : []
+            dispatchContainedHostHook(named: event, arguments: args)
+        }
+    }
+
     static let beforePanelEvents = ["PreDrawHUD","HUDPaintBackground","HUDPaint","PostDrawHUD"]
     static let afterPanelEvents = ["PostRenderVGUI","DrawOverlay"]
 

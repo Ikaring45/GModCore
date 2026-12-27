@@ -768,6 +768,17 @@ public final class GMLuaMountedFileSystem: LuaVirtualFileSystem, @unchecked Send
         return nil
     }
 
+    /// Metadata for the winning visible GMAD only. A loose-file override
+    /// must never be attributed to a lower priority archive.
+    func archiveOwner(of normalizedPath: String) -> (String, GMLuaGMAArchive)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let node = visibleNode(for: normalizedPath), node.kind == .file else { return nil }
+        let mount = mounts[node.mountIndex]
+        guard let archive = mount.fileSystem as? GMLuaGMAArchive else { return nil }
+        return (mount.name, archive)
+    }
+
     private func physicalNodeExists(_ path: String) -> Bool {
         mounts.contains { mount in
             if isVirtualMountDirectory(path, for: mount) {

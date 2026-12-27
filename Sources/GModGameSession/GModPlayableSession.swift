@@ -332,7 +332,7 @@ public struct GModPlayableFixedTickReport: Equatable, Sendable {
     public let physgunGameplay: SourceCanonicalPhysgunTickReport
     public let server: GMLuaSourceRuntimeRunReport
     public let propPhysics: SourceCanonicalPropPhysicsStepSnapshot
-    public let dynamics: SourceDynamicsFrame
+    public internal(set) var dynamics: SourceDynamicsFrame
     public let vehicleCamera: SourceEntityTransform?
     public let client: GMLuaSourceRuntimeRunReport
     public let deliveredMessages: Int
@@ -1115,7 +1115,8 @@ public final class GModPlayableSession {
             mapPakFileSystem: loadedMapPakFileSystem,
             contentPackFileSystem: loadedContentPackGameFileSystem,
             addonMounts: addons,
-            populateMountedProps: useMountedProps
+            populateMountedProps: useMountedProps,
+            saveDirectory: configuration.sandboxSaveDirectory
         )
         let environment = try GMLuaGameEnvironmentConfiguration(
             maxPlayers: configuration.maxPlayers,
@@ -1128,7 +1129,7 @@ public final class GModPlayableSession {
             addons: addons?.addons ?? [],
             isPlayingDemo: false,
             isRecordingDemo: false,
-            activeGamemode: trimmedGamemode
+            activeGamemode: trimmedGamemode, address: "loopback"
         )
         let serverConVars = try GMLuaEngineConVarCatalog(descriptors: [
             GMLuaEngineConVarDescriptor(
@@ -1639,6 +1640,21 @@ public final class GModPlayableSession {
 
             try client.loadFile("lua/includes/init.lua")
             try paint.install(in: client)
+            let surfaceNames = loadedPhysicsMaterialCatalog?.nameTable ?? mountedPropMaterials
+            try server.utilities.bindMap(bsp: loadedBSP, host: sourceAdapter, paint: paint, client: client,
+                                         surfaces: loadedSurfacePropertiesAttestation, materials: surfaceNames)
+            client.utilities.configureOfflineTextFilter()
+            try client.utilities.bindMap(bsp: loadedBSP, surfaces: loadedSurfacePropertiesAttestation,
+                                         materials: surfaceNames)
+            client.renderCommandState?.resolveModel = { path, skin in
+                guard case let .loaded(asset)? = loadedStudioModelRepository?.renderAsset(for: .init(path))
+                else { return nil }
+                return try GModLuaRenderModel.compile(asset: asset, skin: skin)
+            }
+            client.renderCommandState?.lighting = { position, normal in
+                let cube = loadedBSP.studioAmbient(at: position, hdr: true) ?? loadedBSP.studioAmbient(at: position)
+                return cube?.renderLighting(normal)
+            }
             try SourceCanonicalPhysgunWeaponDefinition.install(into: client)
             try SourceCanonicalWeaponCombatBridge
                 .installPlayerFlashlightMethods(into: client)
@@ -1828,7 +1844,8 @@ public final class GModPlayableSession {
             )
         }
         if let cursor = registry.canonicalEntityReplicationCursor,
-           cursor != projector.sourceProjectionCursor {
+           cursor != projector.sourceProjectionCursor ||
+           clientRuntime.utilities.clientPropsRevision != projector.clientPropsRevision {
             let snapshots = registry.canonicalEntitySnapshots
             let ownedWeapons = Set(snapshots.lazy
                 .filter { $0.kind == .player }
@@ -1839,8 +1856,8 @@ public final class GModPlayableSession {
                         !ownedWeapons.contains(entity.identity))
             }
             _ = try projector.updateRenderableEntities(
-                renderable,
-                cursor: cursor
+                renderable + clientRuntime.utilities.clientProps,
+                cursor: cursor, clientPropsRevision: clientRuntime.utilities.clientPropsRevision
             )
         }
         guard let frame = projector.snapshot(ifChangedFrom: revision) else { return nil }
@@ -2239,6 +2256,8 @@ public final class GModPlayableSession {
             sourceAdapter: sourceAdapter,
             maximumDeliveries: maximumDeliveries
         )
+        clientRuntime.engineRegistry?.setSessionTick(Int(sourceAdapter.serverGlobals.tickCount))
+        serverRuntime.engineRegistry?.setSessionTick(Int(sourceAdapter.serverGlobals.tickCount))
         let clientReport = try sourceAdapter.runClientFixedTick()
         if case let .advanced(tick) = movement {
             updatePlayerFootsteps(state: tick.state, surface: tick.groundSurface)
@@ -2252,6 +2271,7 @@ public final class GModPlayableSession {
         frame.sandbox.decals = paint.snapshots(entities: sourceAdapter.canonicalEntitySnapshots)
         let seconds = Double(propPhysics.simulationTick) * Double(SourceGlobalVars.intervalPerTick)
         frame.sandbox.trails = trailRegistry.sample(time: seconds)
+        if let last = lastLuaRender { frame.sandbox.luaRender = last }
         collectToolTextures(into: &frame.sandbox)
         frame.brushes = brushController.frame
         frame.projectors = projectors.active
@@ -2297,8 +2317,20 @@ public final class GModPlayableSession {
     public func runClientFrame() throws -> GMLuaSourceRuntimeRunReport {
         try ensureOpen()
         let report = try sourceAdapter.runClientFrame()
+        let eye = playerWalkState.movement.origin + playerWalkState.viewOffset
+        let cube = bsp.studioAmbient(at: eye, hdr: true) ?? bsp.studioAmbient(at: eye)
+        if let cube { clientRuntime.renderCommandState?.beginFrame(ambient: cube.renderLighting(nil)) }
+        else { clientRuntime.renderCommandState?.beginFrame() }
+        clientRuntime.dispatchWorldRenderHooks()
         _ = try clientPhysgunDisplaySnapshot()
         return report
+    }
+
+    private var lastLuaRender: GMLuaRenderFrame?
+    func finishLuaRenderFrame(_ frame: inout SourceSandboxFrame) {
+        frame.luaRender = clientRuntime.renderCommandState?.finishFrame() ?? .init()
+        lastLuaRender = frame.luaRender
+        if !frame.luaRender.materialPaths.isEmpty { collectToolTextures(into: &frame) }
     }
 
     /// Paints the live CLIENT VGUI tree into renderer-neutral surface
@@ -2638,6 +2670,7 @@ public final class GModPlayableSession {
         contentPackFileSystem: GModContentPackGameFileSystem? = nil,
         addonMounts: GMLuaAddonMounts? = nil,
         populateMountedProps: Bool = false,
+        saveDirectory: URL? = nil,
         bundledFileSystemForTesting: (any LuaVirtualFileSystem)? = nil
     ) throws
         -> GMLuaMountedFileSystem
@@ -2666,6 +2699,15 @@ public final class GModPlayableSession {
                 fileSystem: mapPakFileSystem
             ),
         ]
+        if let saveDirectory {
+            for directory in ["dupes", "saves"] {
+                let root = saveDirectory.appendingPathComponent(directory,isDirectory:true)
+                try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+                let store = try GMLuaHostDirectoryFileSystem(rootURL:root,writable:true)
+                mounts.append(try .init(name:"client-" + directory,virtualRoot:directory,
+                                        priority:1100,writable:true,fileSystem:store))
+            }
+        }
         if let addonMounts, !addonMounts.addons.isEmpty {
             mounts.append(try GMLuaFileMount(name:"local-addons",priority:300,writable:false,
                                             fileSystem:addonMounts.files))
@@ -2978,7 +3020,7 @@ extension GModPlayableSession {
     /// shared decoded images only while their effect is alive.
     private func collectToolTextures(into frame: inout SourceSandboxFrame) {
         let paths = frame.decals.map(\.material) + frame.trails.map(\.material) +
-            frame.lines.compactMap { $0.rope?.material }
+            frame.lines.compactMap { $0.rope?.material } + frame.luaRender.materialPaths
         let wanted = Set(paths)
         toolTextures = toolTextures.filter { wanted.contains($0.key) }
         missingToolTextures.formIntersection(wanted)
@@ -3007,5 +3049,18 @@ extension GModPlayableSession {
             toolTextures[path] = SourceToolTexture(image:image, additive:additive)
         }
         frame.effectTextures = toolTextures
+    }
+}
+
+
+private extension SourceAmbientCube {
+    func renderLighting(_ normal: SourceVector3?) -> SourceVector3 {
+        if let n = normal, n.lengthSquared > 0 {
+            let x = n.x < 0 ? negativeX : positiveX
+            let y = n.y < 0 ? negativeY : positiveY
+            let z = n.z < 0 ? negativeZ : positiveZ
+            return (x * (n.x*n.x) + y * (n.y*n.y) + z * (n.z*n.z)) * (1/n.lengthSquared)
+        }
+        return ((positiveX + negativeX) + (positiveY + negativeY) + (positiveZ + negativeZ)) * (1.0/6.0)
     }
 }

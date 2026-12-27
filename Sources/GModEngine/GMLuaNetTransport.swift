@@ -672,6 +672,22 @@ public final class GMLuaNetEndpoint: @unchecked Sendable {
             let bits = try self.readUInt(bitCount: 64, function: "net.ReadDouble")
             return [.number(Double(bitPattern: bits))]
         }
+        let matrixConstructor = state.getGlobal("Matrix")
+        try bind("WriteMatrix") { [unowned self] args in
+            let matrix = try GMLuaNetMatrix.payload(args.first, function: "net.WriteMatrix")
+            try self.writeBits(count: 16 * 32, function: "net.WriteMatrix") { buffer in
+                for field in matrix.fields {
+                    buffer.appendUInt(UInt64(field.bitPattern), bitCount: 32)
+                }
+            }
+            return []
+        }
+        try bind("ReadMatrix", retaining: [matrixConstructor]) { [unowned self, unowned state] _ in
+            let result = try state.call(matrixConstructor, arguments: [])
+            let matrix = try GMLuaNetMatrix.payload(result.first, function: "net.ReadMatrix")
+            if let fields = try self.readMatrixFields() { matrix.fields = fields }
+            return result
+        }
         for name in ["Vector", "Angle"] {
             // Capture the realm's native constructor before addons replace globals.
             let constructor = state.getGlobal(name)
@@ -732,6 +748,25 @@ public final class GMLuaNetEndpoint: @unchecked Sendable {
             let fraction = flags & 2 != 0 ? try take(5) : 0
             let value = Double(whole) + Double(fraction) / 32
             result[i] = .number(negative ? -value : value)
+        }
+        reader = input
+        return result
+    }
+
+    /// Read atomically at the current bit offset. An incomplete matrix in a
+    /// message yields a fresh empty Matrix without consuming trailing fields.
+    private func readMatrixFields() throws -> [Float]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var input = reader else {
+            throw LuaError.runtime("net.ReadMatrix called outside an incoming net message")
+        }
+        guard input.bitsLeft >= 16 * 32 else { return nil }
+        var result: [Float] = []
+        result.reserveCapacity(16)
+        for _ in 0..<16 {
+            let bits = try input.readUInt(bitCount: 32, function: "net.ReadMatrix")
+            result.append(Float(bitPattern: UInt32(bits)))
         }
         reader = input
         return result

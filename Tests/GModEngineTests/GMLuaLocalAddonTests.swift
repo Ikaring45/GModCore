@@ -48,6 +48,16 @@ final class GMLuaLocalAddonTests: XCTestCase {
         let mounts = try GMLuaAddonMounts(selectedURL: file)
         XCTAssertEqual(mounts.addons.map(\.workshopID), ["12345"])
         XCTAssertEqual(mounts.addons.first?.models, 1)
+        let menu = GMLuaRuntime(realm: .menu, logger: { _ in },
+            virtualFileSystem: GMLuaMountedFileSystem(mounts: [], addonMounts: mounts))
+        defer { _ = menu.close() }
+        try menu.execute("""
+            local item = util.RelativePathToGMA_Menu("models/test.mdl")
+            assert(item.Title == "Archive" and item.Author == "Author" and item.ID == "12345")
+            assert(item.File == util.RelativePathToFull_Menu("addons/addon_12345.gma"))
+            assert(util.FullPathToRelative_Menu(item.File) == "addons/addon_12345.gma")
+            assert(util.RelativePathToGMA_Menu("lua/autorun/other.lua") == nil)
+            """)
         XCTAssertFalse(mounts.fileExists(at: "lua/autorun/other.lua"))
         XCTAssertEqual(mounts.read(path: "MODELS/test.mdl", pathID: "GAME", maximumBytes: 5),
                        .data(Data("hello".utf8)))

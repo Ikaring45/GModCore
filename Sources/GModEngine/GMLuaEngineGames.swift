@@ -112,6 +112,9 @@ public struct GMLuaMountedAddon: Sendable, Equatable {
 /// be inferred faithfully from the installed Lua filesystem.
 public struct GMLuaEngineConfiguration: Sendable, Equatable {
     public let activeGamemode: String?
+    public let address: String?
+    public let demoTicks: Int?
+    public let videoSettings: [String:Double]?
     public let games: [GMLuaMountedGame]
     public let addons: [GMLuaMountedAddon]
     public let isPlayingDemo: Bool
@@ -122,9 +125,15 @@ public struct GMLuaEngineConfiguration: Sendable, Equatable {
         addons: [GMLuaMountedAddon] = [],
         isPlayingDemo: Bool,
         isRecordingDemo: Bool,
-        activeGamemode: String? = nil
+        activeGamemode: String? = nil,
+        address: String? = nil,
+        demoTicks: Int? = nil,
+        videoSettings: [String:Double]? = nil
     ) {
         self.activeGamemode = activeGamemode
+        self.address = address
+        self.demoTicks = demoTicks
+        self.videoSettings = videoSettings
         self.games = games
         self.addons = addons
         self.isPlayingDemo = isPlayingDemo
@@ -142,6 +151,19 @@ public struct GMLuaEngineConfiguration: Sendable, Equatable {
 public final class GMLuaEngineRegistry: @unchecked Sendable {
     private let lock = NSLock()
     private var configurationStorage: GMLuaEngineConfiguration?
+    private var currentTick = 0
+
+    public func setSessionTick(_ tick: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        currentTick = max(0,tick)
+    }
+
+    var sessionTick: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentTick
+    }
 
     fileprivate init(initialConfiguration: GMLuaEngineConfiguration?) {
         configurationStorage = initialConfiguration

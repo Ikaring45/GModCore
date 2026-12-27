@@ -35,6 +35,25 @@ enum MetalPipelineSmoke {
             )
             let sandboxVertex = try function(named: "padSandboxVertex", in: library)
             let sandboxFragment = try function(named: "padSandboxFragment", in: library)
+            let luaVertex = try function(named: "padLuaVertex", in: library)
+            let luaFragment = try function(named: "padLuaFragment", in: library)
+            for name in ["padLuaCopy", "padLuaDepth"] {
+                _ = try device.makeComputePipelineState(function: function(named: name, in: library))
+            }
+            for format in [MTLPixelFormat.depth32Float, .depth32Float_stencil8] {
+                let transfer = MTLRenderPipelineDescriptor()
+                transfer.vertexFunction = try function(named: "padLuaDepthVertex", in: library)
+                transfer.fragmentFunction = try function(named: "padLuaDepthFragment", in: library)
+                transfer.depthAttachmentPixelFormat = format
+                if format == .depth32Float_stencil8 { transfer.stencilAttachmentPixelFormat = format }
+                _ = try device.makeRenderPipelineState(descriptor:transfer)
+            }
+            for stencil in [MTLPixelFormat.invalid, .depth32Float_stencil8] {
+                for blend in [BlendMode.straightAlpha, .straightAdditive] {
+                    try makePipeline(device:device, vertex:luaVertex, fragment:luaFragment,
+                                     blendMode:blend, colorPixelFormat:.rgba16Float, stencilPixelFormat:stencil)
+                }
+            }
             let worldFragment = try function(named: "worldFragmentMain", in: library)
             let worldTextured = try function(
                 named: "worldTexturedFragmentMain",
@@ -263,13 +282,15 @@ enum MetalPipelineSmoke {
         vertex: MTLFunction,
         fragment: MTLFunction,
         blendMode: BlendMode,
-        colorPixelFormat: MTLPixelFormat = .bgra8Unorm
+        colorPixelFormat: MTLPixelFormat = .bgra8Unorm,
+        stencilPixelFormat: MTLPixelFormat = .invalid
     ) throws {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = vertex
         descriptor.fragmentFunction = fragment
         descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
-        descriptor.depthAttachmentPixelFormat = .depth32Float
+        descriptor.depthAttachmentPixelFormat = stencilPixelFormat == .invalid ? .depth32Float : stencilPixelFormat
+        descriptor.stencilAttachmentPixelFormat = stencilPixelFormat
 
         if blendMode != .none {
             guard let color = descriptor.colorAttachments[0] else {

@@ -466,6 +466,9 @@ final class GModGameSessionModel: ObservableObject {
     @Published private(set) var surfaceDiagnostics: GModMetalSurfaceDiagnostics?
     @Published private(set) var surfaceStatus = "VGUI surface idle"
     @Published private(set) var activeClientMenu: GModGameClientMenu?
+    let guiHost = GModGUIHost()
+    @Published private(set) var screenClickerEnabled = false
+    @Published private(set) var hasClientPopup = false
     @Published private(set) var focusedClientTextEntry: Int?
     @Published private(set) var transitioningClientMenu: GModGameClientMenu?
     @Published private(set) var pointerStatus = "VGUI pointer idle"
@@ -560,7 +563,7 @@ final class GModGameSessionModel: ObservableObject {
 
     var isSpawnMenuOpen: Bool { activeClientMenu == .spawn }
     var isContextMenuOpen: Bool { activeClientMenu == .context }
-    var isClientMenuOpen: Bool { activeClientMenu != nil }
+    var isClientMenuOpen: Bool { activeClientMenu != nil || screenClickerEnabled || hasClientPopup }
     var isClientMenuTransitioning: Bool {
         transitioningClientMenu != nil ||
             initialForegroundSurfaceCaptureInFlight
@@ -579,7 +582,7 @@ final class GModGameSessionModel: ObservableObject {
         acceptsMenuInput && focusedClientTextEntry == nil
     }
     var acceptsWorldInput: Bool {
-        !inputSuspensionInFlight && !initialForegroundSurfaceCaptureInFlight &&
+        !hasClientPopup && !inputSuspensionInFlight && !initialForegroundSurfaceCaptureInFlight &&
             GModGameWorldInputPolicy.accepts(
             isReady: isReady,
             isInputSuspended: isInputSuspended,
@@ -713,6 +716,7 @@ final class GModGameSessionModel: ObservableObject {
         pauseMenuNotificationPending = false
         clearHeldWorldInput()
         isHostPopupPresented = false
+        disconnectGUI()
         sessionGeneration &+= 1
         let requestedGeneration = sessionGeneration
         unmountOwnedMapPak()
@@ -740,7 +744,10 @@ final class GModGameSessionModel: ObservableObject {
                         languageCode: languageCode,
                         languagePhrases: languagePhrases,
                         spawnLocalPlayer: contentPackURL != nil,
-                        useDefaultConstraintSounds: true
+                        useDefaultConstraintSounds: true,
+                        sandboxSaveDirectory: FileManager.default.urls(
+                            for: .applicationSupportDirectory, in: .userDomainMask
+                        ).first?.appendingPathComponent("GarrysPAD/LocalSandbox", isDirectory: true)
                     ),
                     logger: { [weak self] realm, message in
                         // Emit on the Lua worker before the MainActor hop so
@@ -767,6 +774,7 @@ final class GModGameSessionModel: ObservableObject {
                     expectedGeneration: snapshot.generation
                 )
                 let studioReader = try await lane.installedStudioReader(expectedGeneration: snapshot.generation)
+                let guiController = try await lane.clientGUIController(expectedGeneration: snapshot.generation)
                 let permissionTransport = try await lane
                     .permissionSessionTransport(
                         expectedGeneration: snapshot.generation
@@ -790,6 +798,9 @@ final class GModGameSessionModel: ObservableObject {
                 inputEpoch = snapshot.inputEpoch
                 permissionSessionTransport = permissionTransport
                 isReady = true
+                guiHost.connect(guiController) { [weak self] enabled in
+                    self?.updateClientPointerOwner(clicker: enabled)
+                }
                 fixedTickCount = 0
                 lastDeliveredMessages = snapshot.startup.deliveredMessages
                 playerOrigin = snapshot.playerWalkState.origin
@@ -839,6 +850,7 @@ final class GModGameSessionModel: ObservableObject {
             } catch {
                 guard requestedGeneration == sessionGeneration else { return }
                 unmountOwnedMapPak()
+                disconnectGUI()
                 let description = GMLuaRuntime.describe(error)
                 var failedLoadingState = loadingState
                 failedLoadingState.fail(description)
@@ -1181,6 +1193,7 @@ final class GModGameSessionModel: ObservableObject {
     func setHostPopupPresented(_ presented: Bool) {
         guard presented != isHostPopupPresented else { return }
         isHostPopupPresented = presented
+        pointerMailbox.setEnabled(!presented && isClientMenuOpen && acceptsMenuInput)
         if presented {
             clearHeldWorldInput()
             publishMovementInput()
@@ -1225,6 +1238,7 @@ final class GModGameSessionModel: ObservableObject {
         guard isStarting, startFailure != nil, !isDisconnecting else { return }
         isDisconnecting = true
         audioController.stop(bus: .gameplay)
+        disconnectGUI()
         sessionGeneration &+= 1
         let requestedGeneration = sessionGeneration
         let requestedLaneGeneration = laneGeneration
@@ -1309,6 +1323,7 @@ final class GModGameSessionModel: ObservableObject {
         isStarting = false
         startFailure = nil
         audioController.stop(bus: .gameplay)
+        disconnectGUI()
         sessionGeneration &+= 1
         let requestedGeneration = sessionGeneration
         let requestedLaneGeneration = laneGeneration
@@ -1386,6 +1401,54 @@ final class GModGameSessionModel: ObservableObject {
 
     func toggleSpawnMenu() {
         setSpawnMenuOpen(!isSpawnMenuOpen)
+    }
+
+    private func disconnectGUI() {
+        guiHost.disconnect()
+        screenClickerEnabled = false
+        hasClientPopup = false
+        isHostPopupPresented = false
+    }
+
+    /// A standalone popup owns input. An explicit screen clicker alone keeps
+    /// the movement controls enabled while it routes free touches to VGUI.
+    private func updateClientPointerOwner(clicker: Bool? = nil, popup: Bool? = nil) {
+        let wasOpen = isClientMenuOpen
+        if let clicker, screenClickerEnabled != clicker { screenClickerEnabled = clicker }
+        if let popup, hasClientPopup != popup {
+            hasClientPopup = popup
+            if popup && activeClientMenu == nil {
+                clearHeldWorldInput()
+                publishMovementInput()
+            }
+        }
+        guard wasOpen != isClientMenuOpen, activeClientMenu == nil,
+              !isClientMenuTransitioning else { return }
+        invalidateSurfaceRequests()
+        focusedClientTextEntry = nil
+        surfaceScene = nil
+        surfaceDiagnostics = nil
+        pointerMailbox.setEnabled(isClientMenuOpen && acceptsMenuInput)
+        guard let laneGeneration, isReady, !isInputSuspended else { return }
+        if isClientMenuOpen {
+            scheduleClientSurfaceRefresh(applicationGeneration: sessionGeneration,
+                                         laneGeneration: laneGeneration, cause: .menuTransition)
+        } else if let pointerEpoch {
+            let generation = sessionGeneration
+            Task { [weak self] in
+                guard let self, self.sessionGeneration == generation, !self.isClientMenuOpen else { return }
+                do {
+                    let failure = try await self.lane.cancelClientGUIPointer(
+                        expectedGeneration: laneGeneration, expectedPointerEpoch: pointerEpoch
+                    )
+                    guard self.sessionGeneration == generation else { return }
+                    self.reportPointerCancellationFailure(failure)
+                } catch {
+                    guard self.sessionGeneration == generation, self.pointerEpoch == pointerEpoch else { return }
+                    self.reportPointerCancellationFailure(GMLuaRuntime.describe(error))
+                }
+            }
+        }
     }
 
     func toggleContextMenu() {
@@ -1504,7 +1567,7 @@ final class GModGameSessionModel: ObservableObject {
                     GModGameClientMenu.init
                 )
                 pointerMailbox.setEnabled(
-                    activeClientMenu != nil && !isInputSuspended
+                    isClientMenuOpen && !isInputSuspended
                 )
                 if let lifecycleFailure = transition.lifecycleFailure {
                     appendLog(
@@ -1765,14 +1828,17 @@ final class GModGameSessionModel: ObservableObject {
                     }
                 }
             }
-            let hasVisibleOverlayPanels = try await lane
-                .hasVisibleClientOverlayPanels(includeHUD:true,
-                    expectedGeneration: activeToken.generation.lane
-                )
+            let visibility = try await lane.clientSurfaceVisibility(
+                expectedGeneration: activeToken.generation.lane
+            )
+            guard activeToken.matches(application: sessionGeneration, lane: laneGeneration,
+                                      inputEpoch: inputEpoch), isReady, !isInputSuspended,
+                  !isClientMenuTransitioning else { return }
+            updateClientPointerOwner(popup: visibility.popup)
             scheduleClientSurfaceRefresh(
                 applicationGeneration: activeToken.generation.application,
                 laneGeneration: activeToken.generation.lane,
-                hasVisibleOverlayPanels: hasVisibleOverlayPanels,
+                hasVisibleOverlayPanels: visibility.overlay,
                 cause: .hostFrame
             )
         } catch {
@@ -2329,7 +2395,7 @@ final class GModGameSessionModel: ObservableObject {
               GModGameClientSurfaceCapturePolicy.shouldCapture(
             activeMenu: activeClientMenu,
             transitioningMenu: transitioningClientMenu,
-            hasVisibleOverlayPanels: hasVisibleOverlayPanels
+            hasVisibleOverlayPanels: hasVisibleOverlayPanels || isClientMenuOpen
         ) else {
             let hasSurfaceWorkOrPublication =
                 surfaceRefreshTask != nil ||
@@ -2355,9 +2421,7 @@ final class GModGameSessionModel: ObservableObject {
             application: applicationGeneration,
             lane: laneGeneration
         )
-        let scope: GMLuaVGUIRenderScope = activeClientMenu == nil
-            ? .overlay
-            : .all
+        let scope: GMLuaVGUIRenderScope = isClientMenuOpen ? .all : .overlay
         let retriesFailedForeground =
             scope == .all && cause == .hostFrame &&
             surfaceScene == nil && lastSurfaceFailure != nil
@@ -2418,10 +2482,7 @@ final class GModGameSessionModel: ObservableObject {
         guard request.generation.matches(
             application: sessionGeneration,
             lane: laneGeneration
-        ), GModGameForegroundSurfaceCapturePolicy.requestOwnsCurrentSurface(
-            scope: request.scope,
-            activeMenu: activeClientMenu
-        ) else {
+        ), (request.scope == .all) == isClientMenuOpen else {
             return
         }
         let hasVisibleOverlayPanels: Bool
@@ -2439,17 +2500,14 @@ final class GModGameSessionModel: ObservableObject {
         }
         // Ownership may change while the OverlayPanel visibility query awaits.
         // A stale Hint request must not clear a freshly opened Q/C scene.
-        guard GModGameForegroundSurfaceCapturePolicy.requestOwnsCurrentSurface(
-            scope: request.scope,
-            activeMenu: activeClientMenu
-        ) else {
+        guard (request.scope == .all) == isClientMenuOpen else {
             return
         }
         guard isReady, !isInputSuspended, !inputSuspensionInFlight,
               GModGameClientSurfaceCapturePolicy.shouldCapture(
             activeMenu: activeClientMenu,
             transitioningMenu: transitioningClientMenu,
-            hasVisibleOverlayPanels: hasVisibleOverlayPanels
+            hasVisibleOverlayPanels: hasVisibleOverlayPanels || isClientMenuOpen
         ) else {
             // Even when there is no currently published scene, retire any
             // in-flight snapshot captured while the Hint/overlay was visible.
@@ -2668,6 +2726,7 @@ final class GModGameSessionModel: ObservableObject {
     }
 
     private func failRuntime(_ error: Error) {
+        disconnectGUI()
         let description = GMLuaRuntime.describe(error)
         audioController.stop(bus: .gameplay)
         if isStarting {

@@ -467,6 +467,25 @@ private func panelComesBefore(
 /// userdata and preserves the scripted-panel inheritance contract, but does
 /// not claim that a platform view or a Metal drawable already exists.
 public final class GMLuaVGUIRegistry: @unchecked Sendable {
+    public let guiController = GMLuaGUIController()
+
+    /// MakePopup can take over pointer input independently of the explicit
+    /// screen clicker. Respect panel visibility, including all owning panels.
+    public var isCursorVisible: Bool {
+        guiController.isCursorVisible || hasMouseEnabledPopup
+    }
+
+    public var hasMouseEnabledPopup: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return popupIdentifiers.contains { identifier in
+            guard let value = panels[identifier], let panel = panelDescriptor(from: value),
+                  panel.mouseInputEnabled, panel.isEnabled, panel.alpha > 0,
+                  !panel.isMarkedForDeletion else { return false }
+            return isVisibleInHierarchyLocked(panel)
+        }
+    }
+
     fileprivate static let overlayPanelIdentifier = -1
     fileprivate static let worldPanelIdentifier = 0
     private static let engineClassNames: Set<String> = [
@@ -510,6 +529,9 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
     }
     private var nextPanelIdentifier = 1
     private var nextPopupStackOrder: UInt64 = 0
+    // Cursor queries run each host frame. Keep only IDs and avoid walking
+    // the entire populated Sandbox list to find the few popup windows.
+    private var popupIdentifiers: Set<Int> = []
     private var semanticIndex: LuaValue = .nilValue
 
     /// Number of live script-created panels attached directly to WorldPanel.
@@ -1208,6 +1230,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         panel.mouseInputEnabled = true
         panel.keyboardInputEnabled = true
         panel.isPopup = true
+        popupIdentifiers.insert(identifier)
         nextPopupStackOrder &+= 1
         panel.popupStackOrder = nextPopupStackOrder
         moveToStackEdgeLocked(panel, front: true)
@@ -2985,6 +3008,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             }
         }
         for removedIdentifier in removedIdentifiers {
+            popupIdentifiers.remove(removedIdentifier)
             pendingPanelRemovalIdentifiers.remove(removedIdentifier)
             pendingDockSizeChanges.removeValue(forKey: removedIdentifier)
         }
@@ -4030,6 +4054,9 @@ public enum GMLuaVGUI {
         ) { _ in
             [registry.keyboardFocusPanel() ?? .nilValue]
         }
+        let cursorVisible = nativeFunction(name: "vgui.CursorVisible", registry: registry) { _ in
+            [.boolean(registry.isCursorVisible)]
+        }
         let getWorldPanel = nativeFunction(
             name: "vgui.GetWorldPanel",
             registry: registry
@@ -4063,6 +4090,7 @@ public enum GMLuaVGUI {
             ("Register", register), ("GetControlTable", getControlTable),
             ("Exists", exists), ("Create", create), ("GetAll", getAll),
             ("GetHoveredPanel", getHoveredPanel),
+            ("CursorVisible", cursorVisible),
             ("GetKeyboardFocus", getKeyboardFocus),
             ("GetWorldPanel", getWorldPanel),
             ("FocusedHasParent", focusedHasParent)
@@ -4086,6 +4114,7 @@ public enum GMLuaVGUI {
         }
         try set(mouseX, "MouseX", gui, state)
         try set(mouseY, "MouseY", gui, state)
+        try registry.guiController.install(into: state, gui: gui)
         state.setGlobal("gui", value: .table(gui))
 
         for (name, value) in [

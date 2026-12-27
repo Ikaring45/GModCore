@@ -88,6 +88,12 @@ expected_functions = {
     "padStudioFragmentMain",
     "padSandboxVertex",
     "padToolVertex",
+    "padLuaVertex",
+    "padLuaFragment",
+    "padLuaCopy",
+    "padLuaDepth",
+    "padLuaDepthVertex",
+    "padLuaDepthFragment",
     "padToolFragment",
     "padSandboxFragment",
     "padShadowCutout",
@@ -116,7 +122,7 @@ expected_functions = {
     "surfaceTexturedFragmentMain",
 }
 declared_functions = set(
-    re.findall(r"\b(?:vertex|fragment)\s+\w+(?:<[^>]+>)?\s+(\w+)\s*\(", metal)
+    re.findall(r"\b(?:vertex|fragment|kernel)\s+\w+(?:<[^>]+>)?\s+(\w+)\s*\(", metal)
 )
 missing_functions = sorted(expected_functions - declared_functions)
 if missing_functions:

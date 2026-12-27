@@ -220,6 +220,8 @@ actor GModDermaMenuSessionLane {
 /// bridge. The host only supplies immutable state and handles typed requests.
 @MainActor
 final class GModDermaMenuModel: ObservableObject {
+    let guiHost = GModGUIHost()
+    private weak var menuController: GMLuaGUIController?
     @Published private(set) var surfaceScene: GModMetalSurfaceScene?
     @Published private(set) var failure: String?
     @Published private(set) var wantsTextInput = false
@@ -275,6 +277,8 @@ final class GModDermaMenuModel: ObservableObject {
             || languageConfiguration != configuration
             || permissionSessionTransportIdentity != permissionIdentity
         if requiresNewSession {
+            guiHost.disconnect()
+            menuController = nil
             sessionGeneration &+= 1
             hasSession = false
             installationTask = nil
@@ -321,6 +325,7 @@ final class GModDermaMenuModel: ObservableObject {
                         }
                     }
                 )
+                menuController = replacement.guiController
                 let permissionSnapshot = GMLuaPermissionSnapshot(
                     temporary: permissionStore.collection.temporary,
                     permanent: permissionStore.collection.permanent
@@ -382,6 +387,7 @@ final class GModDermaMenuModel: ObservableObject {
     }
 
     func deactivate() {
+        guiHost.disconnect()
         wantsTextInput = false
     }
 
@@ -526,6 +532,7 @@ final class GModDermaMenuModel: ObservableObject {
 
     func present(_ utility: GMLuaMenuUtility) {
         guard hasSession, utility != presentedUtility else { return }
+        guiHost.connect(menuController)
         presentationRevision &+= 1
         deferredActions = []
         surfaceScene = nil
@@ -605,6 +612,7 @@ final class GModDermaMenuModel: ObservableObject {
     }
 
     func dismissUtility() {
+        guiHost.disconnect()
         presentationRevision &+= 1
         deferredActions = []
         surfaceScene = nil

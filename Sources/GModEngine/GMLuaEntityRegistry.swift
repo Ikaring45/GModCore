@@ -83,6 +83,7 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
     private let state: LuaState
     private let typeSystem: GMLuaTypeSystem
     private let realm: GMLuaRealm
+    weak var clientProps: GMLuaClientProps?
     private let nullValue: LuaValue
     private let semanticIndex: LuaValue
     private let lock = NSLock()
@@ -1116,8 +1117,9 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
                 as? GMLuaEntityValue else { return nil }
             return payload.luaTable
         }.map(LuaValue.table)
-        return canonical + tables + entityReplicationPendingReferences +
-            [nullValue, semanticIndex]
+        var result = canonical + tables + entityReplicationPendingReferences + [nullValue, semanticIndex]
+        if let clientProps { result.append(.table(clientProps.methods)) }
+        return result
     }
 
     /// Source game/server/baseentity.cpp NamesMatch compares ASCII without
@@ -1186,7 +1188,8 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
             if let classQuery, !Self.classMatches(entity.className, query: classQuery) { return nil }
             if let name, entity.targetName.isEmpty || !Self.classMatches(entity.targetName, query: name) { return nil }
             if let spatial {
-                guard let snapshot = entity.canonicalSnapshot, spatial.matches(snapshot) else { return nil }
+                guard let snapshot = entity.canonicalSnapshot ?? clientProps?.snapshot(generation: entity.generation),
+                      spatial.matches(snapshot) else { return nil }
             }
             if let bots, (entity.canonicalSnapshot?.combat.isBot ?? false) != bots { return nil }
             return value
@@ -1439,6 +1442,14 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
                 : [metatable, entityMetatable]
             let index = entityNativeFunction("\(metatableName).__index") { arguments in
                 guard arguments.indices.contains(1) else { return [.nilValue] }
+                // Render-only client methods must never appear on unrelated
+                // entities or override their authoritative bridge.
+                if metatableName == "Entity", let props = registry.clientProps,
+                   let payload = GMLuaTypeSystem.typedObject(from: arguments[0])?.payload as? GMLuaEntityValue,
+                   payload.sourceOwner === props.owner {
+                    let method = try state.rawTableValue(for: arguments[1], in: props.methods)
+                    if method.isTruthy { return [method] }
+                }
                 for methodTable in methodTables {
                     let method = try state.rawTableValue(for: arguments[1], in: methodTable)
                     if case .nilValue = method {

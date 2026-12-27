@@ -321,6 +321,7 @@ public final class GMLuaSurfaceCommandState: @unchecked Sendable {
     private var viewportHeight = 0
     private var clippingDisabled = false
     private var scissorRect: GMLuaPanelRect?
+    private var surfaceAlphaMultiplier = 1.0
     private var pendingSoundRequests: [GMLuaSurfaceSoundRequest] = []
     private var attemptedSoundRequestCount = 0
     private var droppedSoundRequestCount = 0
@@ -509,6 +510,7 @@ public final class GMLuaSurfaceCommandState: @unchecked Sendable {
         contexts.removeAll(keepingCapacity: true)
         clippingDisabled = false
         scissorRect = nil
+        surfaceAlphaMultiplier = 1
         lock.unlock()
     }
 
@@ -794,6 +796,20 @@ public final class GMLuaSurfaceCommandState: @unchecked Sendable {
         clippingDisabled = disabled
         lock.unlock()
         return previous
+    }
+
+    /// surface.GetScissorRect reports VGUI's panel culling rectangle.
+    /// render.SetScissorRect is applied separately when submitting the draw.
+    fileprivate func panelScissorRect() -> GMLuaPanelRect? {
+        lock.lock()
+        defer { lock.unlock() }
+        return clippingDisabled ? nil : contexts.last?.clip
+    }
+
+    fileprivate func setAlphaMultiplier(_ value: Double) {
+        lock.lock()
+        surfaceAlphaMultiplier = min(1, max(0, value))
+        lock.unlock()
     }
 
     fileprivate func setScissorRect(
@@ -1126,7 +1142,7 @@ public final class GMLuaSurfaceCommandState: @unchecked Sendable {
             red: color.red,
             green: color.green,
             blue: color.blue,
-            alpha: color.alpha * min(1, max(0, multiplier))
+            alpha: color.alpha * min(1, max(0, multiplier)) * surfaceAlphaMultiplier
         )
     }
 
@@ -1663,7 +1679,28 @@ public enum GMLuaSurface {
             },
             debugName: "DisableClipping"
         )
+        let getScissorRect = LuaNativeFunctionBox(
+            { [commandState] _ in
+                guard let rect = commandState.panelScissorRect() else {
+                    return [.boolean(false), .number(0), .number(0), .number(0), .number(0)]
+                }
+                return [
+                    .boolean(true), .number(rect.x), .number(rect.y),
+                    .number(rect.x + rect.width), .number(rect.y + rect.height)
+                ]
+            },
+            debugName: "surface.GetScissorRect"
+        )
+        let setAlphaMultiplier = LuaNativeFunctionBox(
+            { [commandState] arguments in
+                let values = try finiteNumbers(arguments, count: 1, function: "SetAlphaMultiplier")
+                commandState.setAlphaMultiplier(values[0])
+                return []
+            },
+            debugName: "surface.SetAlphaMultiplier"
+        )
         for (name, function) in [
+            ("GetScissorRect", getScissorRect), ("SetAlphaMultiplier", setAlphaMultiplier),
             ("SetDrawColor", setDrawColor), ("SetTextColor", setTextColor),
             ("DrawRect", drawRect), ("DrawOutlinedRect", drawOutlinedRect),
             ("SetTextPos", setTextPos),

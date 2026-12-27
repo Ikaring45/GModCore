@@ -14,7 +14,15 @@ public struct SourceWorkshopItem: Sendable, Equatable {
     public let title: String
     public let size: Int?
     public let updated: UInt64
-    let contentURL: URL?
+    public let contentURL: URL?
+    /// Creator repositories are separate releases, selected explicitly in the UI.
+    public var authorRepository: String? {
+        switch id {
+        case 160250458: return "wiremod/wire"
+        case 104691717: return "CapsAdmin/pac3"
+        default: return nil
+        }
+    }
     let description: String?
     let tags: String?
     let previewURL: String?
@@ -32,7 +40,7 @@ private final class WorkshopSelections: @unchecked Sendable {
     func insert(_ item: SourceWorkshopItem, for url: URL) {
         lock.lock()
         defer { lock.unlock() }
-        if recent.count == 32 { recent.removeFirst() }
+        if recent.count == 512 { recent.removeFirst() }
         recent.append((url.standardizedFileURL,item))
     }
     func item(for url: URL) -> SourceWorkshopItem? {
@@ -44,10 +52,13 @@ private final class WorkshopSelections: @unchecked Sendable {
 
 public enum SourceWorkshop {
     private static let selections = WorkshopSelections()
+    public static func remember(_ item: SourceWorkshopItem, file: URL) {
+        selections.insert(item,for:file)
+    }
     static func selectedItem(for url: URL) -> SourceWorkshopItem? { selections.item(for: url) }
 
     public static let limit = 256 * 1024 * 1024
-    private static let details = URL(string:"https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/")!
+    static let details = URL(string:"https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/")!
 
     public static func itemID(_ input: String) throws -> UInt64 {
         let text = input.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -125,6 +136,15 @@ public enum SourceWorkshop {
         return try decodeDetails(data,id:id)
     }
 
+    public static func authorArchive(_ item: SourceWorkshopItem) async throws -> Data {
+        guard let project = item.authorRepository,
+              let url = URL(string:"https://codeload.github.com/\(project)/zip/refs/heads/master") else {
+            throw SourceWorkshopError.unavailable
+        }
+        // No redirects or other hosts for source distributions.
+        return try await WorkshopTransfer(maximum:limit,content:false).run(URLRequest(url:url))
+    }
+
     public static func download(_ item: SourceWorkshopItem) async throws -> URL {
         guard let url = item.contentURL else { throw SourceWorkshopError.requiresSteam }
         let bytes = try await WorkshopTransfer(maximum:limit,content:true).run(URLRequest(url:url))
@@ -135,12 +155,19 @@ public enum SourceWorkshop {
         return try save(bytes, item:item, in:folder)
     }
 
-    static func save(_ data: Data, item: SourceWorkshopItem, in folder: URL) throws -> URL {
+    public static func download(_ item: SourceWorkshopItem, into folder: URL, remaining: Int) async throws -> URL {
+        guard let url = item.contentURL else { throw SourceWorkshopError.requiresSteam }
+        guard remaining > 0, (item.size ?? 0) <= remaining else { throw SourceWorkshopError.tooLarge }
+        let bytes = try await WorkshopTransfer(maximum:min(limit,remaining),content:true).run(URLRequest(url:url))
+        return try save(bytes, item:item, in:folder, remaining:remaining)
+    }
+
+    static func save(_ data: Data, item: SourceWorkshopItem, in folder: URL, remaining: Int = limit) throws -> URL {
         guard data.count <= limit else { throw SourceWorkshopError.tooLarge }
         guard item.direct, item.size == nil || item.size == data.count else { throw SourceWorkshopError.invalidArchive }
         let raw: Data
         do {
-            raw = try unpack(data, limit:limit)
+            raw = try unpack(data, limit:min(limit, remaining))
             let archive = try GMLuaGMAArchive(data:raw)
             try archive.validateWorkshopPayload()
         } catch is CancellationError { throw CancellationError() }
@@ -165,7 +192,7 @@ public enum SourceWorkshop {
 
 /// One serial delegate queue per transfer. Check both declared and actual
 /// bytes so a chunked response cannot grow the GMA buffer past its budget.
-private final class WorkshopTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+final class WorkshopTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     let maximum: Int
     let content: Bool
     private var data = Data()

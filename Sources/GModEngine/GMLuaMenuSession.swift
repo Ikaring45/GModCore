@@ -304,6 +304,9 @@ public final class GMLuaMenuSession: @unchecked Sendable {
     private let lifecycleLock = NSLock()
     private let hostState = GMLuaMenuHostState()
     private let runtime: GMLuaRuntime
+
+    /// Only the thread-safe host bridge crosses out of the MENU Lua lane.
+    public var guiController: GMLuaGUIController? { runtime.vguiRegistry?.guiController }
     private let permissionsHost: GMLuaPermissionsHost?
     private let permissionSessionTransport: GMLuaPermissionSessionTransport?
     private var started = false

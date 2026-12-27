@@ -60,7 +60,7 @@ public final class GarrysPADContentPack: @unchecked Sendable {
         public let compressionMethod: UInt16
 
         fileprivate let localHeaderOffset: UInt64
-        fileprivate let crc32: UInt32
+        public let crc32: UInt32
     }
 
     public static let preferredFileNamePrefix = "GarrysPAD_Content_"
@@ -73,6 +73,7 @@ public final class GarrysPADContentPack: @unchecked Sendable {
         "garrysmod/html/img/bg.jpg",
     ]
 
+    private let readingAddon: Bool
     public let archiveURL: URL
     public let entries: [String: Entry]
 
@@ -81,13 +82,15 @@ public final class GarrysPADContentPack: @unchecked Sendable {
     public init(
         url: URL,
         requirePlayableContent: Bool = true,
+        readingAddon: Bool = false,
         mapAllocationPolicy: GModMapAllocationPolicy = .iPadValidated
     ) throws {
+        self.readingAddon = readingAddon
         archiveURL = url.standardizedFileURL
         guard FileManager.default.fileExists(atPath: archiveURL.path) else {
             throw GarrysPADContentPackError.fileNotFound(archiveURL.path)
         }
-        entries = try Self.readCentralDirectory(from: archiveURL)
+        entries = try Self.readCentralDirectory(from: archiveURL, addon: readingAddon)
         if requirePlayableContent {
             for path in Self.requiredPlayablePaths where entries[path] == nil {
                 throw GarrysPADContentPackError.missingRequiredEntry(path)
@@ -221,8 +224,8 @@ public final class GarrysPADContentPack: @unchecked Sendable {
                 count: Int(entry.uncompressedByteCount),
                 context: path
             )
-        case 8 where path == Self.rootManifestPath:
-            guard entry.compressedByteCount <= Self.maximumCompressedManifestByteCount,
+        case 8 where path == Self.rootManifestPath || readingAddon:
+            guard entry.compressedByteCount <= (readingAddon ? Self.maximumDecodedManifestByteCount : Self.maximumCompressedManifestByteCount),
                   entry.compressedByteCount <= UInt64(Int.max),
                   entry.uncompressedByteCount <= Self.maximumDecodedManifestByteCount else {
                 throw GarrysPADContentPackError.entryTooLarge(
@@ -243,7 +246,7 @@ public final class GarrysPADContentPack: @unchecked Sendable {
                 result = try GModRawDeflate.decode(
                     compressed,
                     expectedByteCount: entry.uncompressedByteCount,
-                    maximumCompressedByteCount: Self.maximumCompressedManifestByteCount,
+                    maximumCompressedByteCount: readingAddon ? Self.maximumDecodedManifestByteCount : Self.maximumCompressedManifestByteCount,
                     maximumDecodedByteCount: min(
                         maximumByteCount,
                         Self.maximumDecodedManifestByteCount
@@ -404,7 +407,7 @@ public final class GarrysPADContentPack: @unchecked Sendable {
         return try GarrysPADContentPack(url: candidates[0])
     }
 
-    private static func readCentralDirectory(from url: URL) throws -> [String: Entry] {
+    private static func readCentralDirectory(from url: URL, addon: Bool) throws -> [String: Entry] {
         let handle: FileHandle
         do {
             handle = try FileHandle(forReadingFrom: url)
@@ -491,6 +494,7 @@ public final class GarrysPADContentPack: @unchecked Sendable {
             count: Int(centralSize),
             context: "central directory"
         )
+        var directories = 0
         var result: [String: Entry] = [:]
         var cursor = 0
         for _ in 0..<entryCount {
@@ -518,6 +522,13 @@ public final class GarrysPADContentPack: @unchecked Sendable {
             let nameData = central.subdata(in: cursor + 46..<cursor + 46 + nameCount)
             guard let rawName = String(data: nameData, encoding: .utf8) else {
                 throw GarrysPADContentPackError.invalidArchive("entry name is not UTF-8")
+            }
+            if addon, rawName.hasSuffix("/") {
+                _ = try normalizedPath(String(rawName.dropLast()))
+                guard uncompressed32 == 0 else { throw GarrysPADContentPackError.invalidArchive("non-empty directory") }
+                directories += 1
+                cursor = recordEnd
+                continue
             }
             let path = try normalizedPath(rawName)
             var compressed = UInt64(compressed32)
@@ -567,7 +578,7 @@ public final class GarrysPADContentPack: @unchecked Sendable {
             )
             cursor = recordEnd
         }
-        guard UInt64(result.count) == entryCount else {
+        guard UInt64(result.count + directories) == entryCount else {
             throw GarrysPADContentPackError.invalidArchive("entry count mismatch")
         }
         return result

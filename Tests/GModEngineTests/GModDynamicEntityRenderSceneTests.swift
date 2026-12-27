@@ -4,6 +4,21 @@ import GModEngine
 @testable import GModGameSession
 
 final class GModDynamicEntityRenderSceneTests: XCTestCase {
+    func testLocalPropCanMoveAndDisappearWithoutServerPacket() throws {
+        let cache = try makeCache(probe: RenderableCompileProbe())
+        let projector = try GModDynamicEntityRenderSceneProjector(resolver: cache)
+        let cursor = SourceEntityReplicationCursor(connectionGeneration: .init(rawValue: 1), sequence: 2)
+        let first = prop(index: 8, revision: 1, x: 10)
+        let moved = prop(index: 8, revision: 2, x: 40)
+        XCTAssertTrue(try projector.updateRenderableEntities([first], cursor: cursor, clientPropsRevision: 1))
+        XCTAssertTrue(try projector.updateRenderableEntities([moved], cursor: cursor, clientPropsRevision: 2))
+        XCTAssertFalse(try projector.updateRenderableEntities([first], cursor: cursor, clientPropsRevision: 1))
+        XCTAssertEqual(projector.snapshot(ifChangedFrom: nil)?.instances.first?.transform, moved.transform)
+        XCTAssertTrue(try projector.updateRenderableEntities([], cursor: cursor, clientPropsRevision: 3))
+        XCTAssertEqual(projector.snapshot(ifChangedFrom: nil)?.instances.count, 0)
+        XCTAssertEqual(projector.sourceProjectionCursor, cursor)
+    }
+
     func testSharedAppearanceCompilesOnceAndTransformOnlyUpdateReusesIt() throws {
         let probe = RenderableCompileProbe()
         let cache = try makeCache(probe: probe)

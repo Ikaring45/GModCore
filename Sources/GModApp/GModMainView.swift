@@ -125,6 +125,7 @@ private enum GModPendingContentManagementAction: Equatable, Sendable {
 public struct GModMainView: View {
     private let attestedPropPhysicsManifestURL: URL?
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
     @StateObject private var console: GModConsoleModel
     @StateObject private var game: GModGameSessionModel
     @StateObject private var content: GModPlaygroundContentModel
@@ -143,6 +144,7 @@ public struct GModMainView: View {
     @State private var isRunning = false
     @State private var resultLabel = "READY"
     @State private var showConsole = false
+    @State private var pendingGUIURL: GModGUIRequest?
     @State private var presentation = GModGamePresentationState()
     @State private var activeHomeUtility: GMLuaMenuUtility?
     @State private var showingQuitUnavailable = false
@@ -704,7 +706,15 @@ public struct GModMainView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onReceive(game.guiHost.requests, perform: handleGUIRequest)
+        .onReceive(dermaMenu.guiHost.requests, perform: handleGUIRequest)
+        .onChange(of: guiVisibility) { _ in publishGUIVisibility() }
+        .onChange(of: pendingGUIURL) { request in
+            game.setHostPopupPresented(request != nil)
+        }
+        .alert(item: $pendingGUIURL, content: guiURLConfirmation)
         .onAppear {
+            publishGUIVisibility()
             if scenePhase == .active && !presentation.showsHomeMenu {
                 game.resumeInput()
             } else {
@@ -712,6 +722,8 @@ public struct GModMainView: View {
             }
         }
         .onDisappear {
+            pendingGUIURL = nil
+            game.setHostPopupPresented(false)
             game.suspendInput()
         }
         .onChange(of: scenePhase) { phase in
@@ -1380,6 +1392,82 @@ public struct GModMainView: View {
         currentProblemSnapshot.luaErrors.suffix(64).map {
             GMLuaMenuLuaError(realm: $0.realm, message: $0.message)
         }
+    }
+
+    private struct GUIVisibility: Equatable {
+        let gameUI: Bool
+        let console: Bool
+        let menuPointer: Bool
+        let sessionReady: Bool
+    }
+
+    private var guiVisibility: GUIVisibility {
+        let home = presentation.showsHomeMenu && !game.isStarting
+        let consoleVisible = home
+            ? activeHomeUtility == .console && dermaMenu.surfaceScene != nil
+            : chromePolicy.showsConsole && showConsole && !game.isStarting
+        return GUIVisibility(gameUI: home, console: consoleVisible,
+                             menuPointer: game.activeClientMenu != nil, sessionReady: game.isReady)
+    }
+
+    private func publishGUIVisibility() {
+        let visible = guiVisibility
+        game.guiHost.update(gameUIVisible: visible.gameUI, consoleVisible: visible.console,
+                            cursorVisible: visible.menuPointer)
+        dermaMenu.guiHost.update(gameUIVisible: visible.gameUI, consoleVisible: visible.console,
+                                 cursorVisible: visible.gameUI)
+        if let request = pendingGUIURL, !ownsGUIRequest(request) { pendingGUIURL = nil }
+    }
+
+    private func ownsGUIRequest(_ request: GModGUIRequest) -> Bool {
+        if game.guiHost.owns(request) { return game.isReady && !game.isDisconnecting }
+        return presentation.showsHomeMenu && activeHomeUtility != nil && dermaMenu.guiHost.owns(request)
+    }
+
+    private func handleGUIRequest(_ request: GModGUIRequest) {
+        guard ownsGUIRequest(request) else { return }
+        switch request.action {
+        case .activateGameUI, .showConsole:
+            if !presentation.showsHomeMenu {
+                handlePresentationEvent(.pauseRequested(game.continuitySnapshot))
+            }
+            if request.action == .showConsole, presentation.showsHomeMenu {
+                activeHomeUtility = .console
+                // When entering Home from play, the utility's onChange
+                // modifier has not mounted yet. Start the Derma session now.
+                reactivateVisibleDermaUtility()
+            }
+        case .hideGameUI:
+            guard presentation.showsHomeMenu, presentation.pausedSession != nil else { return }
+            activeHomeUtility = nil
+            dermaMenu.dismissUtility()
+            handlePresentationEvent(.homeMenuAction(.hideGameUI))
+            if scenePhase != .active { game.suspendInput() }
+        case .openURL:
+            guard pendingGUIURL == nil, scenePhase == .active else { return }
+            pendingGUIURL = request
+        case .enableScreenClicker:
+            break // Owned by the playable session's pointer mailbox.
+        }
+        publishGUIVisibility()
+    }
+
+    private func guiURLConfirmation(_ request: GModGUIRequest) -> Alert {
+        let japanese = localizationSelection.snapshot.code == "ja"
+        guard case let .openURL(url) = request.action else {
+            return Alert(title: Text("URL"))
+        }
+        return Alert(
+            title: Text(japanese ? "外部サイトを開きますか？" : "Open external website?"),
+            message: Text(verbatim: url.absoluteString),
+            primaryButton: .default(Text(japanese ? "開く" : "Open")) {
+                guard ownsGUIRequest(request), scenePhase == .active else { return }
+                openURL(url) { accepted in
+                    if !accepted { console.append("[GUI] Could not open \(url.host ?? "URL")") }
+                }
+            },
+            secondaryButton: .cancel(Text(japanese ? "キャンセル" : "Cancel"))
+        )
     }
 
     private func activateDermaMenu() {

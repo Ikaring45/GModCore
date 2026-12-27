@@ -30,6 +30,8 @@ public final class GMLuaRuntime {
     public private(set) var languageRegistry: GMLuaLanguageRegistry?
     public private(set) var conVarRegistry: GMLuaConVarRegistry?
     public private(set) var engineConVarCatalog: GMLuaEngineConVarCatalog?
+    public let utilities = GMLuaGameplayUtilities()
+    public private(set) var renderCommandState: GMLuaRenderCommandState?
     public private(set) var surfaceCommandState: GMLuaSurfaceCommandState?
     public private(set) var resourceRegistry: GMLuaResourceRegistry?
     /// Read only on the runtime's serialized owner lane. The embedding supplies
@@ -328,6 +330,7 @@ public final class GMLuaRuntime {
                 into: state,
                 typeSystem: installedTypeSystem
             )
+            try GMLuaNetMatrix.install(into: state, typeSystem: installedTypeSystem)
             let installedEntityRegistry = try GMLuaEntityRegistry.install(
                 into: state,
                 typeSystem: installedTypeSystem,
@@ -435,9 +438,6 @@ public final class GMLuaRuntime {
                 realm: realm,
                 initialConfiguration: engineConfiguration
             )
-            if realm != .server, let engineRegistry, let timerScheduler {
-                try GMLuaWorkshop.install(into: state, engine: engineRegistry, timers: timerScheduler)
-            }
             resourceRegistry = try GMLuaResources.install(
                 into: state,
                 typeSystem: installedTypeSystem,
@@ -454,6 +454,12 @@ public final class GMLuaRuntime {
                     textMeasurer: textMeasurer ?? GMLuaLogicalTextMeasurer()
                 )
                 surfaceCommandState = installedSurfaceCommandState
+                if realm == .client {
+                    renderCommandState = try GMLuaRenderCommandState.install(
+                        into: state, typeSystem: installedTypeSystem, metrics: installedScreenMetrics,
+                        resources: resourceRegistry
+                    )
+                }
                 let installedVGUIRegistry = try GMLuaVGUI.install(
                     into: state,
                     typeSystem: installedTypeSystem,
@@ -462,6 +468,10 @@ public final class GMLuaRuntime {
                     languageRegistry: languageRegistry
                 )
                 vguiRegistry = installedVGUIRegistry
+                if let engineRegistry, let timerScheduler {
+                    try GMLuaWorkshop.install(into: state, engine: engineRegistry, timers: timerScheduler,
+                                              gui: installedVGUIRegistry.guiController, files: virtualFileSystem)
+                }
                 dermaRegistry = try GMLuaDerma.install(
                     into: state,
                     vguiRegistry: installedVGUIRegistry
@@ -705,6 +715,8 @@ public final class GMLuaRuntime {
             try GMLuaKeyValuesUtilities.install(into: state)
             try GMLuaGeometryUtilities.install(into: state, typeSystem: typeSystem)
             try GMLuaJSONUtilities.install(into: state, typeSystem: typeSystem)
+            try utilities.install(in: self, fileSystem: virtualFileSystem)
+            try engineRegistry?.installContent(into: state, realm: realm, files: virtualFileSystem)
             try state.execute(
                 #"""
             package.path = "lua/includes/modules/?.lua;lua/?.lua;lua/?/init.lua;" .. package.path

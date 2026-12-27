@@ -167,6 +167,7 @@ public struct GModMetalView:
 
         view.depthStencilPixelFormat =
             depthPixelFormat
+        view.depthStencilAttachmentTextureUsage = [.renderTarget, .shaderRead]
 
         view.clearDepth = 1.0
 
@@ -1123,6 +1124,7 @@ public struct GModMetalView:
         /// Full-resolution Source water views. These are rebuilt only when the
         /// physical drawable or attachment formats change.
         private var postProcess: GModMetalPostProcess?
+        private var luaRenderer: GModMetalLuaRenderer?
         private var linearScene: MTLTexture?
         private func sceneTarget(device: MTLDevice, width: Int, height: Int) -> MTLTexture? {
             if let cached = linearScene, cached.width == width && cached.height == height { return cached }
@@ -1300,6 +1302,7 @@ public struct GModMetalView:
                     )
 
                 postProcess = GModMetalPostProcess(device: device, library: library)
+                luaRenderer = GModMetalLuaRenderer(device: device, library: library)
 
                 guard
                 let worldVertexFunction =
@@ -3561,6 +3564,7 @@ public struct GModMetalView:
                 worldTextureUploadFailureReason = nil
             }
 
+            let luaFrame = activeDynamics.sandbox.luaRender.nextPresentation()
             let worldDescriptor = skyDescriptor.copy() as! MTLRenderPassDescriptor
             if storedSkyColor {
                 worldDescriptor.colorAttachments[0].loadAction = .load
@@ -3568,7 +3572,7 @@ public struct GModMetalView:
             worldDescriptor.colorAttachments[0].storeAction = .store
             worldDescriptor.depthAttachment.loadAction = .clear
             worldDescriptor.depthAttachment.storeAction =
-                waterTargets == nil ? .dontCare : .store
+                waterTargets == nil && luaFrame.commands.isEmpty ? .dontCare : .store
             guard let encoder = commandBuffer.makeRenderCommandEncoder(
                 descriptor: worldDescriptor
             ) else {
@@ -3893,7 +3897,7 @@ public struct GModMetalView:
                 compositeDescriptor.colorAttachments[0].loadAction = .load
                 compositeDescriptor.colorAttachments[0].storeAction = .store
                 compositeDescriptor.depthAttachment.loadAction = .load
-                compositeDescriptor.depthAttachment.storeAction = .dontCare
+                compositeDescriptor.depthAttachment.storeAction = luaFrame.commands.isEmpty ? .dontCare : .store
                 guard let compositeEncoder =
                     commandBuffer.makeRenderCommandEncoder(
                         descriptor: compositeDescriptor
@@ -3920,6 +3924,77 @@ public struct GModMetalView:
                     encoder: compositeEncoder
                 )
                 compositeEncoder.endEncoding()
+            }
+
+
+            if let pair = worldPair, let linearScene, let z = descriptor.depthAttachment.texture,
+               !luaFrame.commands.isEmpty {
+                let scene = pair.scene
+                let projection = Self.makeWorldToClip(eye:scene.metalCameraEye,forward:scene.metalCameraForward,
+                    up:scene.metalCameraUp,vertical:scene.verticalFieldOfViewRadians,
+                    aspect:Float(drawableViewport.x)/Float(drawableViewport.y))
+                luaRenderer?.encode(luaFrame,buffer:commandBuffer,color:linearScene,depth:z,
+                    matrix:projection,eye:scene.metalCameraEye,forward:scene.metalCameraForward,up:scene.metalCameraUp,
+                    material: { paths in
+                        for key in paths {
+                            guard let source = self.activeDynamics.sandbox.effectTextures[key] else { continue }
+                            if let saved = self.toolImages[key], saved.source === source, !saved.linear {
+                                return (saved.texture,source.additive)
+                            }
+                            if let texture = RigResource.texture(source.image,srgb:true,device:device) {
+                                self.toolImages[key] = (source,texture,false)
+                                return (texture,source.additive)
+                            }
+                        }
+                        return nil
+                    }, view: { request, viewport, pass in
+                        // RenderView uses the real BSP/Studio pipelines, without recursively
+                        // invoking a CLIENT hook or advancing simulation a second time.
+                        let size = SIMD2(Swift.max(1,Int(viewport.width)),Swift.max(1,Int(viewport.height)))
+                        func metal(_ v: SourceVector3) -> SIMD3<Float> { SIMD3(-v.y,v.z,-v.x) }
+                        let eye = request.origin.map(metal) ?? scene.metalCameraEye
+                        let forward = request.angles.map { metal($0.sourceBasis.forward) } ?? scene.metalCameraForward
+                        let up = request.angles.map { metal($0.sourceBasis.up) } ?? scene.metalCameraUp
+                        let vertical = request.fov.map { 2 * atan(tan($0 * Float.pi / 360) * 0.75) }
+                            ?? scene.verticalFieldOfViewRadians
+                        pass.depthAttachment.loadAction = .clear
+                        guard let sky = commandBuffer.makeRenderCommandEncoder(descriptor:pass) else { return }
+                        sky.setViewport(viewport)
+                        sky.setCullMode(.none)
+                        self.drawWorldSky(scene:scene,mesh:pair.mesh,viewport:size,
+                            metalCameraEye:eye,metalCameraForward:forward,metalCameraUp:up,verticalOverride:vertical,
+                            draws2DSky:true,draws3DSky:true,rendersWater:true,
+                            device:device,uploadBudget:&worldUploadBudget,
+                            solidPipeline:worldPipeline,texturedPipeline:worldTexturedPipeline,
+                            lightmappedPipeline:worldLightmappedPipeline,
+                            texturedLightmappedPipeline:worldTexturedLightmappedPipeline,
+                            missingMaterialPipeline:worldMissingMaterialPipeline,skyboxPipeline:worldSkyboxPipeline,
+                            waterSolidPipeline:worldWaterSolidPipeline,waterNormalPipeline:worldWaterNormalPipeline,
+                            worldDepthState:depthState,skyboxDepthState:skyboxDepthState,waterDepthState:waterDepthState,
+                            worldSampler:worldSamplerState,lightmapSampler:worldLightmapSamplerState,
+                            skyboxSampler:skyboxSamplerState,encoder:sky)
+                        sky.endEncoding()
+                        guard let world = commandBuffer.makeRenderCommandEncoder(descriptor:pass) else { return }
+                        world.setViewport(viewport)
+                        world.setCullMode(.none)
+                        world.setDepthStencilState(depthState)
+                        _ = self.drawWorld(scene:scene,mesh:pair.mesh,viewport:size,
+                            metalCameraEye:eye,metalCameraForward:forward,metalCameraUp:up,
+                            verticalOverride:vertical,nearOverride:request.near,farOverride:request.far,
+                            clipPlane:GModMetalWaterClipPlaneContract.disabled,
+                            rendersWater:true,drawsDynamicEntities:true,usesWorldVisibility:false,
+                            recordsDiagnostics:false,device:device,uploadBudget:&worldUploadBudget,
+                            solidPipeline:worldPipeline,texturedPipeline:worldTexturedPipeline,
+                            lightmappedPipeline:worldLightmappedPipeline,
+                            texturedLightmappedPipeline:worldTexturedLightmappedPipeline,
+                            missingMaterialPipeline:worldMissingMaterialPipeline,dynamicEntityPipelines:dynamicEntityPipelines,
+                            skyboxPipeline:worldSkyboxPipeline,waterSolidPipeline:worldWaterSolidPipeline,
+                            waterNormalPipeline:worldWaterNormalPipeline,worldDepthState:depthState,
+                            skyboxDepthState:skyboxDepthState,waterDepthState:waterDepthState,
+                            worldSampler:worldSamplerState,lightmapSampler:worldLightmapSamplerState,
+                            skyboxSampler:skyboxSamplerState,encoder:world)
+                        world.endEncoding()
+                    })
             }
 
             let hdr: GModMetalPostProcess.Result?
@@ -4003,15 +4078,21 @@ public struct GModMetalView:
                 lastFirstPersonViewModelRangeDrawCount = 0
             }
             if let surfaceScene = activeSurfaceScene {
-                lastSurfaceDrawCount = drawSurface(
-                    scene: surfaceScene,
-                    device: device,
-                    solidPipeline: surfaceSolidPipeline,
-                    texturedPipeline: surfaceTexturedPipeline,
-                    depthState: surfaceDepthState,
-                    samplers: surfaceSamplerStates,
-                    encoder: foregroundEncoder
-                )
+                var regions = luaFrame.commands.compactMap { command -> SIMD4<Float>? in
+                    if case .hud(let rect) = command.action { return rect }
+                    return nil
+                }
+                if regions.isEmpty { regions.append(SIMD4(0,0,1,1)) }
+                lastSurfaceDrawCount = 0
+                for region in regions {
+                    guard let viewport = GModMetalLuaRenderer.viewport(region,drawableViewport.x,drawableViewport.y)
+                    else { continue }
+                    foregroundEncoder.setViewport(viewport)
+                    lastSurfaceDrawCount += drawSurface(
+                        scene: surfaceScene, device: device,
+                        solidPipeline: surfaceSolidPipeline, texturedPipeline: surfaceTexturedPipeline,
+                        depthState: surfaceDepthState, samplers: surfaceSamplerStates, encoder: foregroundEncoder)
+                }
             } else {
                 lastSurfaceDrawCount = 0
                 lastSurfaceDroppedDrawCount = 0
@@ -4053,6 +4134,7 @@ public struct GModMetalView:
             metalCameraEye: SIMD3<Float>,
             metalCameraForward: SIMD3<Float>,
             metalCameraUp: SIMD3<Float>,
+            verticalOverride: Float? = nil,
             draws2DSky: Bool,
             draws3DSky: Bool,
             rendersWater: Bool,
@@ -4087,7 +4169,7 @@ public struct GModMetalView:
             ) {
                 let worldToClip = Self.makeWorldToClip(
                     eye: eye, forward: metalCameraForward, up: metalCameraUp,
-                    vertical: scene.verticalFieldOfViewRadians, aspect: Float(width) / Float(height),
+                    vertical: verticalOverride ?? scene.verticalFieldOfViewRadians, aspect: Float(width) / Float(height),
                     near: near, far: far)
                 let lighting = scene.environmentLighting
                 let lightDirection = lighting?.metalDirectionToLight ?? .zero
@@ -4521,6 +4603,7 @@ public struct GModMetalView:
             metalCameraEye: SIMD3<Float>,
             metalCameraForward: SIMD3<Float>,
             metalCameraUp: SIMD3<Float>,
+            verticalOverride: Float? = nil, nearOverride: Float = 1, farOverride: Float = 65_536,
             clipPlane: SIMD4<Float>,
             waterRefractionFog: GModMetalWaterRefractionFog? = nil,
             glassPasses: [Int:[GlassDraw]] = [:],
@@ -4594,7 +4677,8 @@ public struct GModMetalView:
             func setUniforms(eye: SIMD3<Float>) {
                 let worldToClip = Self.makeWorldToClip(
                     eye: eye, forward: metalCameraForward, up: metalCameraUp,
-                    vertical: scene.verticalFieldOfViewRadians, aspect: aspect)
+                    vertical: verticalOverride ?? scene.verticalFieldOfViewRadians, aspect: aspect,
+                    near: nearOverride, far: farOverride)
                 let lighting = scene.environmentLighting
                 let lightDirection = lighting?.metalDirectionToLight ?? .zero
                 let direct = lighting?.directLinearRGB ?? .zero
@@ -7710,6 +7794,111 @@ public struct GModMetalView:
 
         """ + GModMetalWorldColorSpaceContract.metalShaderSupport +
         """
+
+        struct PADLuaVertex {
+            float4 position;
+            float4 uv;
+            float4 tint;
+        };
+        struct PADLuaStyle {
+            float4x4 viewProjection;
+            float4 flags;   // screen, clip count, fog mode, missing material
+            float4 eye;
+            float4 modulation;
+            float4 fog;
+            float4 ranges;  // fog start/end, depth range
+            float4 planes[6];
+        };
+        struct PADLuaVaryings {
+            float4 position [[position]];
+            float3 source;
+            float2 uv;
+            float4 tint;
+        };
+        vertex PADLuaVaryings padLuaVertex(uint id [[vertex_id]],
+            const device PADLuaVertex *vertices [[buffer(0)]],
+            constant PADLuaStyle &s [[buffer(1)]]) {
+            PADLuaVertex v = vertices[id];
+            PADLuaVaryings o;
+            o.source = v.position.xyz;
+            o.position = s.flags.x > 0.0f ? v.position
+                : s.viewProjection * float4(-v.position.y, v.position.z, -v.position.x, 1.0f);
+            o.position.z = mix(s.ranges.z * o.position.w, s.ranges.w * o.position.w,
+                               o.position.z / max(o.position.w, 1.0e-7f));
+            o.tint = v.tint * s.modulation;
+            o.uv = v.uv.xy;
+            return o;
+        }
+        fragment float4 padLuaFragment(PADLuaVaryings v [[stage_in]],
+            constant PADLuaStyle &s [[buffer(1)]], texture2d<float> tex [[texture(0)]]) {
+            constexpr sampler wrap(filter::linear, address::repeat);
+            constexpr sampler clampEdge(filter::linear, address::clamp_to_edge);
+            float4 c = s.flags.x > 0.0f ? tex.sample(clampEdge,v.uv) : tex.sample(wrap,v.uv);
+            if (s.flags.w > 0.0f) {
+                float2 tile = floor(v.uv * 8.0f);
+                c = fmod(abs(tile.x+tile.y),2.0f) > 0.0f ? float4(1,0,1,1) : float4(0,0,0,1);
+            }
+            c.rgb *= gmodDecodeDisplaySRGB(saturate(v.tint.rgb)) * max(v.tint.rgb, float3(1));
+            c.a *= saturate(v.tint.a);
+            if (s.flags.x < 0.5f) {
+                for (uint i = 0; i < uint(s.flags.y); i++) {
+                    if (dot(s.planes[i],float4(v.source,1)) < 0.0f) discard_fragment();
+                }
+                if (s.flags.z > 0.0f) {
+                    float dist = length(v.source - s.eye.xyz);
+                    if (s.flags.z > 1.5f) {
+                        float lo = min(v.source.z,s.eye.z), hi = max(v.source.z,s.eye.z);
+                        dist *= hi <= 0.0f ? 1.0f : saturate(-lo / max(hi-lo, 0.0001f));
+                    }
+                    float t = saturate((dist - s.ranges.x) / max(s.ranges.y - s.ranges.x,0.001f));
+                    c.rgb = mix(c.rgb,gmodDecodeDisplaySRGB(s.fog.rgb),min(t,s.fog.a));
+                }
+            }
+            return c;
+        }
+
+        // Rescale attachments in linear light. Use independent input and output
+        // textures for each horizontal/vertical pass to avoid feedback hazards.
+        kernel void padLuaCopy(texture2d<float> src [[texture(0)]],
+                               texture2d<float,access::write> dst [[texture(1)]],
+                               constant float4 &region [[buffer(0)]],
+                               constant float4 &params [[buffer(1)]],
+                               uint2 p [[thread_position_in_grid]]) {
+            if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;
+            constexpr sampler s(filter::linear, address::clamp_to_edge);
+            float2 uv = region.xy + region.zw*(float2(p)+0.5f)/float2(dst.get_width(),dst.get_height());
+            float2 stepUV = params.xy / float2(src.get_width(),src.get_height());
+            float4 c = src.sample(s,uv,level(0));
+            if (any(stepUV != 0.0f)) {
+                c = 0.375f*c + 0.25f*(src.sample(s,uv-stepUV,level(0)) + src.sample(s,uv+stepUV,level(0)))
+                    + 0.0625f*(src.sample(s,uv-2.0f*stepUV,level(0)) + src.sample(s,uv+2.0f*stepUV,level(0)));
+            }
+            if (params.z > 0.5f) {
+                c.rgb = gmodEncodeLinearSDR(c.rgb);
+                if (params.w < 0.5f) c.a = 1;
+            }
+            dst.write(c,p);
+        }
+        struct PADLuaDepthResult { float z [[depth(any)]]; };
+        struct PADLuaDepthPosition { float4 position [[position]]; };
+        vertex PADLuaDepthPosition padLuaDepthVertex(uint id [[vertex_id]]) {
+            PADLuaDepthPosition o;
+            o.position = float4(id == 1 ? 3.0f : -1.0f, id == 2 ? 3.0f : -1.0f, 0.0f, 1.0f);
+            return o;
+        }
+        fragment PADLuaDepthResult padLuaDepthFragment(float4 pos [[position]],
+            depth2d<float,access::read> depth [[texture(0)]]) {
+            PADLuaDepthResult o;
+            o.z = depth.read(uint2(pos.xy));
+            return o;
+        }
+        kernel void padLuaDepth(depth2d<float,access::read> depth [[texture(0)]],
+                                texture2d<float,access::write> dst [[texture(1)]],
+                                uint2 p [[thread_position_in_grid]]) {
+            if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;
+            float value = depth.read(p);
+            dst.write(float4(value,value,value,1.0f),p);
+        }
 
         struct WorldVertex
         {

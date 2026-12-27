@@ -356,6 +356,10 @@ public enum GMLuaUtilTrace {
             entityRegistry: entityRegistry,
             bridge: bridge
         )
+        try installFunction(
+            "TraceEntity", kind: .hull, into: utilTable, state: state,
+            typeSystem: typeSystem, entityRegistry: entityRegistry, bridge: bridge
+        )
         state.setGlobal("util", value: .table(utilTable))
 
         for (name, mask) in signedContentsConstants + signedMaskConstants {
@@ -384,9 +388,30 @@ public enum GMLuaUtilTrace {
                     throw LuaError.runtime("\(functionName) runtime surface is unavailable")
                 }
                 let configuration = try tableArgument(arguments, function: functionName)
+                // TraceEntity sweeps the unrotated collision bounds. Never write
+                // mins/maxs to the caller's table or implicitly change its filter.
+                var bounds: SourceCollisionProperty?
+                if shortName == "TraceEntity" {
+                    guard arguments.count > 1,
+                          let subject = entityRegistry.canonicalSnapshot(for: arguments[1]) else {
+                        throw LuaError.runtime("util.TraceEntity expects a live Entity as argument #2")
+                    }
+                    if subject.kind == .player && subject.collisionProperty == nil {
+                        let ducked = subject.motion.isDucked
+                        bounds = try SourceCollisionProperty(
+                            mins: ducked ? SourceWorldWalkSolver.duckHullMins : SourceWorldWalkSolver.standingHullMins,
+                            maxs: ducked ? SourceWorldWalkSolver.duckHullMaxs : SourceWorldWalkSolver.standingHullMaxs)
+                    } else {
+                        bounds = subject.collisionProperty
+                    }
+                    guard bounds != nil else {
+                        throw LuaError.runtime("util.TraceEntity needs entity collision bounds")
+                    }
+                }
                 let parsed = try parseConfiguration(
                     configuration,
                     kind: kind,
+                    entityBounds: bounds,
                     function: functionName,
                     state: state,
                     entityRegistry: entityRegistry
@@ -548,6 +573,7 @@ public enum GMLuaUtilTrace {
     private static func parseConfiguration(
         _ table: LuaTable,
         kind: GMLuaTraceKind,
+        entityBounds: SourceCollisionProperty?,
         function: String,
         state: LuaState,
         entityRegistry: GMLuaEntityRegistry
@@ -572,13 +598,13 @@ public enum GMLuaUtilTrace {
             try validateLineGeometry(start: start, end: end, function: function)
             ray = SourceRay(start: start, end: end)
         case .hull:
-            let mins = try requiredVectorField(
+            let mins = try entityBounds?.mins ?? requiredVectorField(
                 "mins",
                 in: table,
                 function: function,
                 state: state
             )
-            let maxs = try requiredVectorField(
+            let maxs = try entityBounds?.maxs ?? requiredVectorField(
                 "maxs",
                 in: table,
                 function: function,

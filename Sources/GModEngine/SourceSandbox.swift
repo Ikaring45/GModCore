@@ -143,6 +143,7 @@ public struct SourceSandboxFrame: Equatable, Sendable {
     public var lines = [SourceSandboxLine]()
     public var decals = [SourcePaintDecalSnapshot]()
     public var trails = [SourceSpriteTrailSnapshot]()
+    public var luaRender = GMLuaRenderFrame()
     public var effectTextures = [String:SourceToolTexture]()
     public var aimedID, heldID, anchorID: Int?
     public var tool: SourceSandboxTool = .grab

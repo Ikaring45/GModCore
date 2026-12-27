@@ -1,3 +1,4 @@
+import GModGameSession
 import Foundation
 import SwiftUI
 import GModEngine
@@ -7,53 +8,50 @@ struct GModWorkshopSection: View {
     let japanese: Bool
     let choose: (URL) -> Void
     @State private var input = ""
-    @State private var item: SourceWorkshopItem?
+    @State private var catalog: SourceWorkshopCatalog?
+    @State private var selected = Set<UInt64>()
     @State private var job: Task<Void,Never>?
     @State private var message: String?
     @State private var error: String?
     @State private var generation = UUID()
+    @State private var progress = ""
 
     var body: some View {
         Section {
-            TextField(japanese ? "公開アイテムのURLまたはID" : "Public item URL or ID", text: $input)
+            TextField(japanese ? "アイテム・コレクションのURLまたはID" : "Item or collection URLs or IDs", text:$input)
                 .autocorrectionDisabled()
                 .accessibilityIdentifier("garryspad.workshop.id")
                 .disabled(job != nil)
-                .onChange(of: input) { _ in
-                    item = nil
-                    error = nil
+                .onChange(of:input) { _ in
+                    catalog = nil
+                    selected.removeAll()
                     message = nil
+                    error = nil
                 }
+            if let catalog {
+                ForEach(catalog.items,id:\.id) { row in
+                    detail(row)
+                }
+                if !catalog.unavailableIDs.isEmpty {
+                    Text((japanese ? "取得対象外のID　" : "Unavailable IDs  ") +
+                         catalog.unavailableIDs.map { String($0) }.joined(separator:", "))
+                        .font(.caption).foregroundColor(.secondary)
+                }
+            }
             if job != nil {
                 HStack {
                     ProgressView()
-                    Text(item == nil ? (japanese ? "照会中" : "Looking up") :
-                            (japanese ? "取得・検証中" : "Downloading and checking"))
+                    Text(progress)
                     Spacer()
                     Button(japanese ? "中止" : "Cancel") { cancel() }
                 }
-            } else if item == nil {
-                Button(japanese ? "Workshop を照会" : "Look up Workshop item") { start(nil) }
+            } else if catalog == nil {
+                Button(japanese ? "Workshop を照会" : "Look up Workshop items") { start(false) }
                     .disabled(input.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
-            }
-            if let item {
-                VStack(alignment:.leading,spacing:4) {
-                    Text(item.title).font(.headline)
-                    if let bytes = item.size {
-                        Text(ByteCountFormatter.string(fromByteCount:Int64(bytes),countStyle:.file))
-                            .font(.caption).foregroundColor(.secondary)
-                    }
-                }
-                Link(japanese ? "Steam で詳細を確認" : "Details on Steam", destination:item.page)
-                if !item.direct {
-                    Text(japanese
-                         ? "Steam が配布URLを公開していません。PCのSteamまたはSteamCMDで入手した .gma を下で選択してください。"
-                         : "Steam supplies no file URL. Select a .gma obtained using Steam or SteamCMD below.")
-                        .foregroundColor(.secondary)
-                } else if job == nil && message == nil {
-                    Button(japanese ? "取得して選択" : "Download and select") { start(item) }
-                        .accessibilityIdentifier("garryspad.workshop.download")
-                }
+            } else {
+                Button(japanese ? "選択した\(selected.count)件を取得" : "Download \(selected.count) selected") { start(true) }
+                    .accessibilityIdentifier("garryspad.workshop.download")
+                    .disabled(selected.isEmpty)
             }
             if let error { Text(error).foregroundColor(.red) }
             if let message { Text(message).foregroundColor(.secondary) }
@@ -61,10 +59,37 @@ struct GModWorkshopSection: View {
             Text("Steam Workshop")
         } footer: {
             Text(japanese
-                 ? "公開された GMod 用の単体アドオンに対応。展開前後とも上限は256 MiBです。取得後、下のスイッチで有効にできます。"
-                 : "Public single GMod add-ons, up to 256 MiB before and after unpacking. Enable manually below.")
+                 ? "空白かカンマで複数指定できます。選択の合計は展開後256 MiBまで。信頼できるものだけを選び、取得後に下のスイッチで有効にしてください。"
+                 : "Separate IDs with spaces or commas. Up to 256 MiB unpacked in total. Choose trusted add-ons and enable manually below.")
         }
         .onDisappear { cancel() }
+    }
+
+    @ViewBuilder
+    private func detail(_ row: SourceWorkshopItem) -> some View {
+        VStack(alignment:.leading,spacing:6) {
+            Text(row.title).font(.headline)
+            Link(japanese ? "Steam で詳細を確認" : "Details on Steam", destination:row.page).font(.caption)
+            if row.direct || row.authorRepository != nil {
+                if !row.direct, let repo = row.authorRepository, let link = URL(string:"https://github.com/" + repo) {
+                    Link(repo,destination:link)
+                    Text(japanese ? "作者の開発版です。Workshop 版と内容が異なることがあります。"
+                                  : "The author's development version can differ from the Workshop release.")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+                Toggle(isOn:Binding(get:{ selected.contains(row.id) },set:{ value in
+                    if value { selected.insert(row.id) } else { selected.remove(row.id) }
+                    message = nil
+                })) {
+                    if row.direct {
+                        Text("Steam  " + (row.size.map { ByteCountFormatter.string(fromByteCount:Int64($0),countStyle:.file) } ?? ""))
+                    } else { Text(japanese ? "作者の GitHub 版を取得" : "Use the author's GitHub version") }
+                }.disabled(job != nil)
+            } else {
+                Text(japanese ? "Steam の配布URLがなく、直接取得できません。" : "Steam provides no direct download URL.")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+        }
     }
 
     private func cancel() {
@@ -73,25 +98,34 @@ struct GModWorkshopSection: View {
         job = nil
     }
 
-    private func start(_ download: SourceWorkshopItem?) {
+    private func start(_ download: Bool) {
         guard job == nil else { return }
         let ticket = UUID()
         generation = ticket
         let query = input
+        let selection = catalog?.items.filter { selected.contains($0.id) } ?? []
         error = nil
         message = nil
+        progress = japanese ? "処理中" : "Working"
         job = Task { @MainActor in
             defer { if generation == ticket { job = nil } }
             do {
-                if let download {
-                    let file = try await SourceWorkshop.download(download)
+                if download {
+                    let authors = Set(selection.filter { !$0.direct }.map(\.id))
+                    let file = try await GModWorkshopImport.fetch(selection,authorIDs:authors) { index,count in
+                        await MainActor.run {
+                            if generation == ticket { progress = "\(index) / \(count)" }
+                        }
+                    }
                     guard !Task.isCancelled, generation == ticket else { return }
                     choose(file)
                     message = japanese ? "取得済み。アドオンはまだ無効です。" : "Downloaded. Add-ons are still disabled."
                 } else {
-                    let result = try await SourceWorkshop.lookup(query)
+                    let result = try await SourceWorkshop.catalog(query)
                     guard !Task.isCancelled, generation == ticket else { return }
-                    item = result
+                    catalog = result
+                    selected = Set(result.items.filter(\.direct).map(\.id))
+                    if result.items.isEmpty { message = japanese ? "対象の公開アイテムがありません。" : "No public items available." }
                 }
             } catch {
                 guard !Task.isCancelled, generation == ticket else { return }

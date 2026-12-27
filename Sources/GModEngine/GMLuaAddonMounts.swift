@@ -36,6 +36,7 @@ func boundedAddonRead(_ source: any LuaVirtualFileSystem, at path: String, limit
 public final class GMLuaGMAArchive: GMLuaBoundedAddonSource, Sendable {
     public enum Failure: Error { case header, index, truncated, limit, checksum(String) }
     public let title: String
+    public let author: String
     public let updated: Int
     public let modelCount: Int
     private struct Record: Sendable {
@@ -77,7 +78,7 @@ public final class GMLuaGMAArchive: GMLuaBoundedAddonSource, Sendable {
         }
         title = try field(4096)
         _ = try field(1024*1024)
-        _ = try field(4096)
+        author = try field(4096)
         _ = try integer(UInt32.self)
 
         var entries = [(String,Int,UInt32)]()
@@ -183,6 +184,8 @@ public final class GMLuaAddonMounts: SourceFileProvider, Sendable {
     public let files: GMLuaMountedFileSystem
     public let addons: [GMLuaMountedAddon]
     public let skipped: [String]
+    // Data shares the backing bytes of the mounted immutable GMA.
+    let workshopFiles: [String:Data]
     /// The shipped addonprops.lua browser passes addon.title as its path ID.
     /// Keep these projections separate from GAME and the writable DATA mount.
     let filesByTitle: [String: GMLuaMountedFileSystem]
@@ -228,6 +231,7 @@ public final class GMLuaAddonMounts: SourceFileProvider, Sendable {
     /// over the installation's addons directory. Never scan a file's siblings.
     public init(game: (any LuaVirtualFileSystem & Sendable)? = nil, selectedURL: URL? = nil) throws {
         var mounts = [GMLuaFileMount](), found = [GMLuaMountedAddon](), rejected = [String]()
+        var originalFiles = [String:Data]()
         var remaining = 256 * 1024 * 1024
         var remainingArchiveEntries = 131_072
         var remainingArchivePaths = 16 * 1024 * 1024
@@ -280,6 +284,9 @@ public final class GMLuaAddonMounts: SourceFileProvider, Sendable {
             remainingArchiveEntries -= archive.entryCount
             remainingArchivePaths -= archive.indexPathBytes
             let stem = name.dropLast(4).split(separator: "_").last ?? ""
+            if let id = UInt64(stem), id > 0, originalFiles[String(id)] == nil {
+                originalFiles[String(id)] = data
+            }
             let path = "addons/" + name
             mounts.append(try .init(name: path, writable: false, fileSystem: archive))
             found.append(.init(downloaded: true, models: archive.modelCount, title: archive.title,
@@ -302,7 +309,9 @@ public final class GMLuaAddonMounts: SourceFileProvider, Sendable {
                     if item.isDirectory {
                         _ = try mountDirectory(source, root: path, name: item.name)
                     } else {
-                        try mountArchive(boundedAddonRead(source, at: path, limit: remaining), name: item.name)
+                        let url = root.isEmpty ? selectedURL?.appendingPathComponent(item.name) : nil
+                        try mountArchive(boundedAddonRead(source, at: path, limit: remaining), name: item.name,
+                                         item: url.flatMap { SourceWorkshop.selectedItem(for:$0) })
                     }
                 } catch { rejected.append(path) }
             }
@@ -340,6 +349,7 @@ public final class GMLuaAddonMounts: SourceFileProvider, Sendable {
         filesByTitle = grouped.mapValues { .init(mounts: $0, maximumReadBytes: byteLimit) }
         addons = found
         skipped = rejected
+        workshopFiles = originalFiles
     }
 
     public func fileExists(at path: String) -> Bool { files.fileExists(at:path) }

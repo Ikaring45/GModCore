@@ -102,6 +102,12 @@ public final class GModDynamicEntityRenderSceneProjector: @unchecked Sendable {
     private let policy: GModDynamicEntityRenderScenePolicy
     private var updateEpoch: UInt64 = 0
     private var sourceCursorStorage: SourceEntityReplicationCursor?
+    private var localRevision: UInt64 = 0
+    public var clientPropsRevision: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return localRevision
+    }
     private var snapshotStorage: GModDynamicEntityRenderSceneSnapshot?
 
     public init(
@@ -147,26 +153,31 @@ public final class GModDynamicEntityRenderSceneProjector: @unchecked Sendable {
     @discardableResult
     public func updateRenderableEntities(
         _ entities: [SourceCanonicalEntitySnapshot],
-        cursor: SourceEntityReplicationCursor
+        cursor: SourceEntityReplicationCursor,
+        clientPropsRevision: UInt64 = 0
     ) throws -> Bool {
         try update(
             entities: entities,
             cursor: cursor,
-            allowedKinds: [.propPhysics, .weapon]
+            allowedKinds: [.propPhysics, .weapon],
+            clientPropsRevision: clientPropsRevision
         )
     }
 
     private func update(
         entities: [SourceCanonicalEntitySnapshot],
         cursor: SourceEntityReplicationCursor,
-        allowedKinds: Set<SourceCanonicalEntityKind>
+        allowedKinds: Set<SourceCanonicalEntityKind>,
+        clientPropsRevision: UInt64 = 0
     ) throws -> Bool {
         lock.lock()
         let priorCursor = sourceCursorStorage
+        let priorLocal = localRevision
         let capturedEpoch = updateEpoch
         lock.unlock()
-        guard cursor != priorCursor else { return false }
-        if let priorCursor {
+        // A local prop can change without a packet or a new server sequence.
+        guard cursor != priorCursor || clientPropsRevision > priorLocal else { return false }
+        if let priorCursor, cursor != priorCursor {
             guard cursor.connectionGeneration.rawValue >
                     priorCursor.connectionGeneration.rawValue ||
                     (
@@ -290,7 +301,7 @@ public final class GModDynamicEntityRenderSceneProjector: @unchecked Sendable {
         let resources = resourcesByID.values.sorted { $0.id < $1.id }
         lock.lock()
         defer { lock.unlock() }
-        guard updateEpoch == capturedEpoch else {
+        guard updateEpoch == capturedEpoch, localRevision == priorLocal else {
             throw GModDynamicEntityRenderSceneError.projectionInvalidated
         }
         if let currentCursor = sourceCursorStorage,
@@ -326,6 +337,7 @@ public final class GModDynamicEntityRenderSceneProjector: @unchecked Sendable {
             issues: issues
         )
         sourceCursorStorage = cursor
+        localRevision = clientPropsRevision
         snapshotStorage = candidate
         return visualStateChanged
     }
@@ -384,6 +396,7 @@ public final class GModDynamicEntityRenderSceneProjector: @unchecked Sendable {
         }
         updateEpoch += 1
         sourceCursorStorage = nil
+        localRevision = 0
         guard let prior = snapshotStorage else { return false }
         let visualStateChanged = !prior.resources.isEmpty ||
             !prior.instances.isEmpty || !prior.issues.isEmpty
