@@ -348,7 +348,8 @@ extension SourceSwiftDynamics {
             let r = p-positions[other]
             let n = bodies[other].frame.rotate(f.normal)
             if let edge = f.edge {
-                return edge.contact(positions[i],positions[j],bodies[i].frame,bodies[j].frame,axis:n,recheck:recheck)
+                return edge.contact(positions[i],positions[j],bodies[i].frame,bodies[j].frame,axis:n,
+                                    recheck:recheck && elapsed == nil)
             }
             if let v = f.oppositeVertex {
                 let separation = r-bodies[other].frame.rotate(v)
@@ -618,6 +619,17 @@ extension SourceSwiftDynamics {
                 let row = Support(i:i,j:j,pair:memory.anchor,material:mat,elapsed:memory.elapsed)
                 guard let p = row.contact(cores,centers), p.distance >= -Self.tolerance,
                       p.distance <= Self.releaseDistance, p.normal.dot(memory.point.normal) > 0 else { continue }
+                // A plane gap alone cannot extend a separating contact
+                // beyond the creation range. As in retain(), test the
+                // moving vertex against the finite support ledge.
+                let anchor = memory.anchor
+                if memory.elapsed == nil && p.distance > Self.frictionDistance &&
+                   anchor.edge == nil && anchor.oppositeVertex == nil {
+                    let other = anchor.owner == 1 ? i : j
+                    let local = cores[other].frame.inverse.rotate(p.position-centers[other])
+                    let projected = local-anchor.normal*(local.dot(anchor.normal)-anchor.plane)
+                    guard Self.containsProjection(projected, in: geometry[other]) else { continue }
+                }
                 contacts.append(row)
             }
             if start == contacts.count && !link.points.isEmpty {
@@ -625,8 +637,12 @@ extension SourceSwiftDynamics {
                 let b = try Trajectory(centers[j],cores[j],duration:0,inertia:inertia[j])
                 for x in geometry[i] {
                     for y in geometry[j] {
-                        let p = Self.feature(x,y,a,b,time:0,reach:Self.releaseDistance)
-                        if abs(p.gap) > Self.releaseDistance { continue }
+                        // The larger release distance preserves an existing
+                        // witness only. A replacement after all old anchors
+                        // expire must qualify as a fresh friction contact.
+                        let reach = Self.frictionDistance + Self.tolerance*0.01
+                        let p = Self.feature(x,y,a,b,time:0,reach:reach)
+                        if p.gap > reach || p.gap < -Self.releaseDistance { continue }
                         contacts.append(Self.pairSupport(i,j,p,centers[i],centers[j],a.pose,b.pose,[x],[y],mat))
                     }
                 }
@@ -763,6 +779,7 @@ extension SourceSwiftDynamics {
         let tail = dt*(1-Self.sample)
         var sampleLeft = dt
         var pushedCores = Set<Int>()
+        var pending = [Int:(remaining:Float,hit:Support)]()
         for pass in 0..<32 {
             var event: Event?
             for j in 1..<count {
@@ -779,20 +796,31 @@ extension SourceSwiftDynamics {
                     event = Event(fraction:hit.time,hit:.init(i:0,j:j,floor:hit.anchor,material:mat))
                 }
             }
-            for (i,j,mat) in pairs {
+            for (key,pair) in pairs.enumerated() {
+                let (i,j,mat) = pair
+                let affected = pushedCores.contains(i) || pushedCores.contains(j)
+                if pass > 0 && !affected {
+                    if let old = pending[key], left > 0 {
+                        let t = max(0,1-old.remaining/left)
+                        if t < (event?.fraction ?? 1) { event = Event(fraction:t,hit:old.hit) }
+                    }
+                    continue
+                }
+                pending[key] = nil
                 // IVP recalculates events only for cores changed by the
                 // last impulse. Unrelated simultaneous arrivals retain
                 // their queue time, including sub-microsecond ties.
-                let reschedule = (pushedCores.contains(i) || pushedCores.contains(j)) &&
-                    !contacts.contains(where: { $0.i == i && $0.j == j })
+                let reschedule = affected
                 for a in geometry[i] {
                     for b in geometry[j] {
-                        guard let (t,p) = Self.pairEvent(a,b,paths[i],paths[j],previous:true,
-                                                        dt:dt,reschedule:reschedule),
-                              t < (event?.fraction ?? 1) else { continue }
+                        let proposal = Self.pairEvent(a,b,paths[i],paths[j],previous:true,dt:dt,reschedule:reschedule)
+                        guard let (t,p) = proposal, t < 1 else { continue }
+                        let remaining = left*(1-t)
+                        if let old = pending[key], old.remaining >= remaining { continue }
                         let ca = centers[i]+paths[i].delta*t, cb = centers[j]+paths[j].delta*t
                         let hit = Self.pairSupport(i,j,p,ca,cb,paths[i].orientation(t),paths[j].orientation(t),[a],[b],mat)
-                        event = Event(fraction:t,hit:hit)
+                        pending[key] = (remaining,hit)
+                        if t < (event?.fraction ?? 1) { event = Event(fraction:t,hit:hit) }
                     }
                 }
             }

@@ -128,6 +128,18 @@ extension SourceSwiftDynamics {
         }
     }
 
+    // A face extends only over its convex support, even while we are
+    // retaining an existing pressure row at the larger release distance.
+    static func containsProjection(_ projected: V, in hulls: [Ledge]) -> Bool {
+        hulls.contains { hull in
+            hull.normals.allSatisfy { axis in
+                let h = axis.dot(projected)
+                return hull.points.contains { $0.dot(axis) >= h-tolerance } &&
+                       hull.points.contains { $0.dot(axis) <= h+tolerance }
+            }
+        }
+    }
+
     // Evaluate the actual axes at this time, including edge/edge separation.
     // Test both sets of face normals before using a cross-product axis, so
     // a tied support polygon has a stable owner.
@@ -149,7 +161,10 @@ extension SourceSwiftDynamics {
             let delta = (cb-ca).dot(u)
             let pos = delta + blo - ahi
             let neg = alo - bhi - delta
-            if max(pos,neg) > depth + 1e-5 {
+            // For near-parallel candidate axes in an island keep the
+            // actual separating gap, even if the difference is submicron.
+            let epsilon: Float = a.coupled && abs(n.dot(u)) > 0.99999 ? 0 : 1e-5
+            if max(pos,neg) > depth + epsilon {
                 if pos > neg { n = u; da = ahi; db = blo; depth = pos }
                 else { n = -u; da = -alo; db = -bhi; depth = neg }
             }
@@ -173,8 +188,9 @@ extension SourceSwiftDynamics {
         guard depth.isFinite else { return separated() }
         // Choose coincident witnesses on the two support polygons. Project
         // both polygons to the same plane before testing edge intersections.
-        let ia = ap.indices.filter { da - ap[$0].dot(n) < 0.00015 }
-        let ib = bp.indices.filter { bp[$0].dot(n) - db < 0.00015 }
+        let band: Float = a.coupled ? 0.000015 : 0.00015
+        let ia = ap.indices.filter { da - ap[$0].dot(n) < band }
+        let ib = bp.indices.filter { bp[$0].dot(n) - db < band }
         let first = ia.map { ap[$0] + ca }
         let second = ib.map { bp[$0] + cb - n * depth }
         var best = Float.infinity
@@ -470,8 +486,9 @@ extension SourceSwiftDynamics {
         let travel = fa.angle + fb.angle
         guard travel > 0 else { return nil }
         var end: Float = 1
+        var incidentB = false
         func inspect(_ hull: Ledge, _ p: V, _ segment: V, _ face: Trajectory,
-                     _ axis: V, _ line: Trajectory, _ radius: Float) {
+                     _ axis: V, _ line: Trajectory, _ radius: Float, _ second: Bool) {
             let direction = axis/axis.length
             let threshold = -0.1*tolerance/(2*radius)
             for n in hull.normals where abs(n.dot(segment)) < 0.00015 {
@@ -490,6 +507,7 @@ extension SourceSwiftDynamics {
                 for step in 1...count {
                     let t = Float(step)*h
                     if value(t) <= threshold {
+                        incidentB = second
                         end = t
                         for _ in 0..<18 {
                             let mid = (left+end)*0.5
@@ -501,8 +519,8 @@ extension SourceSwiftDynamics {
                 }
             }
         }
-        inspect(a,e.a,e.u,fa,e.v,fb,b.radius)
-        inspect(b,e.b,e.v,fb,e.u,fa,a.radius)
+        inspect(a,e.a,e.u,fa,e.v,fb,b.radius,true)
+        inspect(b,e.b,e.v,fb,e.u,fa,a.radius,false)
         guard end < 1 else { return nil }
         let switched = feature(a,b,fa,fb,time:end,reach:tolerance+0.001)
         guard switched.gap > 0, switched.gap <= tolerance, switched.edge != e else { return nil }
@@ -510,7 +528,12 @@ extension SourceSwiftDynamics {
         guard speed > 0 else { return nil }
         let time = end + 0.1*max(0,switched.gap-tolerance*0.1)/speed + 1e-7
         guard time < 1 else { return nil }
-        let next = feature(a,b,fa,fb,time:time,reach:tolerance+0.001)
+        var next = feature(a,b,fa,fb,time:time,reach:tolerance+0.001)
+        if a.coupled, var edge = next.edge, edge.u != .zero, edge.v != .zero {
+            edge.incidentB = incidentB
+            let p = next.point+next.n*((incidentB ? next.gap : 0)-(next.owner == 1 ? next.gap : 0))
+            next = PairFeature(time:time,n:next.n,gap:next.gap,point:p,owner:incidentB ? 1 : 0,edge:edge)
+        }
         return next.gap < switched.gap ? (time,next) : nil
     }
 
@@ -540,6 +563,17 @@ extension SourceSwiftDynamics {
         let minGap = tolerance * 0.1
         func requeue(_ gap: Float) -> (Float,PairFeature)? {
             guard reschedule, fa.duration > 0 else { return nil }
+            if gap <= tolerance+0.0001 {
+                let current = feature(a,b,fa,fb,time:0,reach:tolerance+0.001)
+                func surface(_ f: Trajectory) -> V {
+                    let q = f.endPose*f.pose.inverse
+                    let v = V(q.x,q.y,q.z)
+                    guard v.lengthSquared > 1e-15 else { return f.delta }
+                    let omega = v*((q.w < 0 ? -1 : 1)*f.angle/v.length)
+                    return f.delta + cross(omega,current.point-f.center)
+                }
+                guard (surface(fb)-surface(fa)).dot(current.n) < -1e-6 else { return nil }
+            }
             let travel = fa.delta.length + fb.delta.length + a.deviation*fa.angle + b.deviation*fb.angle
             guard travel > 0 else { return nil }
             let extra = gap-minGap
@@ -656,13 +690,7 @@ extension SourceSwiftDynamics {
             guard gap >= -tolerance && gap <= releaseDistance else { continue }
             let projected = local - anchor.normal * offset
             let hulls = onB ? a : b
-            guard anchor.edge != nil || hulls.contains(where: { hull in
-                hull.normals.allSatisfy { axis in
-                    let h = axis.dot(projected)
-                    return hull.points.contains { $0.dot(axis) >= h-tolerance } &&
-                           hull.points.contains { $0.dot(axis) <= h+tolerance }
-                }
-            }) else { continue }
+            guard anchor.edge != nil || containsProjection(projected, in: hulls) else { continue }
             // A point/face contact uses the actual vertex as the common
             // application point, including its true lever arm for friction.
             let impact = Impact(ra:qa.inverse.rotate(point-ca)*inch,rb:qb.inverse.rotate(point-cb)*inch,

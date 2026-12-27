@@ -78,3 +78,5 @@ if __name__ == "__main__":
     compare(path/"limits.csv",path/"limits-swift.csv",range(34),60,["degrees","sleep","contacts","broken"])
     coupled = [10*i+k for i,n in enumerate([3,3,3,3,5,3,3,2,2,2,3,2,4,2,2,2,2,2]) for k in range(n)]
     compare(path/"coupled.csv",path/"coupled-swift.csv",coupled,60,["degrees","sleep","contacts"])
+    mechanisms = [10*i+k for i in range(22) for k in range(2 if i<19 else (4 if i==21 else 3))]
+    compare(path/"mechanisms.csv",path/"mechanisms-swift.csv",mechanisms,60,["degrees","sleep","contacts"])

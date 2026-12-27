@@ -778,9 +778,13 @@ final class SourceSwiftIVPTests: XCTestCase {
                     let sum = frame.bodies.reduce(V.zero) { $0 + $1.linearVelocity }
                     let before = V(pass == 5 ? 1200 : 0,0,pass == 6 ? -1200 : 0)
                     XCTAssertLessThan((sum-before).length,0.002)
-                    if pass != 4 {
+                    if pass == 4 {
+                        let counts: [UInt64:Int] = [1:20,2:18,3:3]
+                        XCTAssertEqual(env.latestContacts.count, counts[tick,default:0])
+                    } else {
                         XCTAssertEqual(env.latestContacts.count,tick > 2 ? 0 : (pass < 4 ? 4 : 6))
-                    } else if tick == 1 {
+                    }
+                    if pass == 4 && tick == 1 {
                         // C++ case 44 retains negative Y velocity after the
                         // cross impact and is deflected toward positive X.
                         let last = try XCTUnwrap(frame.bodies.first { $0.bodyID == objects[4].bodyID })
@@ -806,6 +810,11 @@ final class SourceSwiftIVPTests: XCTestCase {
                         XCTAssertEqual(v.x,[Float(-168.48135),-41.62275,210.10408][k],accuracy:0.002)
                     case (2,0,1): XCTAssertEqual(v.x,-168.4804,accuracy:0.002)
                     case (3,0,1): XCTAssertEqual(v.x,-210.1084,accuracy:0.01)
+                    case (4,_,1):
+                        let first = [V(-16.51799,-0.06963,47.98186),V(0.09838,-0.14172,47.99933),
+                                     V(16.62051,0.53237,48.01437),V(-0.41991,-16.36955,48.02208),
+                                     V(0.21902,16.05171,47.98235)]
+                        XCTAssertLessThan((p-first[k]).length,0.005)
                     case (9,1,60):
                         XCTAssertLessThan((p-V(22.93051,0,42.89902)).length,0.001)
                     case (7...17,0,60):
@@ -827,6 +836,114 @@ final class SourceSwiftIVPTests: XCTestCase {
             }
         }
         if let path = ProcessInfo.processInfo.environment["IVP_COUPLED_CSV"] {
+            try writeTrace(csv,to:path)
+        }
+    }
+
+    func testNativeMechanisms() throws {
+        typealias V = SourceVector3
+        var csv = "case,step,px,py,pz,vx,vy,vz,wx,wy,wz,qx,qy,qz,qw,sleep,contacts\n"
+        for pass in 0..<22 {
+            let env = World(useNativeIVP:true)
+            let count = pass < 19 ? 2 : pass == 21 ? 4 : 3
+            var objects = [SourcePhysicsBodyCreationCommand]()
+            for k in 0..<count {
+                var v = V.zero, w = V.zero
+                if k == count-1 {
+                    if pass < 5 { v.z = pass == 1 ? 60 : -60 }
+                    if pass >= 6 {
+                        v = V(50,23,-17)
+                        w = pass < 12 ? V(10,-20,35) : V(118,-92,155)
+                    }
+                }
+                let fixed = k == 0 && [7,9,11].contains(pass)
+                objects.append(try crate(at:V(Float(k)*32,0,48),velocity:v,angular:w,gravity:pass == 5,
+                    collide:false,drag:false,number:10+k,mass:pass == 5 ? (k == 0 ? 6 : 18) : 12,immovable:fixed))
+            }
+            var commands = objects.map { SourcePhysicsCommandPayload.createBody($0) }
+            func connect(_ test: Int, _ i: Int) throws {
+                let kind: SourcePhysicsJointKind
+                var a = V.zero, b = V.zero
+                var friction: Float = 0
+                if test < 6 {
+                    let x = Float(i)*32, gear: Float = test == 3 ? 2 : 1
+                    let offset: Float = test == 4 ? 4 : 0
+                    a.y = offset
+                    b.y = -offset
+                    kind = .pulley(referencePulley:V(x,offset,80),attachedPulley:V(x+32,-offset,80),
+                        totalLength:32*(1+gear)+(test == 2 ? 6 : 0),gearRatio:gear,isRigid:test != 1 && test != 2)
+                } else if test < 12 {
+                    let driven = test == 9 || test == 11
+                    friction = test == 8 ? 50 : driven ? 800 : 0
+                    kind = .slider(referenceAxis:test == 10 ? V(1,2,1) : V(1,0,0),
+                        limits:test == 7 || test == 11 ? -3...5 : nil,velocity:driven ? 18 : 0)
+                } else {
+                    a = V(16,2,1)
+                    b = V(-16,2,1)
+                    var lo = V(-18,-12,-7), hi = V(18,12,13)
+                    if test == 12 { lo = V(-90,-90,-90); hi = -lo }
+                    if test == 15 { lo.x = -5; hi.y = 23; lo.z = -17 }
+                    if test == 16 || test == 18 { lo.x = 0; hi.x = 0 }
+                    if test == 18 { lo.y = 0; hi.y = 0 }
+                    kind = .advancedBallSocket(try .init(minimumDegrees:lo,maximumDegrees:hi,
+                        friction:test == 17 ? V(0.09,0.17,0.24) : .zero,onlyRotation:test == 14))
+                }
+                commands.append(.createJointConstraint(try .init(constraintID:.init(rawValue:UInt64(i+1)),
+                    reference:.init(bodyID:objects[i].bodyID,kind:.body,localAnchor:a),
+                    attached:.init(bodyID:objects[i+1].bodyID,kind:.body,localAnchor:b),
+                    kind:kind,friction:friction)))
+            }
+            switch pass {
+            case 19: try connect(0,0); try connect(6,1)
+            case 20: try connect(13,0); try connect(0,1)
+            case 21: try connect(13,2); try connect(4,1); try connect(6,0)
+            default: try connect(pass,0)
+            }
+            _ = try env.execute(.init(commands:commands.enumerated().map {
+                .init(sequence:UInt64($0.offset+1),payload:$0.element)
+            }))
+            for tick: UInt64 in 1...60 {
+                let frame = try env.execute(.init(commands:[
+                    .init(sequence:UInt64(commands.count)+tick,payload:.simulate(.init(simulationTick:tick)))
+                ]))
+                XCTAssertEqual(frame.jointConstraints.count,count-1)
+                for (k,object) in objects.enumerated() {
+                    let body = try XCTUnwrap(frame.bodies.first { $0.bodyID == object.bodyID })
+                    let p = body.transform.origin, v = body.linearVelocity, w = body.angularVelocity
+                    let q = SourcePhysicsConstraintQuaternion(body.transform.angles)
+                    let values = [p.x,p.y,p.z,v.x,v.y,v.z,w.x,w.y,w.z,q.x,q.y,q.z,q.w]
+                    XCTAssertTrue(values.allSatisfy(\.isFinite))
+                    // Native positions of the second body after 60 x 15 ms.
+                    // Include the geared guide crossing and the three mixed chains.
+                    if k == 1 && tick == 60 {
+                        let end: [V] = [
+                            V(32,0,21.0045),V(32,0,74.99564),V(32,0,18.00462),
+                            V(32,0,33.694),V(32,-0.2283666,18.67838),V(32,0,18.80156),
+                            V(76.91392,20.56712,33.71878),V(36.99996,0,48),V(73.87312,20.17071,33.97747),
+                            V(44.09093,0,48),V(70.30167,22.53688,34.81309),V(37,0,48),
+                            V(45.47641,21.54926,36.89311),V(49.73315,21.04044,36.73885),V(76.9925,20.69655,32.70255),
+                            V(49.81956,21.1319,36.67372),V(49.91401,21.0858,36.66722),V(49.86187,21.08162,36.67604),
+                            V(49.96814,21.06892,36.68031),V(32.10083,-2.32984,46.64286),V(29.49172,-0.004612178,68.0658),
+                            V(32.02678,-0.1008196,56.20459)
+                        ]
+                        XCTAssertLessThan((p-end[pass]).length,0.001, "mechanism \(pass)")
+                    }
+                    switch (pass,k,tick) {
+                    case (3,1,56): XCTAssertEqual(v.z,10.001068,accuracy:0.01)
+                    case (6,1,1): XCTAssertEqual(w.z,37.8011,accuracy:0.002)
+                    case (7,1,60), (11,1,60): XCTAssertEqual(v.x,0,accuracy:0.001)
+                    case (9,1,60): XCTAssertEqual(v.x,3.5948,accuracy:0.01)
+                    case (14,1,60): XCTAssertEqual(v.x,50,accuracy:0.001)
+                    case (17,1,1): XCTAssertEqual(w.z,168.0056,accuracy:0.005)
+                    case (18,1,1): XCTAssertEqual(w.z,178.6597,accuracy:0.005)
+                    default: break
+                    }
+                    csv += "\(10*pass+k),\(tick)," + values.map { String($0) }.joined(separator:",")
+                    csv += ",\(body.isSleeping ? 1 : 0),\(env.latestContacts.count)\n"
+                }
+            }
+        }
+        if let path = ProcessInfo.processInfo.environment["IVP_MECHANISMS_CSV"] {
             try writeTrace(csv,to:path)
         }
     }

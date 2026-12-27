@@ -7,19 +7,39 @@ import Foundation
 extension SourceSwiftDynamics {
     typealias CID = SourcePhysicsConstraintID
 
-    private struct Endpoint {
+    // World.cpp accepts inches but multiplies by a double constant before
+    // narrowing each VM query input to hk_real.
+    private static func metres(_ x: Float) -> Float { Float(Double(x) * 0.0254) }
+    private static func metres(_ v: V) -> V { V(metres(v.x),metres(v.y),metres(v.z)) }
+
+    struct Endpoint {
         var core: ImpactCore
         let center, pivot: V
         let mass: Float
         let inertia: V
 
-        init(_ body: Body?, world: SourceEntityTransform) {
+        init(_ body: Body?, world: SourceEntityTransform, preserveSI: Bool = false) {
             let pose = body?.transform ?? world
             let saved = body?.ivpPhase.flatMap { $0.sampled == pose ? $0 : nil }
             core = ImpactCore(body,orientation:saved?.orientation ?? Q(pose.angles))
             mass = body?.massProperties.massKilograms ?? 0
             inertia = body?.massProperties.principalInertia ?? .zero
-            center = (saved?.center ?? body?.worldMassCenter ?? pose.origin) * inch
+            if preserveSI {
+                if let p = saved?.exactCenter {
+                    center = V(Float(p.x*0.0254),Float(p.y*0.0254),Float(p.z*0.0254))
+                } else {
+                    center = metres(body?.worldMassCenter ?? pose.origin)
+                }
+                if let body {
+                    if let si = body.ivpJointVelocity, si / inch == body.linearVelocity {
+                        core.velocity = si
+                    } else {
+                        core.velocity = metres(body.linearVelocity)
+                    }
+                }
+            } else {
+                center = (saved?.center ?? body?.worldMassCenter ?? pose.origin) * inch
+            }
             pivot = (body?.massProperties.massCenterLocal ?? .zero) * inch
         }
 
@@ -46,7 +66,7 @@ extension SourceSwiftDynamics {
 
     // CPhysicsConstraint::CreateBreakableConstraint. A zero limit on one
     // channel leaves the other active. The angular strength is in radians.
-    private struct BreakLimits {
+    struct BreakLimits {
         let linearSquared, angularSquared: Float
 
         init(force: Float, torque: Float = 0) {
@@ -60,7 +80,7 @@ extension SourceSwiftDynamics {
 
     // Both setup_and_step_constraint and each step_constraint are wrapped.
     // Recording the whole solve would incorrectly sum the per-pass impulses.
-    private static func iterate(_ a: inout Endpoint, _ b: inout Endpoint,
+    static func iterate(_ a: inout Endpoint, _ b: inout Endpoint,
                                 limits: BreakLimits?,
                                 step: (inout ImpactCore, inout ImpactCore) -> Void) -> Bool {
         guard let limits else {
@@ -83,7 +103,7 @@ extension SourceSwiftDynamics {
 
     // J has three rows for the joint position and three for the attached
     // orientation. Angular entries are in the two bodies' inertia frames.
-    private struct ConstraintRow {
+    struct ConstraintRow {
         let linear, spinA, spinB: V
         let correction: Float
 
@@ -106,7 +126,7 @@ extension SourceSwiftDynamics {
         private func scaled(_ x: V,_ y: V) -> V { V(x.x*y.x,x.y*y.y,x.z*y.z) }
     }
 
-    private static func linearRow(_ a: Endpoint, _ b: Endpoint, at p: V, axis: V,
+    static func linearRow(_ a: Endpoint, _ b: Endpoint, at p: V, axis: V,
                                   correction: Float) -> ConstraintRow {
         .init(linear:axis, spinA:a.core.frame.inverse.rotate(cross(p-a.center,axis)),
               spinB:b.core.frame.inverse.rotate(cross(b.center-p,axis)), correction:correction)
@@ -138,14 +158,14 @@ extension SourceSwiftDynamics {
     }
 
     // hk_Vector3_Util::perp_vec in Source coordinates. IVP +Y is Source -Z.
-    private static func perpendicular(_ axis: V) -> V {
+    static func perpendicular(_ axis: V) -> V {
         let t = cross(abs(axis.x) < 0.57 ? V(1,0,0) : V(0,0,-1),axis)
         return t / t.length
     }
 
     // hk_Constraint_Limit_Util::do_angular_limit. The motor and hinge
     // friction share a bounded impulse. Stops act on the resulting speed.
-    private static func hingeLimit(_ a: Endpoint, _ b: Endpoint, axis: V, angle: Float,
+    static func hingeLimit(_ a: Endpoint, _ b: Endpoint, axis: V, angle: Float,
                                    reference: inout Float, link: SourcePhysicsJointConstraintCreationCommand,
                                    dt: Float) -> (ConstraintRow, Float)? {
         let row = ConstraintRow(linear:.zero,spinA:a.core.frame.inverse.rotate(axis),
@@ -200,6 +220,13 @@ extension SourceSwiftDynamics {
         switch link.kind {
         case .ballSocket: tau = 1; damping = link.strength
         case .hinge: tau = link.strength; damping = 1
+        case let .pulley(first,second,length,ratio,rigid):
+            return pulley(&a,&b,anchorA:p,anchorB:q,guideA:first,guideB:second,
+                          length:length,ratio:ratio,rigid:rigid,strength:link.strength,limits:limits,dt:dt)
+        case let .slider(axis,travel,velocity):
+            return try slider(&a,&b,&state,axis:axis,travel:travel,velocity:velocity,limits:limits,dt:dt)
+        case let .advancedBallSocket(params):
+            return try advancedBallSocket(&a,&b,&state,params:params,dt:dt)
         }
         let correction = (q-p) * (tau/dt)
         var rows = [ConstraintRow]()
@@ -229,9 +256,10 @@ extension SourceSwiftDynamics {
         return try solveRows(&a,&b,rows:rows,damping:damping,limits:limits,shaftImpulse:shaftImpulse)
     }
 
-    private static func solveRows(_ a: inout Endpoint, _ b: inout Endpoint,
+    static func solveRows(_ a: inout Endpoint, _ b: inout Endpoint,
                                   rows: [ConstraintRow], damping: Float,
-                                  limits: BreakLimits?, shaftImpulse: (ConstraintRow, Float)? = nil) throws -> Bool {
+                                  limits: BreakLimits?, shaftImpulse: (ConstraintRow, Float)? = nil,
+                                  beforeEach: ((inout ImpactCore, inout ImpactCore) -> Void)? = nil) throws -> Bool {
         let count = rows.count
         // Factor the positive definite matrix once. Solve the residual at
         // each pass without forming an explicit inverse or dropping torques.
@@ -254,6 +282,7 @@ extension SourceSwiftDynamics {
                 row.apply(impulse,&first,&second)
                 initial = nil
             }
+            beforeEach?(&first,&second)
             for i in 0..<count {
                 var d = rows[i].correction - damping * rows[i].velocity(first,second)
                 for k in 0..<i { d -= lower[i*count+k] * impulses[k] }
@@ -266,6 +295,109 @@ extension SourceSwiftDynamics {
             }
             for i in 0..<count { rows[i].apply(impulses[i],&first,&second) }
         }
+    }
+
+    // hk_Pulley_Constraint scales the second leg before measuring it,
+    // then normalizes both directions before computing the two Jacobians.
+    private static func pulley(_ a: inout Endpoint, _ b: inout Endpoint, anchorA: V, anchorB: V,
+                               guideA: V, guideB: V, length: Float, ratio: Float, rigid: Bool,
+                               strength: Float, limits: BreakLimits?, dt: Float) -> Bool {
+        let legA = metres(guideA) - anchorA
+        let legB = (metres(guideB) - anchorB) * ratio
+        let lenA = legA.length, lenB = legB.length
+        let error = lenA + lenB - metres(length)
+        guard rigid || error >= 0 else { return false }
+        // If an attachment is on its guide the other leg can still transmit
+        // a load. Avoid a division by zero on the collapsed leg.
+        let dirA = lenA > 0 ? legA * (1 / lenA) : V.zero
+        let dirB = lenB > 0 ? legB * (1 / lenB) : V.zero
+        let spinA = a.core.frame.inverse.rotate(cross(anchorA-a.center,dirA))
+        let spinB = b.core.frame.inverse.rotate(cross(anchorB-b.center,dirB))
+        func response(_ body: ImpactCore, _ linear: V, _ spin: V) -> Float {
+            let squared = V(spin.x*spin.x,spin.y*spin.y,spin.z*spin.z)
+            return body.invMass * linear.lengthSquared + squared.dot(body.invI)
+        }
+        let inverseMass = response(a.core,dirA,spinA) + response(b.core,dirB,spinB)
+        guard inverseMass > 0 else { return false }
+        let correction = strength * (1 / dt) * error
+        let virtualMass = 1 / inverseMass
+        let armA = a.core.frame.inverse.rotate(anchorA-a.center)
+        let armB = b.core.frame.inverse.rotate(anchorB-b.center)
+        return iterate(&a,&b,limits:limits) { first, second in
+            let incoming = dirA.dot(first.velocity) + spinA.dot(first.spin)
+                + dirB.dot(second.velocity) + spinB.dot(second.spin)
+            let impulse = (correction - incoming) * virtualMass
+            first.push(armA,dirA * impulse)
+            second.push(armB,dirB * impulse)
+        }
+    }
+
+    // hk_Prismatic_Constraint keeps three angular rows and two linear
+    // rows in a coupled system, with the remaining axis solved separately.
+    private static func slider(_ a: inout Endpoint, _ b: inout Endpoint,
+                               _ state: inout Host.JointConstraintState, axis: V,
+                               travel: ClosedRange<Float>?, velocity: Float,
+                               limits: BreakLimits?, dt: Float) throws -> Bool {
+        let pose = state.relativePose
+        let p = a.point(.zero), q = b.point(.zero)
+        let frame = a.core.frame
+        let worldAxis = frame.rotate(axis)
+        let y = frame.rotate(perpendicular(axis))
+        let z = cross(worldAxis,y)
+        let delta = (q-p) - frame.rotate(pose.attachedOriginInReference * inch)
+        let t = a.mass == 0 ? 1 : b.mass / (a.mass + b.mass)
+        let anchor = p * (1-t) + q * t
+        let actual = b.core.frame.inverse * frame
+        let error = pose.attachedRotationInReference * actual
+        let gain = state.creation.strength / dt
+        let spinCorrection = V(error.x,error.y,error.z) * (actual.w > 0 ? -2*gain : 2*gain)
+        var rows = [ConstraintRow]()
+        for local in [V(1,0,0), V(0,0,-1), V(0,1,0)] {
+            let rotated = frame.rotate(local)
+            rows.append(.init(linear:.zero,spinA:local,spinB:-b.core.frame.inverse.rotate(rotated),
+                              correction:spinCorrection.dot(local)))
+        }
+        for normal in [y,z] {
+            rows.append(linearRow(a,b,at:anchor,axis:normal,correction:gain*delta.dot(normal)))
+        }
+        let friction = state.creation.friction
+        guard travel != nil || friction > 0 else {
+            return try solveRows(&a,&b,rows:rows,damping:1,limits:limits)
+        }
+        let row = linearRow(a,b,at:anchor,axis:worldAxis,correction:0)
+        let response = row.response(to:row,a.core,b.core)
+        guard response > 0 else { throw Failure.constraint }
+        // Native LCS get_epsilon() is 0.2. A breakable wrapper constructs
+        // the inner joint directly in the environment, using a factor of 1.
+        let scale: Float = limits == nil ? 0.2 : 1
+        let maxForce = metres(friction) * scale
+        let targetVelocity = metres(velocity) * scale
+        let invDT = 1 / dt, virtualMass = 1 / response
+        let position = worldAxis.dot(delta)
+        var target = state.motorReference
+        let broken = try solveRows(&a,&b,rows:rows,damping:1,limits:limits) { first, second in
+            // do_linear_limit runs at setup and again before every step.
+            let speed = row.velocity(first,second)
+            var impulse: Float = 0
+            if maxForce > 0 {
+                let drift = position - target
+                target += targetVelocity * dt
+                impulse = (drift * 0.8 * invDT - speed) * virtualMass
+                if abs(impulse) * invDT > maxForce {
+                    let fraction = maxForce / abs(impulse) * dt
+                    impulse *= fraction
+                    target += (1 - fraction) * drift
+                }
+            }
+            if let travel {
+                let next = position - (speed + impulse * response) * dt
+                let stop = min(travel.upperBound * inch, max(travel.lowerBound * inch, next))
+                impulse += virtualMass * ((next - stop) * invDT)
+            }
+            row.apply(impulse,&first,&second)
+        }
+        state.motorReference = target
+        return broken
     }
 
     // hk_Stiff_Spring_Constraint uses a common application point on both
@@ -298,14 +430,23 @@ extension SourceSwiftDynamics {
                      joints: inout [CID:Host.JointConstraintState], dt: Float) throws -> [CID] {
         var broken = [CID]()
         let world = host.staticCollisionScene?.transform ?? .init(origin:.zero)
-        func run(_ i: ID, _ j: ID, _ solve: (inout Endpoint,inout Endpoint) throws -> Void) throws {
+        func run(_ i: ID, _ j: ID, preserveSI: Bool = false, _ solve: (inout Endpoint,inout Endpoint) throws -> Void) throws {
             let first = bodies[i], second = bodies[j]
             guard first?.isDynamic == true || second?.isDynamic == true else { return }
             guard first?.isSleeping == false || second?.isSleeping == false else { return }
-            var a = Endpoint(first,world:world), b = Endpoint(second,world:world)
+            var a = Endpoint(first,world:world,preserveSI:preserveSI)
+            var b = Endpoint(second,world:world,preserveSI:preserveSI)
             try solve(&a,&b)
-            if var value = first, value.isDynamic { try a.core.store(&value); bodies[i] = value }
-            if var value = second, value.isDynamic { try b.core.store(&value); bodies[j] = value }
+            if var value = first, value.isDynamic {
+                try a.core.store(&value)
+                value.ivpJointVelocity = preserveSI ? a.core.velocity : nil
+                bodies[i] = value
+            }
+            if var value = second, value.isDynamic {
+                try b.core.store(&value)
+                value.ivpJointVelocity = preserveSI ? b.core.velocity : nil
+                bodies[j] = value
+            }
         }
         // IVP_Controller_Manager::announce_controller_to_environment
         // appends the attached unit to the reference unit. In a rebuild,
@@ -354,7 +495,12 @@ extension SourceSwiftDynamics {
                     if try Self.weld(&a,&b,state,dt:dt) { broken.append(c.id) }
                 }
             } else if var state = joints[c.id] {
-                try run(c.a,c.b) { a,b in
+                let preserveSI: Bool
+                switch state.creation.kind {
+                case .pulley, .slider: preserveSI = true
+                default: preserveSI = false
+                }
+                try run(c.a,c.b,preserveSI:preserveSI) { a,b in
                     if try Self.joint(&a,&b,&state,dt:dt) { broken.append(c.id) }
                 }
                 joints[c.id] = state

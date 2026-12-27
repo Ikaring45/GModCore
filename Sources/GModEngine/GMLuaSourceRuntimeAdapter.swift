@@ -741,6 +741,9 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
                 switch weld?.constraintType {
                 case "Ballsocket": kind = .ballSocket
                 case "Axis": kind = .hinge
+                case "Pulley": kind = .pulley
+                case "Slider": kind = .slider
+                case "AdvBallsocket": kind = .advancedBallSocket
                 case .none: kind = .length
                 default: kind = .fixed
                 }

@@ -257,7 +257,13 @@ extension SourceSwiftDynamics {
         // IVP_U_Point accumulates displacement in double precision. Keep
         // the fractional remainder even when the Source snapshot is Float.
         let v = b.linearVelocity
-        let displacement = SIMD3<Double>(Double(v.x),Double(v.y),Double(v.z)) * Double(dt)
+        let displacement: SIMD3<Double>
+        if controlled, let si = b.ivpJointVelocity, si / Self.inch == v {
+            displacement = SIMD3<Double>(Double(si.x),Double(si.y),Double(si.z)) * (Double(dt) / 0.0254)
+        } else {
+            b.ivpJointVelocity = nil
+            displacement = SIMD3<Double>(Double(v.x),Double(v.y),Double(v.z)) * Double(dt)
+        }
         let timePoint = exact + displacement * Double(Self.sample)
         let sampleCenter = V(Float(timePoint.x), Float(timePoint.y), Float(timePoint.z))
         let local = b.massProperties.massCenterLocal

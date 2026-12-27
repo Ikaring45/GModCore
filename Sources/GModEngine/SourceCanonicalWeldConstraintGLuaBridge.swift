@@ -233,7 +233,8 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
             constraintTable = LuaTable()
         }
 
-        let functions: [JointFunction] = supportsJointConstraints ? [.weld, .socket, .axis] : [.weld]
+        let functions: [JointFunction] = supportsJointConstraints
+            ? [.weld, .socket, .axis, .pulley, .slider, .advanced] : [.weld]
         for function in functions {
             try state.setRawTableValue(
                 native("constraint.\(function.rawValue)") { [self] arguments in
@@ -307,13 +308,29 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
         )
     }
 
-    private func isZero(_ value: LuaValue) -> Bool {
-        if case .number(0) = value { return true }
-        return false
+    private func jointFlag(_ args: [LuaValue], _ index: Int) -> Bool? {
+        guard args.indices.contains(index) else { return false }
+        switch args[index] {
+        case .nilValue: return false
+        case let .boolean(on): return on
+        case let .number(n) where n.isFinite: return n > 0
+        default: return nil
+        }
     }
 
     private enum JointFunction: String {
         case weld = "Weld", socket = "Ballsocket", axis = "Axis"
+        case pulley = "Pulley", slider = "Slider", advanced = "AdvBallsocket"
+
+        var minimumArguments: Int {
+            switch self {
+            case .weld: return 4
+            case .socket: return 5
+            case .axis, .slider: return 6
+            case .pulley: return 8
+            case .advanced: return 14
+            }
+        }
     }
 
     private func vector(_ value: LuaValue, _ name: String) -> SourceVector3? {
@@ -323,15 +340,80 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
         return p.lengthSquared.isFinite ? p : nil
     }
 
+    private struct Mechanism {
+        let kind: SourcePhysicsJointKind
+        let localA: SourceVector3
+        let localB: SourceVector3
+        var noCollide = false
+        var fields: [(String, LuaValue)]
+    }
+
+    private func mechanism(_ function: JointFunction, _ args: [LuaValue],
+                           _ a: SourceEntityTransform, _ b: SourceEntityTransform) -> Mechanism? {
+        guard let localA = vector(args[4], function.rawValue),
+              let localB = vector(args[5], function.rawValue) else { return nil }
+        let start = a.transformPointFromLocal(localA)
+        let end = b.transformPointFromLocal(localB)
+        func optional(_ index: Int) -> LuaValue { args.indices.contains(index) ? args[index] : .nilValue }
+        func visual(_ index: Int) -> [(String, LuaValue)] {
+            [("width", optional(index)), ("material", optional(index + 1)), ("color", optional(index + 2)),
+             ("RopeRenderAvailable", .boolean(false))]
+        }
+        let positions = [("LPos1", args[4]), ("LPos2", args[5])]
+        switch function {
+        case .slider:
+            let line = end - start
+            guard line.lengthSquared.isFinite, line.lengthSquared > 1e-12 else { return nil }
+            return Mechanism(kind: .slider(referenceAxis: a.inverseTransformDirectionToLocal(line)),
+                             localA: localA, localB: localB, fields: positions + visual(6))
+        case .pulley:
+            guard let first = vector(args[6], function.rawValue),
+                  let second = vector(args[7], function.rawValue) else { return nil }
+            let total = (first - start).lengthSquared.squareRoot() + (second - end).lengthSquared.squareRoot()
+            guard total.isFinite else { return nil }
+            // The Lua test is 'if rigid then', so a numeric zero is truthy.
+            let rigid = !acceptsDisabledFlag(args, index: 9)
+            let fields = [("Ent4", args[1]), ("Bone4", args[3]), ("LPos1", args[4]),
+                          ("LPos4", args[5]), ("WPos2", args[6]), ("WPos3", args[7]), ("rigid", optional(9))]
+            return Mechanism(kind: .pulley(referencePulley: first, attachedPulley: second,
+                                           totalLength: total, isRigid: rigid),
+                             localA: localA, localB: localB, fields: fields + visual(10))
+        case .advanced:
+            func triple(_ index: Int, optionalFriction: Bool = false) -> SourceVector3? {
+                var values = [Float]()
+                for i in index..<(index + 3) {
+                    if optionalFriction && optional(i).isNil { values.append(0); continue }
+                    guard case let .number(value) = optional(i), Float(value).isFinite else { return nil }
+                    values.append(Float(value))
+                }
+                return SourceVector3(values[0], values[1], values[2])
+            }
+            guard authoredLimit(args, at: 7) != nil, let low = triple(8), let high = triple(11),
+                  let friction = triple(14, optionalFriction: true),
+                  let rotate = jointFlag(args, 17), let suppress = jointFlag(args, 18),
+                  let params = try? SourcePhysicsAdvancedBallSocketParameters(
+                    minimumDegrees: low, maximumDegrees: high, friction: friction, onlyRotation: rotate)
+            else { return nil }
+            let keys = ["torquelimit", "xmin", "ymin", "zmin", "xmax", "ymax", "zmax",
+                        "xfric", "yfric", "zfric", "onlyrotation", "nocollide"]
+            // The helper entity is spawned at WPos1. LPos2 survives in the duplicator table.
+            return Mechanism(kind: .advancedBallSocket(params), localA: localA,
+                             localB: b.inverseTransformPointToLocal(start), noCollide: suppress,
+                             fields: positions + keys.enumerated().map { ($0.element, optional(7 + $0.offset)) })
+        default: return nil
+        }
+    }
+
     private func create(_ function: JointFunction, arguments: [LuaValue]) throws -> [LuaValue] {
-        let minimum = function == .weld ? 4 : function == .socket ? 5 : 6
+        let minimum = function.minimumArguments
+        let forceIndex = function == .advanced ? 6 : minimum
         guard arguments.count >= minimum,
               let firstEntity = canonicalSnapshot(arguments[0]),
               let secondEntity = canonicalSnapshot(arguments[1]),
               firstEntity.identity != secondEntity.identity,
               let firstSolid = exactNonNegativeInteger(arguments[2]),
               let secondSolid = exactNonNegativeInteger(arguments[3]),
-              let forceLimit = authoredLimit(arguments, at: minimum),
+              let forceLimit = function == .slider ? Float(0) : authoredLimit(arguments, at: forceIndex),
               let physicsHost = physicsHost.value,
               let entityHost = entityHost.value,
               let commandQueue = commandQueue.value else { return [.boolean(false)] }
@@ -361,13 +443,28 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
                 .createFixed(try .init(constraintID: id, referenceBodyID: secondBodyID,
                     attachedBodyID: firstBodyID, forceLimitKilogramInchesPerSecond: forceLimit * scale))
             }
+        } else if function == .slider || function == .pulley || function == .advanced {
+            guard let joint = mechanism(function, arguments, a, b) else { return [.boolean(false)] }
+            fields = joint.fields
+            // CRagdollConstraint reads angular stops and friction but never calls GetBreakParams.
+            let load = function == .pulley ? forceLimit * scale : 0
+            build = { id in
+                .createJoint(try .init(constraintID: id,
+                    reference: .init(bodyID: firstBodyID, kind: firstEntity.kind == .world ? .staticWorld : .body,
+                                     localAnchor: joint.localA),
+                    attached: .init(bodyID: secondBodyID, kind: secondEntity.kind == .world ? .staticWorld : .body,
+                                    localAnchor: joint.localB),
+                    kind: joint.kind, forceLimitKilogramInchesPerSecond: load,
+                    disableCollisions: joint.noCollide))
+            }
         } else {
             let pivot = function == .axis
             let flag = pivot ? 9 : 7
             guard let local = vector(arguments[4], function.rawValue),
                   let torque = authoredLimit(arguments, at: minimum + 1),
-                  acceptsDisabledFlag(arguments, index: flag) || isZero(arguments[flag])
+                  let suppress = jointFlag(arguments, flag)
             else { return [.boolean(false)] }
+            if arguments.indices.contains(flag) { fields.append(("nocollide", arguments[flag])) }
             let localA, localB: SourceVector3
             let kind: SourcePhysicsJointKind
             let friction: Float
@@ -414,7 +511,8 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
                                     localAnchor: localB),
                     kind: kind, forceLimitKilogramInchesPerSecond: forceLimit * scale,
                     // CPhysBallSocket clears the torque channel after GetBreakParams.
-                    torqueLimitKilogramMetersSquaredDegreesPerSecond: pivot ? torque * scale : 0, friction: friction))
+                    torqueLimitKilogramMetersSquaredDegreesPerSecond: pivot ? torque * scale : 0,
+                    friction: friction, disableCollisions: suppress))
             }
         }
 
@@ -481,7 +579,12 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
                 secondBone: secondSolid
             )
             store.insert(binding)
-            return [luaConstraint]
+            // Preserve Lua result counts even without a keyframe_rope renderer.
+            switch function {
+            case .pulley: return [luaConstraint, .nilValue, .nilValue, .nilValue]
+            case .slider: return [luaConstraint, .nilValue]
+            default: return [luaConstraint]
+            }
         } catch {
             if !queuedCommands.isEmpty {
                 commandQueue.rollbackCanonicalPhysicsConstraintCommands(

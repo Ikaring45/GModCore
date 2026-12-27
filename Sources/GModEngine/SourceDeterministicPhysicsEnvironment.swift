@@ -345,6 +345,9 @@ public final class SourceDeterministicPhysicsEnvironment:
         var ivpNeighbours = Set<SourcePhysicsBodyID>()
         var ivpFriction: [SourcePhysicsBodyID:[SourceSwiftDynamics.ContactMemory]] = [:]
         var ivpPhase: SourceIVPPhase?
+        // Preserve the last joint velocity in IVP metres/s while the
+        // corresponding Source velocity has not been overwritten.
+        var ivpJointVelocity: SourceVector3?
         var ivpDrag: SourceSwiftDynamics.DragBasis?
         #endif
 
@@ -387,7 +390,13 @@ public final class SourceDeterministicPhysicsEnvironment:
     struct JointConstraintState: Equatable {
         let creationSequence: UInt64
         let creation: SourcePhysicsJointConstraintCreationCommand
+        let relativePose: SourcePhysicsFixedConstraintPose
+        let creationReferenceRotation: SourcePhysicsConstraintQuaternion
         var motorReference: Float = 0
+        var angularReference: SourceVector3 = .zero
+        #if !canImport(PADIVP)
+        var advancedBlueprint: SourcePhysicsAdvancedBallSocketBlueprint?
+        #endif
         var constraintID: SourcePhysicsConstraintID { creation.constraintID }
     }
 
@@ -1095,17 +1104,33 @@ public final class SourceDeterministicPhysicsEnvironment:
                 guard !candidateRetiredConstraintIDs.contains(creation.constraintID) else {
                     throw Error.retiredConstraint(creation.constraintID)
                 }
+                let reference = try constraintEndpointTransform(creation.reference,
+                    constraintID: creation.constraintID, bodies: candidateBodies)
+                let attached = try constraintEndpointTransform(creation.attached,
+                    constraintID: creation.constraintID, bodies: candidateBodies)
                 for endpoint in [creation.reference, creation.attached] {
-                    _ = try constraintEndpointTransform(endpoint, constraintID: creation.constraintID,
-                                                        bodies: candidateBodies)
                     if var b = candidateBodies[endpoint.bodyID] {
                         wake(&b)
                         candidateBodies[endpoint.bodyID] = b
                     }
                 }
-                candidateJointConstraints[creation.constraintID] = JointConstraintState(
-                    creationSequence: command.sequence, creation: creation
-                )
+                let pose = SourcePhysicsFixedConstraintPose(reference: reference, attached: attached)
+                var joint = JointConstraintState(creationSequence: command.sequence, creation: creation,
+                    relativePose: pose, creationReferenceRotation: .init(reference.angles))
+                if case let .slider(axis, _, _) = creation.kind {
+                    // hk_Prismatic_Constraint initializes the stored drive target
+                    // with the local offset, before rotating it at each PSI.
+                    let delta = attached.origin - reference.origin - pose.attachedOriginInReference
+                    joint.motorReference = delta.dot(reference.transformDirectionFromLocal(axis)) * 0.0254
+                }
+                #if !canImport(PADIVP)
+                if case let .advancedBallSocket(params) = creation.kind {
+                    joint.advancedBlueprint = SourceSwiftDynamics.advancedBlueprint(
+                        candidateBodies[creation.reference.bodyID], candidateBodies[creation.attached.bodyID],
+                        state: joint, params: params)
+                }
+                #endif
+                candidateJointConstraints[creation.constraintID] = joint
 
             case let .createNoCollideConstraint(creation):
                 guard candidateFixedConstraints[creation.constraintID] == nil,
@@ -1459,6 +1484,17 @@ public final class SourceDeterministicPhysicsEnvironment:
         return contacts
     }
 
+    private func collisionExclusions(
+        _ explicit: [SourcePhysicsConstraintID: NoCollideConstraintState],
+        _ joints: [SourcePhysicsConstraintID: JointConstraintState]
+    ) -> Set<BodyPair> {
+        var pairs = Set(explicit.values.map { BodyPair($0.creation.firstBodyID,$0.creation.secondBodyID) })
+        for joint in joints.values where joint.creation.disableCollisions {
+            pairs.insert(BodyPair(joint.creation.reference.bodyID, joint.creation.attached.bodyID))
+        }
+        return pairs
+    }
+
     private func simulateSubstep(
         bodies: inout [SourcePhysicsBodyID: BodyState],
         fixedConstraints: inout [
@@ -1508,7 +1544,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         }
         #endif
         #if !canImport(PADIVP)
-        let excluded = Set(noCollideConstraints.values.map { BodyPair($0.creation.firstBodyID,$0.creation.secondBodyID) })
+        let excluded = collisionExclusions(noCollideConstraints, jointConstraints)
         if ivp != nil {
             for id in orderedIDs {
                 guard var b = bodies[id], let phase = b.ivpPhase, let pending = phase.pending else { continue }
@@ -1596,6 +1632,8 @@ public final class SourceDeterministicPhysicsEnvironment:
         let before = ivp != nil && bodies.count > 1 ? bodies : [:]
         var resolvedFaces = [SourcePhysicsBodyID: [Contact]]()
         #endif
+        // A broken link may have restored collisions during this PSI.
+        let excludedPairs = collisionExclusions(noCollideConstraints, jointConstraints)
         var continuousContacts: [Contact] = []
 
         for bodyID in orderedIDs {
@@ -1610,8 +1648,12 @@ public final class SourceDeterministicPhysicsEnvironment:
                 guard body.isMotionEnabled else { break }
                 integratePose(&body, delta: delta)
             case .dynamicBody:
+                let hitsWorld = body.isCollisionEnabled && !(staticCollisionScene.map {
+                    excludedPairs.contains(BodyPair($0.bodyID,bodyID))
+                } ?? false)
                 #if !canImport(PADIVP)
-                if body.isSleeping, !body.ivpAnchors.isEmpty, body.isCollisionEnabled,
+                if !hitsWorld { body.ivpAnchors = [] }
+                if body.isSleeping, !body.ivpAnchors.isEmpty, hitsWorld,
                    let scene = staticCollisionScene {
                     resolvedFaces[bodyID] = body.ivpAnchors.map { anchor in
                         let p = body.worldMassCenter + body.transform.transformDirectionFromLocal(anchor.arm)
@@ -1665,12 +1707,12 @@ public final class SourceDeterministicPhysicsEnvironment:
                 if let ivp {
                     try ivp.advanceCore(&body, dt: delta, bodies: bodies, controlled:controlled.contains(bodyID))
                     if coupled.contains(bodyID) {
-                        planes[bodyID] = contactPlanes(body,previous:initialBody)
+                        planes[bodyID] = hitsWorld ? contactPlanes(body,previous:initialBody) : []
                         body.simulationTick = simulationTick
                         bodies[bodyID] = body
                         continue
                     }
-                    if body.isCollisionEnabled, let hits = try integrateWorldFaces(&body, previous:initialBody, dt:delta) {
+                    if hitsWorld, let hits = try integrateWorldFaces(&body, previous:initialBody, dt:delta) {
                         resolvedFaces[bodyID] = hits
                         body.simulationTick = simulationTick
                         bodies[bodyID] = body
@@ -1682,7 +1724,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                 #else
                 integrateReplay(&body, dt: delta)
                 #endif
-                if body.isCollisionEnabled,
+                if hitsWorld,
                    let contact = try continuousStaticContact(
                        body: body,
                        startTransform: startTransform
@@ -1697,12 +1739,6 @@ public final class SourceDeterministicPhysicsEnvironment:
 
         var supportedBodies = Set<SourcePhysicsBodyID>()
         var firstIterationContacts: [Contact] = []
-        let excludedPairs = Set(noCollideConstraints.values.map {
-            BodyPair(
-                $0.creation.firstBodyID,
-                $0.creation.secondBodyID
-            )
-        })
         #if !canImport(PADIVP)
         var impactPairs = [Contact]()
         let shared = Set(bridges.map { BodyPair($0.a,$0.b) })
@@ -2755,6 +2791,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                 guard let body = bodies[bodyID],
                       body.isDynamic,
                       body.isCollisionEnabled,
+                      !excludedPairs.contains(BodyPair(scene.bodyID,bodyID)),
                       let bodyShape = shapes[bodyID],
                       sceneShape.bounds.expanded(collisionGap).intersects(bodyShape.bounds),
                       let sceneContact = staticSceneContact(

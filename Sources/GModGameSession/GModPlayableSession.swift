@@ -2092,7 +2092,7 @@ public final class GModPlayableSession {
                     wave = try? constraintSoundCatalog.sound(named: name)?.waves.randomElement()
                 }
             } else if configuration.useDefaultConstraintSounds {
-                wave = event.kind == .length ? GModConstraintSound.rope : GModConstraintSound.weld
+                wave = (event.kind == .length || event.kind == .pulley) ? GModConstraintSound.rope : GModConstraintSound.weld
             } else {
                 wave = nil
             }

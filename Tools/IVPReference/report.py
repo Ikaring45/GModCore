@@ -1,10 +1,16 @@
 """Render the paired IVP traces as a self-contained, offline Japanese report."""
+import csv
+import math
 import json
 import base64
 import argparse
 from pathlib import Path
 from compare import samples, rotation
 
+MECHANISMS = ["剛性ロープ", "張りが緩むとき", "たるみ 6 インチ", "滑車比 2", "偏心した支点", "質量差と重力",
+              "直線運動", "移動範囲 −3 ～ +5", "摩擦 50", "モーター駆動", "斜めの軸", "終端とモーター",
+              "広い可動域", "各軸の角度制限", "回転のみ", "中心角のずれ", "X 軸を固定", "3 軸の摩擦",
+              "1 軸ヒンジへの変換", "滑車とスライダー", "球関節と滑車", "3 種類を逆順に接続"]
 COUPLED = ["両側から同時に衝突", "左右を入れ替え", "右が 0.001 インチ遠い", "右が 0.001 インチ近い",
            "四方向からの衝突", "横から板に衝突", "上から板に衝突", "球関節", "ヒンジ", "固定支点からの振り子",
            "球関節とヒンジ", "斜めの軸", "ヒンジ・ロープ・球関節", "ヒンジの摩擦 0.02", "ヒンジの摩擦 1.5",
@@ -51,6 +57,31 @@ def add_baseline(entry, previous, native):
         for key,values in row.items():
             values.append(rotation(native[i,j],old) if key=="rotation" else old[key])
 
+def condition_summary(folder, entries):
+    """Report per-scene maxima, counting a contact discrepancy once per step."""
+    conditions = {}
+    for entry in entries:
+        if entry["file"] in ("mechanisms-swift.csv", "coupled-swift.csv"):
+            key = (entry["file"], entry["id"] // 10)
+            conditions.setdefault(key, []).append(entry)
+    with (folder / "conditions.csv").open("w", newline="", encoding="utf-8-sig") as out:
+        writer = csv.writer(out)
+        writer.writerow(["file", "scene", "group", "name", "bodies", "steps", "samples",
+                         "max_position_in", "max_velocity_in_s", "max_spin_deg_s", "max_angle_deg",
+                         "contact_mismatch_steps", "sleep_mismatch_samples"])
+        for (name, scene), bodies in conditions.items():
+            first = bodies[0]
+            rows = [r for item in bodies for r in item["rows"]]
+            def maximum(prefix):
+                return max(math.dist([r[prefix+k][0] for k in "xyz"],
+                                     [r[prefix+k][1] for k in "xyz"]) for r in rows)
+            contacts = sum(r["contacts"][0] != r["contacts"][1] for r in first["rows"])
+            sleeps = sum(r["sleep"][0] != r["sleep"][1] for r in rows)
+            writer.writerow([name, scene, first["group"], first["name"].split(" ・ ")[0],
+                             len(bodies), len(first["rows"]), len(rows),
+                             *[f"{maximum(k):.9g}" for k in "pvw"],
+                             f"{max(r['rotation'][1] for r in rows):.9g}", contacts, sleeps])
+
 def render(folder, baseline=None, impacts=None, sounds=None):
     sets = []
     for label,groupIDs in [("同時多点接触",range(7)),("球関節とヒンジ",range(7,18))]:
@@ -63,6 +94,11 @@ def render(folder, baseline=None, impacts=None, sounds=None):
             i = entry["id"]
             if i < 70:
                 add_baseline(entry,previous,native)
+    for label, indices in [("滑車",range(6)), ("スライダー",range(6,12)),
+                           ("AdvBallsocket",range(12,19)), ("複合拘束",range(19,22))]:
+        sets += group(folder,"mechanisms","mechanisms-swift",label,
+                      {10*i+k:f"{MECHANISMS[i]} ・ 物体 {k+1}" for i in indices
+                       for k in range(2 if i<19 else (4 if i==21 else 3))},60,subset=True)
     order = [8,7,9,6,0,1,2,3,4,5,10,11,12,13,14,15]
     edges = group(folder,"limits","limits-swift","破断と回転接触",
                  {2*i+k+(i==15):f"{LIMITS[i]} ・ 物体 {k+1}" for i in order for k in range(3 if i>=14 else 2)},60)
@@ -86,6 +122,7 @@ def render(folder, baseline=None, impacts=None, sounds=None):
                   {i:["高速","低速","回転"][i//2]+" ・ 物体 "+str(1+i%2) for i in range(6)},24)
     sets += group(folder,"joint","joint-swift","関節",{i:f"条件 {i}" for i in range(3)},40)
     sets += group(folder,"reference","swift","単体",FREE,160)
+    condition_summary(folder,sets)
     payload = json.dumps(sets,ensure_ascii=False,allow_nan=False,separators=(",",":"))
     output = folder/"trajectories.html"
     preview = ""
@@ -111,7 +148,7 @@ label,footer{font-size:13px}select{display:block;font:inherit;font-size:16px;bor
 .metrics{margin:20px 0;gap:8px}.metrics div{background:#eff4fa;border-radius:9px;flex:1 1 175px;padding:12px;color:#354e69;font-size:13px}
 strong{display:block;font-size:clamp(18px,3vw,24px);letter-spacing:-.03em;color:#0f233d;margin-top:3px}
 .legend{font-size:14px;justify-content:space-between;margin-top:10px;align-items:center}
-#old{color:#694293}#overlay{display:block;margin-bottom:10px}#overlay[hidden]{display:none}#compare{width:auto;margin:0 6px 0 0;vertical-align:middle}#native{color:#1152bc}#swift{color:#ac4407}#diff{color:#006458}
+#old{color:#694293}#overlay,#range{display:block;margin-bottom:10px}#overlay[hidden],#range[hidden]{display:none}#compare,#early{width:auto;margin:0 6px 0 0;vertical-align:middle}#native{color:#1152bc}#swift{color:#ac4407}#diff{color:#006458}
 main{font-variant-numeric:tabular-nums}canvas{display:block;width:100%;height:265px;touch-action:pan-y}
 input{width:100%;margin:7px 0 13px;accent-color:#154ca1}#step{font-weight:650}
 footer{margin-top:14px;overflow-wrap:anywhere} @media(max-width:540px){section{padding:12px}.metrics div{flex:1 1 144px;min-width:0}.metrics div:last-child{flex-basis:100%}}
@@ -126,13 +163,17 @@ audio{display:block;width:100%;margin-top:5px}
 <label>条件と物体<select id="case"></select></label>
 <label>表示する値<select id="metric"></select></label>
 </div><div class="metrics"><div>最大位置差（インチ）<strong id="position"></strong></div><div>最大速度差（インチ毎秒）<strong id="velocity"></strong></div><div><span id="event"></span>（C++ / Swift）<strong id="sleep"></strong></div></div>
+<label id="range" hidden><input type="checkbox" id="early" checked>衝突直後の 6 ステップを拡大</label>
 <label id="overlay" hidden><input type="checkbox" id="compare" checked>修正前の Swift 版を重ねる（紫の点線）</label>
 <div class="legend"><b id="native"></b><b id="swift"></b><b id="old" hidden></b><b id="diff"></b></div>
 <canvas aria-label="2つの時系列の折れ線グラフ" id="chart"></canvas>
 <label for="slider" id="step"></label>
 <input type="range" min="1" step="1" id="slider">
-<footer id="meta"></footer><footer id="mismatch" hidden></footer></section>
-<p>横軸はステップ数です。スライダーを動かすと各時点の値を読めます。青い実線は手元の C++ 版、橙色の破線は Swift 版です。姿勢差は四元数から求めた相対角で、青線は基準の 0 度です。位置差と速度差は 3 軸を合わせた距離です。</p>
+<footer id="meta"></footer><footer id="mismatch" hidden></footer>
+<details id="paths" hidden><summary>同じ場面の全物体の軌跡を表示</summary>
+<canvas aria-label="剛体の中心座標を平面に投影した軌跡" id="map"></canvas>
+<small id="projection"></small></details></section>
+<p>横軸はステップ数です。最大差は選択した物体の全ステップで集計しています。スライダーを動かすと各時点の値を読めます。青い実線は手元の C++ 版、橙色の破線は Swift 版です。姿勢差は四元数から求めた相対角で、青線は基準の 0 度です。位置差と速度差は 3 軸を合わせた距離です。</p>
 __AUDIO__
 <footer>Windows 上で同じ初期条件から比較しました。車両の軌跡は試験用の車体を使っています。実モデルの走行試験と iPad 実機の動作確認は別項目です。</footer>
 </main><script>
@@ -149,6 +190,8 @@ function difference(row,field){return Math.hypot(...["x","y","z"].map(k=>row[fie
 function refresh(){
  const trace=traces[Number(c.value)];series=trace.rows;
  el("overlay").hidden=series[0].pz.length<3;
+ el("range").hidden=trace.group!=="同時多点接触";
+ el("paths").hidden=!(trace.file==="coupled-swift.csv" || trace.file==="mechanisms-swift.csv");
  const options=Object.entries(metrics).filter(([k])=>k in series[0]);
  const prior=m.value;fill(m,options);if(prior in series[0])m.value=prior;
  const pos=series.map(r=>difference(r,"p")), speed=series.map(r=>difference(r,"v"));
@@ -160,22 +203,67 @@ function refresh(){
  if(isLimit && prior==="pz")m.value=trace.id>=24&&trace.id<=27?"wx":"vx";
  el("meta").textContent=trace.file+"　条件 "+trace.id+"　"+series.length+" ステップ";
  const changed=series.flatMap((r,i)=>r.contacts && r.contacts[0]!==r.contacts[1]?[i+1]:[]);
- el("mismatch").hidden=!changed.length;
+ el("mismatch").hidden=!changed.length && trace.group!=="同時多点接触";
+ if(!changed.length && trace.group==="同時多点接触")
+  el("mismatch").textContent=series.length+" ステップすべてで接触点数が一致しました。位置差と姿勢差は個別に確認できます。";
  if(changed.length){
   const at=changed[0],counts=series[at-1].contacts;
   el("mismatch").textContent="接触点数が "+changed.length+" ステップで異なります。最初の差はステップ "+at+" で、C++ が "+counts[0]+" 点、Swift が "+counts[1]+" 点です。";
  }
- slider.max=series.length;slider.value=1+pos.indexOf(Math.max(...pos));draw()
+ slider.max=series.length;slider.value=1+pos.indexOf(Math.max(...pos));
+ if(!el("range").hidden && el("early").checked)slider.value=changed[0]||1;
+ draw()
 }
 function category(){
  const list=traces.map((t,i)=>[i,t.name,t.group]).filter(t=>t[2]===g.value);fill(c,list);
  if(g.value==="連成・拘束")c.value=list[2][0];
+ if(g.value==="同時多点接触")c.value=list.find(([i])=>traces[i].id===43)[0];
  refresh();
- m.value=g.value==="同時多点接触" ? "px" : "pz";draw()
+ m.value=({"同時多点接触":"contacts","スライダー":"px","AdvBallsocket":"wz"})[g.value] || "pz";
+ draw()
 }
+function plotCenters(idx,limit,overlay){
+ const area=el("paths");
+ if(area.hidden || !area.open)return;
+ const trace=traces[Number(c.value)],scene=Math.floor(trace.id/10);
+ const bodies=traces.filter(t=>t.file===trace.file && Math.floor(t.id/10)===scene);
+ const xy=trace.file==="coupled-swift.csv"?scene!==6:scene>=6&&scene<19;
+ const yKey=xy?"py":"pz", canvas=el("map"),ctx=canvas.getContext("2d");
+ const w=canvas.clientWidth,h=canvas.clientHeight,r=window.devicePixelRatio||1;
+ canvas.width=w*r;canvas.height=h*r;ctx.scale(r,r);
+ const order=overlay?[2,0,1]:[0,1];
+ const points=bodies.flatMap(t=>t.rows.slice(0,limit));
+ const bounds=k=>{
+  const values=points.flatMap(row=>order.map(n=>row[k][n]));
+  return [Math.min(...values),Math.max(...values)]
+ };
+ const [x0,x1]=bounds("px"),[y0,y1]=bounds(yKey);
+ const scale=Math.min((w-56)/Math.max(1,x1-x0),(h-56)/Math.max(1,y1-y0));
+ const X=x=>w/2+(x-(x0+x1)/2)*scale,Y=y=>h/2-(y-(y0+y1)/2)*scale;
+ const unit=Math.pow(2,Math.floor(Math.log2(60/scale)));
+ ctx.font="12px system-ui";ctx.fillStyle="#536781";
+ ctx.fillRect(3,h-18,unit*scale,1.5);ctx.fillText(unit+" in",3,h-24);
+ for(const n of order)for(const t of bodies){
+  const selected=t===trace, row=t.rows[idx], x=X(row.px[n]),y=Y(row[yKey][n]);
+  ctx.strokeStyle=ctx.fillStyle=colors[n];ctx.lineWidth=selected?2.5:1.5;
+  ctx.globalAlpha=selected?1:0.7;ctx.setLineDash([[],[5,3],[2,4]][n]);
+  ctx.beginPath();for(const v of t.rows.slice(0,limit))ctx.lineTo(X(v.px[n]),Y(v[yKey][n]));ctx.stroke();
+  ctx.setLineDash([]);ctx.beginPath();ctx.arc(x,y,(n===0?5:n===1?3:4)+(selected?2:0),0,Math.PI*2);ctx.fill()
+ }
+ ctx.globalAlpha=1;
+ for(const t of bodies){
+  const row=t.rows[idx],x=X(row.px[1]),y=Y(row[yKey][1]);
+  ctx.fillStyle="#142941";ctx.font=(t===trace?"bold ":"")+"13px system-ui";
+  ctx.fillText(t.id%10+1,x+9,y-6)
+ }
+ el("projection").textContent=(xy?"上面 X–Y":"側面 X–Z")+"　点はステップ "+(idx+1)+" の中心位置、数字は物体番号。太線が選択中の物体です。"
+}
+el("paths").ontoggle=draw;
 function draw(){
  const overlay=!el("overlay").hidden && el("compare").checked;
- const idx=Number(slider.value)-1, values=series.map(r=>r[m.value].slice(0,overlay?3:2)), now=values[idx];
+ const limit=!el("range").hidden && el("early").checked?6:series.length;
+ slider.max=limit;
+ const idx=Number(slider.value)-1, values=series.slice(0,limit).map(r=>r[m.value].slice(0,overlay?3:2)), now=values[idx];
  el("old").hidden=!overlay;
  el("old").textContent=overlay?"修正前　"+fmt(now[2]):"";
  const w=chart.clientWidth,h=chart.clientHeight,ratio=window.devicePixelRatio||1;
@@ -183,7 +271,7 @@ function draw(){
  const ctx=chart.getContext("2d");ctx.scale(ratio,ratio);
  let min=Math.min(...values.flat()),max=Math.max(...values.flat());
  if(max===min){max+=.5;min-=.5}
- const X=i=>70+i*(w-85)/(series.length-1), Y=v=>h-29-(v-min)*(h-52)/(max-min);
+ const X=i=>70+i*(w-85)/(limit-1), Y=v=>h-29-(v-min)*(h-52)/(max-min);
  ctx.font="12px system-ui";ctx.fillStyle="#536781";ctx.lineWidth=1;
  for(let i=0;i<=4;i++){
   const y=min+(max-min)*i/4;
@@ -191,7 +279,7 @@ function draw(){
   ctx.fillText(Number(y.toPrecision(5)),0,Y(y)+4,65)
  }
  ctx.textAlign="center";
- for(let i=0;i<=4;i++){const at=Math.round((series.length-1)*i/4);ctx.fillText(at+1,X(at),h-6)}
+ const ticks=limit===6?5:4;for(let i=0;i<=ticks;i++){const at=Math.round((limit-1)*i/ticks);ctx.fillText(at+1,X(at),h-6)}
  for(const n of (overlay?[2,0,1]:[0,1])){
   ctx.lineWidth=2.4;ctx.strokeStyle=colors[n];ctx.setLineDash([[],[6,4],[2,4]][n]);ctx.beginPath();
   values.forEach((r,i)=>{if(i&&["sleep","contacts","gear","broken"].includes(m.value))ctx.lineTo(X(i),Y(values[i-1][n]));ctx.lineTo(X(i),Y(r[n]))});ctx.stroke()
@@ -200,11 +288,13 @@ function draw(){
  now.forEach((v,n)=>{ctx.fillStyle=colors[n];ctx.beginPath();ctx.arc(X(idx),Y(v),n?3:5,0,2*Math.PI);ctx.fill()});
  el("native").textContent="C++　"+fmt(now[0]);el("swift").textContent="Swift　"+fmt(now[1]);
  el("diff").textContent="C++ と Swift の差　"+fmt(Math.abs(now[1]-now[0]));
+ plotCenters(idx,limit,overlay);
  el("step").textContent="ステップ "+(idx+1)+" / "+series.length+"　"+((idx+1)*15)+" ms";
 }
 el("summary").textContent=traces.reduce((n,t)=>n+t.rows.length,0).toLocaleString("ja-JP")+" サンプル　"+traces.length+" 本の軌跡　1 ステップ 15 ms";
 fill(g,groups.map(x=>[x,x]));g.onchange=category;c.onchange=refresh;el("compare").onchange=draw;m.onchange=draw;slider.oninput=draw;
-chart.onpointerdown=e=>{slider.value=Math.round(1+(series.length-1)*(e.offsetX-70)/(chart.clientWidth-85));draw()};
+el("early").onchange=draw;
+chart.onpointerdown=e=>{slider.value=Math.round(1+(Number(slider.max)-1)*(e.offsetX-70)/(chart.clientWidth-85));draw()};
 window.addEventListener("resize",draw);category();
 </script></body></html>"""
 

@@ -7,7 +7,8 @@ final class SourceSwiftIVPJointTests: XCTestCase {
     private typealias Body = SourcePhysicsBodyCreationCommand
     private typealias Joint = SourcePhysicsJointConstraintCreationCommand
 
-    private func body(_ number: Int, at x: Float, speed: Float, mass: Float, spin: Float = 0) throws -> Body {
+    private func body(_ number: Int, at x: Float, speed: Float, mass: Float, spin: Float = 0,
+                      collisions: Bool = false) throws -> Body {
         let vertices = [SourceVector3(1,1,1), .init(-1,-1,1), .init(-1,1,-1), .init(1,-1,-1)]
         let faces = [(0,2,1), (0,1,3), (0,3,2), (1,2,3)]
         let part = try SourcePhysicsMeshPartSnapshot(vertices: vertices, triangles: faces.map {
@@ -20,22 +21,24 @@ final class SourceSwiftIVPJointTests: XCTestCase {
             massProperties: .init(massKilograms: mass, principalInertia: .init(1,1,1), massCenterLocal: .zero),
             transform: .init(origin: .init(x,0,0)), linearVelocity: .init(speed,0,0), angularVelocity: .init(spin,0,0),
             damping: .zero, motionType: .dynamicBody, materialIndex: 0,
-            isGravityEnabled: false, isCollisionEnabled: false, startsAwake: true, isDragEnabled: false
+            isGravityEnabled: false, isCollisionEnabled: collisions, startsAwake: true, isDragEnabled: false
         )
     }
 
     private func pair(_ kind: SourcePhysicsJointKind, strength: Float = 1, force: Float = 0,
                       torque: Float = 0, friction: Float = 0, stops: ClosedRange<Float>? = nil,
-                      speed: Float = 0, drive: Float = 0) throws -> (World, Body, Body, Joint) {
-        let a = try body(8, at: 0, speed: 0, mass: 4)
-        let b = try body(9, at: 0, speed: 40, mass: 4, spin: 60)
+                      speed: Float = 0, drive: Float = 0,
+                      suppressPair: Bool = false) throws -> (World, Body, Body, Joint) {
+        let a = try body(8, at: 0, speed: 0, mass: 4, collisions: suppressPair)
+        let b = try body(9, at: 0, speed: 40, mass: 4, spin: 60, collisions: suppressPair)
         let joint = try Joint(
             constraintID: .init(rawValue: 21),
             reference: .init(bodyID: a.bodyID, kind: .body, localAnchor: .zero),
             attached: .init(bodyID: b.bodyID, kind: .body, localAnchor: .zero),
             kind: kind, strength: strength, forceLimitKilogramInchesPerSecond: force,
             torqueLimitKilogramMetersSquaredDegreesPerSecond: torque, friction: friction,
-            angularLimitsDegrees: stops, motorSpeedDegreesPerSecond: speed, motorTorque: drive
+            angularLimitsDegrees: stops, motorSpeedDegreesPerSecond: speed, motorTorque: drive,
+            disableCollisions: suppressPair
         )
         let world = World(useNativeIVP: true)
         let initial = try world.execute(.init(commands: [
@@ -202,6 +205,81 @@ final class SourceSwiftIVPJointTests: XCTestCase {
         ]))) {
             XCTAssertEqual($0 as? World.Error, .duplicateConstraint(ball.constraintID))
         }
+    }
+
+    func testGearedPulleyNormalizesEachLegAndReleasesSlack() throws {
+        // Both bodies face the same guide. The second leg contributes twice
+        // its length, but each body receives the same unit-direction impulse.
+        let guide = SourceVector3(10,0,0)
+        for (rigid, force) in [(true, Float(0)), (true, 39), (false, 0)] {
+            let (world, a, b, joint) = try pair(.pulley(
+                referencePulley: guide, attachedPulley: guide,
+                totalLength: rigid ? 30 : 40, gearRatio: 2, isRigid: rigid
+            ), force: force)
+            let snapshot = try world.execute(.init(commands: [
+                .init(sequence: 4, payload: .simulate(.init(simulationTick: 1)))
+            ]))
+            let left = try XCTUnwrap(snapshot.bodies.first { $0.bodyID == a.bodyID })
+            let right = try XCTUnwrap(snapshot.bodies.first { $0.bodyID == b.bodyID })
+            let loaded = rigid && force == 0
+            XCTAssertEqual(left.linearVelocity.x, loaded ? -20 : 0, accuracy: 0.002)
+            XCTAssertEqual(right.linearVelocity.x, loaded ? 20 : 40, accuracy: 0.002)
+            XCTAssertEqual(right.angularVelocity.x, 60, accuracy: 0.002)
+            XCTAssertEqual(world.latestBrokenConstraintIDs, force > 0 ? [joint.constraintID] : [])
+        }
+        XCTAssertThrowsError(try pair(.pulley(referencePulley: guide, attachedPulley: guide,
+                                               totalLength: 30, gearRatio: 0)))
+    }
+
+    func testSliderLeavesTravelFreeAndPredictsStops() throws {
+        let axis = SourceVector3(2,0,0)
+        for stops: ClosedRange<Float>? in [nil, -1...0.3] {
+            let (world, a, b, _) = try pair(.slider(referenceAxis: axis, limits: stops))
+            let snapshot = try world.execute(.init(commands: [
+                .init(sequence: 4, payload: .simulate(.init(simulationTick: 1)))
+            ]))
+            let left = try XCTUnwrap(snapshot.bodies.first { $0.bodyID == a.bodyID })
+            let right = try XCTUnwrap(snapshot.bodies.first { $0.bodyID == b.bodyID })
+            XCTAssertEqual(left.linearVelocity.x, stops == nil ? 0 : 10, accuracy: 0.002)
+            XCTAssertEqual(right.linearVelocity.x, stops == nil ? 40 : 30, accuracy: 0.002)
+            XCTAssertEqual(left.angularVelocity.x, 30, accuracy: 0.002)
+            XCTAssertEqual(right.angularVelocity.x, 30, accuracy: 0.002)
+        }
+        XCTAssertThrowsError(try pair(.slider(referenceAxis: .zero)))
+        XCTAssertThrowsError(try pair(.slider(referenceAxis: axis, velocity: 20)))
+    }
+
+    func testSliderRunsFrictionAndMotorAtEveryHavanaPass() throws {
+        // Unwrapped joints use LCS epsilon 0.2. With a breakable wrapper
+        // the inner prismatic joint receives a factor of 1 from the world.
+        let cases: [(Float, Float, Float, Float)] = [
+            (0, 100, 0, 0.675), (1000, 100, 0, 3.375), (0, 100000, 10, 13.6)
+        ]
+        for (force, friction, velocity, expected) in cases {
+            let (world, a, _, _) = try pair(.slider(referenceAxis: .init(1,0,0), velocity: velocity),
+                                            force: force, friction: friction)
+            let snapshot = try world.execute(.init(commands: [
+                .init(sequence: 4, payload: .simulate(.init(simulationTick: 1)))
+            ]))
+            let left = try XCTUnwrap(snapshot.bodies.first { $0.bodyID == a.bodyID })
+            XCTAssertEqual(left.linearVelocity.x, expected, accuracy: 0.002)
+            XCTAssertTrue(world.latestBrokenConstraintIDs.isEmpty)
+        }
+    }
+
+    func testJointPairFilteringEndsWithItsOwner() throws {
+        let (world, _, _, joint) = try pair(.ballSocket, suppressPair: true)
+        let snapshot = try world.execute(.init(commands: [
+            .init(sequence: 4, payload: .simulate(.init(simulationTick: 1)))
+        ]))
+        XCTAssertTrue(snapshot.noCollideConstraints.isEmpty)
+        XCTAssertTrue(snapshot.jointConstraints[0].creation.disableCollisions)
+        XCTAssertEqual(world.latestDynamicBroadphaseDiagnostics.narrowphaseCandidatePairCount, 0)
+        _ = try world.execute(.init(commands: [
+            .init(sequence: 5, payload: .deleteConstraint(.init(constraintID: joint.constraintID))),
+            .init(sequence: 6, payload: .simulate(.init(simulationTick: 2)))
+        ]))
+        XCTAssertEqual(world.latestDynamicBroadphaseDiagnostics.narrowphaseCandidatePairCount, 1)
     }
 
     func testDeletionIsAtomicAndLegacyBackendRejectsJoints() throws {
