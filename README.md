@@ -1,34 +1,56 @@
 # Garry's PAD / GModCore
 
-Garry's Mod の Lua・Sandbox・Source アセットを iPad 上の Swift と Metal で動かすための実験的な互換ランタイムです。Windows エミュレーターやリモートプレイではありません。
+Garry's Mod の Lua とゲーム素材を、iPad の Swift / Metal 上で動かすための実験的な互換ランタイムです。原版の MENU / CLIENT / SERVER Lua、Derma / VGUI、Source 形式のアセットに対応する実装を進めています。
 
-原版の Lua / Derma / VGUI を動かすことを目標にしています。**開発途中であり、通常の Garry's Mod と同等に遊べる完成版ではありません。**
+<p align="center">
+  <a href="Docs/Screenshots/loading.jpg"><img src="Docs/Screenshots/loading.jpg" width="32%" alt="gm_construct を Sandbox モードで読み込んでいる画面"></a>
+  <a href="Docs/Screenshots/toolgun.jpg"><img src="Docs/Screenshots/toolgun.jpg" width="65.7%" alt="Toolgun のモデルと、左下の移動スティック、右側の操作ボタン"></a>
+</p>
 
-## [GModCore 0.1.77](https://github.com/Ikaring45/GModCore/releases/tag/0.1.77)
+**開発中の iPad 版**　左は `gm_construct` のロード画面、右は Toolgun とタッチ操作用のボタンです。画像をタップすると拡大できます。
 
-「物理」から車両やラグドールを配置できます。手元のゲームコンテンツに含まれるStudioモデルとPHY形状を読み込み、車輪の接地、サスペンション、変速、関節の動きをSwiftで計算します。
+<details>
+<summary>メインメニューやマップ、スポーンメニューを見る（5枚）</summary>
 
-反射面ごとにカメラを分け、親子ブラシ、GLuaの描画命令、展開済みアドオンと非圧縮GMAD v3を扱います。Swiftでカメラ行列、視錐台、照明、衝突グループ、VGUIクリッピングを処理します。
+<p align="center">
+  <a href="Docs/Screenshots/home.jpg"><img src="Docs/Screenshots/home.jpg" width="44.7%" alt="Start New Game や Addons が並ぶメインメニュー"></a>
+  <a href="Docs/Screenshots/corridor.jpg"><img src="Docs/Screenshots/corridor.jpg" width="35.5%" alt="明るい壁から奥の暗がりへ続くマップ内の通路とタッチボタン"></a>
+  <a href="Docs/Screenshots/pause.jpg"><img src="Docs/Screenshots/pause.jpg" width="16.7%" alt="マップに重ねて表示したポーズメニュー。Resume Game と Disconnect が選択肢に加わる"></a>
+</p>
 
-[Swift Playgrounds用アプリ](https://github.com/Ikaring45/GModCore/releases/download/0.1.77/GarrysPAD-0.1.77-Playgrounds.swiftpm.zip) を展開して実行できます。最初の起動時にこのタグのSwiftパッケージを取得します。旧 `GarrysPAD-Source` と同時には追加しないでください。
+画面右上の **Q** で開くスポーンメニューです。左は武器一覧と風船ツールの設定、右は **Vehicles** タブの座席一覧です。
 
-Swift版は独自の接触ソルバーを使うため、C++のIVP/Havanaと衝突結果や挙動に差があります。 [Xcode版と対応範囲の詳細](RELEASE_NOTES_0.1.77.md)を参照してください。
+<p align="center">
+  <a href="Docs/Screenshots/weapons.jpg"><img src="Docs/Screenshots/weapons.jpg" width="48.3%" alt="武器の一覧と Balloons ツールのロープの長さ、力、色の設定"></a>
+  <a href="Docs/Screenshots/seats.jpg"><img src="Docs/Screenshots/seats.jpg" width="49.5%" alt="Chairs に並ぶ車両用シートやオフィスチェアなど10種類の座席"></a>
+</p>
 
-## iPad / Swift Playgrounds で起動する
+</details>
 
-必要なものは、iPadOS 16 以降に対応する環境、Swift Playgrounds、自分が正規に所有する Garry's Mod の PC インストール、コンテンツ ZIP を置く空き容量です。
+## 0.1.78　iPadで遊ぶ工作サンドボックス
 
-車両とラグドールを試す場合は、アプリを開いて初期画面でマップを選び、「GarrysMod フォルダを選択」から自分の `garrysmod` と `sourceengine` を含む親フォルダを指定します。マップ内の「物理」で操作できます。
+[**iPad 用の同梱版をダウンロード**](https://github.com/Ikaring45/GModCore/releases/download/0.1.78/GarrysPAD-0.1.78-Offline.swiftpm.zip)
 
-既存のコンテンツZIPを使う場合は次の手順です。上記のアプリZIPを展開して使う場合は手順4から進めます。
+1. iPad の「ファイル」で上の ZIP をタップして展開し、`GarrysPAD-0.1.78-Offline.swiftpm` を Swift Playgrounds で開きます。アプリに必要な Swift ソースと同梱マップが入っています。パッケージ URL の追加は不要です。
+2. ▶ を押して **gm_flatgrass → ゲームを開始 → 左上の「組み立て」→ ドミノ**。英語なら右上の「日本語」で切り替えられます。
+3. 戻る矢印で撤去し、次は「3段積み」にブロックを投げてみてください。フォルダボタンからマップごとに1作品を保存できます。
 
-1. Swift Playgrounds で新しい「App」を作成します。
-2. パッケージ `https://github.com/Ikaring45/GModCore.git` を追加し、GModApp 製品を有効にします。バージョンは 0.1.77 を選択します。
-3. 生成された ContentView.swift を[薄いホスト用の ContentView](Apps/GarrysPADPlayground/ContentView.swift)へ置き換えます。ゲームの実装はパッケージ側にあります。
-4. 下記で作成した ZIP を「ファイル」または iCloud Drive に置きます。**解凍せず、App の Resources にも追加しません。**
-5. 実行し「Choose ZIP from Files」から ZIP を選択します。保存されたアクセス許可は次回起動にも使用します。
+### 今回の変更
 
-詳細: [Swift Playgrounds ホスト](Apps/GarrysPADPlayground/README.md)
+- 木箱、板、鉄骨、パネル、ブロック、ドラム缶を生成し、移動、回転、固定、投擲、複製、削除できます。
+- 溶接、ロープ、回転軸、球関節、スライド、角度制限、滑車で組み立てられます。上限は32パーツ、64接続です。
+- 物体をつかんだときの回転と追従、同時衝突、転がり、接触の安定性、浮力や拘束の処理をSwiftで更新しました。追加コンテンツなしで `gm_flatgrass` と `gm_construct` を開始できます。
+- [操作ガイド](https://github.com/Ikaring45/GModCore/blob/0.1.78/Docs/SwiftSandbox.md)に、振り子の作り方、保存と復元、設置条件をまとめました。
+
+### GitHub からパッケージを取得する場合
+
+[小容量の App Playground](https://github.com/Ikaring45/GModCore/releases/download/0.1.78/GarrysPAD-0.1.78-Playgrounds.swiftpm.zip) は初回ビルド時に `GModCore` の `0.1.78` を取得します。既存の App の場合は旧 `GarrysPAD-Source` を外し、`https://github.com/Ikaring45/GModCore.git` を追加してバージョンを `0.1.78` に固定し、製品 `GModApp` を選択します。[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.1.78/Apps/GarrysPADPlayground/ContentView.swift) を使用できます。Git の取得エラーが出た場合は上の同梱版で試せます。
+
+### 検証と制限
+
+Windows で2マップのゲームセッションを起動し、選択した274件のテストが通りました。Apple 向けの構成から C/C++ ターゲットを除いています。iPad 実機での Swift Playgrounds の起動、描画、操作、性能は未確認です。
+
+建材と不足時の代替素材は独自作成です。車両やラグドールの実モデルには手元の正規ゲームデータが必要です。Steam の VPK やモデルは含みません。物理挙動には元の IVP との差が残ります。
 
 ### コンテンツ ZIP の作成（Windows）
 

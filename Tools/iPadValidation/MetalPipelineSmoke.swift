@@ -2,8 +2,8 @@ import Darwin
 import Foundation
 import Metal
 
-/// Compiles the exact shader extracted from `GModMetalView` and creates the
-/// all production render-pipeline shapes. Exit 78 means the CI host exposes
+/// Compiles the exact shader extracted from `GModMetalView` and creates
+/// representative production render pipelines. Exit 78 means the CI host exposes
 /// no Metal device; all other Metal failures are hard validation failures.
 @main
 enum MetalPipelineSmoke {
@@ -32,6 +32,8 @@ enum MetalPipelineSmoke {
                 named: "dynamicEntityVertexMain",
                 in: library
             )
+            let sandboxVertex = try function(named: "padSandboxVertex", in: library)
+            let sandboxFragment = try function(named: "padSandboxFragment", in: library)
             let worldFragment = try function(named: "worldFragmentMain", in: library)
             let worldTextured = try function(
                 named: "worldTexturedFragmentMain",
@@ -149,6 +151,17 @@ enum MetalPipelineSmoke {
                 fragment: dynamicEntityMissingMaterial,
                 blendMode: .none
             )
+            // Props and tool beams share the linear scene target. Match
+            // GModMetalWorldColorSpaceContract.scenePixelFormat for both.
+            for blendMode in [BlendMode.none, .straightAdditive] {
+                try makePipeline(
+                    device: device,
+                    vertex: sandboxVertex,
+                    fragment: sandboxFragment,
+                    blendMode: blendMode,
+                    colorPixelFormat: .rgba16Float
+                )
+            }
             for blendMode in [BlendMode.straightAlpha, .straightAdditive] {
                 try makePipeline(
                     device: device,
@@ -225,7 +238,7 @@ enum MetalPipelineSmoke {
             )
 
             print(
-                "Runtime Metal library and twenty-one render pipelines passed on "
+                "Runtime Metal library and twenty-three render pipelines passed on "
                     + device.name
             )
         } catch {
@@ -248,12 +261,13 @@ enum MetalPipelineSmoke {
         device: MTLDevice,
         vertex: MTLFunction,
         fragment: MTLFunction,
-        blendMode: BlendMode
+        blendMode: BlendMode,
+        colorPixelFormat: MTLPixelFormat = .bgra8Unorm
     ) throws {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = vertex
         descriptor.fragmentFunction = fragment
-        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
         descriptor.depthAttachmentPixelFormat = .depth32Float
 
         if blendMode != .none {

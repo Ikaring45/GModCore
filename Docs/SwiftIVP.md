@@ -6,11 +6,11 @@
 
 ## 起動手順
 
-1. `GarrysPAD-SwiftIVP.swiftpm.zip` を iPad の「ファイル」に転送し、タップして展開する。
-2. 展開した `GarrysPAD-SwiftIVP.swiftpm` を Swift Playgrounds で開く。検証版には既存のパッケージ URL を追加する必要はない。
+1. `GarrysPAD-0.1.78-Offline.swiftpm.zip` を iPad の「ファイル」に転送し、タップして展開する。
+2. 展開した `GarrysPAD-0.1.78-Offline.swiftpm` を Swift Playgrounds で開く。検証版には既存のパッケージ URL を追加する必要はない。
 3. 実行ボタンを押す。起動したら、まず平地で箱の落下と停止を確認する。ログに `Swift IVP integration, fixed step 15 ms` と地形情報が出れば、セッションが Swift の物理実装を選んでいる。
 
-対象は iPadOS 16 以降。アプリの表示バージョンは元の 0.1.77 のままで、作業ブランチは `codex/ivp-swift`。公開タグは変更していない。ZIP には既存のリソースとライセンス表記を収録した。実モデルを使う Windows テストで参照した Steam のモデルは同梱していない。
+対象は iPadOS 16 以降。この検証記録を含む配布版は 0.1.78。ZIP には既存のリソースとライセンス表記を収録した。実モデルを使う Windows テストで参照した Steam のモデルは同梱していない。
 
 Windows で ZIP の整合性、SwiftPM の依存関係、共通層の `GModGameSession` のビルドを確認した。ZIP 内の 7 ターゲットの Swift コード全 292 ファイルを iOS arm64 指定で構文解析した。Windows 版の共通層ビルドでは WinSDK の wchar_t の参照先に関する警告が出た。Windows の SDK を使っているため、Apple SDK による型検査やリンクは行っていない。SwiftPM の確認時は Windows 用の実行ファイル定義が選ばれる。AppleProductTypes の iOS アプリ定義、SwiftUI、Metal、iPad 実機でのビルド・起動・フレームレートは未確認。
 
@@ -221,7 +221,7 @@ Swift 6.4.1、Git、Python 3、C++ 比較時は clang++ と lld を PATH に設�
 
 ```powershell
 python Tools/IVPReference/playgrounds.py D:/temp/PAD-Test-01
-swift-build --package-path D:/temp/PAD-Test-01/GarrysPAD-SwiftIVP.swiftpm --target GModGameSession
+swift-build --package-path D:/temp/PAD-Test-01/GarrysPAD-0.1.78-Offline.swiftpm --target GModGameSession
 $env:IVP_SOUND_DIR = 'D:/temp/IVP-Comparison-01/sound'
 swift-test --filter 'SourceSwiftAdvancedBallSocketTests|SourceSwiftIVPJointTests|SourceSwiftIVPTests|SourceSwiftRuntimeTests|SourceDynamicsTests|SourceBrushHierarchyTests|SourceWorldWalkTests|Source.*Physics.*Tests|Source.*Collision.*Tests|Source.*Constraint.*Tests'
 $env:PAD_STUDIO_ROOT = 'E:/SteamLibrary/steamapps/common/GarrysMod'
