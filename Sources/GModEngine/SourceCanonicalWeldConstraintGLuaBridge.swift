@@ -209,6 +209,12 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
                 "canonical constraint.Weld requires an open SERVER Entity runtime"
             )
         }
+        if let worldPhysicsBodyID {
+            guard worldPhysicsBodyID.entityIdentity.entryIndex == 0,
+                  worldPhysicsBodyID.solidIndex == 0 else {
+                throw LuaError.runtime("constraint.Weld expects worldspawn solid zero")
+            }
+        }
         let bridge = SourceCanonicalWeldConstraintGLuaBridge(
             runtime: runtime,
             registry: registry,
@@ -226,6 +232,25 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
     }
 
     private func installFunctions(entityMetatable: LuaTable) throws {
+        // Stock stools check util.IsValidPhysicsObject before SetObject,
+        // which stores a world hit directly in map coordinates. The BSP is
+        // an immutable endpoint, so it has no dynamic PhysObj in the host.
+        if let worldPhysicsBodyID, case let .table(util) = state.getGlobal("util") {
+            let previous = try state.rawTableValue(for: .string("IsValidPhysicsObject"), in: util)
+            if !previous.isNil {
+                try state.setRawTableValue(
+                    native("util.IsValidPhysicsObject", retaining: [previous]) { [self] arguments in
+                        guard let entity = canonicalSnapshot(arguments.first), entity.kind == .world else {
+                            return try state.call(previous, arguments: arguments)
+                        }
+                        return [.boolean(entity.identity == worldPhysicsBodyID.entityIdentity &&
+                            entity.lifecycle == .active && arguments.count >= 2 &&
+                            exactNonNegativeInteger(arguments[1]) == worldPhysicsBodyID.solidIndex)]
+                    },
+                    for: .string("IsValidPhysicsObject"), in: util
+                )
+            }
+        }
         let constraintTable: LuaTable
         if case let .table(existing) = state.getGlobal("constraint") {
             constraintTable = existing
@@ -421,7 +446,8 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
         let firstBodyID = try SourcePhysicsBodyID(entityIdentity: firstEntity.identity, solidIndex: firstSolid)
         let secondBodyID = try SourcePhysicsBodyID(entityIdentity: secondEntity.identity, solidIndex: secondSolid)
         func transform(_ entity: SourceCanonicalEntitySnapshot, _ id: SourcePhysicsBodyID) -> SourceEntityTransform? {
-            if entity.kind == .world && function != .weld && id == worldPhysicsBodyID {
+            if entity.kind == .world && entity.lifecycle == .active && id == worldPhysicsBodyID &&
+                (function != .weld || supportsJointConstraints) {
                 return entity.transform
             }
             guard entity.kind == .propPhysics, let body = physicsHost.canonicalPhysicsObject(for: id),
@@ -439,9 +465,14 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
                   acceptsDisabledFlag(arguments, index: 6),
                   !store.contains(firstBodyID: firstBodyID, secondBodyID: secondBodyID)
             else { return [.boolean(false)] }
+            // Keep the BSP as the immovable reference for either click order.
+            // Ent1/Ent2 in the Lua constraint table still follow the tool.
+            let worldFirst = firstEntity.kind == .world
             build = { id in
-                .createFixed(try .init(constraintID: id, referenceBodyID: secondBodyID,
-                    attachedBodyID: firstBodyID, forceLimitKilogramInchesPerSecond: forceLimit * scale))
+                .createFixed(try .init(constraintID: id,
+                    referenceBodyID: worldFirst ? firstBodyID : secondBodyID,
+                    attachedBodyID: worldFirst ? secondBodyID : firstBodyID,
+                    forceLimitKilogramInchesPerSecond: forceLimit * scale))
             }
         } else if function == .slider || function == .pulley || function == .advanced {
             guard let joint = mechanism(function, arguments, a, b) else { return [.boolean(false)] }
@@ -764,14 +795,15 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
 
     private func native(
         _ name: String,
+        retaining retained: [LuaValue] = [],
         body: @escaping LuaNativeFunction
     ) -> LuaValue {
         .nativeFunction(LuaNativeFunctionBox(
             body,
             debugName: name,
             gcReferences: { [weak self] in
-                guard let self else { return [] }
-                return self.store.bindings.compactMap {
+                guard let self else { return retained }
+                return retained + self.store.bindings.compactMap {
                     let value = self.registry.entity(
                         at: $0.constraintEntity.entryIndex
                     )

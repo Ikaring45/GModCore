@@ -133,7 +133,10 @@ public final class SourceCanonicalConstraintGraph: @unchecked Sendable {
             let current = queue[offset]
             offset += 1
             for record in records where record.entities.contains(current) {
-                for connected in record.entities where visited.insert(connected).inserted {
+                // As in constraint.GetAllConstrainedEntities, two objects
+                // welded to the map are separate remover/duplicator targets.
+                for connected in record.entities
+                    where connected.entryIndex != 0 && visited.insert(connected).inserted {
                     queue.append(connected)
                 }
             }

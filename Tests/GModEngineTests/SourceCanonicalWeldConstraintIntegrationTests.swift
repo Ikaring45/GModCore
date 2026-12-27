@@ -14,6 +14,24 @@ private final class WeldWorldMissProvider:
     }
 }
 
+private final class ToolWorldHitProvider: GMLuaTraceProvider, @unchecked Sendable {
+    var isWorldReady: Bool { true }
+
+    func traceWorld(_ request: GMLuaTraceRequest) throws -> SourceGameTrace {
+        let ray = request.ray
+        var result = SourceGameTrace(ray: ray)
+        guard ray.delta.length > 256 else { return result }
+        result.fraction = 256 / ray.delta.length
+        result.endPosition = ray.actualStart + ray.delta * result.fraction
+        let normal = -ray.delta / ray.delta.length
+        result.plane = SourcePlane(normal: normal, distance: result.endPosition.dot(normal))
+        result.contents = .solid
+        result.physicsBone = 0
+        result.entityHandle = request.worldIdentity.handle
+        return result
+    }
+}
+
 private final class WeldDynamicProvider:
     GMLuaDynamicTraceCandidateProvider,
     @unchecked Sendable
@@ -219,6 +237,92 @@ final class SourceCanonicalWeldConstraintIntegrationTests: XCTestCase {
             """,
             sourceName: "=(stock weld undo verification)"
         )
+    }
+
+    func testToolgunConsoleSelectionCreatesAndRemovesStockWorldConstraints() throws {
+        let fixture = try makeSessionAndProps(createPropsAfterInitialTick: true)
+        let session = fixture.session
+        defer { _ = try? session.close() }
+        let world = try XCTUnwrap(session.physicsEnvironment.staticCollisionScene?.bodyID)
+        let dynamic = WeldDynamicProvider()
+        session.serverRuntime.traceBridge?.connect(provider:
+            GMLuaCompositeTraceProvider(world: ToolWorldHitProvider(), dynamic: dynamic)
+        )
+        try session.serverRuntime.execute("""
+            local ply = Player(\(session.configuration.playerUserID))
+            ply:Give("gmod_tool")
+            assert(util.IsValidPhysicsObject(Entity(0), 0))
+            assert(not util.IsValidPhysicsObject(Entity(0), 1))
+            assert(not constraint.Weld(Entity(0), Entity(\(fixture.first.identity.entryIndex)), 1, 0))
+            """)
+        func aimAtProp(_ enabled: Bool) throws {
+            let player = try XCTUnwrap(session.sourceAdapter.canonicalEntitySnapshots.first { $0.kind == .player })
+            let point = player.transform.origin + player.viewOffset + player.transform.angles.sourceBasis.forward * 128
+            dynamic.candidates = enabled ? [try candidate(for: fixture.first, at: point)] : []
+        }
+        for mode in ["weld", "rope", "ballsocket", "slider", "axis"] {
+            try session.executeClientConsoleCommandLine("gmod_tool \(mode)")
+            _ = try session.runFixedTick()
+            _ = try session.runFixedTick()
+            try session.serverRuntime.execute("""
+                local ply = Player(\(session.configuration.playerUserID))
+                assert(ply:GetInfo("gmod_toolmode") == "\(mode)")
+                assert(ply:GetActiveWeapon():GetMode() == "\(mode)")
+                """)
+            // Select world first for weld, and the prop first for the other tools.
+            try aimAtProp(mode != "weld")
+            // The stock Axis secondary action pivots an existing placement
+            // without entering the primary action's ghost placement stage.
+            let press = GModPlayableMovementInput(buttons: mode == "axis" ? [.attack2] : [.attack])
+            let first = try session.runFixedTick(movementInput: press)
+            XCTAssertEqual(first.weaponGameplay.failures, [], mode)
+            XCTAssertTrue(session.serverToolActionBridge.constraintGraph.records.isEmpty, mode)
+            _ = try session.runFixedTick()
+            try aimAtProp(mode == "weld")
+            let second = try session.runFixedTick(movementInput: press)
+            XCTAssertEqual(second.weaponGameplay.failures, [], mode)
+            XCTAssertEqual(second.actionFailures, [], mode)
+            let physics = second.propPhysics
+            XCTAssertEqual(session.serverToolActionBridge.constraintGraph.records.count, 1, mode)
+            XCTAssertEqual(session.serverToolActionBridge.constraintGraph.allConstrainedEntities(
+                startingAt: fixture.first.identity), [fixture.first.identity])
+            XCTAssertFalse(physics.bodies.contains { $0.bodyID == world })
+            if mode == "weld" {
+                let weld = try XCTUnwrap(physics.fixedConstraints.only)
+                XCTAssertEqual(weld.referenceBodyID, world)
+                XCTAssertEqual(weld.attachedBodyID.entityIdentity, fixture.first.identity)
+                let body = try XCTUnwrap(physics.bodies.first { $0.bodyID == weld.attachedBodyID })
+                for _ in 0..<6 { _ = try session.runFixedTick() }
+                let held = try XCTUnwrap(session.sourceAdapter.canonicalPhysicsObject(for: weld.attachedBodyID))
+                XCTAssertTrue(held.isMotionEnabled)
+                XCTAssertLessThan((held.transform.origin - body.transform.origin).length, 0.01)
+            } else if mode == "rope" {
+                let rope = try XCTUnwrap(physics.lengthConstraints.only)
+                XCTAssertEqual(rope.creation.reference.bodyID, world)
+                XCTAssertEqual(rope.creation.reference.kind, .staticWorld)
+                let line = try XCTUnwrap(session.serverRopeConstraintBridge.renderLines(in: physics).only)
+                let body = try XCTUnwrap(physics.bodies.first { $0.bodyID == rope.creation.attached.bodyID })
+                XCTAssertEqual(line.kind, .rope)
+                XCTAssertEqual(line.start, body.transform.transformPointFromLocal(rope.creation.attached.localAnchor))
+                XCTAssertEqual(line.end, rope.creation.reference.localAnchor)
+            } else {
+                let joint = try XCTUnwrap(physics.jointConstraints.only)
+                switch (mode, joint.creation.kind) {
+                case ("ballsocket", .ballSocket), ("slider", .slider), ("axis", .hinge): break
+                default: XCTFail("Unexpected joint for \(mode)")
+                }
+                XCTAssertEqual(joint.creation.attached.bodyID, world)
+            }
+            _ = try session.runFixedTick()
+            try aimAtProp(true)
+            let reload = try session.runFixedTick(movementInput: .init(buttons: [.reload]))
+            XCTAssertEqual(reload.weaponGameplay.failures, [], mode)
+            XCTAssertTrue(session.serverToolActionBridge.constraintGraph.records.isEmpty, mode)
+            XCTAssertTrue(reload.propPhysics.fixedConstraints.isEmpty, mode)
+            XCTAssertTrue(reload.propPhysics.lengthConstraints.isEmpty, mode)
+            XCTAssertTrue(reload.propPhysics.jointConstraints.isEmpty, mode)
+            XCTAssertTrue(session.serverRopeConstraintBridge.renderLines(in: reload.propPhysics).isEmpty)
+        }
     }
 
     private func makeSessionAndProps(

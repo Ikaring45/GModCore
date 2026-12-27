@@ -180,6 +180,8 @@ public struct GModPlayableSessionConfiguration: Sendable, Equatable {
     public let contentPackURL: URL?
     public let studioDirectory: URL?
     public let loadAddons: Bool
+    /// A .gma or folder explicitly selected by the user. Ignored unless loadAddons is enabled.
+    public let addonDirectory: URL?
     /// Independently trusted physics evidence for exact MDL/PHY bytes in the
     /// content pack. This deliberately remains outside the pack so game
     /// content cannot self-attest its collision geometry or mass properties.
@@ -212,6 +214,7 @@ public struct GModPlayableSessionConfiguration: Sendable, Equatable {
         contentPackURL: URL? = nil,
         studioDirectory: URL? = nil,
         loadAddons: Bool = false,
+        addonDirectory: URL? = nil,
         attestedPropPhysicsManifestURL: URL? = nil,
         surfaceMaterialResponseAttestationURL: URL? = nil,
         languageCode: String = "en",
@@ -231,6 +234,7 @@ public struct GModPlayableSessionConfiguration: Sendable, Equatable {
         self.contentPackURL = contentPackURL
         self.studioDirectory = studioDirectory
         self.loadAddons = loadAddons
+        self.addonDirectory = addonDirectory
         self.attestedPropPhysicsManifestURL =
             attestedPropPhysicsManifestURL
         self.surfaceMaterialResponseAttestationURL =
@@ -869,9 +873,16 @@ public final class GModPlayableSession {
         let loadedStudioModelRepository: GModStudioModelRepository?
         var addons: GMLuaAddonMounts?
         let loadedContentPackAssetSource: GModContentPackAssetSource?
+        let loadedContentPackGameFileSystem: GModContentPackGameFileSystem?
         if let contentPackURL = configuration.contentPackURL {
             let pack = try GarrysPADContentPack(url: contentPackURL)
-            let contentSource = try GModContentPackAssetSource(pack: pack)
+            let base = try GModContentPackAssetSource(pack: pack)
+            let packFiles = try GModContentPackGameFileSystem(source: base)
+            loadedContentPackGameFileSystem = packFiles
+            if configuration.loadAddons {
+                addons = try GMLuaAddonMounts(game: packFiles, selectedURL: configuration.addonDirectory)
+            }
+            let contentSource = addons.map { GModContentPackAssetSource(base: base, addonMounts: $0) } ?? base
             bspData = try pack.data(
                 for: "garrysmod/maps/\(configuration.map.rawValue).bsp",
                 maximumByteCount:
@@ -887,13 +898,19 @@ public final class GModPlayableSession {
                 kind: .bsp
             )
             if let directory = configuration.studioDirectory {
-                let reader = try GModInstalledStudioReader(directory:directory,loadAddons:configuration.loadAddons)
+                let reader = try GModInstalledStudioReader(directory: directory, loadAddons: configuration.loadAddons,
+                                                           addonDirectory: configuration.addonDirectory)
                 loadedStudioModelRepository = GModStudioModelRepository(reader:reader)
                 addons = reader.addonMounts
+            } else if configuration.loadAddons, let url = configuration.addonDirectory {
+                let mounted = try GMLuaAddonMounts(selectedURL: url)
+                addons = mounted
+                loadedStudioModelRepository = GModStudioModelRepository(reader: mounted)
             } else {
                 loadedStudioModelRepository = studioModelRepositoryForTesting
             }
             loadedContentPackAssetSource = nil
+            loadedContentPackGameFileSystem = nil
         }
         var loadedAttestedPropPhysicsAssets = attestedPropPhysicsAssets
         if let manifestURL = configuration.attestedPropPhysicsManifestURL {
@@ -907,20 +924,6 @@ public final class GModPlayableSession {
                     content: loadedContentPackAssetSource
                 )
             )
-        }
-        let loadedAttestedPropPhysicsAssetResolver:
-            GModAttestedPropPhysicsAssetResolver?
-        if let attestedPropPhysicsAssetResolverForTesting {
-            loadedAttestedPropPhysicsAssetResolver =
-                attestedPropPhysicsAssetResolverForTesting
-        } else if let loadedStudioModelRepository {
-            loadedAttestedPropPhysicsAssetResolver = try
-                GModAttestedPropPhysicsAssetResolver(
-                    repository: loadedStudioModelRepository,
-                    attestedAssets: loadedAttestedPropPhysicsAssets
-                )
-        } else {
-            loadedAttestedPropPhysicsAssetResolver = nil
         }
         let loadedAttestedStudioBodyGroupCatalog:
             GModAttestedStudioBodyGroupCatalog
@@ -981,12 +984,6 @@ public final class GModPlayableSession {
             loadedStudioModelRepository?.projectorCookie($0)
         }
         let loadedMapPakFileSystem = try SourceBSPPakFileSystem(bsp: loadedBSP)
-        let loadedContentPackGameFileSystem = try loadedContentPackAssetSource.map {
-            try GModContentPackGameFileSystem(source: $0)
-        }
-        if configuration.loadAddons, let pack = loadedContentPackGameFileSystem {
-            addons = try GMLuaAddonMounts(game:pack)
-        }
         if let addons {
             logger(.server,"[Source] Mounted \(addons.addons.count) addons")
             for path in addons.skipped { logger(.server,"[Source] Failed to mount \(path)") }
@@ -1023,6 +1020,39 @@ public final class GModPlayableSession {
                 )
         } else {
             loadedPhysicsMaterialCatalog = nil
+        }
+        // Explicit manifests remain closed catalogs. Otherwise a mounted
+        // playable pack supplies both the model pair and local surface names.
+        let useMountedProps = loadedContentPackAssetSource != nil &&
+            configuration.attestedPropPhysicsManifestURL == nil && loadedAttestedPropPhysicsAssets.isEmpty
+        let mountedPropMaterials: SourcePhysicsMaterialNameTable?
+        if useMountedProps {
+            if let catalog = loadedPhysicsMaterialCatalog {
+                mountedPropMaterials = catalog.nameTable
+            } else {
+                var names = loadedSurfacePropertiesAttestation?.materials.map { $0.name } ?? []
+                if !names.contains(where: { $0.lowercased() == "default" }) { names.insert("default", at: 0) }
+                mountedPropMaterials = try SourcePhysicsMaterialNameTable(entries: names.enumerated().map {
+                    try .init(name: $0.element, materialIndex: $0.offset)
+                })
+            }
+        } else {
+            mountedPropMaterials = nil
+        }
+        let loadedAttestedPropPhysicsAssetResolver:
+            GModAttestedPropPhysicsAssetResolver?
+        if let attestedPropPhysicsAssetResolverForTesting {
+            loadedAttestedPropPhysicsAssetResolver =
+                attestedPropPhysicsAssetResolverForTesting
+        } else if let loadedStudioModelRepository {
+            loadedAttestedPropPhysicsAssetResolver = try
+                GModAttestedPropPhysicsAssetResolver(
+                    repository: loadedStudioModelRepository,
+                    attestedAssets: loadedAttestedPropPhysicsAssets,
+                    mountedMaterials: mountedPropMaterials
+                )
+        } else {
+            loadedAttestedPropPhysicsAssetResolver = nil
         }
         reportProgress(.init(stage: .buildingWorldGeometry))
         let loadedWorldMesh = try GModWorldRenderMesh.build(
@@ -1232,7 +1262,7 @@ public final class GModPlayableSession {
                     // An independently attested PHY contract takes priority
                     // when the exact model is in that catalog. Ordinary SWEP
                     // models then use their authored Studio SOLID_BBOX hull.
-                    if case let .valid(asset) =
+                    if (kind == .propPhysics || !useMountedProps), case let .valid(asset) =
                         activePropPhysicsAssetResolver(model) {
                         return .valid(asset.collisionProperty)
                     }
@@ -1320,7 +1350,7 @@ public final class GModPlayableSession {
             try sourceAdapter.installCanonicalEntityLuaBridge()
             try server.installPlayerMoveMethods()
             try sourceAdapter.installCanonicalPhysicsObjectLuaBridge(
-                materialNames: loadedPhysicsMaterialCatalog?.nameTable
+                materialNames: loadedPhysicsMaterialCatalog?.nameTable ?? mountedPropMaterials
             )
             try SourceCanonicalWeaponGameplayBridge.install(
                 into: server,
@@ -1413,7 +1443,8 @@ public final class GModPlayableSession {
                 }
                 let solids = try loadedPhysicsEnvironment.loadBundledPhysics(
                     from: loadedBSP, actualBSPHash: bspSHA256,
-                    properties: loadedSurfacePropertiesAttestation, catalog: loadedPhysicsMaterialCatalog, installed: installed
+                    properties: loadedSurfacePropertiesAttestation, catalog: loadedPhysicsMaterialCatalog,
+                    installed: installed, propMaterials: mountedPropMaterials
                 )
                 let terrain = solids == 0 ? "converted BSP geometry" : "\(solids) VPHY world solids"
                 if loadedPhysicsEnvironment.usesNativeIVP {
@@ -2203,6 +2234,7 @@ public final class GModPlayableSession {
             frame.sandbox = construction.snapshot(self, walk: movement.state, world: projectorWorld,
                                                   physics: propPhysics, piloting: piloting)
         }
+        frame.sandbox.lines += serverRopeConstraintBridge.renderLines(in: propPhysics)
         frame.brushes = brushController.frame
         frame.projectors = projectors.active
         let camera = try chaseCamera(frame)
@@ -2632,7 +2664,7 @@ public final class GModPlayableSession {
                 fileSystem: bundled
             )
         )
-        return GMLuaMountedFileSystem(mounts: mounts)
+        return GMLuaMountedFileSystem(mounts: mounts, addonMounts: addonMounts)
     }
 
     /// Canonical, read-only Source GAME search path used for engine-owned

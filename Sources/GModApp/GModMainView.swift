@@ -148,6 +148,10 @@ public struct GModMainView: View {
     @State private var showingQuitUnavailable = false
     @State private var isChoosingContentPack = false
     @State private var loadLocalAddons = false
+    @State private var selectedAddonURL: URL?
+    @State private var showsAddonSettings = false
+    @State private var isChoosingAddon = false
+    @State private var addonSelectionError: String?
     @State private var menuVolumeBeforeMute: Double
     @State private var pendingContentManagementAction:
         GModPendingContentManagementAction?
@@ -407,6 +411,15 @@ public struct GModMainView: View {
 
                         ZStack {
                             if game.acceptsWorldInput {
+                                if !presentation.showsHomeMenu, !game.isStarting, !game.isDisconnecting,
+                                   game.equippedWeaponClass != nil || game.holdingPhysgunProp {
+                                    GModConstructionControls(
+                                        game: game, layout: layout,
+                                        japanese: localizationSelection.snapshot.code == "ja",
+                                        fire: localizedFireButton, alt: localizedAlternateFireButton,
+                                        reload: localizedReloadButton
+                                    )
+                                }
                                 VStack {
                                     Spacer(minLength: 0)
                                     HStack(alignment: .bottom) {
@@ -779,6 +792,10 @@ public struct GModMainView: View {
                 content.reportSelectionFailure(error)
             }
         }
+        .onChange(of: content.activeMountGeneration) { _ in
+            // Consent for one pack never authorizes a replacement ZIP.
+            loadLocalAddons = false
+        }
         .onChange(of: game.startFailure) { failure in
             guard let failure else { return }
             handlePresentationEvent(.startFailed(failure))
@@ -1050,6 +1067,18 @@ public struct GModMainView: View {
                     }
                 }
                 .ignoresSafeArea()
+                .overlay(alignment: .topTrailing) {
+                    if activeHomeUtility == nil && !game.hasActiveSession {
+                        Button { showsAddonSettings = true } label: {
+                            Label(localizationSelection.snapshot.code == "ja" ? "アドオン" : "Add-ons",
+                                  systemImage: loadLocalAddons ? "puzzlepiece.extension.fill" : "puzzlepiece.extension")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("garryspad.addons.settings")
+                        .padding()
+                        .sheet(isPresented: $showsAddonSettings) { addonSettings }
+                    }
+                }
                 .transition(.opacity)
                 .onAppear {
                     if activeHomeUtility != nil {
@@ -1111,6 +1140,61 @@ public struct GModMainView: View {
         }
     }
 
+    private var addonSettings: some View {
+        let ja = localizationSelection.snapshot.code == "ja"
+        return NavigationStack {
+            Form {
+                Section {
+                    Button(ja ? "フォルダまたは .gma を選択" : "Choose a folder or .gma") {
+                        isChoosingAddon = true
+                    }
+                    .accessibilityIdentifier("garryspad.addons.choose")
+                    if let selectedAddonURL {
+                        Text(selectedAddonURL.lastPathComponent)
+                        Button(ja ? "選択を解除" : "Clear selection") {
+                            self.selectedAddonURL = nil
+                            loadLocalAddons = false
+                            addonSelectionError = nil
+                        }
+                    }
+                    if let addonSelectionError {
+                        Text(addonSelectionError).foregroundColor(.red)
+                    }
+                } footer: {
+                    Text(ja ? "展開済みのアドオン、複数のアドオンを含むフォルダ、または .gma を選べます。"
+                            : "Select an unpacked add-on, a folder of add-ons, or one .gma file.")
+                }
+                Section {
+                    Toggle(ja ? "アドオンを有効にする" : "Enable add-ons", isOn: $loadLocalAddons)
+                        .accessibilityIdentifier("garryspad.addons.enabled")
+                } footer: {
+                    Text(ja ? "次のマップ起動時に、選択したファイルとコンテンツZIP内の addons の Lua を実行します。信頼できるものだけを有効にしてください。"
+                            : "Runs Lua from your selection and the ZIP’s addons folder at the next map start. Enable only trusted add-ons.")
+                }
+            }
+            .navigationTitle(ja ? "アドオン" : "Add-ons")
+            .toolbar {
+                Button(ja ? "完了" : "Done") { showsAddonSettings = false }
+            }
+            .fileImporter(isPresented: $isChoosingAddon,
+                          allowedContentTypes: [.folder, UTType(filenameExtension: "gma") ?? .data]) { result in
+                switch result {
+                case let .success(url):
+                    guard url.hasDirectoryPath || url.pathExtension.lowercased() == "gma" ||
+                            (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+                        addonSelectionError = ja ? "フォルダまたは .gma を選択してください。" : "Choose a folder or a .gma file."
+                        return
+                    }
+                    selectedAddonURL = url
+                    loadLocalAddons = false
+                    addonSelectionError = nil
+                case let .failure(error):
+                    addonSelectionError = error.localizedDescription
+                }
+            }
+        }
+    }
+
     private func contentPackNotice(
         title: String,
         detail: String,
@@ -1143,11 +1227,6 @@ public struct GModMainView: View {
                     }
                     .buttonStyle(GModButtonStyle())
                     .accessibilityIdentifier("garryspad.content.choose")
-                    Toggle(localizationSelection.snapshot.code == "ja"
-                        ? "addons の Lua を実行（信頼できるファイルのみ）"
-                        : "Run Lua from addons (trusted files only)",isOn:$loadLocalAddons)
-                        .frame(maxWidth:420)
-                        .accessibilityIdentifier("garryspad.addons.enabled")
                 } else if let verification = content.verificationState {
                     VStack(alignment: .leading, spacing: 9) {
                         Text(localizationSelection.snapshot.phrase(
@@ -1441,6 +1520,7 @@ public struct GModMainView: View {
                     map: map,
                     contentPackURL: packURL,
                     loadAddons: loadLocalAddons,
+                    addonDirectory: loadLocalAddons ? selectedAddonURL : nil,
                     attestedPropPhysicsManifestURL: activePropManifestURL,
                     languageCode: localizationSelection.snapshot.code,
                     languagePhrases: localizationSelection.snapshot.phrases
@@ -2065,6 +2145,121 @@ private struct GModTouchJoystick: View {
         }
         touchState = replacement
         onChange(output.forward, output.side)
+    }
+}
+
+/// Select the player's actual owned weapon or the stock Sandbox STOOL
+/// command. Do not synthesize or replace props in the SwiftUI layer.
+@MainActor
+private struct GModConstructionControls: View {
+    @ObservedObject var game: GModGameSessionModel
+    let layout: GModInGameOverlayLayout
+    let japanese: Bool
+    let fire, alt, reload: String
+
+    private var physgun: Bool {
+        game.equippedWeaponClass == SourceCanonicalPhysgunWeaponDefinition.className || game.holdingPhysgunProp
+    }
+    private var toolgun: Bool { game.equippedWeaponClass == "gmod_tool" }
+    private var hint: String {
+        japanese
+            ? "\(alt) で固定  ·  \(fire) を離して放す  ·  \(reload) で固定解除"
+            : "\(alt) to freeze  ·  Release \(fire) to drop  ·  \(reload) to unfreeze"
+    }
+
+    var body: some View {
+        ZStack {
+            if physgun || toolgun {
+                ZStack {
+                    Circle().stroke(game.holdingPhysgunProp ? Color.cyan : Color.white, lineWidth: 1.5)
+                        .frame(width: 16, height: 16)
+                    Circle().fill(Color.white).frame(width: 3, height: 3)
+                }
+                .shadow(color: .black, radius: 1.5)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                if game.holdingPhysgunProp {
+                    manipulation
+                    Text(hint)
+                        .font(.system(size: 12, weight: .medium))
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Color.black.opacity(0.52), in: Capsule())
+                        .allowsHitTesting(false)
+                } else {
+                    Menu {
+                        Button(action: game.equipPhysgun) {
+                            Label(japanese ? "Physgun · \(fire) 長押し" : "Physgun · Hold \(fire)", systemImage: "scope")
+                        }
+                        .accessibilityIdentifier("garryspad.control.physgun")
+                        Divider()
+                        tool("weld", japanese ? "溶接" : "Weld")
+                        tool("rope", japanese ? "ロープ" : "Rope")
+                        tool("ballsocket", japanese ? "ボールソケット" : "Ball Socket")
+                        tool("slider", japanese ? "スライダー" : "Slider")
+                        tool("axis", japanese ? "回転軸 · \(alt) を2回" : "Axis · \(alt) twice")
+                        tool("remover", japanese ? "削除" : "Remover")
+                    } label: {
+                        Image(systemName: physgun ? "scope" : "wrench.and.screwdriver")
+                            .font(.system(size: 18, weight: .medium))
+                            .foregroundColor(toolgun || physgun ? .cyan : .white)
+                            .frame(width: 46, height: 46)
+                            .background(Color.black.opacity(0.33), in: Circle())
+                            .overlay(Circle().stroke(Color.white.opacity(0.34), lineWidth: 1))
+                    }
+                    .accessibilityLabel(Text(japanese ? "Physgunとツールガン" : "Physgun and Tool Gun"))
+                    .accessibilityIdentifier("garryspad.control.tools")
+                }
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 14, weight: .semibold, design: .rounded))
+            .foregroundColor(.white)
+            .padding(.leading, CGFloat(layout.leadingInset))
+            .padding(.top, CGFloat(layout.topInset))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+    }
+
+    private func tool(_ mode: String, _ title: String) -> some View {
+        Button(title) {
+            guard game.acceptsWorldInput else { return }
+            game.executeActiveConsoleCommandLine("gmod_tool \(mode)")
+        }
+    }
+
+    private var manipulation: some View {
+        HStack(spacing: 2) {
+            adjust(japanese ? "近く" : "Near", id: "near") { game.adjustPhysgun(distance: -24) }
+            adjust(japanese ? "遠く" : "Far", id: "far") { game.adjustPhysgun(distance: 24) }
+            ZStack {
+                RoundedRectangle(cornerRadius: 10).fill(Color.cyan.opacity(0.18))
+                VStack(spacing: 2) {
+                    Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
+                    Text(japanese ? "回転" : "Rotate").font(.caption)
+                }.foregroundColor(.cyan)
+                GModLookTouchInputBridge { dx, dy in
+                    game.adjustPhysgun(pitch: dy * 0.6, yaw: -dx * 0.6)
+                }
+            }
+            .frame(width: 98, height: 54)
+            .contentShape(Rectangle())
+            .accessibilityLabel(Text(japanese ? "ドラッグで回転" : "Drag to rotate"))
+            .accessibilityIdentifier("garryspad.control.physgun.rotate")
+            adjust("↶", id: "roll-left") { game.adjustPhysgun(roll: -15) }
+                .accessibilityLabel(Text(japanese ? "左へ15度回転" : "Roll left 15 degrees"))
+            adjust("↷", id: "roll-right") { game.adjustPhysgun(roll: 15) }
+                .accessibilityLabel(Text(japanese ? "右へ15度回転" : "Roll right 15 degrees"))
+        }
+        .padding(4)
+        .background(Color.black.opacity(0.63), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func adjust(_ text: String, id: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(text).frame(width: 46, height: 50).contentShape(Rectangle())
+        }
+        .accessibilityIdentifier("garryspad.control.physgun.\(id)")
     }
 }
 

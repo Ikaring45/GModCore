@@ -1,9 +1,39 @@
 import Foundation
 import GModLua
 
+public enum GMLuaAddonError: Error, LocalizedError {
+    case exceeded(actual: Int)
+    case invalidSelection(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .exceeded(actual): return "Add-on exceeds the read limit (\(actual) bytes)"
+        case let .invalidSelection(name): return "No supported add-on in \(name)"
+        }
+    }
+}
+
+/// Preflight loose files, ZIP/VPK records and GMAD entries before allocating.
+public protocol GMLuaBoundedAddonSource: LuaVirtualFileSystem {
+    func readFile(at path: String, maximumBytes: Int) throws -> Data
+}
+
+extension GMLuaHostDirectoryFileSystem: GMLuaBoundedAddonSource {}
+
+func boundedAddonRead(_ source: any LuaVirtualFileSystem, at path: String, limit: Int) throws -> Data {
+    guard limit >= 0 else { throw GMLuaGMAArchive.Failure.limit }
+    if let bounded = source as? any GMLuaBoundedAddonSource {
+        return try bounded.readFile(at: path, maximumBytes: limit)
+    }
+    // Existing in-memory/test providers already hold their data.
+    let data = try source.readFile(at: path)
+    guard data.count <= limit else { throw GMLuaAddonError.exceeded(actual: data.count) }
+    return data
+}
+
 /// Indexed read-only GMAD. No extraction, host paths or native modules.
 /// Layout follows Facepunch/gmad src/create_gmad.cpp (v3).
-public final class GMLuaGMAArchive: LuaVirtualFileSystem, Sendable {
+public final class GMLuaGMAArchive: GMLuaBoundedAddonSource, Sendable {
     public enum Failure: Error { case header, index, truncated, limit, checksum(String) }
     public let title: String
     public let updated: Int
@@ -15,8 +45,14 @@ public final class GMLuaGMAArchive: LuaVirtualFileSystem, Sendable {
     private let blob: Data
     private let records: [String:Record]
     private let directories: [String:[LuaVirtualFileSystemEntry]]
+    fileprivate let indexPathBytes: Int
+    fileprivate var entryCount: Int { records.count }
 
-    public init(data: Data) throws {
+    public convenience init(data: Data) throws {
+        try self.init(data: data, maximumEntries: 65_536, maximumPathBytes: 8 * 1024 * 1024)
+    }
+
+    fileprivate init(data: Data, maximumEntries: Int, maximumPathBytes: Int) throws {
         guard data.count <= 256*1024*1024 else { throw Failure.limit }
         var cursor = data.startIndex
         func integer<T: FixedWidthInteger>(_ t: T.Type) throws -> T {
@@ -47,11 +83,11 @@ public final class GMLuaGMAArchive: LuaVirtualFileSystem, Sendable {
         var entries = [(String,Int,UInt32)]()
         var index = [String:Bool]()
         var children: [String:[LuaVirtualFileSystemEntry]] = ["":[]]
-        var pathBudget = 8*1024*1024
+        var pathBudget = maximumPathBytes
         while true {
             let number = try integer(UInt32.self)
             if number == 0 { break }
-            guard entries.count < 65_536, number == entries.count+1 else { throw Failure.index }
+            guard entries.count < maximumEntries, number == entries.count+1 else { throw Failure.index }
             let name = try field(1024).lowercased()
             let parts = name.split(separator:"/",omittingEmptySubsequences:false)
             guard !name.contains("\\"), !name.contains(":"), parts.count <= 64,
@@ -84,6 +120,7 @@ public final class GMLuaGMAArchive: LuaVirtualFileSystem, Sendable {
         }
         guard data.endIndex-cursor == 4 || data.endIndex == cursor else { throw Failure.index }
         records = files
+        indexPathBytes = maximumPathBytes - pathBudget
         directories = children.mapValues { $0.sorted { $0.name < $1.name } }
         blob = data
         modelCount = files.keys.filter { $0.hasPrefix("models/") && $0.hasSuffix(".mdl") }.count
@@ -96,7 +133,13 @@ public final class GMLuaGMAArchive: LuaVirtualFileSystem, Sendable {
         return result
     }
     public func readFile(at path: String) throws -> Data {
+        try readFile(at: path, maximumBytes: Int.max)
+    }
+    public func readFile(at path: String, maximumBytes: Int) throws -> Data {
         guard let record = records[path.lowercased()] else { throw LuaVirtualFileSystemError.fileNotFound(path) }
+        guard record.bytes.count <= maximumBytes else {
+            throw GMLuaAddonError.exceeded(actual: record.bytes.count)
+        }
         let bytes = blob.subdata(in:record.bytes)
         if record.crc != 0 && GMLuaVPKArchive.crc32(bytes) != record.crc { throw Failure.checksum(path) }
         return bytes
@@ -109,65 +152,178 @@ public final class GMLuaGMAArchive: LuaVirtualFileSystem, Sendable {
     public func moveDirectory(from sourcePath: String, to destinationPath: String) throws { throw GMLuaFileSystemError.readOnly(sourcePath) }
 }
 
+extension GMLuaAddonMounts: SourceStudioBoundedAssetReading {
+    public func read(path: String, pathID: String?, maximumBytes: Int) -> SourceStudioBoundedAssetReadOutcome {
+        guard maximumBytes >= 0, pathID == nil || pathID?.uppercased() == "GAME",
+              fileExists(at: path) else { return .missing }
+        do {
+            return .data(try readFile(at: path, maximumBytes: maximumBytes))
+        } catch let GMLuaAddonError.exceeded(actual) {
+            return .exceeded(actual: actual)
+        } catch { return .failed(String(describing: error)) }
+    }
+}
+
 /// The same read-only overlay is shared between the two realms, the
 /// Source GAME search path and application material/model lookups.
 public final class GMLuaAddonMounts: SourceFileProvider, Sendable {
     public let files: GMLuaMountedFileSystem
     public let addons: [GMLuaMountedAddon]
     public let skipped: [String]
+    /// The shipped addonprops.lua browser passes addon.title as its path ID.
+    /// Keep these projections separate from GAME and the writable DATA mount.
+    let filesByTitle: [String: GMLuaMountedFileSystem]
+    // file.Open gives io.open a single path. Carry only the index, never
+    // a title or host path. The colon is invalid for all normal VFS writes.
+    func readPath(title: String, relative: String) -> String? {
+        guard let index = addons.firstIndex(where: { $0.title.lowercased() == title.lowercased() }) else {
+            return nil
+        }
+        return "gmod-addon:\(index)/\(relative)"
+    }
 
-    public init(game: any LuaVirtualFileSystem & Sendable) throws {
+    func readRoute(_ path: String) -> (GMLuaMountedFileSystem, String)? {
+        let prefix = "gmod-addon:"
+        guard path.hasPrefix(prefix), let slash = path.firstIndex(of: "/"),
+              let index = Int(path[path.index(path.startIndex, offsetBy: prefix.count)..<slash]),
+              addons.indices.contains(index),
+              let source = filesByTitle[addons[index].title.lowercased()] else { return nil }
+        return (source, String(path[path.index(after: slash)...]))
+    }
+
+    private final class SelectionAccess: Sendable {
+        let url: URL
+        #if canImport(Darwin)
+        let scoped: Bool
+        #endif
+        init(_ url: URL) throws {
+            guard url.isFileURL else { throw GMLuaAddonError.invalidSelection(url.lastPathComponent) }
+            self.url = url
+            #if canImport(Darwin)
+            scoped = url.startAccessingSecurityScopedResource()
+            #endif
+        }
+        deinit {
+            #if canImport(Darwin)
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            #endif
+        }
+    }
+    private let access: SelectionAccess?
+
+    /// A selected .gma, unpacked add-on or folder of add-ons takes precedence
+    /// over the installation's addons directory. Never scan a file's siblings.
+    public init(game: (any LuaVirtualFileSystem & Sendable)? = nil, selectedURL: URL? = nil) throws {
         var mounts = [GMLuaFileMount](), found = [GMLuaMountedAddon](), rejected = [String]()
-        let list = game.directoryExists(at:"addons") ? try game.listDirectory(at:"addons") : []
-        func bounded(_ path: String, limit: Int) throws -> Data {
-            if let host = game as? GMLuaHostDirectoryFileSystem {
-                return try host.readFile(at:path,maximumBytes:limit)
-            }
-            let data = try game.readFile(at:path)
-            guard data.count <= limit else { throw GMLuaGMAArchive.Failure.limit }
-            return data
-        }
-        let ordered = list.sorted {
-            if $0.isDirectory != $1.isDirectory { return $0.isDirectory }
-            return $0.name.lowercased() < $1.name.lowercased()
-        }
-        var remaining = 256*1024*1024
-        for item in ordered where item.isDirectory || item.name.lowercased().hasSuffix(".gma") {
-            let path = "addons/"+item.name
-            if found.count >= 512 { rejected.append(path); continue }
-            do {
-                let title: String, size: Int, models: Int, updated: Int, wsid: String
-                let layer: GMLuaFileMount
-                if item.isDirectory {
-                    let roots = ["lua","materials","models","sound","resource","gamemodes","maps","scripts","particles"]
-                    guard roots.contains(where:{ game.directoryExists(at:path+"/"+$0) }) else { continue }
-                    var label = item.name
-                    let metadata = path+"/addon.json"
-                    if game.fileExists(at:metadata), let contents = try? bounded(metadata,limit:1_048_576),
-                       contents.count < 1_048_576,
-                       let object = try? JSONSerialization.jsonObject(with:contents) as? [String:Any],
-                       let name = object["title"] as? String, !name.isEmpty { label = name }
-                    title = label
-                    models = 0; size = 0; updated = 0; wsid = ""
-                    layer = try .init(name:path,sourceRoot:path,writable:false,fileSystem:game)
-                } else {
-                    let data = try bounded(path,limit:remaining)
-                    let archive = try GMLuaGMAArchive(data:data)
-                    remaining -= data.count
-                    title = archive.title
-                    updated = archive.updated
-                    size = data.count
-                    models = archive.modelCount
-                    let stem = item.name.dropLast(4).split(separator:"_").last ?? ""
-                    wsid = UInt64(stem) == nil ? "" : String(stem)
-                    layer = try .init(name:path,writable:false,fileSystem:archive)
+        var remaining = 256 * 1024 * 1024
+        var remainingArchiveEntries = 131_072
+        var remainingArchivePaths = 16 * 1024 * 1024
+        var modelEntryBudget = 65_536
+        let roots = ["lua","materials","models","sound","resource","gamemodes","maps","scripts","particles"]
+        func countModels(_ source: any LuaVirtualFileSystem, prefix: String) throws -> Int {
+            let models = prefix + "models"
+            guard source.directoryExists(at: models) else { return 0 }
+            var stack = [(models, 0)], count = 0
+            while let (path, depth) = stack.popLast() {
+                guard depth <= 64, path.utf8.count <= 4096 else { throw GMLuaGMAArchive.Failure.limit }
+                let entries = try source.listDirectory(at: path)
+                guard entries.count <= modelEntryBudget else { throw GMLuaGMAArchive.Failure.limit }
+                modelEntryBudget -= entries.count
+                for entry in entries {
+                    if entry.isDirectory {
+                        stack.append((path + "/" + entry.name, depth + 1))
+                    } else if entry.name.lowercased().hasSuffix(".mdl") {
+                        count += 1
+                    }
                 }
-                mounts.append(layer)
-                found.append(.init(downloaded:true,models:models,title:title,file:path,mounted:true,
-                                   workshopID:wsid,size:size,updated:updated))
-            } catch { rejected.append(path) }
+            }
+            return count
         }
-        files = .init(mounts:mounts)
+        func mountDirectory(_ source: any LuaVirtualFileSystem, root: String, name: String) throws -> Bool {
+            let prefix = root.isEmpty ? "" : root + "/"
+            guard roots.contains(where: { source.directoryExists(at: prefix + $0) }) else { return false }
+            var title = name
+            let metadata = prefix + "addon.json"
+            if source.fileExists(at: metadata),
+               let contents = try? boundedAddonRead(source, at: metadata, limit: 1_048_576),
+               let object = try? JSONSerialization.jsonObject(with: contents) as? [String: Any],
+               let label = object["title"] as? String, !label.isEmpty, label.utf8.count <= 4096 {
+                title = label
+            }
+            let count = try countModels(source, prefix: prefix)
+            let path = "addons/" + name
+            mounts.append(try .init(name: path, sourceRoot: root, writable: false, fileSystem: source))
+            found.append(.init(downloaded: true, models: count, title: title, file: path, mounted: true,
+                               workshopID: "", size: 0, updated: 0))
+            return true
+        }
+        func mountArchive(_ data: Data, name: String) throws {
+            guard data.count <= remaining else { throw GMLuaGMAArchive.Failure.limit }
+            remaining -= data.count
+            let archive = try GMLuaGMAArchive(data: data,
+                                              maximumEntries: min(65_536, remainingArchiveEntries),
+                                              maximumPathBytes: min(8 * 1024 * 1024, remainingArchivePaths))
+            remainingArchiveEntries -= archive.entryCount
+            remainingArchivePaths -= archive.indexPathBytes
+            let stem = name.dropLast(4).split(separator: "_").last ?? ""
+            let path = "addons/" + name
+            mounts.append(try .init(name: path, writable: false, fileSystem: archive))
+            found.append(.init(downloaded: true, models: archive.modelCount, title: archive.title,
+                               file: path, mounted: true, workshopID: UInt64(stem) == nil ? "" : String(stem),
+                               size: data.count, updated: archive.updated))
+        }
+        func scan(_ source: any LuaVirtualFileSystem, root: String) throws {
+            let list = try source.listDirectory(at: root)
+            guard list.count <= 4096 else { throw GMLuaGMAArchive.Failure.limit }
+            let ordered = list.sorted {
+                if $0.isDirectory != $1.isDirectory { return $0.isDirectory }
+                return $0.name.lowercased() < $1.name.lowercased()
+            }
+            for item in ordered where item.isDirectory || item.name.lowercased().hasSuffix(".gma") {
+                let path = root.isEmpty ? item.name : root + "/" + item.name
+                guard found.count < 512, item.name != ".", item.name != "..",
+                      !item.name.isEmpty, !item.name.contains("/"), !item.name.contains("\\"),
+                      !item.name.contains(":") else { rejected.append(path); continue }
+                do {
+                    if item.isDirectory {
+                        _ = try mountDirectory(source, root: path, name: item.name)
+                    } else {
+                        try mountArchive(boundedAddonRead(source, at: path, limit: remaining), name: item.name)
+                    }
+                } catch { rejected.append(path) }
+            }
+        }
+        access = try selectedURL.map(SelectionAccess.init)
+        if let url = selectedURL {
+            let name = url.lastPathComponent
+            let attributes = try url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
+            if attributes.isDirectory == true {
+                let source = try GMLuaHostDirectoryFileSystem(rootURL: url, writable: false, shareDirectoryCache: false)
+                if try !mountDirectory(source, root: "", name: name) {
+                    try scan(source, root: "")
+                }
+            } else if attributes.isRegularFile == true && url.pathExtension.lowercased() == "gma" {
+                let file = try FileHandle(forReadingFrom: url)
+                defer { try? file.close() }
+                let length = try file.seekToEnd()
+                guard length <= remaining else { throw GMLuaAddonError.exceeded(actual: Int(clamping: length)) }
+                try file.seek(toOffset: 0)
+                let data = try file.read(upToCount: Int(length)) ?? Data()
+                guard data.count == length else { throw GMLuaGMAArchive.Failure.truncated }
+                try mountArchive(data, name: name)
+            }
+            guard !found.isEmpty else { throw GMLuaAddonError.invalidSelection(name) }
+        }
+        if let game, game.directoryExists(at: "addons") {
+            try scan(game, root: "addons")
+        }
+        let byteLimit = 64 * 1024 * 1024
+        files = .init(mounts: mounts, maximumReadBytes: byteLimit)
+        var grouped = [String: [GMLuaFileMount]]()
+        for (addon, mount) in zip(found, mounts) where !addon.title.isEmpty {
+            grouped[addon.title.lowercased(), default: []].append(mount)
+        }
+        filesByTitle = grouped.mapValues { .init(mounts: $0, maximumReadBytes: byteLimit) }
         addons = found
         skipped = rejected
     }
@@ -176,8 +332,11 @@ public final class GMLuaAddonMounts: SourceFileProvider, Sendable {
     public func directoryExists(at path: String) -> Bool { files.directoryExists(at:path) }
     public func displayPath(for logicalPath: String) -> String? { nil }
     public func readFile(at path: String) throws -> Data {
+        try readFile(at: path, maximumBytes: Int.max)
+    }
+    public func readFile(at path: String, maximumBytes: Int) throws -> Data {
         guard fileExists(at:path) else { throw SourceFileSystemError.fileNotFound(path) }
-        return try files.readFile(at:path)
+        return try files.readFile(at: path, maximumBytes: maximumBytes)
     }
     public func listDirectory(at path: String) throws -> [SourceFileSystemEntry] {
         try files.listDirectory(at:path).map { .init(name:$0.name,isDirectory:$0.isDirectory) }

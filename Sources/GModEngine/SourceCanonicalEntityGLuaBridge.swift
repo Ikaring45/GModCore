@@ -791,6 +791,28 @@ public enum SourceCanonicalEntityGLuaBridge {
             )
             return [.boolean(snapshot.kind == .world)]
         }
+        try setMethod("Entity:GetSolid", on: entityMetatable) { arguments in
+            let entity = try requiredSnapshot(arguments.first, function: "Entity:GetSolid")
+            return [.number(Double(entity.solidType.rawValue))]
+        }
+        try setMethod("Entity:GetSolidFlags", on: entityMetatable) { arguments in
+            let entity = try requiredSnapshot(arguments.first, function: "Entity:GetSolidFlags")
+            // FSOLID_NOT_SOLID is the solid flag replicated by this registry.
+            return [.number(entity.isNotSolid ? 4 : 0)]
+        }
+        try setMethod("Entity:IsSolid", on: entityMetatable) { arguments in
+            let entity = try requiredSnapshot(arguments.first, function: "Entity:IsSolid")
+            return [.boolean(entity.solidType != .none && !entity.isNotSolid)]
+        }
+        try setMethod("Entity:GetPhysicsObjectCount", on: entityMetatable) { arguments in
+            let entity = try requiredSnapshot(arguments.first, function: "Entity:GetPhysicsObjectCount")
+            // Canonical prop_physics currently represents one rigid body,
+            // irrespective of how many convex pieces its collision has.
+            let active = entity.lifecycle == .active || entity.lifecycle == .spawned
+            let hasBody = entity.kind == .propPhysics && entity.solidType == .vPhysics &&
+                entity.moveType == .vPhysics && active && !entity.isNotSolid
+            return [.number(hasBody ? 1 : 0)]
+        }
         try setMethod("Entity:GetCollisionGroup", on: entityMetatable) { arguments in
             let snapshot = try requiredSnapshot(
                 arguments.first,

@@ -10,7 +10,7 @@ public final class GModInstalledStudioReader: SourceStudioBoundedAssetReading, @
 
     public let addonMounts: GMLuaAddonMounts?
 
-    public init(directory: URL, loadAddons: Bool = false) throws {
+    public init(directory: URL, loadAddons: Bool = false, addonDirectory: URL? = nil) throws {
         guard directory.isFileURL else { throw SourceStudioRig.Failure.missing("GarrysMod directory") }
         #if canImport(Darwin)
         let access = directory.startAccessingSecurityScopedResource()
@@ -28,7 +28,7 @@ public final class GModInstalledStudioReader: SourceStudioBoundedAssetReading, @
             }
             guard !result.isEmpty else { throw SourceStudioRig.Failure.missing("garrysmod/garrysmod_dir.vpk") }
             addonMounts = loadAddons ? try GMLuaAddonMounts(game:GMLuaHostDirectoryFileSystem(
-                rootURL:directory.appendingPathComponent("garrysmod"),writable:false)) : nil
+                rootURL:directory.appendingPathComponent("garrysmod"),writable:false), selectedURL: addonDirectory) : nil
             archives = result
             root = directory
             scoped = access
@@ -69,8 +69,7 @@ public final class GModInstalledStudioReader: SourceStudioBoundedAssetReading, @
         guard maximumBytes >= 0, pathID == nil || pathID == "GAME" else { return .missing }
         do {
             if let addonMounts, addonMounts.fileExists(at:path) {
-                let data = try addonMounts.readFile(at:path)
-                return data.count <= maximumBytes ? .data(data) : .exceeded(actual:data.count)
+                return addonMounts.read(path: path, pathID: pathID, maximumBytes: maximumBytes)
             }
             for archive in archives {
                 guard let size = try archive.byteCount(for: path) else { continue }

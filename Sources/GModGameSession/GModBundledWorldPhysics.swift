@@ -8,7 +8,8 @@ extension SourceDeterministicPhysicsEnvironment {
         from bsp: SourceBSP, actualBSPHash: String,
         properties: SourceSurfacePropertiesAttestation? = nil,
         catalog: SourcePhysicsRuntimeMaterialCatalog? = nil,
-        installed: [String:SourceSurfacePhysicsProperties] = [:]
+        installed: [String:SourceSurfacePhysicsProperties] = [:],
+        propMaterials: SourcePhysicsMaterialNameTable? = nil
     ) throws -> Int {
         guard supportsStudioPhysics else { return 0 }
         let counts: (statics: Int, total: Int)
@@ -38,6 +39,12 @@ extension SourceDeterministicPhysicsEnvironment {
         }
         var runtime: [Int: SourceSurfacePhysicsProperties] = [:]
         for entry in catalog?.entries ?? [] { runtime[entry.runtimeMaterialIndex] = entry.surfacePhysics }
+        if catalog == nil, let propMaterials {
+            // These indices are session-local. The BSP keeps its own table.
+            for (name, value) in named {
+                if let index = propMaterials.materialIndex(named: name) { runtime[index] = value }
+            }
+        }
         try importVerifiedWorld(
             physics, solidCount: counts.statics, totalCount: counts.total,
             worldMaterials: materials, runtimeMaterials: runtime,

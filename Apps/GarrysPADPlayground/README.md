@@ -6,13 +6,13 @@ one local ZIP and is never committed to GitHub.
 
 ## Open the app on iPad
 
-Download the [app with Swift sources](https://github.com/Ikaring45/GModCore/releases/download/0.1.82/GarrysPAD-0.1.82-Sources.swiftpm.zip) for use without a Git fetch, or the [small app linked to GModCore 0.1.82](https://github.com/Ikaring45/GModCore/releases/download/0.1.82/GarrysPAD-0.1.82-Playgrounds.swiftpm.zip). In Files, unzip the app archive and open the .swiftpm bundle in Swift Playgrounds. Both apps use your existing, separate `GarrysPAD_Content_Playable.zip`. Follow steps 4 and 5 below.
+Download the [app with Swift sources](https://github.com/Ikaring45/GModCore/releases/download/0.1.83/GarrysPAD-0.1.83-Sources.swiftpm.zip) for use without a Git fetch, or the [small app linked to GModCore 0.1.83](https://github.com/Ikaring45/GModCore/releases/download/0.1.83/GarrysPAD-0.1.83-Playgrounds.swiftpm.zip). In Files, unzip the app archive and open the .swiftpm bundle in Swift Playgrounds. Both apps use your existing, separate `GarrysPAD_Content_Playable.zip`. Follow steps 4 and 5 below.
 
 ## Set up an existing app with a content ZIP
 
 1. In Swift Playgrounds, create a new **App** named `GarrysPAD`.
 2. Add the Swift package `https://github.com/Ikaring45/GModCore.git` and enable its
-   `GModApp` product. Select release `0.1.82`; see the root README for known
+   `GModApp` product. Select release `0.1.83`; see the root README for known
    device issues and the release's validation boundary.
 3. Replace the generated `ContentView.swift` with the file beside this README.
 4. Keep `GarrysPAD_Content_Playable.zip` in **Files** or **iCloud Drive**. Do

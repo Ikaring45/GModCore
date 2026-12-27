@@ -49,6 +49,47 @@ struct GModGameTouchButtons: Sendable {
     }
 }
 
+/// One-shot deltas belong to the currently held PhysObj. Regular view input
+/// stays continuous, while the session lane applies these only on tick zero.
+struct GModPhysgunTouchInput: Sendable {
+    private var pending = SourceCanonicalPhysgunManipulationInput.idle
+    private var freezeRequested = false
+
+    mutating func adjust(distance: Float = 0, pitch: Float = 0, yaw: Float = 0, roll: Float = 0) {
+        let next = pending.distanceDeltaSourceUnits + distance
+        let angles = pending.rotationDelta
+        let rotation = SourceQAngle(pitch: angles.pitch + pitch, yaw: angles.yaw + yaw, roll: angles.roll + roll)
+        guard next.isFinite, rotation.pitch.isFinite, rotation.yaw.isFinite, rotation.roll.isFinite else { return }
+        pending = .init(distanceDeltaSourceUnits: next, rotationDelta: rotation)
+    }
+
+    /// ALT and FIRE may both lift between ticks after ALT was pressed during
+    /// a hold. Preserve that chord only for the original ALT press.
+    mutating func requestFreeze() { freezeRequested = true }
+
+    mutating func consume(_ input: GModPlayableMovementInput, ticks: Int) -> GModPlayableMovementInput {
+        guard ticks > 0 else { return input }
+        defer { self = Self() }
+        let freeze = freezeRequested && input.buttons.contains(.attack2)
+        guard freeze || (input.buttons.contains(.attack) && pending != .idle) else { return input }
+        return .init(viewAngles: input.viewAngles, forwardMove: input.forwardMove,
+                     sideMove: input.sideMove, upMove: input.upMove,
+                     buttons: input.buttons.union(.attack), normalizedAxes: input.normalizedAxes,
+                     physgunManipulation: freeze ? .idle : pending)
+    }
+
+    /// The first-person origin follows the existing Metal beam convention.
+    /// Its far endpoint is the CLIENT's body-local hit transformed each frame.
+    static func beam(eye: SourceVector3, angles: SourceQAngle, hit: SourceVector3,
+                     drawsDefaultEffects: Bool) -> SourceSandboxLine? {
+        guard drawsDefaultEffects, hit.x.isFinite, hit.y.isFinite, hit.z.isFinite else { return nil }
+        let axes = angles.sourceBasis
+        let start = eye + axes.forward * 14 + axes.right * 5 - axes.up * 4
+        guard start.x.isFinite, start.y.isFinite, start.z.isFinite else { return nil }
+        return .init(start: start, end: hit, kind: .beam)
+    }
+}
+
 enum GModGameWorldInputPolicy {
     static func accepts(
         isReady: Bool,

@@ -451,6 +451,12 @@ final class GModGameSessionModel: ObservableObject {
         GModMetalWorldRendererFailure?
     @Published var studioError: String?
     @Published private(set) var dynamics: SourceDynamicsFrame = .empty
+    @Published private(set) var equippedWeaponClass: String?
+    @Published private(set) var holdingPhysgunProp = false
+    private var physgunInput = GModPhysgunTouchInput()
+    private var physgunBody: SourcePhysicsBodyID?
+    private var simulationDynamics: SourceDynamicsFrame = .empty
+    private static let localPlayerIndex = 1
     @Published private(set) var vehicleCamera: SourceEntityTransform?
     @Published private(set) var dynamicEntityScene:
         GModMetalDynamicEntityScene?
@@ -664,6 +670,7 @@ final class GModGameSessionModel: ObservableObject {
         contentPackURL: URL? = nil,
         studioDirectory: URL? = nil,
         loadAddons: Bool = false,
+        addonDirectory: URL? = nil,
         attestedPropPhysicsManifestURL: URL? = nil,
         languageCode: String = "en",
         languagePhrases: [String: String] = [:]
@@ -724,9 +731,11 @@ final class GModGameSessionModel: ObservableObject {
                 let snapshot = try await lane.start(
                     configuration: GModPlayableSessionConfiguration(
                         map: map,
+                        playerEntityIndex: Self.localPlayerIndex,
                         contentPackURL: contentPackURL,
                         studioDirectory: studioDirectory,
                         loadAddons: loadAddons,
+                        addonDirectory: addonDirectory,
                         attestedPropPhysicsManifestURL: attestedPropPhysicsManifestURL,
                         languageCode: languageCode,
                         languagePhrases: languagePhrases,
@@ -947,6 +956,9 @@ final class GModGameSessionModel: ObservableObject {
     }
 
     func cancelPendingPress(_ button: SourceInputButtons) {
+        if button.contains(.attack) || button.contains(.attack2) {
+            physgunInput = GModPhysgunTouchInput()
+        }
         frameMailbox.cancelButton(button)
     }
 
@@ -968,6 +980,9 @@ final class GModGameSessionModel: ObservableObject {
             return
         }
         if pressed {
+            if action == .attack2, holdingPhysgunProp, heldActionButtons.contains(.attack) {
+                physgunInput.requestFreeze()
+            }
             heldActionButtons.insert(action.sourceButton)
         } else {
             heldActionButtons.remove(action.sourceButton)
@@ -1006,14 +1021,25 @@ final class GModGameSessionModel: ObservableObject {
     }
 
     func selectPreviousWeapon() {
-        requestAdjacentWeapon(next: false)
+        requestWeapon(.previous)
     }
 
     func selectNextWeapon() {
-        requestAdjacentWeapon(next: true)
+        requestWeapon(.next)
     }
 
-    private func requestAdjacentWeapon(next: Bool) {
+    func equipPhysgun() {
+        requestWeapon(.physgun)
+    }
+
+    func adjustPhysgun(distance: Float = 0, pitch: Float = 0, yaw: Float = 0, roll: Float = 0) {
+        guard acceptsWorldInput, holdingPhysgunProp, heldActionButtons.contains(.attack) else { return }
+        physgunInput.adjust(distance: distance, pitch: pitch, yaw: yaw, roll: roll)
+    }
+
+    private enum WeaponRequest { case previous, next, physgun }
+
+    private func requestWeapon(_ request: WeaponRequest) {
         guard acceptsWorldInput,
               let requestedLaneGeneration = laneGeneration else {
             rejectLateWorldInput()
@@ -1024,11 +1050,17 @@ final class GModGameSessionModel: ObservableObject {
             guard let self else { return }
             do {
                 let selected: String?
-                if next {
+                switch request {
+                case .physgun:
+                    selected = try await lane.requestWeaponSelection(
+                        className: SourceCanonicalPhysgunWeaponDefinition.className,
+                        expectedGeneration: requestedLaneGeneration
+                    )
+                case .next:
                     selected = try await lane.requestNextWeapon(
                         expectedGeneration: requestedLaneGeneration
                     )
-                } else {
+                case .previous:
                     selected = try await lane.requestPreviousWeapon(
                         expectedGeneration: requestedLaneGeneration
                     )
@@ -1656,6 +1688,7 @@ final class GModGameSessionModel: ObservableObject {
             // must not consume touches, and a catch-up batch consumes once.
             let delta = batch.fixedTickCount > 0 ? cameraMouseDelta : .zero
             if batch.fixedTickCount > 0 { cameraMouseDelta = .zero }
+            let movement = physgunInput.consume(batch.movementInput, ticks: batch.fixedTickCount)
             let report = try await lane.runHostFrame(
                 fixedTickCount: batch.fixedTickCount,
                 // Keep this false until the strict Sandbox VGUI slice can
@@ -1664,7 +1697,7 @@ final class GModGameSessionModel: ObservableObject {
                 // UI failure cannot discard an already-advanced world frame.
                 renderClientVGUIFrame: false,
                 viewport: batch.viewport,
-                movementInput: batch.movementInput,
+                movementInput: movement,
                 cameraMouseDelta: delta,
                 expectedGeneration: activeToken.generation.lane,
                 expectedInputEpoch: activeToken.inputEpoch
@@ -1685,9 +1718,10 @@ final class GModGameSessionModel: ObservableObject {
             worldHorizontalFieldOfViewDegrees =
                 report.worldHorizontalFieldOfViewDegrees
             if let tick = report.fixedTicks.last {
-                if tick.dynamics != dynamics { dynamics = tick.dynamics }
+                simulationDynamics = tick.dynamics
                 if tick.vehicleCamera != vehicleCamera { vehicleCamera = tick.vehicleCamera }
             }
+            publishPhysgunDisplay(report.physgunClientDisplay)
             cameraView = report.cameraView
             if cameraView == nil { cameraMouseDelta = .zero }
             reportMovementResults(report.fixedTicks)
@@ -1695,6 +1729,9 @@ final class GModGameSessionModel: ObservableObject {
             for tick in report.fixedTicks {
                 reportFailures(tick.server)
                 reportFailures(tick.client)
+                for failure in tick.physgunGameplay.failures {
+                    appendLog("[SERVER][PHYSGUN][\(failure.stage)] \(failure.message)")
+                }
             }
             for failure in report.actionFailures {
                 appendLog(
@@ -2095,6 +2132,26 @@ final class GModGameSessionModel: ObservableObject {
         dynamicEntitySceneBuildTask = nil
     }
 
+    private func publishPhysgunDisplay(_ snapshot: SourceCanonicalPhysgunClientDisplaySnapshot?) {
+        let held = snapshot?.items.first { $0.player.entryIndex == Self.localPlayerIndex }
+        if held?.bodyID != physgunBody {
+            physgunBody = held?.bodyID
+            holdingPhysgunProp = held != nil
+            physgunInput = GModPhysgunTouchInput()
+        }
+        // Always start with the simulation's unmodified lines. A render-only
+        // frame may change DrawPhysgunBeam without advancing a physics tick.
+        var frame = simulationDynamics
+        if let held, vehicleCamera == nil,
+           let beam = GModPhysgunTouchInput.beam(
+               eye: playerOrigin + playerViewOffset, angles: touchLookFrameState.inputAngles,
+               hit: held.worldHitPosition, drawsDefaultEffects: held.drawsDefaultEffects
+           ) {
+            frame.sandbox.lines.append(beam)
+        }
+        if dynamics != frame { dynamics = frame }
+    }
+
     private func rejectCurrentDynamicEntitySceneBuild(
         consuming sourceRevision: UInt64
     ) {
@@ -2104,6 +2161,7 @@ final class GModGameSessionModel: ObservableObject {
         lastDynamicEntitySourceRevision = sourceRevision
         dynamicEntitySceneBuilder.reset()
         studioError = nil
+        simulationDynamics = .empty
         dynamics = .empty
         vehicleCamera = nil
         dynamicEntityScene = nil
@@ -2116,6 +2174,11 @@ final class GModGameSessionModel: ObservableObject {
         lastDynamicEntitySourceRevision = nil
         dynamicEntitySceneBuilder.reset()
         studioError = nil
+        simulationDynamics = .empty
+        equippedWeaponClass = nil
+        holdingPhysgunProp = false
+        physgunBody = nil
+        physgunInput = GModPhysgunTouchInput()
         dynamics = .empty
         vehicleCamera = nil
         dynamicEntityScene = nil
@@ -2131,8 +2194,10 @@ final class GModGameSessionModel: ObservableObject {
             )
             guard sessionGeneration == applicationGeneration,
                   self.laneGeneration == laneGeneration,
-                  isReady,
-                  let renderInput, let snapshot = renderInput.frame.viewModel else { return }
+                  isReady else { return }
+            let weaponClass = renderInput?.frame.definition?.className
+            if equippedWeaponClass != weaponClass { equippedWeaponClass = weaponClass }
+            guard let renderInput, let snapshot = renderInput.frame.viewModel else { return }
             guard snapshot.revision != lastFirstPersonViewModelSourceRevision ||
                   renderInput.frame.hands?.revision != lastFirstPersonHandsRevision ||
                   renderInput.frame.animation != lastFirstPersonViewModelAnimationState else { return }
@@ -2825,6 +2890,7 @@ final class GModGameSessionModel: ObservableObject {
         sideAxis = 0
         jumpPressed = false
         heldActionButtons = []
+        physgunInput = GModPhysgunTouchInput()
         cameraMouseDelta = .zero
     }
 

@@ -217,7 +217,7 @@ public final class GMLuaHostDirectoryFileSystem: LuaVirtualFileSystem, @unchecke
     private let writable: Bool
     private let readOnlyCache: GMLuaReadOnlyHostDirectoryCache?
 
-    public init(rootURL: URL, writable: Bool = false) throws {
+    public init(rootURL: URL, writable: Bool = false, shareDirectoryCache: Bool = true) throws {
         let root = rootURL.standardizedFileURL.resolvingSymlinksInPath()
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory),
@@ -228,6 +228,9 @@ public final class GMLuaHostDirectoryFileSystem: LuaVirtualFileSystem, @unchecke
         self.writable = writable
         if writable {
             readOnlyCache = nil
+        } else if !shareDirectoryCache {
+            // Selected add-ons can change between map launches.
+            readOnlyCache = GMLuaReadOnlyHostDirectoryCache(rootURL: root)
         } else {
             readOnlyCache = Self.readOnlyCacheRegistry.cache(
                 for: root,
@@ -303,7 +306,8 @@ public final class GMLuaHostDirectoryFileSystem: LuaVirtualFileSystem, @unchecke
         try readFile(at:path,maximumBytes:Int.max)
     }
 
-    func readFile(at path: String, maximumBytes: Int) throws -> Data {
+    public func readFile(at path: String, maximumBytes: Int) throws -> Data {
+        guard maximumBytes >= 0 else { throw GMLuaGMAArchive.Failure.limit }
         let url = try resolve(path, allowMissingLeaf:false)
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath:url.path,isDirectory:&isDirectory),
@@ -314,9 +318,14 @@ public final class GMLuaHostDirectoryFileSystem: LuaVirtualFileSystem, @unchecke
         if maximumBytes == Int.max { return try Data(contentsOf:url) }
         let file = try FileHandle(forReadingFrom:url)
         defer { try? file.close() }
-        guard try file.seekToEnd() <= UInt64(maximumBytes) else { throw GMLuaGMAArchive.Failure.limit }
+        let length = try file.seekToEnd()
+        guard length <= UInt64(maximumBytes) else {
+            throw GMLuaAddonError.exceeded(actual: Int(clamping: length))
+        }
         try file.seek(toOffset:0)
-        return try file.read(upToCount:maximumBytes) ?? Data()
+        let data = try file.read(upToCount:Int(length)) ?? Data()
+        guard data.count == length else { throw GMLuaGMAArchive.Failure.truncated }
+        return data
     }
 
     public func writeFile(_ data: Data, at path: String) throws {
@@ -500,8 +509,13 @@ public final class GMLuaMountedFileSystem: LuaVirtualFileSystem, @unchecked Send
     private var mounts: [GMLuaFileMount]
     private let lock = NSRecursiveLock()
 
-    public init(mounts: [GMLuaFileMount]) {
+    private let maximumReadBytes: Int
+    let addonMounts: GMLuaAddonMounts?
+
+    public init(mounts: [GMLuaFileMount], maximumReadBytes: Int = Int.max, addonMounts: GMLuaAddonMounts? = nil) {
         self.mounts = Self.priorityOrdered(mounts)
+        self.maximumReadBytes = maximumReadBytes
+        self.addonMounts = addonMounts
     }
 
     /// Returns an immutable view of the current mount stack without the named
@@ -513,7 +527,7 @@ public final class GMLuaMountedFileSystem: LuaVirtualFileSystem, @unchecked Send
         defer { lock.unlock() }
         return GMLuaMountedFileSystem(mounts: mounts.filter {
             $0.name.caseInsensitiveCompare(excludedName) != .orderedSame
-        })
+        }, maximumReadBytes: maximumReadBytes, addonMounts: addonMounts)
     }
 
     /// Atomically installs one internal projection. A same-named prior mount
@@ -539,6 +553,9 @@ public final class GMLuaMountedFileSystem: LuaVirtualFileSystem, @unchecked Send
     }
 
     public func fileExists(at path: String) -> Bool {
+        if let (source, relative) = addonMounts?.readRoute(path) {
+            return source.fileExists(at: relative)
+        }
         guard let normalized = try? Self.normalize(path, allowEmpty: false) else { return false }
         lock.lock()
         defer { lock.unlock() }
@@ -591,13 +608,24 @@ public final class GMLuaMountedFileSystem: LuaVirtualFileSystem, @unchecked Send
     }
 
     public func readFile(at path: String) throws -> Data {
+        try readFile(at: path, maximumBytes: maximumReadBytes)
+    }
+
+    func readFile(at path: String, maximumBytes: Int) throws -> Data {
+        if let (source, relative) = addonMounts?.readRoute(path) {
+            return try source.readFile(at: relative, maximumBytes: min(maximumBytes, maximumReadBytes))
+        }
         let normalized = try Self.normalize(path, allowEmpty: false)
         lock.lock()
         defer { lock.unlock() }
         if let node = visibleNode(for: normalized),
            node.kind == .file,
            let routed = route(normalized, through: mounts[node.mountIndex]) {
-            return try mounts[node.mountIndex].fileSystem.readFile(at: routed)
+            let source = mounts[node.mountIndex].fileSystem
+            if maximumReadBytes == Int.max && maximumBytes == Int.max {
+                return try source.readFile(at: routed)
+            }
+            return try boundedAddonRead(source, at: routed, limit: min(maximumBytes, maximumReadBytes))
         }
         throw GMLuaFileSystemError.fileNotFound(path)
     }

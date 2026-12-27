@@ -21,6 +21,7 @@ public enum GModAttestedPropPhysicsAssetInvalidReason: Error, Equatable,
     case invalidModelPath(String)
     case notAttested(String)
     case missingOpaquePHY(String)
+    case invalidMountedPHY(path: String, reason: String)
     case observedModelPath(expected: String, actual: String)
     case mdlSHA256(expected: String, actual: String)
     case phySHA256(expected: String, actual: String)
@@ -32,6 +33,8 @@ public enum GModAttestedPropPhysicsAssetInvalidReason: Error, Equatable,
             return "prop model path is invalid: \(path)"
         case let .notAttested(path):
             return "prop model is not independently attested: \(path)"
+        case let .invalidMountedPHY(path, reason):
+            return "invalid mounted prop \(path): \(reason)"
         case let .missingOpaquePHY(path):
             return "validated Studio asset has no PHY companion: \(path)"
         case let .observedModelPath(expected, actual):
@@ -46,8 +49,7 @@ public enum GModAttestedPropPhysicsAssetInvalidReason: Error, Equatable,
     }
 }
 
-/// Exact result of resolving one Source model against immutable, independently
-/// attested physics data.
+/// Result from the selected manifest or mounted Studio data source.
 ///
 /// `invalid` is stable content evidence. `unavailable` preserves host I/O and
 /// allocation failures instead of turning them into a fabricated negative
@@ -100,16 +102,15 @@ enum GModObservedPropPhysicsAssetOutcome: Sendable {
     case unavailable(SourceStudioModelAssetUnavailable)
 }
 
-/// Session-owned exact-byte gate between Studio/filesystem loading and Source
-/// `util.IsValidProp` or canonical prop creation.
-///
-/// The allowlist contains fully constructed attested assets, not paths or
-/// format-decoder guesses. For a listed model, the resolver loads the exact
-/// MDL/PHY pair, hashes both byte streams once, checks the Studio checksum, and
-/// only then returns the body/collision contract. Unlisted paths do not touch
-/// the filesystem. Results are cached for the immutable content-pack lifetime.
+/// One policy per session. A supplied catalog stays an exact allowlist.
+/// ZIP-only mode loads the MDL/VVD/VTX/PHY set on demand and builds a
+/// collision contract that retains its own mounted origin.
 public final class GModAttestedPropPhysicsAssetResolver: @unchecked Sendable {
     private let lock = NSLock()
+    private let mountedMaterials: SourcePhysicsMaterialNameTable?
+    private var cachedCosts: [String: Int] = [:]
+    private var insertionOrder: [String] = []
+    private var retainedBytes = 0
     private let assetsByModelPath: [String: SourceAttestedPropPhysicsAsset]
     private let loadObservedAsset: @Sendable (
         SourceEntityModelReference
@@ -120,8 +121,10 @@ public final class GModAttestedPropPhysicsAssetResolver: @unchecked Sendable {
 
     public init(
         repository: GModStudioModelRepository,
-        attestedAssets: [SourceAttestedPropPhysicsAsset]
+        attestedAssets: [SourceAttestedPropPhysicsAsset],
+        mountedMaterials: SourcePhysicsMaterialNameTable? = nil
     ) throws {
+        self.mountedMaterials = attestedAssets.isEmpty ? mountedMaterials : nil
         assetsByModelPath = try Self.index(attestedAssets)
         loadObservedAsset = { model in
             switch repository.renderAssetWithOpaquePHY(for: model) {
@@ -148,6 +151,7 @@ public final class GModAttestedPropPhysicsAssetResolver: @unchecked Sendable {
         ) -> GModObservedPropPhysicsAssetOutcome
     ) throws {
         assetsByModelPath = try Self.index(attestedAssets)
+        mountedMaterials = nil
         self.loadObservedAsset = loadObservedAsset
     }
 
@@ -157,10 +161,14 @@ public final class GModAttestedPropPhysicsAssetResolver: @unchecked Sendable {
         guard let normalizedPath = GModStudioModelPath.cacheKey(model.path) else {
             return .invalid(.invalidModelPath(model.path))
         }
-        guard let attested = assetsByModelPath[normalizedPath] else {
+        let attested = assetsByModelPath[normalizedPath]
+        guard attested != nil || mountedMaterials != nil else {
             return .invalid(.notAttested(normalizedPath))
         }
 
+        guard (try? SourceAttestedPropModelPath(normalizedPath)) != nil else {
+            return .invalid(.invalidModelPath(model.path))
+        }
         lock.lock()
         if let cached = cachedResolutions[normalizedPath] {
             lock.unlock()
@@ -172,17 +180,58 @@ public final class GModAttestedPropPhysicsAssetResolver: @unchecked Sendable {
         let resolution: GModAttestedPropPhysicsAssetResolution
         switch outcome {
         case let .unavailable(reason):
-            resolution = .unavailable(reason)
+            switch reason {
+            case .missing, .malformed:
+                if mountedMaterials != nil {
+                    resolution = .invalid(.invalidMountedPHY(path: normalizedPath, reason: "missing or malformed Studio companion"))
+                } else {
+                    resolution = .unavailable(reason)
+                }
+            default:
+                resolution = .unavailable(reason)
+            }
         case let .invalid(reason):
             resolution = .invalid(reason)
         case let .loaded(observed):
-            resolution = Self.verify(observed, against: attested)
+            if let attested {
+                resolution = Self.verify(observed, against: attested)
+            } else if observed.normalizedModelPath != normalizedPath {
+                resolution = .invalid(.observedModelPath(expected: normalizedPath, actual: observed.normalizedModelPath))
+            } else if let mountedMaterials {
+                do {
+                    resolution = .valid(try .mountedPHY(
+                        normalizedModelPath: normalizedPath, mdl: observed.mdlData, phy: observed.phyData,
+                        studioChecksum: observed.studioChecksum, mdlSHA256: Self.digest(observed.mdlData),
+                        phySHA256: Self.digest(observed.phyData), materials: mountedMaterials))
+                } catch {
+                    resolution = .invalid(.invalidMountedPHY(path: normalizedPath, reason: String(describing: error)))
+                }
+            } else {
+                return .invalid(.notAttested(normalizedPath))
+            }
         }
 
         lock.lock()
         if let cached = cachedResolutions[normalizedPath] {
             lock.unlock()
             return cached
+        }
+        if mountedMaterials != nil {
+            // Body snapshots keep their own shared geometry while in use.
+            // Bound even negative lookups from addon-provided spawnlists.
+            let bytes = resolution.asset?.bodyDefinition.shape.parts.reduce(0) { total, part in
+                total + part.vertices.count * MemoryLayout<SourceVector3>.stride
+                    + part.triangles.count * MemoryLayout<SourcePhysicsIndexedTriangle>.stride
+                    + part.triangles.count * 3 * MemoryLayout<SIMD2<Int>>.stride
+            } ?? 0
+            while !insertionOrder.isEmpty && (insertionOrder.count >= 256 || retainedBytes + bytes > 16_777_216) {
+                let oldest = insertionOrder.removeFirst()
+                retainedBytes -= cachedCosts.removeValue(forKey: oldest) ?? 0
+                cachedResolutions.removeValue(forKey: oldest)
+            }
+            insertionOrder.append(normalizedPath)
+            cachedCosts[normalizedPath] = bytes
+            retainedBytes += bytes
         }
         cachedResolutions[normalizedPath] = resolution
         lock.unlock()
@@ -198,6 +247,9 @@ public final class GModAttestedPropPhysicsAssetResolver: @unchecked Sendable {
     public func removeAllCachedResolutions() {
         lock.lock()
         cachedResolutions.removeAll(keepingCapacity: false)
+        cachedCosts.removeAll()
+        insertionOrder.removeAll()
+        retainedBytes = 0
         lock.unlock()
     }
 

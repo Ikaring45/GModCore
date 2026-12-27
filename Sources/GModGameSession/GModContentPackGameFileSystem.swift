@@ -58,7 +58,7 @@ public enum GModContentPackGameFileSystemError:
 /// their nested VPKs. Priority is the same as `GModContentPackAssetSource`:
 /// loose garrysmod/platform/sourceengine roots first, then its ordered VPKs.
 public final class GModContentPackGameFileSystem:
-    LuaVirtualFileSystem, @unchecked Sendable
+    GMLuaBoundedAddonSource, @unchecked Sendable
 {
     private enum Storage: @unchecked Sendable {
         case loose(packPath: String)
@@ -214,6 +214,10 @@ public final class GModContentPackGameFileSystem:
     }
 
     public func readFile(at path: String) throws -> Data {
+        try readFile(at: path, maximumBytes: Int.max)
+    }
+
+    public func readFile(at path: String, maximumBytes: Int) throws -> Data {
         let normalized = try Self.normalize(path, allowEmpty: false)
         guard let record = records[Self.fold(normalized)] else {
             throw GMLuaFileSystemError.fileNotFound(path)
@@ -224,6 +228,9 @@ public final class GModContentPackGameFileSystem:
                 byteCount: record.byteCount,
                 maximum: limits.maximumFileByteCount
             )
+        }
+        guard maximumBytes >= 0, record.byteCount <= UInt64(maximumBytes) else {
+            throw GMLuaAddonError.exceeded(actual: Int(clamping: record.byteCount))
         }
         switch record.storage {
         case let .loose(packPath):

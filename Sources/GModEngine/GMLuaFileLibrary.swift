@@ -58,6 +58,16 @@ public enum GMLuaFileLibrary {
             )
         }
 
+        // Only reads can select an add-on by title. Built-in IDs retain
+        // their semantics even if an add-on uses the same name as one.
+        func readSource(_ pathID: String) -> (String, any LuaVirtualFileSystem) {
+            if SearchPath(pathID) == nil,
+               let scoped = (fileSystem as? GMLuaMountedFileSystem)?.addonMounts?.filesByTitle[pathID.lowercased()] {
+                return ("GAME", scoped)
+            }
+            return (pathID, fileSystem)
+        }
+
         // `file.Open` remains the File-userdata implementation from the Lua
         // bootstrap, but its path decision crosses this native boundary.
         state.setGlobal(
@@ -69,6 +79,13 @@ public enum GMLuaFileLibrary {
                 let mode = stringArgument(arguments, index: 2) ?? "rb"
                 let pathID = stringArgument(arguments, index: 1) ?? "DATA"
                 let writing = mode.contains("w") || mode.contains("a") || mode.contains("+")
+                if !writing, SearchPath(pathID) == nil,
+                   let mounts = (fileSystem as? GMLuaMountedFileSystem)?.addonMounts,
+                   let source = mounts.filesByTitle[pathID.lowercased()],
+                   let relative = resolveExistingFile(name, pathID: "GAME", fileSystem: source),
+                   let route = mounts.readPath(title: pathID, relative: relative) {
+                    return [.string(LuaString(route))]
+                }
                 guard let resolved = resolveExact(
                     name,
                     pathID: pathID,
@@ -90,10 +107,11 @@ public enum GMLuaFileLibrary {
                 throw badArgument(2, function: "Find", expected: "string", arguments: arguments)
             }
             let sorting = stringArgument(arguments, index: 2)?.lowercased() ?? "nameasc"
+            let (searchID, source) = readSource(pathID)
             guard let request = try? splitFindRequest(wildcardPath),
                   let candidates = try? candidatePaths(
                     request.directory,
-                    pathID: pathID,
+                    pathID: searchID,
                     allowEmpty: true
                   ) else {
                 return [.nilValue, .nilValue]
@@ -102,7 +120,7 @@ public enum GMLuaFileLibrary {
             var visible: [String: LuaVirtualFileSystemEntry] = [:]
             var foundDirectory = false
             for candidate in candidates {
-                guard let entries = try? fileSystem.listDirectory(at: candidate) else { continue }
+                guard let entries = try? source.listDirectory(at: candidate) else { continue }
                 foundDirectory = true
                 for entry in entries where globMatches(request.pattern, entry.name) {
                     let folded = entry.name.lowercased()
@@ -136,9 +154,10 @@ public enum GMLuaFileLibrary {
             guard let pathID = stringArgument(arguments, index: 1) else {
                 throw badArgument(2, function: "Exists", expected: "string", arguments: arguments)
             }
-            let paths = (try? candidatePaths(name, pathID: pathID, allowEmpty: true)) ?? []
+            let (searchID, source) = readSource(pathID)
+            let paths = (try? candidatePaths(name, pathID: searchID, allowEmpty: true)) ?? []
             let exists = paths.contains {
-                fileSystem.fileExists(at: $0) || fileSystem.directoryExists(at: $0)
+                source.fileExists(at: $0) || source.directoryExists(at: $0)
             }
             return [.boolean(exists)]
         }
@@ -150,8 +169,9 @@ public enum GMLuaFileLibrary {
             guard let pathID = stringArgument(arguments, index: 1) else {
                 throw badArgument(2, function: "IsDir", expected: "string", arguments: arguments)
             }
-            let paths = (try? candidatePaths(name, pathID: pathID, allowEmpty: true)) ?? []
-            return [.boolean(paths.contains { fileSystem.directoryExists(at: $0) })]
+            let (searchID, source) = readSource(pathID)
+            let paths = (try? candidatePaths(name, pathID: searchID, allowEmpty: true)) ?? []
+            return [.boolean(paths.contains { source.directoryExists(at: $0) })]
         }
 
         try native("Read") { arguments in
@@ -170,8 +190,9 @@ public enum GMLuaFileLibrary {
                     throw badArgument(2, function: "Read", expected: "string", arguments: arguments)
                 }
             }
-            guard let path = resolveExistingFile(name, pathID: pathID, fileSystem: fileSystem),
-                  let contents = try? fileSystem.readFile(at: path) else {
+            let (searchID, source) = readSource(pathID)
+            guard let path = resolveExistingFile(name, pathID: searchID, fileSystem: source),
+                  let contents = try? source.readFile(at: path) else {
                 return [.nilValue]
             }
             return [.string(LuaString(bytes: Array(contents)))]
@@ -287,8 +308,9 @@ public enum GMLuaFileLibrary {
             guard let pathID = stringArgument(arguments, index: 1) else {
                 throw badArgument(2, function: "Size", expected: "string", arguments: arguments)
             }
-            guard let path = resolveExistingFile(name, pathID: pathID, fileSystem: fileSystem),
-                  let data = try? fileSystem.readFile(at: path) else {
+            let (searchID, source) = readSource(pathID)
+            guard let path = resolveExistingFile(name, pathID: searchID, fileSystem: source),
+                  let data = try? source.readFile(at: path) else {
                 return [.number(-1)]
             }
             return [.number(Double(data.count))]

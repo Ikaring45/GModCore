@@ -12,9 +12,19 @@ public enum GModContentPackAssetSourceError: Error, Sendable, Equatable {
 public final class GModContentPackAssetSource: @unchecked Sendable {
     public let pack: GarrysPADContentPack
     public let archives: [GMLuaVPKArchive]
+    private let addonMounts: GMLuaAddonMounts?
+
+    /// The GAME projection always indexes the unmodified pack, so an add-on
+    /// stored inside it cannot recursively route back into this overlay.
+    init(base: GModContentPackAssetSource, addonMounts: GMLuaAddonMounts) {
+        self.pack = base.pack
+        self.archives = base.archives
+        self.addonMounts = addonMounts
+    }
 
     public init(pack: GarrysPADContentPack) throws {
         self.pack = pack
+        self.addonMounts = nil
         let randomAccess = GMLuaVPKRandomAccessSource(
             byteCount: { [pack] path in
                 try pack.byteCount(for: path)
@@ -50,6 +60,18 @@ public final class GModContentPackAssetSource: @unchecked Sendable {
         guard !normalized.isEmpty,
               !normalized.split(separator: "/").contains("..") else {
             return nil
+        }
+        if let addonMounts, addonMounts.fileExists(at: normalized) {
+            guard !logicalPath.hasPrefix("/"), !logicalPath.hasPrefix("\\"), !logicalPath.contains(":") else {
+                return nil
+            }
+            do {
+                return try addonMounts.readFile(at: normalized, maximumBytes: Int(clamping: maximumByteCount))
+            } catch let GMLuaAddonError.exceeded(actual) {
+                throw GModContentPackAssetSourceError.assetTooLarge(
+                    path: normalized, byteCount: UInt64(actual), maximum: maximumByteCount
+                )
+            }
         }
         for root in ["garrysmod", "platform", "sourceengine"] {
             let candidate = "\(root)/\(normalized)"

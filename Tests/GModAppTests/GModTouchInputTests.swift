@@ -1,8 +1,61 @@
 import XCTest
 @testable import GModApp
 import GModEngine
+import GModGameSession
 
 final class GModTouchInputTests: XCTestCase {
+    func testPhysgunDeltasUseOneSimulationSampleAndPreserveWalking() {
+        var gun = GModPhysgunTouchInput()
+        let movement = GModPlayableMovementInput(
+            viewAngles: .init(pitch: 15, yaw: 40), forwardMove: 0.5, sideMove: -0.2,
+            upMove: 2, buttons: [.forward, .attack], normalizedAxes: true)
+        gun.adjust(distance: 24, pitch: 5, yaw: -12)
+        gun.adjust(distance: 24, pitch: 2, roll: -15)
+        gun.adjust(distance: .infinity, pitch: 88)
+        XCTAssertEqual(gun.consume(movement, ticks: 0), movement)
+        let moved = gun.consume(movement, ticks: 4)
+        XCTAssertEqual(moved.physgunManipulation, .init(
+            distanceDeltaSourceUnits: 48, rotationDelta: .init(pitch: 7, yaw: -12, roll: -15)))
+        XCTAssertEqual(moved.buttons, movement.buttons)
+        XCTAssertEqual(moved.viewAngles, movement.viewAngles)
+        XCTAssertEqual(moved.forwardMove, movement.forwardMove)
+        XCTAssertEqual(moved.sideMove, movement.sideMove)
+        XCTAssertEqual(moved.upMove, movement.upMove)
+        XCTAssertTrue(moved.normalizedAxes)
+        XCTAssertEqual(gun.consume(movement, ticks: 1), movement)
+        gun.adjust(distance: -24)
+        XCTAssertEqual(gun.consume(.idle, ticks: 1), .idle)
+        XCTAssertEqual(gun.consume(movement, ticks: 1), movement)
+    }
+
+    func testPhysgunFreezeChordSurvivesQuickReleaseButDoesNotLatch() {
+        var gun = GModPhysgunTouchInput()
+        var buttons = GModGameTouchButtons()
+        buttons.update(.attack)
+        XCTAssertTrue(buttons.takePulse(ticks: 1).isEmpty)
+        buttons.update([.attack, .attack2])
+        gun.requestFreeze()
+        buttons.update([])
+        let tap = GModPlayableMovementInput(buttons: buttons.takePulse(ticks: 1))
+        XCTAssertEqual(tap.buttons, .attack2)
+        XCTAssertEqual(gun.consume(tap, ticks: 0), tap)
+        XCTAssertEqual(gun.consume(tap, ticks: 1).buttons, [.attack, .attack2])
+        XCTAssertEqual(gun.consume(tap, ticks: 1), tap)
+        gun.requestFreeze()
+        XCTAssertEqual(gun.consume(.idle, ticks: 1), .idle)
+        XCTAssertEqual(gun.consume(tap, ticks: 1), tap)
+    }
+
+    func testPhysgunBeamTracksClientHitAndHonorsLuaVeto() {
+        let eye = SourceVector3(0, 0, 64), hit = SourceVector3(192, -3, 20)
+        let beam = GModPhysgunTouchInput.beam(eye: eye, angles: .zero, hit: hit, drawsDefaultEffects: true)
+        XCTAssertEqual(beam?.start, SourceVector3(14, -5, 60))
+        XCTAssertEqual(beam?.end, hit)
+        XCTAssertEqual(beam?.kind, .beam)
+        XCTAssertNil(GModPhysgunTouchInput.beam(eye: eye, angles: .zero, hit: hit, drawsDefaultEffects: false))
+        XCTAssertNil(GModPhysgunTouchInput.beam(eye: eye, angles: .zero, hit: .init(.nan, 0, 0), drawsDefaultEffects: true))
+    }
+
     func testShortTapSurvivesDrawOnlyFrameOnceAndCancelsOnInterrupt() {
         var buttons = GModGameTouchButtons()
         buttons.update([.attack, .jump, .use, .speed, .forward])

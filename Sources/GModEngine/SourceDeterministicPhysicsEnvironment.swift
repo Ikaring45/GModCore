@@ -606,6 +606,12 @@ public final class SourceDeterministicPhysicsEnvironment:
 
     public var supportsJointConstraints: Bool { supportsBreakableLengthConstraints }
 
+    /// Swift Havana resolves a static reference using the immutable BSP pose.
+    /// Only this exact scene identity may be absent from the dynamic body set.
+    var fixedWorldReference: SourceDeterministicPhysicsStaticScene? {
+        supportsJointConstraints ? staticCollisionScene : nil
+    }
+
     /// Rope, weld and joint breaks in simulation order for the last successfully committed
     /// batch. Each ID is retired and absent from the returned snapshot.
     public private(set) var latestBrokenConstraintIDs: [SourcePhysicsConstraintID] = []
@@ -1021,9 +1027,12 @@ public final class SourceDeterministicPhysicsEnvironment:
                        creation.torqueLimitKilogramMetersSquaredDegreesPerSecond == 0) else {
                     throw Error.breakableFixedConstraintUnavailable(creation.constraintID)
                 }
-                guard let reference = candidateBodies[
-                    creation.referenceBodyID
-                ] else {
+                let referenceTransform: SourceEntityTransform
+                if let scene = fixedWorldReference, scene.bodyID == creation.referenceBodyID {
+                    referenceTransform = scene.transform
+                } else if let reference = candidateBodies[creation.referenceBodyID] {
+                    referenceTransform = reference.transform
+                } else {
                     throw Error.constraintBodyMissing(
                         constraintID: creation.constraintID,
                         bodyID: creation.referenceBodyID
@@ -1042,7 +1051,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                         creationSequence: command.sequence,
                         creation: creation,
                         relativePose: SourcePhysicsFixedConstraintPose(
-                            reference: reference.transform,
+                            reference: referenceTransform,
                             attached: attached.transform
                         ),
                         simulationTick: candidateTick

@@ -899,10 +899,13 @@ public struct SourcePhysicsEnvironmentSnapshot: Equatable, Sendable {
                     constraint.constraintID
                 )
             }
-            for bodyID in [
-                constraint.referenceBodyID,
-                constraint.attachedBodyID
-            ] where !bodyIDs.contains(bodyID) {
+            // Fixed links encode the BSP endpoint as worldspawn solid zero
+            // in the reference slot. The environment validates its complete
+            // EHANDLE against the mounted scene before creating this link.
+            let reference = constraint.referenceBodyID
+            let world = reference.entityIdentity.entryIndex == 0 && reference.solidIndex == 0
+            for bodyID in [reference, constraint.attachedBodyID]
+                where !bodyIDs.contains(bodyID) && !(world && bodyID == reference) {
                 throw SourcePhysicsContractError.constraintReferencesUnknownBody(
                     constraintID: constraint.constraintID,
                     bodyID: bodyID

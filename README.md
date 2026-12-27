@@ -27,23 +27,35 @@ Garry's Mod の Lua とゲーム素材を、iPad の Swift / Metal 上で動か�
 
 </details>
 
-## 0.1.82　Lua・VGUI とプレイ操作
+## 0.1.83　コンテンツZIPからPropを生成する
 
-これまで使っていた **`GarrysPAD_Content_Playable.zip` をそのまま使えます**。ゲーム本体の素材はリリースに含まれません。
+これまで使っていた **`GarrysPAD_Content_Playable.zip` をそのまま使えます**。物理 JSON の追加は不要です。
 
-1. Swift Playgrounds の既存の App では、`https://github.com/Ikaring45/GModCore.git` を **0.1.82** に更新し、製品 `GModApp` を使います。[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.1.82/Apps/GarrysPADPlayground/ContentView.swift) が `GModMainView()` を表示していれば、コードの変更は不要です。
+1. Swift Playgrounds の既存の App では、`https://github.com/Ikaring45/GModCore.git` を **0.1.83** に更新し、製品 `GModApp` を使います。[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.1.83/Apps/GarrysPADPlayground/ContentView.swift) が `GModMainView()` を表示していれば、コードの変更は不要です。
 2. ▶ を押して、初回は「ファイル」で **`GarrysPAD_Content_Playable.zip` を展開せずに選びます**。保存済みのアクセス権が有効なら自動で開きます。
 3. Home から新規ゲームを開き、`gm_construct` または `gm_flatgrass` を選んで開始します。ロード画面を経て、ゲーム内で Q と C を使えます。
 
-新しい App を開く場合は [Swift ソース同梱版](https://github.com/Ikaring45/GModCore/releases/download/0.1.82/GarrysPAD-0.1.82-Sources.swiftpm.zip) か [小容量の GitHub 依存版](https://github.com/Ikaring45/GModCore/releases/download/0.1.82/GarrysPAD-0.1.82-Playgrounds.swiftpm.zip) をダウンロードします。**アプリの .swiftpm.zip だけを展開**し、出てきた .swiftpm を開いて手順 2 に進みます。ソース同梱版なら Git の取得は不要です。
+新しい App を開く場合は [Swift ソース同梱版](https://github.com/Ikaring45/GModCore/releases/download/0.1.83/GarrysPAD-0.1.83-Sources.swiftpm.zip) か [小容量の GitHub 依存版](https://github.com/Ikaring45/GModCore/releases/download/0.1.83/GarrysPAD-0.1.83-Playgrounds.swiftpm.zip) をダウンロードします。**アプリの .swiftpm.zip だけを展開**し、出てきた .swiftpm を開いて手順 2 に進みます。ソース同梱版なら Git の取得は不要です。
 
-### 変更点
+### Prop と Physgun
 
-- Q・C は既存の Sandbox Lua とパネルを使います。外部キーボードの Q・C、2本指スクロール、トラックパッドのホイール、ホバー入力を追加しました。入力欄の編集中は Q・C を文字として扱います。
-- パネルの未定義フィールドを調べる際に Lua の debug.getinfo を呼び出す処理を省きました。押してすぐ離した FIRE、ALT、USE、RELOAD、JUMP を次の固定ステップまで保持します。
-- 立ちジャンプ、空中摩擦、足場と水際、剛体の摩擦と四方向衝突を修正しました。手・袖と武器のボーンを合わせ、マップの HDR 指定を読み込みます。
+1. コンテンツを選び直す場合は **Playable 版 ZIP だけ** を選びます。独立した物理 JSON を明示した場合は、従来どおりそのリストを優先します。
+2. 地面に照準を向けて Q を開き、木箱などのモデルをタップしてから Q を閉じます。描画用の MDL・VVD・DX90.VTX と、チェックサムの合う単一剛体の PHY が必要です。複数の凸形状を含んだ椅子やテーブルも扱えます。
+3. 左上の丸いボタンから Physgun を装備します。物体に照準を合わせ、FIRE を押したまま視点を動かすと物体が追従します。保持中は「近く」「遠く」、回転パッド、左右のロールを使えます。
+4. FIRE を離すと放します。保持中に ALT を押すと固定し、固定した物体に照準を合わせて RELOAD を押すと解除できます。直前の生成は UNDO で取り消せます。
 
-[Source との比較、実測値、残る差](Docs/SourceParity.md) ・ [0.1.81 のカメラと水面](RELEASE_NOTES_0.1.81.md)
+### Toolgun
+
+左上のメニューからツールを選び、物体、地面の順に2か所を指定します。溶接、ロープ、ボールソケット、スライダーは FIRE、現在位置に回転軸を付ける場合は ALT を2回押します。物体を狙い RELOAD で拘束を外せます。削除ツールは FIRE で衝突を切り、標準 Lua のタイマーで1秒後に削除します。
+
+### 手元のアドオン
+
+Home 右上の「アドオン」から展開済みのアドオン、複数のアドオンを入れたフォルダ、または単独の `.gma` を選択します。選択後に「アドオンを有効にする」をオンにし、マップを開始します。次の起動では信頼できるものだけを有効にしてください。アドオンの Lua が実行されます。選択したフォルダの中身はアプリが読み取り専用でマウントします。
+
+- 物理形状から `PhysObj:GetMesh()`、`GetMeshConvexes()`、`GetVolume()`、`GetSurfaceArea()` を使えます。アドオン名を指定したファイル検索にも対応しました。
+- ロープは両端に追従する直線です。ロープのたるみ、回転軸のゴースト配置、全 GLua・全ツール・全アドオンの互換性、ネイティブ拡張、Steam Workshop からの直接取得は未対応または未確認です。
+
+[0.1.82 の Lua とプレイ操作](RELEASE_NOTES_0.1.82.md) ・ [Source との比較](Docs/SourceParity.md)
 
 ### カメラの操作
 

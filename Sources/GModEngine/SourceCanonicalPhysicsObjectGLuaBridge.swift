@@ -10,6 +10,7 @@ import GModLua
 public struct SourceCanonicalPhysicsObjectSnapshot: Equatable, Sendable {
     public let bodyID: SourcePhysicsBodyID
     public let localAxisAlignedBounds: SourceCollisionProperty
+    public let shape: SourcePhysicsShapeSnapshot
     public let massProperties: SourcePhysicsMassProperties
     public let transform: SourceEntityTransform
     public let linearVelocity: SourceVector3
@@ -41,7 +42,8 @@ public struct SourceCanonicalPhysicsObjectSnapshot: Equatable, Sendable {
             solidIndex: definition.solidIndex
         )
         self.bodyID = bodyID
-        localAxisAlignedBounds = try Self.bounds(of: definition.shape)
+        shape = definition.shape
+        localAxisAlignedBounds = try Self.bounds(of: shape)
         massProperties = definition.massProperties
         transform = entity.transform
         linearVelocity = entity.motion.linearVelocity
@@ -61,7 +63,8 @@ public struct SourceCanonicalPhysicsObjectSnapshot: Equatable, Sendable {
     /// pose, velocity, sleeping, or enablement state.
     public init(body: SourcePhysicsBodySnapshot) throws {
         bodyID = body.bodyID
-        localAxisAlignedBounds = try Self.bounds(of: body.shape)
+        shape = body.shape
+        localAxisAlignedBounds = try Self.bounds(of: shape)
         massProperties = body.massProperties
         transform = body.transform
         linearVelocity = body.linearVelocity
@@ -302,6 +305,17 @@ public final class SourceCanonicalPhysicsObjectGLuaBridge: @unchecked Sendable {
             return [.boolean(true)]
         }
 
+        for name in ["GetMesh", "GetMeshConvexes"] {
+            try setPhysicsReadMethod(name) { snapshot in
+                [try self.collisionMesh(snapshot.shape, grouped: name == "GetMeshConvexes")]
+            }
+        }
+        try setPhysicsReadMethod("GetVolume") { snapshot in
+            [.number(Self.measure(snapshot.shape, volume: true))]
+        }
+        try setPhysicsReadMethod("GetSurfaceArea") { snapshot in
+            [.number(Self.measure(snapshot.shape, volume: false))]
+        }
         try setPhysicsReadMethod("GetAABB") { snapshot in
             [
                 try self.vector(snapshot.localAxisAlignedBounds.mins),
@@ -322,6 +336,23 @@ public final class SourceCanonicalPhysicsObjectGLuaBridge: @unchecked Sendable {
         }
         try setPhysicsReadMethod("GetMass") { snapshot in
             [.number(Double(snapshot.massProperties.massKilograms))]
+        }
+        try setPhysicsReadMethod("GetInvMass") { snapshot in
+            [.number(1 / Double(snapshot.massProperties.massKilograms))]
+        }
+        try setPhysicsReadMethod("GetInvInertia") { snapshot in
+            let i = snapshot.massProperties.principalInertia
+            return [try self.vector(.init(1 / i.x, 1 / i.y, 1 / i.z))]
+        }
+        try setPhysicsReadMethod("GetEnergy") { snapshot in
+            // IVP uses SI inertia and radians. Convert rotational energy to
+            // the same kg * inch^2 / s^2 as Source's linear velocity term.
+            let w = snapshot.angularVelocity * (Float.pi / 180)
+            let inertia = snapshot.massProperties.principalInertia
+            let angular = SourceVector3(w.x * inertia.x, w.y * inertia.y, w.z * inertia.z)
+            let energy = Double(snapshot.massProperties.massKilograms) * Double(snapshot.linearVelocity.lengthSquared)
+                + Double(w.dot(angular)) / (0.0254 * 0.0254)
+            return [.number(0.5 * energy)]
         }
         try setPhysicsReadMethod("GetInertia") { snapshot in
             [try self.vector(snapshot.massProperties.principalInertia)]
@@ -870,6 +901,53 @@ public final class SourceCanonicalPhysicsObjectGLuaBridge: @unchecked Sendable {
             )
         }
         return value
+    }
+
+    // Both methods expose the local collision vertices, never the render VTX.
+    // Lua gets fresh, mutable tables. Each three consecutive vertices form a face.
+    private func collisionMesh(_ shape: SourcePhysicsShapeSnapshot, grouped: Bool) throws -> LuaValue {
+        guard shape.parts.reduce(0, { $0 + $1.triangles.count }) <= 16_384 else {
+            throw LuaError.runtime("PhysObj collision mesh exceeds 16384 triangles")
+        }
+        let result = LuaTable()
+        var index = 0
+        for (partIndex, part) in shape.parts.enumerated() {
+            let target = grouped ? LuaTable() : result
+            if grouped {
+                try state.setRawTableValue(.table(target), for: .number(Double(partIndex + 1)), in: result)
+                index = 0
+            }
+            for triangle in part.triangles {
+                let a = part.vertices[triangle.first], b = part.vertices[triangle.second], c = part.vertices[triangle.third]
+                let normal = Self.cross(b - a, c - a)
+                let unit = normal / normal.length
+                for position in [a,b,c] {
+                    index += 1
+                    let vertex = LuaTable()
+                    try state.setRawTableValue(try vector(position), for: .string("pos"), in: vertex)
+                    try state.setRawTableValue(try vector(unit), for: .string("normal"), in: vertex)
+                    try state.setRawTableValue(.table(vertex), for: .number(Double(index)), in: target)
+                }
+            }
+        }
+        return .table(result)
+    }
+
+    // Sum each convex separately. A reference vertex in the same convex
+    // avoids cancellation when a solid is far from the model origin.
+    private static func measure(_ shape: SourcePhysicsShapeSnapshot, volume: Bool) -> Double {
+        var total = 0.0
+        for part in shape.parts {
+            guard let reference = part.vertices.first else { continue }
+            var sum = 0.0
+            for triangle in part.triangles {
+                let a = part.vertices[triangle.first], b = part.vertices[triangle.second], c = part.vertices[triangle.third]
+                let normal = cross(b - a, c - a)
+                sum += volume ? Double((a - reference).dot(normal)) / 6 : Double(normal.length) / 2
+            }
+            total += abs(sum)
+        }
+        return total
     }
 
     private static func cross(

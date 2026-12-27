@@ -86,7 +86,7 @@ public struct SourceKeyValuesParser {
         try parseEntries(expectingClosingBrace: false)
     }
 
-    private mutating func parseEntries(expectingClosingBrace: Bool) throws -> [Entry] {
+    private mutating func parseEntries(expectingClosingBrace: Bool, depth: Int = 0) throws -> [Entry] {
         var entries: [Entry] = []
         while true {
             let token = try peek()
@@ -142,7 +142,13 @@ public struct SourceKeyValuesParser {
                 case let .text(text, _, _):
                     value = .string(text)
                 case .leftBrace:
-                    value = .object(try parseEntries(expectingClosingBrace: true))
+                    guard depth < 64 else {
+                        let location = valueToken.location
+                        throw SourceKeyValuesError.unexpectedToken(
+                            line: location.line, column: location.column, expected: "at most 64 nested objects"
+                        )
+                    }
+                    value = .object(try parseEntries(expectingClosingBrace: true, depth: depth + 1))
                 default:
                     let location = valueToken.location
                     throw SourceKeyValuesError.unexpectedToken(

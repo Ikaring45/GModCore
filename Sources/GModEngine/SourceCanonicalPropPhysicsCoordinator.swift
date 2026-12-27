@@ -696,8 +696,11 @@ public final class SourceCanonicalPropPhysicsCoordinator {
                 if creation.hasBreakLimit {
                     breakableIDs.insert(creation.constraintID)
                 }
+                let world = (environment as? SourceDeterministicPhysicsEnvironment)?
+                    .fixedWorldReference?.bodyID
                 for bodyID in [creation.referenceBodyID, creation.attachedBodyID]
-                    where !liveBodyIDs.contains(bodyID)
+                    where !liveBodyIDs.contains(bodyID) &&
+                        !(bodyID == creation.referenceBodyID && bodyID == world)
                 {
                     throw SourceCanonicalPropPhysicsCoordinatorError
                         .pendingConstraintBodyUnavailable(

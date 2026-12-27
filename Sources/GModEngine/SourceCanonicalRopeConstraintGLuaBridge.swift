@@ -991,6 +991,32 @@ public final class SourceCanonicalRopeConstraintGLuaBridge:
     }
 }
 
+extension SourceCanonicalRopeConstraintGLuaBridge {
+    /// Project the committed physical span for the Metal cable pass. Resolve
+    /// the original click order, even when the solver exchanged endpoints to
+    /// make the BSP the reference. No synthetic keyframe_rope is registered.
+    public func renderLines(in physics: SourceCanonicalPropPhysicsStepSnapshot) -> [SourceSandboxLine] {
+        guard !physics.lengthConstraints.isEmpty else { return [] }
+        let bindings = store.bindings
+        guard !bindings.isEmpty else { return [] }
+        let active = Set(physics.lengthConstraints.map(\.constraintID))
+        let poses = Dictionary(uniqueKeysWithValues: physics.bodies.map { ($0.bodyID, $0.transform) })
+        func position(_ endpoint: SourceCanonicalRopePhysicsEndpoint) -> SourceVector3? {
+            switch endpoint.kind {
+            case .staticWorld: return endpoint.worldAnchor
+            case .dynamicBody: return poses[endpoint.bodyID]?.transformPointFromLocal(endpoint.localAnchor)
+            }
+        }
+        return bindings.compactMap { binding in
+            let request = binding.request
+            guard request.width > 0, active.contains(request.constraintID),
+                  let start = position(request.first), let end = position(request.second),
+                  (end - start).lengthSquared.isFinite else { return nil }
+            return SourceSandboxLine(start: start, end: end, kind: .rope)
+        }
+    }
+}
+
 private extension LuaValue {
     var isNil: Bool {
         if case .nilValue = self { return true }
