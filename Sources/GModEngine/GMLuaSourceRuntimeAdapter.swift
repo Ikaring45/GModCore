@@ -211,6 +211,7 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
     private var canonicalMutationJournal: [SourceEntityReplicationOperation] = []
     /// Verified body definitions waiting for the authoritative solver, keyed
     /// by complete EHANDLE generation and solid index.
+    private var pendingScriptedSpheres: [SourceCanonicalEntityIdentity: SourceScriptedSphere] = [:]
     private var canonicalPhysicsBodyDefinitions: [
         SourcePhysicsBodyID: SourceCanonicalPropPhysicsBodyDefinition
     ] = [:]
@@ -860,12 +861,27 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
         state: SourceCanonicalEntityState? = nil,
         playerUserID: Int? = nil
     ) throws -> SourceCanonicalEntitySnapshot {
+        try createCanonicalInstance(kind:kind, className:nil, at:entryIndex, state:state, playerUserID:playerUserID)
+    }
+
+    func createSandboxInstance(_ name: String) throws -> SourceCanonicalEntitySnapshot {
+        var state = SourceCanonicalEntityState.defaults(for: .propPhysics)
+        if SandboxActorClass.isWalkingBody(name) {
+            let hp: Int32 = name.contains("headcrab") ? 12 : name.contains("strider") ? 350 : 75
+            state.combat = .init(health:hp,maximumHealth:hp,takeDamageMode:2)
+        }
+        return try createCanonicalInstance(kind:.propPhysics,className:name,at:nil,state:state,playerUserID:nil)
+    }
+
+    private func createCanonicalInstance(kind:SourceCanonicalEntityKind, className:String?,
+        at entryIndex:Int?, state:SourceCanonicalEntityState?, playerUserID:Int?) throws -> SourceCanonicalEntitySnapshot {
         try withMutationBoundary {
             try preflightCanonicalMutationJournalLocked(additionalOperations: 1)
             var initialState = state ?? .defaults(for: kind)
             initialState.creationTime = kernel.globals.currentTime
             let snapshot = try canonicalEntities.create(
                 kind: kind,
+                className: className,
                 at: entryIndex,
                 state: initialState,
                 publishing: { [unowned self] snapshot in
@@ -1514,6 +1530,22 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
         try spawnEntity(identity, construction: kind)
     }
 
+    func configureScriptedSphere(_ id: SourceCanonicalEntityIdentity, radius: Float, materialIndex: Int) throws {
+        try withMutationBoundary {
+            try requireCanonicalServerProjectionLocked(id)
+            guard let entity = canonicalEntities.snapshot(for: id), entity.kind == .propPhysics,
+                  entity.className != "prop_physics" else { throw SourceDynamicsError.invalidCommand }
+            let sphere = SourceScriptedSphere(radius: radius, materialIndex: materialIndex)
+            if entity.lifecycle == .created {
+                pendingScriptedSpheres[id] = sphere
+                return
+            }
+            let bodyID = try SourcePhysicsBodyID(entityIdentity: id, solidIndex: 0)
+            guard canonicalPhysicsBodyDefinitions[bodyID] != nil else { throw SourceDynamicsError.invalidCommand }
+            canonicalPhysicsBodyDefinitions[bodyID] = try sphere.body()
+        }
+    }
+
     private func spawnEntity(_ identity: SourceCanonicalEntityIdentity,
                              construction: SourceSandboxKind?) throws -> SourceCanonicalEntitySnapshot {
         try withMutationBoundary {
@@ -1547,6 +1579,23 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
             if let construction {
                 definition = try construction.makeBody()
                 bounds = try .init(mins: -construction.halfSize, maxs: construction.halfSize)
+            } else if let sphere = pendingScriptedSpheres[identity] {
+                definition = try sphere.body()
+                bounds = try sphere.bounds()
+            } else if current.className != "prop_physics" {
+                // A scripted hull is local to the named actor. Never use this
+                // path for arbitrary props lacking their matching PHY.
+                if !SandboxActorClass.isWalkingBody(current.className),
+                   current.className != "prop_ragdoll", current.className != "prop_effect",
+                   case let .valid(asset) = canonicalPropPhysicsAssetResolver(model) {
+                    definition = asset.bodyDefinition
+                    bounds = asset.collisionProperty
+                } else {
+                    guard case let .valid(hull) = canonicalModelCollisionPropertyResolver(model,.weapon)
+                    else { throw SourceCanonicalEntityError.modelRejected(model) }
+                    bounds = try SandboxActorClass.bounds(hull, for: current.className)
+                    definition = try SandboxActorClass.body(bounds, for: current.className)
+                }
             } else {
                 switch canonicalPropPhysicsAssetResolver(model) {
                 case let .valid(resolved):
@@ -1593,6 +1642,7 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
             // No throwing operation follows the canonical commit. The body
             // map becomes visible under the same mutation lock as state and
             // journal publication.
+            pendingScriptedSpheres.removeValue(forKey: identity)
             canonicalPhysicsBodyDefinitions[bodyID] = definition
             return spawned
         }
@@ -2449,6 +2499,7 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
     private func removeCanonicalPhysicsBodiesLocked(
         for identity: SourceCanonicalEntityIdentity
     ) {
+        pendingScriptedSpheres.removeValue(forKey: identity)
         let bodyIDs = canonicalPhysicsBodyDefinitions.keys.filter {
             $0.entityIdentity == identity
         }
@@ -2784,6 +2835,7 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
         entityHandleOrder.removeAll(keepingCapacity: false)
         canonicalEntityHandleOrder.removeAll(keepingCapacity: false)
         canonicalMutationJournal.removeAll(keepingCapacity: false)
+        pendingScriptedSpheres.removeAll(keepingCapacity: false)
         canonicalPhysicsBodyDefinitions.removeAll(keepingCapacity: false)
         canonicalPhysicsBodySnapshots.removeAll(keepingCapacity: false)
         canonicalPhysicsQueuedCreationBodyIDs.removeAll(keepingCapacity: false)

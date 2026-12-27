@@ -201,12 +201,21 @@ public final class GModContentPackGameFileSystem:
             "props_junk/garbage_metalcan001a", "hunter/blocks/cube1x1x1",
             "props_phx/construct/metal_plate1", "maxofs2d/button_06"
         ]
+        var figures = [String]()
         var paths = Set<String>()
         for path in records.keys.filter({ $0.hasPrefix("models/") && $0.hasSuffix(".phy") }).sorted() {
             guard path.utf8.count < 260, paths.count < 8192,
                   path.utf8.allSatisfy({ $0 >= 32 && $0 != 34 && $0 != 92 && $0 != 58 }) else { continue }
             let stem = String(path.dropLast(4))
             let root = stem.dropFirst(7).prefix { $0 != "/" }
+            if root == "player" || root == "humans" || root == "zombie" || !stem.dropFirst(7).contains("/") {
+                guard records[stem + ".mdl"] != nil, records[stem + ".vvd"] != nil,
+                      records[stem + ".dx90.vtx"] != nil, figures.count < 1024,
+                      let data = try? readFile(at:path,maximumBytes:4_194_304), data.count >= 16,
+                      data[8] > 1, data[8] <= 32, data[9] == 0, data[10] == 0, data[11] == 0 else { continue }
+                figures.append(stem + ".mdl")
+                continue
+            }
             guard root.hasPrefix("props_") || ["props","hunter","mechanics","xqm","maxofs2d","phxtended"].contains(String(root))
             else { continue }
             guard records[stem + ".mdl"] != nil, records[stem + ".vvd"] != nil,
@@ -226,6 +235,9 @@ public final class GModContentPackGameFileSystem:
             result[file] = Data(text.utf8)
         }
         add("Props", models: featured.map { "models/" + $0 + ".mdl" }.filter { paths.contains($0) })
+        for i in stride(from:0,to:figures.count,by:48) {
+            add(i == 0 ? "Ragdolls" : "Ragdolls \(1+i/48)", models:Array(figures[i..<min(i+48,figures.count)]))
+        }
         let groups = Dictionary(grouping: paths) { String($0.dropFirst(7).prefix { $0 != "/" }) }
         for name in groups.keys.sorted() {
             let items = (groups[name] ?? []).sorted()

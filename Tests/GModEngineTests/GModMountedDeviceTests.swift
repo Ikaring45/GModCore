@@ -1,0 +1,177 @@
+import Foundation
+import XCTest
+import GModEngine
+@testable import GModGameSession
+
+final class GModMountedDeviceTests: XCTestCase {
+    func testMountedToolgunDevicesKeysAndSpringLifecycle() throws {
+        guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
+            throw XCTSkip("Requires the mounted playable ZIP")
+        }
+        let session = try GModPlayableSession(configuration: .init(
+            map: .flatgrass, contentPackURL: URL(fileURLWithPath: path)), logger: { _, _ in })
+        defer { _ = try? session.close() }
+        _ = try session.updateViewport(width: 1280, height: 920)
+        var aim = SourceQAngle(pitch: 45)
+        @discardableResult
+        func step(_ keys: SourceInputButtons = []) throws -> GModPlayableFixedTickReport {
+            let frame = try session.runFixedTick(movementInput: .init(viewAngles: aim, buttons: keys))
+            XCTAssertEqual(frame.actionFailures, [])
+            XCTAssertEqual(frame.weaponGameplay.failures, [])
+            return frame
+        }
+        func check(_ code: String) throws {
+            try session.serverRuntime.execute(code, sourceName: "=(mounted device checks)")
+        }
+        func tool(_ mode: String, _ name: String? = nil) throws {
+            try session.executeClientConsoleCommandLine("gmod_tool \(mode)")
+            for _ in 0..<3 { try step() }
+            try step([.attack])
+            try step()
+            try check("""
+                local class = "gmod_\(name ?? mode)"
+                for _,e in ipairs(ents.GetAll()) do
+                    if e:GetClass()==class then devices["\(mode)"]=e break end
+                end
+                assert(IsValid(devices["\(mode)"]), "STOOL did not spawn "..class)
+                assert(IsValid(devices["\(mode)"]:GetPhysicsObject()), "No body for "..class)
+                """)
+            aim.yaw += 27
+        }
+        try step()
+        try step()
+        try check("devices={}")
+        try tool("wheel")
+        try tool("balloon")
+        try check("""
+            assert(devices.wheel:GetMotor().Type=="Motor")
+            assert(devices.wheel:GetMotor().ConstraintID>0)
+            assert(devices.balloon:GetPhysicsObject():GetVelocity().z>0)
+            assert(devices.balloon:GetPhysicsObject():GetMass()==100)
+            assert(not devices.balloon:GetPhysicsObject():IsGravityEnabled())
+            devices.balloon:ManipulateBoneScale(0,Vector(1.25,1.25,1.25))
+            """)
+        let posed = try XCTUnwrap(session.clientDynamicEntityRenderScene(ifChangedFrom:nil))
+        XCTAssertTrue(posed.instances.contains { $0.resourceID.poseRevision > 0 })
+        try check("devices.balloon:ManipulateBoneScale(0,Vector(1,1,1))")
+        let reset = try XCTUnwrap(session.clientDynamicEntityRenderScene(ifChangedFrom:posed.revision))
+        XCTAssertFalse(reset.instances.contains { $0.resourceID.poseRevision > 0 })
+        try tool("thruster")
+        try session.executeClientConsoleCommandLine("pad_key 45 1")
+        try step()
+        try check("""
+            assert(devices.wheel:GetOn() and devices.thruster:GetOn())
+            assert(devices.wheel:GetPhysicsObject():GetAngleVelocity():Length()>1)
+            """)
+        try session.executeClientConsoleCommandLine("pad_key 45 0")
+        try step()
+        try check("assert(not devices.thruster:GetOn() and not devices.wheel:GetOn())")
+        try tool("lamp")
+        try tool("light")
+        XCTAssertGreaterThanOrEqual(try step().dynamics.projectors.count, 2)
+        try tool("hoverball")
+        try tool("emitter")
+        try tool("button")
+        try tool("dynamite")
+        try tool("camera", "cameraprop")
+        try session.executeClientConsoleCommandLine("pad_key 37 1")
+        XCTAssertNotNil(try step().vehicleCamera)
+        try session.executeClientConsoleCommandLine("pad_key 37 0")
+        try session.executeClientConsoleCommandLine("pad_key 37 1")
+        XCTAssertNil(try step().vehicleCamera)
+        try session.executeClientConsoleCommandLine("pad_key 37 0")
+        try session.executeClientConsoleCommandLine("pad_key 51 1")
+        try step()
+        try check("""
+            assert(devices.emitter:GetOn())
+            local p = Player(\(session.configuration.playerUserID))
+            local a,b = devices.hoverball,game.GetWorld()
+            local l,r = Vector(),a:GetPos()+Vector(0,0,100)
+            local material = "cable/cable2"
+            local s = constraint.Elastic(a,b,0,0,l,r,50,1,0,material,2,false)
+            local w = constraint.Winch(p,a,b,0,0,l,r,2,44,41,200,200,material,false)
+            local h = constraint.Hydraulic(p,a,b,0,0,l,r,100,130,2,40,0,10,material,false)
+            local m = constraint.Muscle(p,a,b,0,0,l,r,100,110,2,38,0,2,10,true,material)
+            assert(s.Type=="Elastic" and w.Type=="Winch" and h.Type=="Hydraulic" and m.Type=="Muscle")
+            assert(a:IsConstrained() and m.ConstraintID~=h.ConstraintID)
+            winch=w
+            startingLength=w.length
+            """)
+        try session.executeClientConsoleCommandLine("pad_key 44 1")
+        let lines = try step().dynamics.sandbox.lines
+        XCTAssertGreaterThanOrEqual(lines.filter { $0.kind == .rope }.count, 4)
+        try check("assert(winch.length<startingLength)")
+        try session.executeClientConsoleCommandLine("pad_key 44 0")
+        try check("assert(constraint.RemoveConstraints(devices.hoverball,'Winch'))")
+        try step()
+        try step()
+        try check("assert(not IsValid(winch))")
+        XCTAssertThrowsError(try session.executeClientConsoleCommandLine("pad_key 999 1"))
+        try check("""
+            local owner=Player(\(session.configuration.playerUserID))
+            local w=owner:GetWeapon("gmod_tool")
+            local actor=ents.Create("prop_ragdoll")
+            actor:SetModel("models/player/urban.mdl")
+            actor:SetPos(owner:GetPos()+Vector(100,100,50))
+            actor:Spawn()
+            w:SetNWEntity("pose_test",actor)
+            assert(w:GetNWEntity("pose_test")==actor)
+            local hand=assert(actor:LookupBone("ValveBiped.Bip01_L_Hand"))
+            assert(actor:GetBoneMatrix(hand):GetTranslation())
+            local hit={Entity=actor,HitPos=actor:GetPos(),PhysicsBone=0}
+            assert(w:GetToolObject("finger"):LeftClick(hit))
+            w:GetToolObject("inflator"):LeftClick(hit)
+            local root=actor:TranslatePhysBoneToBone(0)
+            assert(actor:GetManipulateBoneScale(root).x>1)
+            actor:ManipulateBoneAngles(hand,Angle(10,20,30))
+            assert(actor:GetManipulateBoneAngles(hand).Pitch==10)
+            """)
+        try step()
+    }
+    func testMountedFaceAndEyePosersChangeStudioVertices() throws {
+        guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
+            throw XCTSkip("Requires the mounted playable ZIP")
+        }
+        let session = try GModPlayableSession(configuration: .init(
+            map: .flatgrass, contentPackURL: URL(fileURLWithPath:path)), logger: { _,_ in })
+        defer { _ = try? session.close() }
+        func step() throws { _ = try session.runFixedTick(movementInput:.init(viewAngles:.init(pitch:45))) }
+        try step()
+        try session.serverRuntime.execute("""
+            p=Player(\(session.configuration.playerUserID))
+            actor=ents.Create("npc_citizen")
+            actor:SetModel("models/humans/group01/male_07.mdl")
+            actor:SetPos(p:GetPos()+Vector(150,150,50))
+            actor:Spawn()
+            actor:Activate()
+            """)
+        for _ in 0..<4 { try step() }
+        func vertices() throws -> [GModDynamicModelVertex] {
+            let scene = try XCTUnwrap(session.clientDynamicEntityRenderScene(ifChangedFrom:nil))
+            return try XCTUnwrap(scene.resources.first { $0.id.normalizedModelPath.hasSuffix("male_07.mdl") }).model.vertices
+        }
+        let neutral = try vertices()
+        try session.serverRuntime.execute("""
+            local w=p:GetWeapon("gmod_tool")
+            tr={Entity=actor,HitPos=actor:GetPos(),HitNormal=Vector(0,0,1),PhysicsBone=0,StartPos=p:EyePos()}
+            assert(w:GetToolObject("physprop"):LeftClick(tr))
+            w:GetToolObject("leafblower"):LeftClick(tr)
+            assert(actor:GetFlexNum()>39 and actor:GetFlexName(39)=="jaw_drop")
+            local tool=w:GetToolObject("faceposer")
+            assert(tool:LeftClick(tr))
+            tool:Think()
+            actor:SetFlexWeight(39,1)
+            assert(actor:GetFlexWeight(39)==1)
+            """)
+        let mouth = try vertices()
+        XCTAssertTrue(zip(neutral,mouth).contains { ($0.position-$1.position).length > 0.001 })
+        try session.serverRuntime.execute("""
+            local tool=p:GetWeapon("gmod_tool"):GetToolObject("eyeposer")
+            assert(tool:LeftClick(tr))
+            local eye=actor:GetAttachment(actor:LookupAttachment("eyes")).Pos
+            assert(tool:LeftClick({Entity=game.GetWorld(),HitPos=eye+Vector(100,50,0)}))
+            """)
+        let eyes = try vertices()
+        XCTAssertTrue(zip(mouth,eyes).contains { ($0.position-$1.position).length > 0.001 })
+    }
+}

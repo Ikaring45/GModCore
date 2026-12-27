@@ -118,6 +118,16 @@ public final class GMLuaEngineConVarCatalog: @unchecked Sendable {
         return true
     }
 
+    /// Mirror a selected engine-owned value into the local CLIENT realm.
+    /// No lock spans both catalogs and unrelated realm entries stay private.
+    public func share(_ name: String, from source: GMLuaEngineConVarCatalog) {
+        guard let item = source.entry(for:name) else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        let key = Self.normalizedName(name)
+        if entries[key] == nil { entries[key] = item }
+    }
+
     public func contains(_ name: String) -> Bool {
         entry(for: name) != nil
     }

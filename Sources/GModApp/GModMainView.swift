@@ -2247,6 +2247,7 @@ private struct GModTouchJoystick: View {
 @MainActor
 private struct GModConstructionControls: View {
     @ObservedObject var game: GModGameSessionModel
+    @State private var showKeypad = false
     let layout: GModInGameOverlayLayout
     let japanese: Bool
     let fire, alt, reload: String
@@ -2287,13 +2288,47 @@ private struct GModConstructionControls: View {
                             Label(japanese ? "Physgun · \(fire) 長押し" : "Physgun · Hold \(fire)", systemImage: "scope")
                         }
                         .accessibilityIdentifier("garryspad.control.physgun")
+                        Button { showKeypad.toggle() } label: {
+                            Label(showKeypad ? (japanese ? "テンキーを閉じる" : "Hide keypad")
+                                             : (japanese ? "テンキー" : "Keypad"), systemImage: "circle.grid.3x3")
+                        }
                         Divider()
-                        tool("weld", japanese ? "溶接" : "Weld")
-                        tool("rope", japanese ? "ロープ" : "Rope")
-                        tool("ballsocket", japanese ? "ボールソケット" : "Ball Socket")
-                        tool("slider", japanese ? "スライダー" : "Slider")
-                        tool("axis", japanese ? "回転軸 · \(alt) を2回" : "Axis · \(alt) twice")
-                        tool("remover", japanese ? "削除" : "Remover")
+                        Group {
+                            tool("weld", japanese ? "溶接" : "Weld")
+                            tool("rope", japanese ? "ロープ" : "Rope")
+                            tool("ballsocket", japanese ? "ボールソケット" : "Ball Socket")
+                            tool("slider", japanese ? "スライダー" : "Slider")
+                            tool("axis", japanese ? "回転軸 · \(alt) を2回" : "Axis · \(alt) twice")
+                            tool("nocollide", japanese ? "衝突無効" : "No Collide")
+                        }
+                        Menu(japanese ? "動力・拘束" : "Motors & Constraints") {
+                            tool("wheel", japanese ? "車輪" : "Wheel")
+                            tool("motor", japanese ? "モーター" : "Motor")
+                            tool("thruster", japanese ? "スラスター" : "Thruster")
+                            tool("hoverball", japanese ? "ホバーボール" : "Hoverball")
+                            tool("balloon", japanese ? "風船" : "Balloons")
+                            tool("elastic", japanese ? "ゴム" : "Elastic")
+                            tool("winch", japanese ? "ウィンチ" : "Winch")
+                            tool("pulley", japanese ? "滑車" : "Pulley")
+                            tool("muscle", japanese ? "筋肉" : "Muscle")
+                            tool("hydraulic", japanese ? "油圧" : "Hydraulic")
+                        }
+                        Menu(japanese ? "装置・ライト" : "Devices & Lights") {
+                            tool("button", japanese ? "ボタン" : "Button")
+                            tool("camera", japanese ? "カメラ" : "Camera")
+                            tool("dynamite", japanese ? "ダイナマイト" : "Dynamite")
+                            tool("emitter", japanese ? "エミッター" : "Emitter")
+                            tool("lamp", japanese ? "ランプ" : "Lamp")
+                            tool("light", japanese ? "ライト" : "Light")
+                        }
+                        Group {
+                            tool("duplicator", japanese ? "複製" : "Duplicator")
+                            tool("inflator", japanese ? "膨張・収縮" : "Inflator")
+                            tool("finger", japanese ? "指ポーザー" : "Finger Poser")
+                            tool("faceposer", japanese ? "表情" : "Face Poser")
+                            tool("eyeposer", japanese ? "視線" : "Eye Poser")
+                            tool("remover", japanese ? "削除" : "Remover")
+                        }
                         Menu(japanese ? "色・材質・エフェクト" : "Colour, Materials & Effects") {
                             tool("paint", japanese ? "ペイント" : "Paint")
                             tool("trails", japanese ? "トレイル" : "Trails")
@@ -2312,6 +2347,28 @@ private struct GModConstructionControls: View {
                     .accessibilityLabel(Text(japanese ? "Physgunとツールガン" : "Physgun and Tool Gun"))
                     .accessibilityIdentifier("garryspad.control.tools")
                 }
+                if showKeypad {
+                    VStack(spacing: 3) {
+                        HStack {
+                            Text(japanese ? "テンキー" : "Keypad")
+                            Spacer()
+                            Button { showKeypad = false } label: {
+                                Image(systemName: "xmark").frame(width: 36, height: 36)
+                            }
+                            .accessibilityLabel(Text(japanese ? "閉じる" : "Close"))
+                        }
+                        .frame(width: 185)
+                        ForEach([[44,45,46,47],[41,42,43,48],[38,39,40,49],[37,52,51,50]], id: \.self) { row in
+                            HStack(spacing: 3) {
+                                ForEach(row, id: \.self) { code in
+                                    GModDeviceKey(game: game, code: code)
+                                }
+                            }
+                        }
+                    }
+                    .padding(5)
+                    .background(Color.black.opacity(0.56), in: RoundedRectangle(cornerRadius: 10))
+                }
             }
             .buttonStyle(.plain)
             .font(.system(size: 14, weight: .semibold, design: .rounded))
@@ -2326,6 +2383,36 @@ private struct GModConstructionControls: View {
         Button(title) {
             guard game.acceptsWorldInput else { return }
             game.executeActiveConsoleCommandLine("gmod_tool \(mode)")
+        }
+    }
+
+    /// One gesture per key permits pressing several devices at once. SwiftUI
+    /// resets GestureState on cancellation as well as normal touch release.
+    @MainActor
+    private struct GModDeviceKey: View {
+        @ObservedObject var game: GModGameSessionModel
+        let code: Int
+        @GestureState private var down = false
+        @State private var sent = false
+
+        private func set(_ pressed: Bool) {
+            guard sent != pressed, !pressed || game.acceptsWorldInput else { return }
+            sent = pressed
+            game.executeActiveConsoleCommandLine("pad_key \(code) \(pressed ? 1 : 0)")
+        }
+
+        var body: some View {
+            Text(code < 47 ? String(code - 37) : ["÷","×","−","+","↵","."][code - 47])
+                .frame(width: 44, height: 44)
+                .background(Color.white.opacity(down ? 0.44 : 0.12), in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0).updating($down) { _, state, _ in state = true })
+                .onChange(of: down) { value in set(value) }
+                .onChange(of: game.acceptsWorldInput) { value in if !value { set(false) } }
+                .onDisappear { set(false) }
+                .accessibilityIdentifier("garryspad.control.pad_key.\(code)")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { set(true); set(false) }
         }
     }
 

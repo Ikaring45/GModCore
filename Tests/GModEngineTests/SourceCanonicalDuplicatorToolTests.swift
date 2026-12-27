@@ -213,6 +213,103 @@ final class SourceCanonicalDuplicatorToolTests: XCTestCase {
         )
     }
 
+    func testSerializedPasteRebindsWeldRopeAndNoCollideAndSaveRestoresScene() throws {
+        let f = try makeFixture(gravity: true)
+        defer { f.close() }
+        let files = try GMLuaMountedFileSystem(mounts: [
+            .init(name: "local", writable: true, fileSystem: LuaMemoryFileSystem())
+        ])
+        let client = GMLuaRuntime(realm: .client, logger: { _ in }, virtualFileSystem: files,
+                                  engineConfiguration: .init(games: [], isPlayingDemo: false, isRecordingDemo: false))
+        defer { _ = client.close() }
+        let graph = SourceCanonicalConstraintGraph()
+        let world = try makeActiveWorld(adapter: f.adapter)
+        let worldBody = try SourcePhysicsBodyID(entityIdentity: world.identity, solidIndex: 0)
+        let player = try makeActivePlayer(adapter: f.adapter, userID: 77)
+        let a = try makeActiveProp(adapter: f.adapter, model: f.model, origin: .init(20,0,0), yaw: 0, creator: player.identity)
+        let b = try makeActiveProp(adapter: f.adapter, model: f.model, origin: .init(80,0,0), yaw: 0, creator: player.identity)
+        let welds = try SourceCanonicalWeldConstraintGLuaBridge.install(
+            into: f.runtime, entityHost: f.adapter, physicsHost: f.adapter, commandQueue: f.transport,
+            constraintGraph: graph, supportsJointConstraints: true, worldPhysicsBodyID: worldBody)
+        let ropeQueue = SourceCanonicalRopePhysicsCommandQueue(transport: f.transport)
+        defer { withExtendedLifetime(ropeQueue) {} }
+        let ropes = try SourceCanonicalRopeConstraintGLuaBridge.install(
+            into: f.runtime, entityHost: f.adapter, physicsHost: f.adapter, commandQueue: ropeQueue,
+            constraintGraph: graph, worldPhysicsBodyID: worldBody)
+        let pairs = try SourceCanonicalNoCollideConstraintGLuaBridge.install(
+            into: f.runtime, entityHost: f.adapter, physicsHost: f.adapter, commandQueue: f.transport,
+            constraintGraph: graph)
+        let bridge = try SourceCanonicalDuplicatorGLuaBridge.install(into: f.runtime, host: f.adapter, constraintSource: graph)
+        try bridge.connectSaveGame(server: f.runtime, client: client, host: f.adapter, files: files, mapName: "gm_flatgrass",
+                                   playerIndex: 1, welds: welds, ropes: ropes, pairs: pairs)
+        try f.runtime.execute("""
+            local a,b = Entity(\(a.identity.entryIndex)),Entity(\(b.identity.entryIndex))
+            assert(constraint.Weld(a,b,0,0,0,false,false))
+            assert(constraint.Rope(a,Entity(0),0,0,Vector(0,0,0),Vector(20,0,100),100,8,0,2,'cable/rope',false))
+            assert(constraint.NoCollide(a,b,0,0,false))
+            duplicator.SetLocalPos(Vector(20,0,0))
+            local data = duplicator.Copy(a)
+            assert(data)
+            SAVED_DUPE = util.TableToJSON(data)
+            assert(SAVED_DUPE)
+            """)
+        _ = try f.adapter.updateCanonicalEntity(player.identity) {
+            $0.transform = .init(origin: .init(30,60,120), angles: .init(yaw: 80))
+            $0.moveType = .noClip
+        }
+        try client.execute("RunConsoleCommand('gm_save')")
+        _ = try f.adapter.updateCanonicalEntity(player.identity) {
+            $0.transform = .identity
+            $0.moveType = .walk
+        }
+        let path = try XCTUnwrap(files.listDirectory(at: "saves").first { $0.name.hasSuffix(".gms") }?.name)
+        try f.runtime.execute("""
+            local data = util.JSONToTable(SAVED_DUPE)
+            duplicator.SetLocalPos(Vector(400,0,0))
+            local entities, links = duplicator.Paste(Player(77),data.Entities,data.Constraints)
+            local x,y = entities[\(a.identity.entryIndex)],entities[\(b.identity.entryIndex)]
+            assert(x and y and x:GetPos().x == 400 and y:GetPos().x == 460)
+            local n = 0
+            for _,link in pairs(links) do
+                assert(link.Ent1 == x)
+                if link.Type == 'Rope' then
+                    assert(link.Ent2 == Entity(0) and link.LPos2.x == 400 and link.addlength == 8)
+                else
+                    assert(link.Ent2 == y)
+                end
+                n = n+1
+            end
+            assert(n == 3)
+            """)
+        XCTAssertEqual(welds.store.bindings.count, 2)
+        XCTAssertEqual(ropes.store.bindings.count, 2)
+        XCTAssertEqual(pairs.store.bindings.count, 2)
+        XCTAssertEqual(bridge.lastPasteResult?.unsupportedConstraints.count, 0)
+        let before = f.runtime.entityRegistry?.canonicalEntitySnapshots
+        try f.runtime.execute("""
+            local data = util.JSONToTable(SAVED_DUPE)
+            data.Constraints[999] = {Type='Weld',Ent1=\(a.identity.entryIndex),Ent2=1234,Bone1=0,Bone2=0}
+            assert(not pcall(duplicator.Paste,Player(77),data.Entities,data.Constraints))
+            assert(not gmsave.LoadMap('{"Map":"other"}',Player(77)))
+            """)
+        XCTAssertEqual(f.runtime.entityRegistry?.canonicalEntitySnapshots, before)
+        XCTAssertEqual(graph.records.count, 6)
+        try client.execute("RunConsoleCommand('gm_load','saves/\(path)')")
+        let props = try XCTUnwrap(f.runtime.entityRegistry).canonicalEntitySnapshots.filter {
+            $0.lifecycle == .active && $0.kind == .propPhysics
+        }
+        let restored = try XCTUnwrap(f.adapter.canonicalSnapshot(for: player.identity))
+        XCTAssertEqual(restored.transform.origin, .init(30,60,120))
+        XCTAssertEqual(restored.transform.angles.yaw, 80)
+        XCTAssertEqual(restored.moveType, .noClip)
+        XCTAssertEqual(props.map(\.transform.origin.x).sorted(), [20,80])
+        XCTAssertFalse(props.contains { $0.identity == a.identity || $0.identity == b.identity })
+        XCTAssertEqual(welds.store.bindings.count, 1)
+        XCTAssertEqual(ropes.store.bindings.count, 1)
+        XCTAssertEqual(pairs.store.bindings.count, 1)
+        XCTAssertEqual(graph.records.count, 3)
+    }
+
     func testPasteFailureRollsBackEveryFreshFullHandleAndStagedPhysicsSuffix()
         throws
     {
@@ -293,7 +390,7 @@ final class SourceCanonicalDuplicatorToolTests: XCTestCase {
         }
     }
 
-    private func makeFixture() throws -> Fixture {
+    private func makeFixture(gravity: Bool = false) throws -> Fixture {
         let transport = GMLuaNetTransport()
         let runtime = GMLuaRuntime(
             realm: .server,
@@ -308,7 +405,7 @@ final class SourceCanonicalDuplicatorToolTests: XCTestCase {
             bodyBehavior: SourceAttestedPropPhysicsBodyBehavior(
                 motionType: .dynamicBody,
                 damping: .zero,
-                isGravityEnabled: false,
+                isGravityEnabled: gravity,
                 isCollisionEnabled: true,
                 startsAwake: false
             )

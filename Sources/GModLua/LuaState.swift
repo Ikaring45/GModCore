@@ -212,6 +212,8 @@ public final class LuaState {
     // host-stack guard for this recursive Swift interpreter, but leave enough
     // headroom for Lua frames plus pcall/dofile/native wrapper frames.
     private static let maxLuaCallDepth = 1_000
+    private static let indexKey: LuaString = "__index"
+    private static let newIndexKey: LuaString = "__newindex"
     private let callStackKey = "GModLua.CallStack.\(UUID().uuidString)"
     private var primitiveMetatables: [String: LuaTable] = [:]
     private var mainFailureFrames: [LuaCallFrame]?
@@ -304,7 +306,7 @@ public final class LuaState {
         in table: LuaTable
     ) throws {
         try ensureOpen()
-        garbageCollector.adopt([.table(table), key, value])
+        garbageCollector.adopt(table: table, key: key, value: value)
         try table.rawSetValue(value, for: key)
     }
 
@@ -317,7 +319,7 @@ public final class LuaState {
         in table: LuaTable
     ) throws {
         try ensureOpen()
-        garbageCollector.adopt([.table(table), key, value])
+        garbageCollector.adopt(table: table, key: key, value: value)
         try setIndexedValue(receiver: .table(table), key: key, value: value)
     }
 
@@ -351,7 +353,7 @@ public final class LuaState {
         arguments: [LuaValue] = []
     ) throws -> [LuaValue] {
         try ensureOpen()
-        garbageCollector.adopt([callable] + arguments)
+        garbageCollector.adopt(callable: callable, arguments: arguments)
         return try callValue(callable, arguments: arguments)
     }
 
@@ -704,8 +706,7 @@ public final class LuaState {
         return names
     }
 
-    private func executeBlock(_ statements: [LuaStatement], environment: LuaEnvironment) throws -> LuaControl {
-        let stack = currentCallStack()
+    private func executeBlock(_ statements: [LuaStatement], environment: LuaEnvironment, stack: LuaCallStackBox) throws -> LuaControl {
         let frameIndex = stack.frames.count - 1
         let previousEnvironment = frameIndex >= 0 ? stack.frames[frameIndex].environment : nil
         if frameIndex >= 0 { stack.frames[frameIndex].environment = environment }
@@ -780,13 +781,13 @@ public final class LuaState {
             for branch in branches {
                 try traceInstruction(stack, line: branch.conditionLine)
                 if try evaluateSingle(branch.condition, environment: environment).isTruthy {
-                    let control = try executeBlock(branch.body, environment: environment.child())
+                    let control = try executeBlock(branch.body, environment: environment.child(), stack: stack)
                     if case .normal = control { try traceInstruction(stack, line: endLine) }
                     return control
                 }
             }
             if let elseBody {
-                let control = try executeBlock(elseBody, environment: environment.child())
+                let control = try executeBlock(elseBody, environment: environment.child(), stack: stack)
                 if case .normal = control { try traceInstruction(stack, line: endLine) }
                 return control
             }
@@ -800,7 +801,7 @@ public final class LuaState {
                     try traceInstruction(stack, line: endLine)
                     return .normal
                 }
-                let control = try executeBlock(body, environment: environment.child())
+                let control = try executeBlock(body, environment: environment.child(), stack: stack)
                 switch control {
                 case .normal, .continueLoop: continue
                 case .breakLoop: return .normal
@@ -811,7 +812,7 @@ public final class LuaState {
         case let .repeatLoop(body, condition, conditionLine):
             repeat {
                 let loopEnvironment = environment.child()
-                let control = try executeBlock(body, environment: loopEnvironment)
+                let control = try executeBlock(body, environment: loopEnvironment, stack: stack)
                 switch control {
                 case .breakLoop: return .normal
                 case .returned, .tailCall: return control
@@ -835,7 +836,7 @@ public final class LuaState {
                 // created in different iterations do not share the same cell.
                 let iterationEnvironment = environment.child()
                 iterationEnvironment.define(name, value: .number(current))
-                let control = try executeBlock(body, environment: iterationEnvironment.child())
+                let control = try executeBlock(body, environment: iterationEnvironment.child(), stack: stack)
                 switch control {
                 case .breakLoop: return .normal
                 case .returned, .tailCall: return control
@@ -885,7 +886,7 @@ public final class LuaState {
                     iterationEnvironment.define(name, value: index < results.count ? results[index] : .nilValue)
                 }
 
-                let control = try executeBlock(body, environment: iterationEnvironment.child())
+                let control = try executeBlock(body, environment: iterationEnvironment.child(), stack: stack)
                 switch control {
                 case .breakLoop: return .normal
                 case .returned, .tailCall: return control
@@ -897,7 +898,7 @@ public final class LuaState {
             return .normal
 
         case let .doBlock(body):
-            return try executeBlock(body, environment: environment.child())
+            return try executeBlock(body, environment: environment.child(), stack: stack)
 
         case let .breakLoop(line):
             try traceInstruction(stack, line: line)
@@ -1273,7 +1274,7 @@ public final class LuaState {
             return try getUserdataValue(userdata: userdata, receiver: receiver, key: key, depth: 0)
         default:
             if let metatable = metatable(of: receiver) {
-                let index = metatable.rawValue(forString: "__index")
+                let index = metatable.rawValue(forString: Self.indexKey)
                 switch index {
                 case let .table(table):
                     return try getTableValue(table: table, receiver: .table(table), key: key, depth: 1)
@@ -1305,7 +1306,7 @@ public final class LuaState {
             try setUserdataValue(userdata: userdata, receiver: receiver, key: key, value: value, depth: 0)
         default:
             if let metatable = metatable(of: receiver) {
-                let newIndex = metatable.rawValue(forString: "__newindex")
+                let newIndex = metatable.rawValue(forString: Self.newIndexKey)
                 switch newIndex {
                 case let .table(table):
                     try setTableValue(table: table, receiver: .table(table), key: key, value: value, depth: 1)
@@ -1396,12 +1397,14 @@ public final class LuaState {
         callNameWhat initialCallNameWhat: String
     ) throws -> [LuaValue] {
         let stack = currentCallStack()
-        let activeLuaDepth = stack.frames.reduce(into: 0) { depth, frame in
-            guard !frame.isTailCall else { return }
-            if case .luaFunction = frame.callable { depth += 1 }
-        }
-        guard activeLuaDepth < Self.maxLuaCallDepth else {
-            throw LuaError.runtime("stack overflow")
+        // Native and tail frames can only reduce the active Lua count.
+        // Inspect them only if the total frame count reaches the depth limit.
+        if stack.frames.count >= Self.maxLuaCallDepth {
+            var depth = 0
+            for frame in stack.frames where !frame.isTailCall {
+                if case .luaFunction = frame.callable { depth += 1 }
+                if depth >= Self.maxLuaCallDepth { throw LuaError.runtime("stack overflow") }
+            }
         }
         let baseDepth = stack.frames.count
         var function = initialFunction
@@ -1472,7 +1475,7 @@ public final class LuaState {
             let control: LuaControl
             do {
                 try traceCallHook()
-                control = try executeBlock(function.body, environment: callEnvironment)
+                control = try executeBlock(function.body, environment: callEnvironment, stack: stack)
             } catch {
                 cleanFrames()
                 throw error
@@ -1561,7 +1564,7 @@ public final class LuaState {
         let raw = try table.rawValue(for: key)
         if !isNil(raw) { return raw }
         guard let metatable = table.metatable else { return .nilValue }
-        let index = metatable.rawValue(forString: "__index")
+        let index = metatable.rawValue(forString: Self.indexKey)
 
         switch index {
         case .nilValue: return .nilValue
@@ -1585,7 +1588,7 @@ public final class LuaState {
             try table.rawSetValue(value, for: key)
             return
         }
-        let newIndex = metatable.rawValue(forString: "__newindex")
+        let newIndex = metatable.rawValue(forString: Self.newIndexKey)
         switch newIndex {
         case .nilValue:
             try table.rawSetValue(value, for: key)
@@ -1603,7 +1606,7 @@ public final class LuaState {
         guard let metatable = userdata.metatable else {
             throw LuaError.runtime("attempt to index a userdata value")
         }
-        let index = metatable.rawValue(forString: "__index")
+        let index = metatable.rawValue(forString: Self.indexKey)
         switch index {
         case .nilValue:
             throw LuaError.runtime("attempt to index a userdata value")
@@ -1621,7 +1624,7 @@ public final class LuaState {
         guard let metatable = userdata.metatable else {
             throw LuaError.runtime("attempt to index a userdata value")
         }
-        let newIndex = metatable.rawValue(forString: "__newindex")
+        let newIndex = metatable.rawValue(forString: Self.newIndexKey)
         switch newIndex {
         case let .table(table):
             try setTableValue(table: table, receiver: .table(table), key: key, value: value, depth: depth + 1)

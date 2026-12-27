@@ -11,6 +11,8 @@ public enum GMLuaAchievementRequest: Sendable, Equatable {
     case spawnMenuOpened
     /// Increment the bundled Sandbox prop-spawn counter once.
     case propSpawned
+    case npcSpawned
+    case ragdollSpawned
     /// Increment the bundled Sandbox remover-tool counter once.
     case entityRemoved
 }
@@ -161,6 +163,14 @@ public final class GMLuaAchievements: @unchecked Sendable {
             for: .string("SpawnedProp"),
             in: table
         )
+        for (name, request) in [("SpawnedNPC", GMLuaAchievementRequest.npcSpawned),
+                                ("SpawnedRagdoll", .ragdollSpawned)] {
+            let event = LuaNativeFunctionBox({ [bridge] _ in
+                bridge.capture(request)
+                return []
+            }, debugName: "achievements." + name)
+            try state.setRawTableValue(.nativeFunction(event), for: .string(LuaString(name)), in: table)
+        }
         let remover = LuaValue.nativeFunction(
             LuaNativeFunctionBox(
                 { [bridge] _ in

@@ -32,7 +32,8 @@ public struct GModStudioRenderableModelCompilePolicy: Sendable, Equatable {
             maximumDecodedVertices: 262_144,
             maximumIndices: 1_572_864,
             maximumStrips: 262_144,
-            maximumBoneStateChanges: 1_572_864
+            maximumBoneStateChanges: 1_572_864,
+            allowNeutralFacialPose: true
         ),
         materialDecodeBudget: SourceStudioModelMaterialDecodeBudget(
             maximumTextures: 4_096,

@@ -198,7 +198,7 @@ public struct SourceCanonicalPropPhysicsInput: Equatable, Sendable {
                 received: entity.kind
             )
         }
-        guard entity.className == SourceCanonicalEntityKind.propPhysics.className else {
+        guard entity.kind.accepts(className: entity.className) else {
             throw SourceCanonicalPropPhysicsCoordinatorError.wrongClassName(
                 identity: entity.identity,
                 received: entity.className
@@ -433,8 +433,21 @@ public final class SourceCanonicalPropPhysicsCoordinator {
         let plan = makePlan(desiredBodies: desiredBodies)
         let mutationQueue = commandSequenceSource as?
             any SourceCanonicalPropPhysicsMutationCommandQueue
-        let pendingCommands = mutationQueue?
-            .preparePendingCanonicalPhysicsBodyCommands() ?? []
+        let queued = mutationQueue?.preparePendingCanonicalPhysicsBodyCommands() ?? []
+        // A Lua spawn can wake a body at its first position, then move the
+        // entity flush against the surface before the first solver step. Use
+        // the final authoritative pose only for matching new actor bodies.
+        let pendingCommands = queued.map { command -> SourcePhysicsCommand in
+            guard case let .createBody(old) = command.payload,
+                  let fresh = desiredBodies[old.bodyID]?.creation,
+                  old != fresh,
+                  inputs.contains(where: { $0.entity.identity == old.bodyID.entityIdentity &&
+                      $0.entity.className != "prop_physics" }),
+                  old.shape == fresh.shape, old.massProperties == fresh.massProperties,
+                  old.motionType == fresh.motionType, old.damping == fresh.damping,
+                  old.materialIndex == fresh.materialIndex else { return command }
+            return .init(sequence:command.sequence,payload:.createBody(fresh))
+        }
         let pendingValidation = try validatePendingCommands(
             pendingCommands,
             desiredBodies: desiredBodies
@@ -546,9 +559,7 @@ public final class SourceCanonicalPropPhysicsCoordinator {
             noCollideConstraints: environmentSnapshot.noCollideConstraints
         )
 
-        mutationQueue?.commitPendingCanonicalPhysicsBodyCommands(
-            pendingCommands
-        )
+        mutationQueue?.commitPendingCanonicalPhysicsBodyCommands(queued)
         committedBodies = candidateBodies
         committedFixedConstraints = Dictionary(
             uniqueKeysWithValues: environmentSnapshot.fixedConstraints.map {

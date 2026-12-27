@@ -125,6 +125,7 @@ struct SourceIVPRigState {
         let spec: PADIVPJoint
     }
 
+    var carEntity, figureEntity: SourceCanonicalEntityIdentity?
     var carModel, figureModel: SourceStudioRig?
     var carSetup: PADIVPVehicle?
     var figureBones: [Int] = []

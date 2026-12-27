@@ -626,7 +626,8 @@ private extension GModDynamicEntityMetalSceneBuilder {
             checksum: source.id.checksum,
             lodIndex: source.id.lodIndex,
             bodyValue: source.id.bodyValue,
-            skinFamilyIndex: source.id.skinFamilyIndex
+            skinFamilyIndex: source.id.skinFamilyIndex,
+            poseRevision: source.id.poseRevision
         )
     }
 
@@ -740,7 +741,8 @@ private extension GModDynamicEntityMetalSceneBuilder {
                 checksum: source.resourceID.checksum,
                 lodIndex: source.resourceID.lodIndex,
                 bodyValue: source.resourceID.bodyValue,
-                skinFamilyIndex: source.resourceID.skinFamilyIndex
+                skinFamilyIndex: source.resourceID.skinFamilyIndex,
+                poseRevision: source.resourceID.poseRevision
             ),
             ambient: source.ambient,
             colorModulation: source.colorModulation,

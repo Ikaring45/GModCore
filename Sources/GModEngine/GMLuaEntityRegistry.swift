@@ -1238,7 +1238,7 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
                         case "GetClass": return [.string(LuaString(descriptor?.className ?? "NULL"))]
                         case "IsPlayer": return [.boolean(descriptor?.kind == .player)]
                         case "IsWeapon": return [.boolean(descriptor?.kind == .weapon)]
-                        case "IsVehicle": return [.boolean(descriptor?.kind == .vehicle)]
+                        case "IsVehicle": return [.boolean(descriptor?.kind == .vehicle || descriptor?.className.hasPrefix("prop_vehicle_") == true)]
                         default: return []
                         }
                     }

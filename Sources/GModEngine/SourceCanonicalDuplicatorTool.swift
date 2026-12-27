@@ -346,11 +346,11 @@ public final class SourceCanonicalDuplicatorCoordinator:
         target targetIdentity: SourceCanonicalEntityIdentity,
         anchor: SourceEntityTransform
     ) -> SourceCanonicalDuplicatorCopyResult {
-        guard let host else { return .rejected(.hostUnavailable) }
+        guard host != nil else { return .rejected(.hostUnavailable) }
         guard let target = liveSnapshot(targetIdentity) else {
             return .rejected(.targetIsNotLive)
         }
-        guard target.kind == .propPhysics else {
+        guard target.kind == .propPhysics, target.className == "prop_physics" else {
             return .rejected(.targetIsNotPropPhysics)
         }
         guard target.lifecycle == .spawned || target.lifecycle == .active else {
@@ -360,10 +360,16 @@ public final class SourceCanonicalDuplicatorCoordinator:
         let connected = constraintSource?.connectedEntitiesForDuplicator(
             startingAt: target.identity
         ) ?? [target.identity]
+        return copyEntities(connected, anchor: anchor)
+    }
+
+    func copyEntities(_ connected: [SourceCanonicalEntityIdentity], anchor: SourceEntityTransform)
+        -> SourceCanonicalDuplicatorCopyResult {
+        guard let host else { return .rejected(.hostUnavailable) }
         var blueprints: [SourceCanonicalDuplicatorEntityBlueprint] = []
         for identity in Array(Set(connected)).sorted(by: Self.identityOrder) {
             guard let snapshot = liveSnapshot(identity),
-                  snapshot.kind == .propPhysics,
+                  snapshot.kind == .propPhysics, snapshot.className == "prop_physics",
                   snapshot.lifecycle == .spawned ||
                     snapshot.lifecycle == .active else { continue }
             guard let model = snapshot.model else {
@@ -403,7 +409,7 @@ public final class SourceCanonicalDuplicatorCoordinator:
                 ]
             ))
         }
-        guard !blueprints.isEmpty else {
+        guard !blueprints.isEmpty || connected.isEmpty else {
             return .rejected(.targetIsNotLive)
         }
 
@@ -433,6 +439,15 @@ public final class SourceCanonicalDuplicatorCoordinator:
         copy: SourceCanonicalDuplicatorCopy,
         anchor: SourceEntityTransform
     ) throws -> SourceCanonicalDuplicatorPasteResult {
+        try paste(actor: actorIdentity, copy: copy, anchor: anchor, restoring: { _ in })
+    }
+
+    /// Build helper entities while the same FIFO suffix is still unpublished.
+    /// The helper restorer compensates its own handles before the prop unwind.
+    func paste(actor actorIdentity: SourceCanonicalEntityIdentity,
+               copy: SourceCanonicalDuplicatorCopy, anchor: SourceEntityTransform,
+               restoring: ([SourceCanonicalDuplicatorPastedEntity]) throws -> Void)
+        throws -> SourceCanonicalDuplicatorPasteResult {
         guard let host else {
             throw SourceCanonicalDuplicatorError.rejected(.hostUnavailable)
         }
@@ -520,6 +535,7 @@ public final class SourceCanonicalDuplicatorCoordinator:
                             )
                         }
                     }
+                    try restoring(created)
                     return created
                 } catch {
                     do {
@@ -638,7 +654,7 @@ public final class SourceCanonicalDuplicatorCoordinator:
         lock.unlock()
     }
 
-    private func cancelUndoToken(
+    func cancelUndoToken(
         _ token: SourceCanonicalDuplicatorUndoToken
     ) {
         lock.lock()
@@ -690,17 +706,6 @@ public final class SourceCanonicalDuplicatorCoordinator:
     }
 }
 
-private final class SourceCanonicalDuplicatorWeakRuntime:
-    @unchecked Sendable
-{
-    weak var value: GMLuaRuntime?
-
-    init(_ value: GMLuaRuntime) { self.value = value }
-}
-
-/// Native spelling bridge installed after the bundled duplicator module. It
-/// keeps the original stool route (`SetLocal* -> Copy`, then `SetLocal* ->
-/// Paste`) while the returned tables carry engine-owned blueprints out of Lua.
 public final class SourceCanonicalDuplicatorGLuaBridge:
     @unchecked Sendable
 {
@@ -708,9 +713,7 @@ public final class SourceCanonicalDuplicatorGLuaBridge:
 
     private let lock = NSLock()
     private var localTransform = SourceEntityTransform.identity
-    private var copyByEntitiesTable: [
-        ObjectIdentifier: SourceCanonicalDuplicatorCopy
-    ] = [:]
+    var stores: SourceDuplicatorStores?
     public private(set) var lastPasteResult:
         SourceCanonicalDuplicatorPasteResult?
 
@@ -740,7 +743,6 @@ public final class SourceCanonicalDuplicatorGLuaBridge:
         let bridge = SourceCanonicalDuplicatorGLuaBridge(
             coordinator: coordinator
         )
-        let runtimeBox = SourceCanonicalDuplicatorWeakRuntime(runtime)
         let duplicator: LuaTable
         if case let .table(existing) = state.getGlobal("duplicator") {
             duplicator = existing
@@ -812,153 +814,50 @@ public final class SourceCanonicalDuplicatorGLuaBridge:
             )
             guard let copy = result.copy else { return [.nilValue] }
 
-            let entities = LuaTable()
-            for blueprint in copy.entities {
-                let data = LuaTable()
-                try state.setRawTableValue(
-                    .string(LuaString("prop_physics")),
-                    for: .string("Class"),
-                    in: data
-                )
-                try state.setRawTableValue(
-                    .string(LuaString(blueprint.model.path)),
-                    for: .string("Model"),
-                    in: data
-                )
-                try state.setRawTableValue(
-                    try luaVector(
-                        blueprint.relativeTransform.origin,
-                        typeSystem: typeSystem
-                    ),
-                    for: .string("Pos"),
-                    in: data
-                )
-                try state.setRawTableValue(
-                    try luaAngle(
-                        blueprint.relativeTransform.angles,
-                        typeSystem: typeSystem
-                    ),
-                    for: .string("Angle"),
-                    in: data
-                )
-                try state.setRawTableValue(
-                    .table(data),
-                    for: .number(Double(
-                        blueprint.sourceIdentity.entryIndex
-                    )),
-                    in: entities
-                )
-            }
-            let constraints = LuaTable()
-            for constraint in copy.unsupportedConstraints {
-                let data = LuaTable()
-                try state.setRawTableValue(
-                    .string(LuaString(constraint.kind.rawValue)),
-                    for: .string("UnsupportedType"),
-                    in: data
-                )
-                try state.setRawTableValue(
-                    .number(Double(constraint.sourceRecord.identifier)),
-                    for: .string("Identifier"),
-                    in: data
-                )
-                try state.setRawTableValue(
-                    .table(data),
-                    for: .number(Double(
-                        constraint.sourceRecord.identifier
-                    )),
-                    in: constraints
-                )
-            }
-            let dupe = LuaTable()
-            try state.setRawTableValue(
-                .table(entities),
-                for: .string("Entities"),
-                in: dupe
-            )
-            try state.setRawTableValue(
-                .table(constraints),
-                for: .string("Constraints"),
-                in: dupe
-            )
-            try state.setRawTableValue(
-                try luaVector(copy.minimums, typeSystem: typeSystem),
-                for: .string("Mins"),
-                in: dupe
-            )
-            try state.setRawTableValue(
-                try luaVector(copy.maximums, typeSystem: typeSystem),
-                for: .string("Maxs"),
-                in: dupe
-            )
-            bridge.lock.lock()
-            bridge.copyByEntitiesTable[ObjectIdentifier(entities)] = copy
-            bridge.lock.unlock()
-            return [.table(dupe)]
+            let codec = SourceDuplicatorCodec(state:state, registry:registry, types:typeSystem)
+            return [.table(try codec.encode(copy))]
         }
 
-        try installFunction("Paste") { arguments in
-            guard arguments.count >= 3,
-                  let actor = registry.canonicalIdentity(for: arguments[0]),
-                  case let .table(entitiesTable) = arguments[1] else {
-                throw LuaError.runtime(
-                    "duplicator.Paste requires Player, Entities, Constraints"
-                )
+        try installFunction("CopyEnts") { args in
+            guard case let .table(table)? = args.first else { return [.nilValue] }
+            var ids = Set<SourceCanonicalEntityIdentity>()
+            for (_,value) in try state.rawTablePairs(in:table) {
+                guard let entity = registry.canonicalSnapshot(for:value), entity.kind == .propPhysics else { continue }
+                for connected in constraintSource?.connectedEntitiesForDuplicator(startingAt:entity.identity)
+                    ?? [entity.identity] { ids.insert(connected) }
             }
             bridge.lock.lock()
-            let copy = bridge.copyByEntitiesTable[
-                ObjectIdentifier(entitiesTable)
-            ]
             let anchor = bridge.localTransform
             bridge.lock.unlock()
-            guard let copy else {
-                throw LuaError.runtime(
-                    "duplicator.Paste received an unowned Entities table"
-                )
-            }
-            let result = try bridge.coordinator.paste(
-                actor: actor,
-                copy: copy,
-                anchor: anchor
-            )
-            guard let liveRuntime = runtimeBox.value,
-                  !liveRuntime.isClosed else {
-                throw LuaError.runtime(
-                    "canonical Duplicator runtime closed during paste"
-                )
-            }
-            let created = LuaTable()
-            for entity in result.entities {
-                let value = registry.entity(
-                    at: entity.pasted.identity.entryIndex
-                )
-                guard registry.canonicalIdentity(for: value) ==
-                    entity.pasted.identity else {
-                    throw LuaError.runtime(
-                        "canonical Duplicator pasted Entity projection is unavailable"
-                    )
-                }
-                try state.setRawTableValue(
-                    value,
-                    for: .number(Double(
-                        entity.sourceIdentity.entryIndex
-                    )),
-                    in: created
-                )
+            guard let copy = bridge.coordinator.copyEntities(Array(ids),anchor:anchor).copy else { return [.nilValue] }
+            let codec = SourceDuplicatorCodec(state:state, registry:registry, types:typeSystem)
+            return [.table(try codec.encode(copy))]
+        }
+
+        try installFunction("Paste") { [weak host] arguments in
+            guard arguments.count >= 3, let host,
+                  let actor = registry.canonicalIdentity(for: arguments[0]),
+                  case let .table(entities) = arguments[1],
+                  case let .table(constraints) = arguments[2] else {
+                throw LuaError.runtime("duplicator.Paste requires Player, Entities, Constraints")
             }
             bridge.lock.lock()
-            bridge.lastPasteResult = result
+            let anchor = bridge.localTransform
             bridge.lock.unlock()
-            // Constraints remain typed unsupported; never return fabricated
-            // constraint Entities in the second stock result.
-            return [.table(created), .table(LuaTable())]
+            let codec = SourceDuplicatorCodec(state:state, registry:registry, types:typeSystem)
+            let result = try codec.paste(entities:entities, constraints:constraints, actor:actor,
+                                        anchor:anchor, bridge:bridge, host:host)
+            bridge.lock.lock()
+            bridge.lastPasteResult = result.paste
+            bridge.lock.unlock()
+            return [.table(result.entities),.table(result.constraints)]
         }
 
         state.setGlobal("duplicator", value: .table(duplicator))
         return bridge
     }
 
-    private static func sourceVector(
+    static func sourceVector(
         _ value: LuaValue,
         function: String
     ) throws -> SourceVector3 {
@@ -977,7 +876,7 @@ public final class SourceCanonicalDuplicatorGLuaBridge:
         )
     }
 
-    private static func sourceAngle(
+    static func sourceAngle(
         _ value: LuaValue,
         function: String
     ) throws -> SourceQAngle {
@@ -996,27 +895,4 @@ public final class SourceCanonicalDuplicatorGLuaBridge:
         )
     }
 
-    private static func luaVector(
-        _ value: SourceVector3,
-        typeSystem: GMLuaTypeSystem
-    ) throws -> LuaValue {
-        try GMLuaVectorAngle.makeNetworkVector(
-            Double(value.x),
-            Double(value.y),
-            Double(value.z),
-            typeSystem: typeSystem
-        )
-    }
-
-    private static func luaAngle(
-        _ value: SourceQAngle,
-        typeSystem: GMLuaTypeSystem
-    ) throws -> LuaValue {
-        try GMLuaVectorAngle.makeNetworkAngle(
-            Double(value.pitch),
-            Double(value.yaw),
-            Double(value.roll),
-            typeSystem: typeSystem
-        )
-    }
 }

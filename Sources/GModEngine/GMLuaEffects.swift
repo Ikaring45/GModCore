@@ -22,6 +22,7 @@ public struct GMLuaEffectDataSnapshot: Sendable, Equatable {
     public let start: GMLuaEffectVector
     public let normal: GMLuaEffectVector
     public let entityIdentity: SourceCanonicalEntityIdentity?
+    public let scale: Double
     public let attachment: Int32
 
     public init(
@@ -29,12 +30,14 @@ public struct GMLuaEffectDataSnapshot: Sendable, Equatable {
         entityIdentity: SourceCanonicalEntityIdentity?,
         start: GMLuaEffectVector = GMLuaEffectVector(x: 0, y: 0, z: 0),
         normal: GMLuaEffectVector = GMLuaEffectVector(x: 0, y: 0, z: 0),
+        scale: Double = 0,
         attachment: Int32 = 0
     ) {
         self.origin = origin
         self.start = start
         self.normal = normal
         self.entityIdentity = entityIdentity
+        self.scale = scale
         self.attachment = attachment
     }
 }
@@ -73,6 +76,7 @@ private final class GMLuaEffectDataPayload: @unchecked Sendable {
     private var startStorage = GMLuaEffectVector(x: 0, y: 0, z: 0)
     private var normalStorage = GMLuaEffectVector(x: 0, y: 0, z: 0)
     private var entityIdentityStorage: SourceCanonicalEntityIdentity?
+    private var scaleStorage: Double = 0
     private var attachmentStorage: Int32 = 0
 
     var snapshot: GMLuaEffectDataSnapshot {
@@ -83,6 +87,7 @@ private final class GMLuaEffectDataPayload: @unchecked Sendable {
             entityIdentity: entityIdentityStorage,
             start: startStorage,
             normal: normalStorage,
+            scale: scaleStorage,
             attachment: attachmentStorage
         )
     }
@@ -108,6 +113,12 @@ private final class GMLuaEffectDataPayload: @unchecked Sendable {
     func setEntityIdentity(_ identity: SourceCanonicalEntityIdentity?) {
         lock.lock()
         entityIdentityStorage = identity
+        lock.unlock()
+    }
+
+    func setScale(_ value: Double) {
+        lock.lock()
+        scaleStorage = value
         lock.unlock()
     }
 
@@ -375,6 +386,18 @@ public final class GMLuaEffects: @unchecked Sendable {
                 return [state.getGlobal("NULL")]
             }
             return [value]
+        }
+        try setMethod("SetScale") { arguments in
+            let receiver = try requiredPayload(arguments.first, function: "CEffectData:SetScale")
+            guard arguments.count > 1, case let .number(value) = arguments[1], value.isFinite else {
+                throw LuaError.runtime("CEffectData:SetScale requires a finite number")
+            }
+            receiver.setScale(value)
+            return []
+        }
+        try setMethod("GetScale") { arguments in
+            let receiver = try requiredPayload(arguments.first, function: "CEffectData:GetScale")
+            return [.number(receiver.snapshot.scale)]
         }
         try setMethod("SetAttachment") { arguments in
             let receiver = try requiredPayload(

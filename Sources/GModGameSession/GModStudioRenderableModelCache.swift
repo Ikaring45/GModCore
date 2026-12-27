@@ -34,19 +34,22 @@ public struct GModStudioRenderableModelResourceID:
     public let lodIndex: Int
     public let bodyValue: Int
     public let skinFamilyIndex: Int
+    public let poseRevision: UInt64
 
     public init(
         normalizedModelPath: String,
         checksum: Int32,
         lodIndex: Int = 0,
         bodyValue: Int,
-        skinFamilyIndex: Int
+        skinFamilyIndex: Int,
+        poseRevision: UInt64 = 0
     ) {
         self.normalizedModelPath = normalizedModelPath
         self.checksum = checksum
         self.lodIndex = lodIndex
         self.bodyValue = bodyValue
         self.skinFamilyIndex = skinFamilyIndex
+        self.poseRevision = poseRevision
     }
 
     public static func < (
@@ -59,7 +62,8 @@ public struct GModStudioRenderableModelResourceID:
         if lhs.checksum != rhs.checksum { return lhs.checksum < rhs.checksum }
         if lhs.lodIndex != rhs.lodIndex { return lhs.lodIndex < rhs.lodIndex }
         if lhs.bodyValue != rhs.bodyValue { return lhs.bodyValue < rhs.bodyValue }
-        return lhs.skinFamilyIndex < rhs.skinFamilyIndex
+        if lhs.skinFamilyIndex != rhs.skinFamilyIndex { return lhs.skinFamilyIndex < rhs.skinFamilyIndex }
+        return lhs.poseRevision < rhs.poseRevision
     }
 }
 

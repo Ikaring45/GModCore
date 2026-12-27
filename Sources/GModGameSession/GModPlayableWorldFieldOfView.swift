@@ -58,7 +58,8 @@ extension GModPlayableSession {
     /// Reads the current CLIENT engine ConVar on the serialized session lane.
     /// Missing/invalid values fail back to Source's ordinary 75-degree view.
     public var clientWorldHorizontalFieldOfViewDegrees: Float {
-        clientCameraView?.zoomDegrees ?? GModPlayableWorldFieldOfView.resolvedHorizontalDegrees(
+        if nativeZoomed { return 20 }
+        return clientCameraView?.zoomDegrees ?? GModPlayableWorldFieldOfView.resolvedHorizontalDegrees(
             clientRuntime.engineConVarCatalog?.currentValue(
                 for: "fov_desired"
             )

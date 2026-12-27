@@ -102,8 +102,8 @@ extension GModStudioModelRepository {
         return .init(image)
     }
 
-    func dynamicsModel(_ kind: SourceStudioRig.Kind) throws -> SourceStudioRig {
-        let path = kind == .vehicle ? "models/vehicle.mdl" : "models/player/urban.mdl"
+    func dynamicsModel(_ kind: SourceStudioRig.Kind, modelPath: String? = nil) throws -> SourceStudioRig {
+        let path = modelPath ?? (kind == .vehicle ? "models/vehicle.mdl" : "models/player/urban.mdl")
         guard let reader = studioReader else { throw SourceStudioRig.Failure.missing(path) }
         let outcome = renderAssetWithOpaquePHY(for: SourceEntityModelReference(path))
         guard let asset = outcome.asset else {
@@ -121,7 +121,8 @@ extension GModStudioModelRepository {
             }
             return data
         }
-        let script = try kind == .vehicle ? bytes("scripts/vehicles/jalopy.txt", 131_072) : nil
+        let vehicleFile = path == "models/buggy.mdl" ? "jeep_test" : "jalopy"
+        let script = try kind == .vehicle ? bytes("scripts/vehicles/" + vehicleFile + ".txt", 131_072) : nil
         var textures: [String: SourceVTFDecodedImage] = [:]
         var remaining = 96 * 1024 * 1024
         func texture(_ key: String) throws -> SourceVTFDecodedImage {

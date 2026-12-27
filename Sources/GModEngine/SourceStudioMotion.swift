@@ -169,6 +169,9 @@ extension SourceIVPRigState {
             }
             result.append(.init(model: model, origin: first.body.worldMassCenter, palette: palette))
         }
+        for i in result.indices {
+            result[i].entity = result[i].model.kind == .vehicle ? carEntity : figureEntity
+        }
         return result
     }
 }
@@ -197,14 +200,38 @@ public extension SourceDeterministicPhysicsEnvironment {
         return try castStudio(ivp.rig, kind: kind, by: delta, ivp: ivp)
     }
 
+    func removeStudioDynamics(_ kind: SourceStudioRig.Kind) {
+        guard let ivp else { return }
+        #if canImport(PADIVP)
+        ivp.discardWorld()
+        #endif
+        if kind == .vehicle {
+            ivp.rig.car = nil
+            ivp.rig.carEntity = nil
+            ivp.rig.carSetup = nil
+            ivp.rig.carModel = nil
+            ivp.rig.wheels = []
+            ivp.rig.controls = (0,0,0,false)
+            ivp.rig.gear = 0
+            ivp.rig.rpm = 0
+        } else {
+            ivp.rig.figure = []
+            ivp.rig.figureEntity = nil
+            ivp.rig.figureModel = nil
+            ivp.rig.figurePairs = []
+            ivp.rig.figureBones = []
+            ivp.rig.links = []
+        }
+    }
+
     func spawnStudioDynamics(_ model: SourceStudioRig, at pose: SourceEntityTransform,
                              velocity: SourceVector3 = .zero, checkPlacement: Bool = false,
-                             sweepFrom: SourceVector3? = nil) throws {
+                             sweepFrom: SourceVector3? = nil, entity: SourceCanonicalEntityIdentity? = nil) throws {
         guard let ivp else { throw SourceDynamicsError.nativePhysicsUnavailable }
         var staged = ivp.rig
         switch model.kind {
-        case .vehicle: try staged.installStudioCar(model, at: pose)
-        case .ragdoll: try staged.installStudioRagdoll(model, at: pose, velocity: velocity)
+        case .vehicle: try staged.installStudioCar(model, at: pose); staged.carEntity = entity
+        case .ragdoll: try staged.installStudioRagdoll(model, at: pose, velocity: velocity); staged.figureEntity = entity
         }
         // Keep authored solid offsets and rotations. Sweep the proposed rig
         // from the source to the destination before committing any change.

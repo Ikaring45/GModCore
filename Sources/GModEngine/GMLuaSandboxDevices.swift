@@ -1,0 +1,596 @@
+import Foundation
+import GModLua
+
+/// Session-local support for the mounted Sandbox STools. Their own Lua still
+/// handles traces, stages, model choice, undo, limits, welds and key bindings.
+/// Only SERVER can allocate constraint handles and queue body impulses.
+public final class GMLuaSandboxDevices {
+    public private(set) var lines = [SourceSandboxLine]()
+    public private(set) var lights = [SourceFlashlight]()
+    public private(set) var camera: SourceEntityTransform?
+    private weak var host: (any SourceCanonicalEntityLuaHost)?
+    private let runtime: GMLuaRuntime
+    private let graph: SourceCanonicalConstraintGraph
+    private var springs: [SourceCanonicalEntityIdentity: SourceCanonicalConstraintRecord] = [:]
+    private var callbacks = [LuaValue]()
+    private var lampImages = [String:SourceFlashlight.Cookie]()
+    private var missingImages = Set<String>()
+    private let resolveImage: (String) -> SourceFlashlight.Cookie?
+
+    public init(runtime: GMLuaRuntime, host: any SourceCanonicalEntityLuaHost,
+                graph: SourceCanonicalConstraintGraph,
+                resolveImage: @escaping (String) -> SourceFlashlight.Cookie? = { _ in nil }) throws {
+        self.resolveImage = resolveImage
+        self.runtime = runtime
+        self.host = host
+        self.graph = graph
+        guard runtime.realm == .server,
+              case .table = runtime.state.getGlobal("numpad"),
+              case .table = runtime.state.getGlobal("constraint"),
+              let setup = try runtime.executeReturningValues(Self.source,
+                sourceName: "=Sandbox device controllers").first else { return }
+        callbacks = try runtime.state.call(setup, arguments: [
+            .nativeFunction(LuaNativeFunctionBox({ [weak self] args in
+                try self?.makeSpring(args) ?? [.boolean(false)]
+            }, debugName: "constraint.CreateSpring")),
+            .nativeFunction(LuaNativeFunctionBox({ [weak self] args in
+                self?.render(args)
+                return []
+            }, debugName: "Sandbox.ProjectDevice"))
+        ])
+        runtime.state.registerGarbageCollectionRootProvider { [callbacks] in callbacks }
+    }
+
+    public func key(_ code: Int, down: Bool, player: SourceCanonicalEntityIdentity) throws {
+        guard callbacks.count == 2, (0...255).contains(code),
+              let registry = runtime.entityRegistry,
+              registry.canonicalIdentity(at: player.entryIndex) == player else { return }
+        _ = try runtime.state.call(callbacks[1], arguments: [
+            registry.entity(at: player.entryIndex), .number(Double(code)), .boolean(down)
+        ])
+    }
+
+    public func tick(player: SourceCanonicalEntityIdentity, use: Bool) throws {
+        camera = nil
+        lines.removeAll(keepingCapacity: true)
+        lights.removeAll(keepingCapacity: true)
+        guard callbacks.count == 2, let registry = runtime.entityRegistry,
+              registry.canonicalIdentity(at: player.entryIndex) == player else { return }
+        _ = try runtime.state.call(callbacks[0], arguments: [
+            registry.entity(at: player.entryIndex), .number(Double(SourceGlobalVars.intervalPerTick)),
+            .boolean(use)
+        ])
+        for (identity, record) in springs where host?.canonicalSnapshot(for: identity)?.lifecycle != .active {
+            _ = graph.remove(identifier: record.identifier)
+            springs.removeValue(forKey: identity)
+        }
+    }
+
+    private func makeSpring(_ args: [LuaValue]) throws -> [LuaValue] {
+        guard args.count == 2, let registry = runtime.entityRegistry, let host,
+              let a = registry.canonicalIdentity(for: args[0]),
+              let b = registry.canonicalIdentity(for: args[1]),
+              let record = try? graph.insert(entities: [a,b]) else { return [.boolean(false)] }
+        var created: SourceCanonicalEntityIdentity?
+        do {
+            let id = try host.createCanonicalEntity(kind: .physicsConstraint, at: nil, state: nil,
+                                                    playerUserID: nil).identity
+            created = id
+            let entity = registry.entity(at: id.entryIndex)
+            guard registry.canonicalIdentity(for: entity) == id else {
+                throw LuaError.runtime("Failed to publish spring entity")
+            }
+            _ = try host.spawnCanonicalEntity(id)
+            _ = try host.activateCanonicalEntity(id)
+            springs[id] = record
+            return [entity, .number(Double(record.identifier))]
+        } catch {
+            _ = graph.remove(identifier: record.identifier)
+            if let created {
+                if let rollback = host as? any SourceCanonicalUnpublishedEntityRollbackHost {
+                    _ = try? rollback.rollbackUnpublishedCanonicalEntity(created)
+                } else {
+                    _ = try? host.rollbackCanonicalEntityCreation(created)
+                }
+            }
+            throw error
+        }
+    }
+
+    private func render(_ args: [LuaValue]) {
+        func number(_ index: Int, _ fallback: Float = 0) -> Float {
+            guard args.indices.contains(index), case let .number(n) = args[index],
+                  Float(n).isFinite else { return fallback }
+            return Float(n)
+        }
+        func byte(_ index: Int) -> UInt8 { UInt8(min(255,max(0,number(index,255)))) }
+        let origin = SourceVector3(number(1),number(2),number(3))
+        let angles = SourceQAngle(pitch: number(4), yaw: number(5), roll: number(6))
+        switch number(0) {
+        case 1:
+            guard args.count >= 9, case let .string(path) = args[8], path.bytes.count < 260,
+                  !path.bytes.contains(0) else { return }
+            let end = SourceVector3(number(4),number(5),number(6))
+            let color = SourceCanonicalRopeColor(red: byte(9), green: byte(10), blue: byte(11), alpha: byte(12))
+            lines.append(.init(start: origin, end: end, kind: .rope, rope: .init(
+                interior: [], width: number(7), material: String(decoding: path.bytes, as: UTF8.self),
+                color: color, maximumLength: (end-origin).length, isRigid: true)))
+        case 2:
+            guard lights.count < SourceFlashlight.maximumLights, number(10) > 0 else { return }
+            let lamp: Bool
+            if args.count > 13, case .boolean(true) = args[13] { lamp = true } else { lamp = false }
+            var cookie: SourceFlashlight.Cookie?
+            if lamp, args.count > 14, case let .string(path) = args[14], path.bytes.count < 240 {
+                let name = path.utf8String
+                if let image = lampImages[name] { cookie = image }
+                else if !missingImages.contains(name) {
+                    if let image = resolveImage(name) {
+                        if lampImages.count >= 8 { lampImages.removeAll() }
+                        lampImages[name] = image
+                        cookie = image
+                    } else if missingImages.count < 64 { missingImages.insert(name) }
+                }
+            }
+            if let light = SourceFlashlight.projected(origin: origin, angles: angles,
+                color: .init(number(7),number(8),number(9)), intensity: min(65535,number(10)*255),
+                cone: min(178,max(1,number(11))), near: number(15,4),
+                far: min(1500,max(5,number(12))), shadows: lamp, cookie: cookie) {
+                lights.append(light)
+            }
+        case 3:
+            camera = .init(origin: origin, angles: angles)
+        default: break
+        }
+    }
+
+    private static let source = #"""
+    return function(springEntity,draw)
+        local toolClasses = {
+            gmod_balloon = true, gmod_thruster = true, gmod_button = true,
+            gmod_light = "models/maxofs2d/light_tubular.mdl",
+            gmod_cameraprop = "models/dav0r/camera.mdl",
+            gmod_emitter = "models/props_lab/tpplug.mdl",
+            gmod_wheel = true, gmod_lamp = true, gmod_dynamite = true, gmod_hoverball = true
+        }
+        local active, springs, motors = {}, {}, {}
+        local selectedCamera, heldButton
+        local function flag(x) return x == true or x == 1 end
+        local function num(x, fallback, low, high)
+            if type(x) ~= "number" or x ~= x then return fallback end
+            return math.Clamp(x,low,high)
+        end
+        local function valid(e) return IsValid(e) and e:EntIndex() > 0 end
+        local function phys(e,bone)
+            if not valid(e) then return nil end
+            local p=e:GetPhysicsObjectNum(bone or 0)
+            if IsValid(p) then return p end
+        end
+        -- Stock wheel positioning asks the static world's bone zero for its transform.
+        local entityMeta=FindMetaTable("Entity")
+        local getBody=entityMeta.GetPhysicsObjectNum
+        entityMeta.GetPhysicsObjectNum=function(e,bone)
+            if e==game.GetWorld() and bone==0 then return e end
+            return getBody(e,bone)
+        end
+        local function wake(e)
+            local p=phys(e)
+            if p then p:Wake() end
+        end
+        -- The stock numpad keys look up a string, including for an offline player.
+        local playerMeta=FindMetaTable("Player")
+        if not playerMeta.SteamID64 then
+            function playerMeta:SteamID64() return "0" end
+        end
+        local function prop(name, initial)
+            return function(t)
+                t[name] = initial
+                t["Set"..name]=function(e,value) e[name]=value end
+                t["Get"..name]=function(e) return e[name] end
+            end
+        end
+        local members={
+            prop("On",false), prop("Force",0), prop("Direction",1), prop("Key",0), prop("Effect",""),
+            prop("Brightness",1), prop("LightFOV",45), prop("LightSize",256), prop("Distance",750),
+            prop("FlashlightTexture",""), prop("Label",""), prop("IsToggle",false),
+            prop("Delay",0), prop("Damage",0), prop("ShouldRemove",true), prop("Sound",""),
+            prop("Strength",1), prop("Speed",1), prop("AirResistance",0), prop("Enabled",true),
+            prop("TargetZ",nil), prop("Scale",1), prop("BaseTorque",0), prop("Motor",nil),
+            prop("Axis",nil), prop("Locked",false), prop("Player",nil)
+        }
+        local function changeDirection(e,dir,down)
+            if not valid(e) then return false end
+            if flag(e:GetToggle()) and not numpad.FromButton() then
+                if not down then return end
+                if e:GetOn() and e.drive==dir then down=false end
+            end
+            if down then e.drive=dir end
+            if down or e.drive==dir then e:Switch(down) end
+            return true
+        end
+        local function installDevice(e,kind)
+            local t=e:GetTable()
+            for _,member in ipairs(members) do member(t) end
+            t.drive=1
+            t.SetToggle=function(self,toggle) self.deviceToggle=flag(toggle) end
+            t.GetToggle=function(self) return self.deviceToggle==true end
+            t.Switch=function(self,on) self:SetOn(flag(on)) wake(self) return true end
+            t.Toggle=function(self,on)
+                if on==nil then on=not self:GetOn() end
+                if self:GetOn()==on then return true end
+                self:Switch(on)
+                if kind=="gmod_button" and valid(self:GetPlayer()) then
+                    if on then numpad.Activate(self:GetPlayer(),self:GetKey(),true)
+                    else numpad.Deactivate(self:GetPlayer(),self:GetKey(),true) end
+                end
+                return true
+            end
+            if kind=="gmod_lamp" then
+                t.UpdateLight=function(self)
+                    local info=list.GetEntry("LampModels",self:GetModel()) or {}
+                    self.lightOffset=(info.Offset or Vector(5,0,0))-Vector(5,0,0)
+                    self.lightAngle=info.Angle or Angle(0,0,0)
+                    self.lightNear=info.NearZ or 12
+                    local owner=self:GetPlayer()
+                    if not self:GetFlashlightTexture() and valid(owner) then
+                        self:SetFlashlightTexture(owner:GetInfo("lamp_texture"))
+                    end
+                end
+            elseif kind=="gmod_wheel" then
+                t.KeyBinds={}
+                t.SetTorque=function(self,torque) self:SetBaseTorque(torque) end
+                t.GetTorque=function(self) return self:GetBaseTorque() end
+                t.UpdateOverlayText=function(self)
+                    self.OverlayText=string.format("Torque: %g",self:GetTorque())
+                end
+                t.DoDirectionEffect=function(self) self.arrowTime=CurTime()+1 end
+            elseif kind=="gmod_dynamite" then
+                t.Explode=function(self,delay,owner)
+                    local seconds=num(delay or self:GetDelay(),0,0,3600)
+                    local function blast()
+                        if not valid(self) then return end
+                        local pos=self:GetPos()
+                        util.BlastDamage(self, valid(owner) and owner or self, pos,300,num(self:GetDamage(),0,0,1500))
+                        local fx=EffectData() fx:SetOrigin(pos)
+                        util.Effect("Explosion",fx)
+                        if flag(self:GetShouldRemove()) and valid(self) then self:Remove() end
+                    end
+                    if seconds>0 then timer.Simple(seconds,blast) else blast() end
+                end
+            elseif kind=="gmod_cameraprop" then
+                t.SetTracking=function(self,entity,offset) self.tracking=entity self.offset=offset end
+                t.ApplyKeybinds=function(self,owner)
+                    local key=self:GetKey()
+                    numpad.OnDown(owner,key,"Camera_On",self)
+                    numpad.OnUp(owner,key,"Camera_Off",self)
+                end
+                t.SetLocked=function(self,on)
+                    self.Locked=flag(on) self.PhysgunDisabled=self.Locked
+                    local body=phys(self)
+                    if body then body:EnableMotion(not self.Locked) end
+                end
+            end
+            t.Use=function(self,activator)
+                if not valid(activator) or not activator:IsPlayer() then return end
+                if kind=="gmod_button" then
+                    if flag(self:GetIsToggle()) then self:Toggle()
+                    else self:Toggle(true) heldButton=self end
+                elseif kind=="gmod_wheel" then
+                    self:SetDirection(-self:GetDirection())
+                    self:DoDirectionEffect()
+                elseif kind=="gmod_hoverball" then
+                    self:SetEnabled(not self:GetEnabled()) self:SetTargetZ(self:GetPos().z)
+                elseif kind=="gmod_dynamite" then self:Explode(nil,activator)
+                elseif kind=="gmod_cameraprop" then
+                    if selectedCamera==self then selectedCamera=nil else selectedCamera=self end
+                else self:Toggle() end
+            end
+            local model=toolClasses[kind]
+            if type(model)=="string" then e:SetModel(model) end
+            active[e]=kind
+        end
+        local create=ents.Create
+        ents.Create=function(kind,...)
+            local entity=create(kind,...)
+            if type(kind)=="string" and toolClasses[kind:lower()] and valid(entity) then
+                installDevice(entity,kind:lower())
+            end
+            return entity
+        end
+        numpad.Register("Thruster_On",function(_,e,dir) return changeDirection(e,dir,true) end)
+        numpad.Register("Thruster_Off",function(_,e,dir) return changeDirection(e,dir,false) end)
+        numpad.Register("WheelForward",function(_,e,pressed) return changeDirection(e,1,pressed) end)
+        numpad.Register("WheelReverse",function(_,e,pressed) return changeDirection(e,-1,pressed) end)
+        numpad.Register("Emitter_On",function(_,e) return changeDirection(e,1,true) end)
+        numpad.Register("Emitter_Off",function(_,e) return changeDirection(e,1,false) end)
+        numpad.Register("Hoverball_Up",function(_,e,down)
+            if not valid(e) then return false end
+            e.rise=down and 1 or 0 wake(e)
+        end)
+        numpad.Register("Hoverball_Down",function(_,e,down)
+            if not valid(e) then return false end
+            e.sink=down and 1 or 0 wake(e)
+        end)
+        numpad.Register("Hoverball_Toggle",function(p,e)
+            if not valid(e) then return false end
+            e:Use(p)
+        end)
+        numpad.Register("Camera_On",function(_,e)
+            if not valid(e) then return false end
+            if flag(e.toggle) and selectedCamera==e then selectedCamera=nil else selectedCamera=e end
+        end)
+        numpad.Register("Camera_Off",function(_,e)
+            if not valid(e) then return false end
+            if not flag(e.toggle) and selectedCamera==e then selectedCamera=nil end
+        end)
+
+        local function point(e,bone,localPos)
+            if e==game.GetWorld() and bone==0 then return localPos end
+            local p=phys(e,bone)
+            if p then return p:LocalToWorld(localPos),p end
+        end
+        local function stop(c)
+            if valid(c.slider) then c.slider:Remove() end
+            if valid(c) then c:Remove() end
+        end
+        local function release(c,record)
+            if valid(record.slider) then record.slider:Remove() end
+            for _,e in ipairs(record) do
+                if valid(e) and e.Constraints then
+                    for i,entry in pairs(e.Constraints) do
+                        if entry==c then e.Constraints[i]=nil end
+                    end
+                end
+            end
+            for _,key in pairs(record.keys) do numpad.Remove(key) end
+        end
+        local function onKey(c,p,key,dir)
+            if not valid(p) or type(key)~="number" or key<=0 then return end
+            c.keys=c.keys or {}
+            table.insert(c.keys,numpad.OnDown(p,key,"PAD_Actuator",c,dir,true))
+            table.insert(c.keys,numpad.OnUp(p,key,"PAD_Actuator",c,dir,false))
+        end
+        numpad.Register("PAD_Actuator",function(_,c,dir,down)
+            if not valid(c) then return false end
+            if (c.Type=="Muscle" or flag(c.toggle)) and not numpad.FromButton() then
+                if not down then return end
+                down=c.drive~=dir
+            end
+            if down then c.drive=dir c.elapsed=0 elseif c.drive==dir then c.drive=0 end
+            wake(c.Ent1) wake(c.Ent2)
+        end)
+        local function spring(fields,a,b,i,j,l1,l2,width,material,color)
+            if not isvector(l1) or not isvector(l2) or (a==b and i==j) then return false end
+            local from,to=point(a,i,l1),point(b,j,l2)
+            if not from or not to then return false end
+            local c,id=springEntity(a,b)
+            if not valid(c) then return false end
+            for k,v in pairs(fields) do c[k]=v end
+            c.Ent1=a c.Ent2=b c.Bone1=i c.Bone2=j c.LPos1=l1 c.LPos2=l2 c.ConstraintID=id
+            c.width=num(width,1,0,64) c.material=material or "cable/cable2" c.color=color
+            c.drive=0 c.elapsed=0 c.length=(to-from):Length()
+            if flag(fields.fixed) then
+                c.slider=constraint.Slider(a,b,i,j,l1,l2,0)
+                if valid(c.slider) then c.slider.Type=nil end
+            end
+            for _,e in ipairs({a,b}) do
+                if valid(e) then
+                    e.Constraints=e.Constraints or {}
+                    table.insert(e.Constraints,c)
+                    wake(e)
+                end
+            end
+            springs[c]={a,b,slider=c.slider,keys={}}
+            c.keys=springs[c].keys
+            return c
+        end
+        function constraint.Elastic(a,b,i,j,l1,l2,constant,damping,rdamping,material,width,stretchonly,color)
+            local c=spring({Type="Elastic",constant=constant,damping=damping,rdamping=rdamping,
+                stretchonly=stretchonly},a,b,i,j,l1,l2,width,material,color)
+            return c,nil
+        end
+        function constraint.Winch(p,a,b,i,j,l1,l2,width,fwd,bwd,fwdSpeed,bwdSpeed,material,toggle,color)
+            local c=spring({Type="Winch",fwd_bind=fwd,bwd_bind=bwd,fwd_speed=fwdSpeed,
+                bwd_speed=bwdSpeed,toggle=toggle},a,b,i,j,l1,l2,width,material,color)
+            if valid(c) then onKey(c,p,fwd,1) onKey(c,p,bwd,-1) end
+            return c,nil,nil
+        end
+        function constraint.Hydraulic(p,a,b,i,j,l1,l2,minimum,maximum,width,key,fixed,speed,material,toggle,color)
+            local c=spring({Type="Hydraulic",lengthMin=minimum,lengthMax=maximum,key=key,
+                Length1=minimum,Length2=maximum,fwd_speed=speed,fixed=fixed,speed=speed,toggle=toggle},a,b,i,j,l1,l2,width,material,color)
+            if valid(c) then onKey(c,p,key,1) end
+            return c,nil,nil,c and c.slider
+        end
+        function constraint.Muscle(p,a,b,i,j,l1,l2,first,second,width,key,fixed,period,amp,starton,material,color)
+            local c=spring({Type="Muscle",Length1=first,Length2=second,key=key,fixed=fixed,period=period,
+                amplitude=amp,starton=starton},a,b,i,j,l1,l2,width,material,color)
+            if valid(c) then c.drive=flag(starton) and 1 or 0 onKey(c,p,key,1) end
+            return c,nil,nil,c and c.slider
+        end
+        function constraint.Motor(a,b,i,j,l1,l2,friction,torque,time,nocollide,toggle,p,limit,fwd,bwd,direction,axis)
+            local c=constraint.Axis(a,b,i,j,l1,l2,limit or 0,0,friction or 0,nocollide or 0,axis)
+            if not valid(c) then return false end
+            c.Type="Motor" c.torque=torque c.forcetime=time c.toggle=toggle c.direction=direction or 1
+            c.numpadkey_fwd=fwd c.numpadkey_bwd=bwd c.drive=0 c.elapsed=0 c.keys={}
+            onKey(c,p,fwd,1) onKey(c,p,bwd,-1)
+            motors[c]={a,b,keys=c.keys}
+            return c,nil
+        end
+        local removeAll,removeKind=constraint.RemoveAll,constraint.RemoveConstraints
+        local function removeExtras(e,kind)
+            local removed=0
+            for _,set in ipairs({springs,motors}) do
+                for c,record in pairs(set) do
+                    if (record[1]==e or record[2]==e) and valid(c) and (not kind or c.Type==kind) then
+                        stop(c)
+                        removed=removed+1
+                    end
+                end
+            end
+            return removed
+        end
+        function constraint.RemoveConstraints(e,kind)
+            local extra=removeExtras(e,kind)
+            if extra==0 then return removeKind(e,kind) end
+            return true,extra
+        end
+        function constraint.RemoveAll(e)
+            local extra=removeExtras(e)
+            if extra==0 then return removeAll(e) end
+            local ok,count=removeAll(e)
+            return true,extra+(count or 0)
+        end
+        local function moveSpring(c,dt)
+            local a,p=point(c.Ent1,c.Bone1,c.LPos1)
+            local b,q=point(c.Ent2,c.Bone2,c.LPos2)
+            if not a or not b then stop(c) return end
+            if c.Type=="Winch" then
+                local speed=c.drive>0 and c.fwd_speed or c.bwd_speed
+                c.length=math.Clamp(c.length-c.drive*num(speed,0,0,10000)*dt,1,65536)
+            elseif c.Type=="Hydraulic" then
+                local goal=c.drive==0 and c.lengthMin or c.lengthMax
+                c.length=math.Approach(c.length,num(goal,c.length,0,65536),num(c.speed,100,0,10000)*dt)
+            elseif c.Type=="Muscle" and c.drive~=0 then
+                c.elapsed=c.elapsed+dt
+                local phase=math.pi*2*c.elapsed/num(c.period,1,0.1,3600)
+                c.length=math.max(0,c.Length1+(1-math.cos(phase))*0.5*c.amplitude)
+            end
+            local delta=b-a
+            local length=delta:Length()
+            if c.width>0 then
+                local col=c.color or {}
+                draw(1,a.x,a.y,a.z,b.x,b.y,b.z,c.width,c.material,col.r,col.g,col.b,col.a)
+            end
+            if length<0.001 or flag(c.stretchonly) and length<c.length then return end
+            local axis=delta/length
+            local inv1=p and p:IsMotionEnabled() and 1/p:GetMass() or 0
+            local inv2=q and q:IsMotionEnabled() and 1/q:GetMass() or 0
+            if inv1+inv2==0 then return end
+            local mass=1/(inv1+inv2)
+            local speed=((q and q:GetVelocityAtPoint(b) or Vector())-(p and p:GetVelocityAtPoint(a) or Vector())):Dot(axis)
+            local k=num(c.constant,1800*mass,0,1e8)
+            local damping=num(c.damping,80*mass,0,1e8)+num(c.rdamping,0,0,1e8)
+            -- Backward Euler on relative motion, with an immovable world endpoint.
+            local d=damping+dt*k
+            local impulse=dt*(k*(length-c.length)+d*speed)/(1+dt*d/mass)
+            if math.abs(impulse)<0.00001 then return end
+            local force=axis*math.Clamp(impulse,-mass*2000,mass*2000)
+            if inv1>0 then p:ApplyForceOffset(force,a) end
+            if inv2>0 then q:ApplyForceOffset(-force,b) end
+        end
+        local function torque(p,axis,impulse)
+            if not p or not p:IsMotionEnabled() then return end
+            local n=p:WorldToLocalVector(axis)
+            local i=p:GetInertia()
+            local inertia=math.max(0.0001,n.x*n.x*i.x+n.y*n.y*i.y+n.z*n.z*i.z)
+            local delta=math.Clamp(math.deg(impulse/inertia),-720,720)
+            local speed=p:GetAngleVelocity():Dot(n)
+            if speed*delta<=0 or math.abs(speed)<3600 then
+                p:AddAngleVelocity(n*delta)
+            end
+        end
+        local function driveMotor(c,dt)
+            local wheel=c.Ent1
+            local dir,amount=c.drive*c.direction,c.torque
+            if active[wheel]=="gmod_wheel" and wheel:GetMotor()==c then
+                if not wheel:GetOn() then return end
+                dir=wheel.drive*wheel:GetDirection()
+                amount=wheel:GetBaseTorque()
+            end
+            if dir==0 then return end
+            local p,q=phys(wheel,c.Bone1),phys(c.Ent2,c.Bone2)
+            if not p then return end
+            local axis=(p:LocalToWorld(c.LPos1)-p:LocalToWorld(c.LocalAxis)):GetNormalized()
+            local amount=dt*dir*num(amount,0,0,1e6)
+            torque(p,axis,amount)
+            torque(q,axis,-amount)
+            c.elapsed=c.elapsed+dt
+            if c.forcetime and c.forcetime>0 and c.elapsed>=c.forcetime then c.drive=0 end
+        end
+        local function drive(e,kind,dt)
+            local p=phys(e)
+            if not p then return end
+            if kind=="gmod_balloon" then
+                if not e.initializedBalloon then
+                    p:SetMass(100) p:EnableGravity(false) p:Wake()
+                    e.initializedBalloon=true
+                end
+                p:ApplyForceCenter(Vector(0,0,num(e:GetForce(),0,-1e4,1e4)*5000*dt*dt))
+            elseif kind=="gmod_thruster" and e:GetOn() then
+                local offset=Vector(0,0,e:OBBMaxs().z)
+                local point=p:LocalToWorld(offset)
+                local force=p:LocalToWorldVector(-offset)*e:GetForce()*e.drive*50
+                local linear,angular=p:CalculateVelocityOffset(force,point)
+                p:AddVelocity(linear*dt)
+                p:AddAngleVelocity(angular*dt)
+            elseif kind=="gmod_hoverball" then
+                local enabled=flag(e:GetEnabled())
+                local mass=enabled and 150*num(e:GetStrength(),1,.1,20) or 15
+                if mass~=e.hoverMass then
+                    p:SetMass(mass) p:EnableGravity(not enabled) p:Wake()
+                    e.hoverMass=mass
+                end
+                if not enabled then return end
+                local z=p:GetPos().z
+                local speed=((e.rise or 0)-(e.sink or 0))*e:GetSpeed()
+                local target=(e:GetTargetZ() or z)+speed*dt*dt*5000
+                e:SetTargetZ(target)
+                local v=p:GetVelocity()
+                local error=target-z
+                local drag=e:GetAirResistance()
+                local lift=math.Clamp(error*math.abs(error)*300*dt-v.z*(1+drag)*600*dt,-5000,5000)
+                local accel=Vector(-v.x*drag,-v.y*drag,lift)
+                p:ApplyForceCenter(accel*p:GetMass()*dt)
+            elseif (kind=="gmod_lamp" or kind=="gmod_light") and e:GetOn() then
+                local pos,ang,col=e:GetPos(),e:GetAngles(),e:GetColor()
+                local lamp=kind=="gmod_lamp"
+                if lamp then
+                    if not e.lightOffset then e:UpdateLight() end
+                    pos=e:LocalToWorld(e.lightOffset)
+                    ang=ang+e.lightAngle
+                end
+                draw(2,pos.x,pos.y,pos.z,ang.p,ang.y,ang.r,col.r,col.g,col.b,e:GetBrightness(),
+                    lamp and e:GetLightFOV() or 160,lamp and e:GetDistance() or e:GetLightSize(),lamp,e:GetFlashlightTexture(),e.lightNear)
+            elseif kind=="gmod_emitter" and e:GetOn() and CurTime()>=(e.nextEmission or 0) then
+                e.nextEmission=CurTime()+math.max(dt,e:GetDelay())
+                local fx=EffectData() fx:SetOrigin(e:GetPos()+e:GetForward()*12) fx:SetNormal(e:GetForward())
+                if fx.SetScale then fx:SetScale(e:GetScale()) end
+                util.Effect(e:GetEffect(),fx)
+            elseif kind=="gmod_cameraprop" and e==selectedCamera then
+                local pos,ang=e:GetPos(),e:GetAngles()
+                if valid(e.tracking) then ang=(e.tracking:LocalToWorld(e.offset or Vector())-pos):Angle() end
+                draw(3,pos.x,pos.y,pos.z,ang.p,ang.y,ang.r)
+            end
+        end
+        local function advance(set,fn,dt)
+            for c,record in pairs(set) do
+                if not valid(c) then release(c,record) set[c]=nil
+                elseif (not valid(record[1]) and record[1]~=game.GetWorld()) or
+                       (not valid(record[2]) and record[2]~=game.GetWorld()) then stop(c)
+                else fn(c,dt) end
+            end
+        end
+        local used=false
+        local function step(player,dt,use)
+            if use and not used and next(active) then
+                local tr=player:GetEyeTrace()
+                if active[tr.Entity] and valid(tr.Entity) and (tr.HitPos-player:EyePos()):Length()<=96 then
+                    tr.Entity:Use(player)
+                end
+            elseif not use and heldButton then
+                if valid(heldButton) then heldButton:Toggle(false) end
+                heldButton=nil
+            end
+            used=use
+            for e,kind in pairs(active) do
+                if valid(e) then drive(e,kind,dt) else active[e]=nil end
+            end
+            advance(springs,moveSpring,dt)
+            advance(motors,driveMotor,dt)
+        end
+        local function key(p,code,down)
+            if down then numpad.Activate(p,code) else numpad.Deactivate(p,code) end
+        end
+        return step,key
+    end
+    """#
+}

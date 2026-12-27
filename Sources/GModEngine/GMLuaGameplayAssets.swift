@@ -119,7 +119,10 @@ extension GMLuaGameplayUtilities {
 
     /// CGameRules::RadiusDamage with the existing canonical Entity damage
     /// entrypoint, including TakeDamageInfo's health and impulse projection.
-    func blastDamage(_ args: [LuaValue], runtime: GMLuaRuntime) throws {
+    func blastDamage(
+        _ args: [LuaValue], runtime: GMLuaRuntime,
+        physicsHost: (any SourceCanonicalPhysicsObjectLuaHost)? = nil
+    ) throws {
         guard args.count >= 5, let registry = runtime.entityRegistry,
               let inflictor = registry.canonicalIdentity(for: args[0]),
               let attacker = registry.canonicalIdentity(for: args[1]),
@@ -137,7 +140,8 @@ extension GMLuaGameplayUtilities {
         if getter.isTruthy, case let .number(push)? = try runtime.state.call(getter, arguments: [.string("phys_pushscale")]).first,
            Float(push).isFinite { scale = Float(push) }
         for entity in registry.canonicalEntitySnapshots {
-            guard entity.kind != .world, entity.combat.takeDamageMode != 0,
+            guard entity.kind != .world,
+                  entity.combat.takeDamageMode != 0 || (physicsHost != nil && entity.kind == .propPhysics),
                   entity.lifecycle == .spawned || entity.lifecycle == .active else { continue }
             var center = entity.transform.origin
             if let bounds = entity.collisionProperty {
@@ -167,10 +171,17 @@ extension GMLuaGameplayUtilities {
             info.inflictor = inflictor
             info.position = origin
             info.damage = damage * (1 - travel / radius)
+            info.damageType = 64 // DMG_BLAST
             if distance > 0 {
                 let randomScale = damageRandom.randomFloat(minimum: 0.85, maximum: 1.15)
                 let impulse = min(30_000, info.damage * 300) * randomScale * scale
                 info.force = (offset * (1 / distance)) * impulse
+            }
+            if entity.combat.takeDamageMode == 0, let physicsHost {
+                _ = try SourceCanonicalDamagePhysicsImpulse.enqueue(
+                    target: entity, impulse: info.force, worldPosition: center, physicsHost: physicsHost
+                )
+                continue
             }
             let payload = try types.makeObject(metaName: "CTakeDamageInfo", payload: info)
             _ = try runtime.state.call(take, arguments: [target, payload])

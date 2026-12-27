@@ -16,6 +16,16 @@ enum GModGameForegroundSurfaceCapturePolicy {
     /// animation sampling resumes. Pointer and lifecycle work bypass it.
     static let defaultMinimumPassiveInterval: TimeInterval = 0.25
 
+    /// Back off only after a fully resolved Q menu has repeated its whole
+    /// command stream. Mouse movement and touches bypass passive sampling.
+    static func intervalForSpawnMenu(unchangedCaptures: Int) -> TimeInterval {
+        switch unchangedCaptures {
+        case 2...3: return 0.5
+        case 4...: return 0.75
+        default: return defaultMinimumPassiveInterval
+        }
+    }
+
     static func shouldAdmit(
         scope: GMLuaVGUIRenderScope,
         cause: GModGameForegroundSurfaceCaptureCause,

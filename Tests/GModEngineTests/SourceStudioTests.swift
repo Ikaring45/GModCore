@@ -74,7 +74,7 @@ final class SourceStudioTests: XCTestCase {
         XCTAssertFalse(SourceStudioModel.decodesCompressedAnimations)
         XCTAssertFalse(SourceStudioModel.parsesVTX)
         XCTAssertFalse(SourceStudioModel.parsesVVD)
-        XCTAssertEqual(SourceStudioModel.supportedVersions, [44, 48])
+        XCTAssertEqual(SourceStudioModel.supportedVersions, [44, 45, 46, 47, 48])
     }
 
     func testDefaultBoneWorldUsesParentTimesLocalSourceOrder() throws {

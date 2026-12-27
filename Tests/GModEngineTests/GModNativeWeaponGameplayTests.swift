@@ -1,0 +1,179 @@
+import Foundation
+import XCTest
+@testable import GModEngine
+import GModLua
+@testable import GModGameSession
+
+final class GModNativeWeaponGameplayTests: XCTestCase {
+    func testDamageInfoFlagsVectorsAndHandlesInBothRealms() throws {
+        let game = try GModPlayableSession(configuration: .init(map: .flatgrass), logger: { _, _ in })
+        defer { _ = try? game.close() }
+        for runtime in [game.serverRuntime, game.clientRuntime] {
+            try runtime.execute("""
+                local dmg = DamageInfo()
+                dmg:SetDamage(10)
+                assert(dmg:GetBaseDamage() == 10)
+                dmg:SetBaseDamage(12)
+                dmg:SetMaxDamage(32)
+                dmg:SetDamageBonus(5)
+                dmg:AddDamage(3)
+                dmg:SubtractDamage(1)
+                dmg:ScaleDamage(2)
+                assert(dmg:GetBaseDamage() == 12 and dmg:GetDamage() == 24)
+                assert(dmg:GetMaxDamage() == 32 and dmg:GetDamageBonus() == 5)
+                dmg:SetDamageType(2 + 64)
+                assert(dmg:GetDamageType() == 66 and dmg:IsDamageType(64))
+                assert(dmg:IsBulletDamage() and dmg:IsExplosionDamage() and not dmg:IsFallDamage())
+                dmg:SetDamageType(4)
+                assert(dmg:IsDamageType(4) and not dmg:IsBulletDamage())
+                dmg:SetDamageCustom(27)
+                dmg:SetAmmoType(3)
+                assert(dmg:GetDamageCustom() == 27 and dmg:GetAmmoType() == 3)
+                dmg:SetDamageForce(Vector(1, 2, 3))
+                dmg:SetDamagePosition(Vector(4, 5, 6))
+                dmg:SetReportedPosition(Vector(7, 8, 9))
+                assert(dmg:GetDamageForce().x == 1 and dmg:GetDamagePosition().y == 5)
+                assert(dmg:GetReportedPosition().z == 9)
+                local player = Player(1)
+                assert(IsValid(player))
+                dmg:SetAttacker(player)
+                dmg:SetInflictor(player)
+                assert(dmg:GetAttacker() == player and dmg:GetInflictor() == player)
+                assert(not IsValid(dmg:GetWeapon()))
+                """, sourceName: "=(native DamageInfo)")
+        }
+    }
+
+    private func session() throws -> GModPlayableSession {
+        guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
+            throw XCTSkip("Requires the mounted playable ZIP")
+        }
+        return try GModPlayableSession(
+            configuration: .init(map: .flatgrass, contentPackURL: URL(fileURLWithPath: path)),
+            logger: { _, _ in }
+        )
+    }
+
+    private func find(_ name: String, in session: GModPlayableSession) throws -> SourceCanonicalEntitySnapshot {
+        try XCTUnwrap(session.sourceAdapter.canonicalEntitySnapshots.first { $0.className == name }, name)
+    }
+
+    @discardableResult
+    private func step(_ session: GModPlayableSession, _ buttons: SourceInputButtons = [], pitch: Float = -12,
+                      file: StaticString = #filePath, line: UInt = #line) throws -> GModPlayableFixedTickReport {
+        let tick = try session.runFixedTick(movementInput: .init(viewAngles: .init(pitch: pitch, yaw: 0), buttons: buttons))
+        XCTAssertEqual(tick.weaponGameplay.failures, [], file: file, line: line)
+        XCTAssertEqual(tick.actionFailures, [], file: file, line: line)
+        return tick
+    }
+
+    private func equip(_ name: String, in session: GModPlayableSession, pitch: Float = -12) throws {
+        XCTAssertEqual(try session.requestWeaponSelection(className: name), name)
+        try step(session, pitch: pitch)
+        let player = try XCTUnwrap(session.sourceAdapter.canonicalEntitySnapshots.first { $0.kind == .player })
+        XCTAssertEqual(player.weaponInventory.activeWeapon, try find(name, in: session).identity)
+    }
+
+    func testMountedHitscanClipsReloadDoubleBarrelAutomaticFireAndMelee() throws {
+        let game = try session()
+        defer { _ = try? game.close() }
+        try step(game)
+        for name in ["weapon_pistol","weapon_357","weapon_ar2","weapon_smg1","weapon_shotgun","weapon_crowbar"] {
+            try equip(name, in: game)
+            // Expire the previous shot's tracer before counting this trigger pull.
+            for _ in 0..<3 { try step(game) }
+            let before = try find(name, in: game)
+            let fired = try step(game, .attack)
+            XCTAssertTrue(fired.weaponGameplay.invocations.contains { $0.className == name && $0.invocation == .primaryAttack }, name)
+            let after = try find(name, in: game)
+            XCTAssertGreaterThan(after.weaponRuntime.nextPrimaryFire, before.weaponRuntime.nextPrimaryFire, name)
+            if name == "weapon_crowbar" {
+                XCTAssertEqual(after.weaponRuntime.clip1, -1)
+                continue
+            }
+            XCTAssertGreaterThan(before.weaponRuntime.clip1, 0, name)
+            XCTAssertEqual(after.weaponRuntime.clip1, before.weaponRuntime.clip1 - 1, name)
+            XCTAssertEqual(fired.dynamics.sandbox.lines.filter { $0.kind == .tracer }.count,
+                           name == "weapon_shotgun" ? 7 : 1, name)
+            switch name {
+            case "weapon_pistol":
+                for _ in 0..<9 { try step(game, .attack) }
+                XCTAssertEqual(try find(name, in: game).weaponRuntime.clip1, after.weaponRuntime.clip1)
+                try step(game, .reload)
+                XCTAssertEqual(try find(name, in: game).weaponRuntime.clip1, after.weaponRuntime.clip1)
+                for _ in 0..<185 {
+                    try step(game)
+                    if try find(name, in: game).weaponRuntime.clip1 == before.weaponRuntime.clip1 { break }
+                }
+                XCTAssertEqual(try find(name, in: game).weaponRuntime.clip1, before.weaponRuntime.clip1)
+            case "weapon_smg1":
+                for _ in 0..<8 { try step(game, .attack) }
+                XCTAssertLessThan(try find(name, in: game).weaponRuntime.clip1, after.weaponRuntime.clip1)
+            case "weapon_shotgun":
+                for _ in 0..<50 { try step(game) }
+                let alt = try step(game, .attack2)
+                XCTAssertEqual(alt.dynamics.sandbox.lines.filter { $0.kind == .tracer }.count, 12)
+                XCTAssertEqual(try find(name, in: game).weaponRuntime.clip1, after.weaponRuntime.clip1 - 2)
+            default: break
+            }
+        }
+    }
+
+    func testMountedBoltZoomGrenadesRocketsAndEnergySurviveSelectionChanges() throws {
+        let game = try session()
+        defer { _ = try? game.close() }
+        try step(game)
+        try equip("weapon_crossbow", in: game)
+        try step(game, .attack2)
+        XCTAssertEqual(game.clientWorldHorizontalFieldOfViewDegrees, 20)
+        try step(game)
+        try step(game, .attack)
+        XCTAssertEqual(game.nativeProjectileCount, 1)
+        let flight = try step(game)
+        XCTAssertTrue(flight.dynamics.sandbox.lines.contains { $0.kind == .projectile })
+        try equip("weapon_frag", in: game)
+        XCTAssertNotEqual(game.clientWorldHorizontalFieldOfViewDegrees, 20)
+        try step(game, .attack)
+        XCTAssertEqual(game.nativeProjectileCount, 2)
+        try equip("weapon_rpg", in: game)
+        try step(game, .attack)
+        XCTAssertEqual(game.nativeProjectileCount, 3)
+        try equip("weapon_smg1", in: game)
+        try step(game, .attack2)
+        XCTAssertEqual(game.nativeProjectileCount, 4)
+        try equip("weapon_ar2", in: game)
+        try step(game, .attack2)
+        XCTAssertEqual(game.nativeProjectileCount, 4)
+        for _ in 0..<38 { try step(game) }
+        XCTAssertEqual(game.nativeProjectileCount, 5)
+        var blasted = false
+        for _ in 0..<178 {
+            let tick = try step(game)
+            if tick.dynamics.sandbox.lines.contains(where: { $0.kind == .explosion }) { blasted = true }
+        }
+        XCTAssertTrue(blasted)
+        XCTAssertLessThan(game.nativeProjectileCount, 5)
+    }
+
+    func testMountedGravityGunCatchesCarriesAndPuntsAnAuthoredBody() throws {
+        let game = try session()
+        defer { _ = try? game.close() }
+        try step(game, pitch: 25)
+        try equip("weapon_physcannon", in: game, pitch: 25)
+        try game.clientRuntime.execute("""
+            RunConsoleCommand("gm_spawn","models/props_junk/wood_crate001a.mdl","0","")
+            """, sourceName: "=(native gravity gun target)")
+        for _ in 0..<4 { try step(game, pitch: 25) }
+        let crate = try XCTUnwrap(game.sourceAdapter.canonicalEntitySnapshots.first { $0.kind == .propPhysics })
+        try step(game, .attack2, pitch: 25)
+        XCTAssertEqual(game.gravityGunHeldEntity, crate.identity)
+        for _ in 0..<20 { try step(game, pitch: 0) }
+        let held = try find(crate.className, in: game)
+        XCTAssertGreaterThan(held.transform.origin.z, crate.transform.origin.z)
+        try step(game, .attack, pitch: 0)
+        XCTAssertNil(game.gravityGunHeldEntity)
+        for _ in 0..<4 { try step(game, pitch: 0) }
+        let punted = try find(crate.className, in: game)
+        XCTAssertGreaterThan(punted.transform.origin.x, held.transform.origin.x + 30)
+    }
+}

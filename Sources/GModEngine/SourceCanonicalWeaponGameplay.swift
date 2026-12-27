@@ -637,6 +637,11 @@ public final class SourceCanonicalWeaponGameplayController {
     private let runtime: GMLuaRuntime
     private weak var host: (any SourceCanonicalEntityLuaHost)?
     private var initialized: Set<SourceCanonicalEntityIdentity> = []
+    private let native: SourceNativeWeaponGameplay
+    public var nativeWeaponLines: [SourceSandboxLine] { native.renderLines }
+    public var nativeZoomed: Bool { native.zoomed }
+    public var nativeProjectileCount: Int { native.projectileCount }
+    public var gravityGunHeldEntity: SourceCanonicalEntityIdentity? { native.heldIdentity }
     private var nativeWeapons: Set<SourceCanonicalEntityIdentity> = []
     private var permanentlyFailed: Set<SourceCanonicalEntityIdentity> = []
     private var activeWeaponByPlayer:
@@ -647,6 +652,7 @@ public final class SourceCanonicalWeaponGameplayController {
         host: any SourceCanonicalEntityLuaHost
     ) {
         precondition(runtime.realm == .server)
+        native = SourceNativeWeaponGameplay(runtime: runtime, host: host)
         self.runtime = runtime
         self.host = host
     }
@@ -786,16 +792,19 @@ public final class SourceCanonicalWeaponGameplayController {
                     for: .string("Get"),
                     in: weapons
                 )
-                let resolved = try runtime.state.call(
+                var resolved = try runtime.state.call(
                     get,
                     arguments: [.string(LuaString(weapon.className))]
                 ).first ?? .nilValue
-                // A mounted WeaponData class can be selected through the same
-                // inventory but has no SWEP hooks to initialize or dispatch.
+                // Mounted SWEP overrides always take precedence over a WeaponData class.
                 if case .nilValue = resolved,
                    try runtime.nativeWeaponSelectionMetadata(className: weapon.className) != nil {
-                    nativeWeapons.insert(weapon.identity)
-                    return
+                    if let actions = try native.makeTable(for: weapon, player: player.identity) {
+                        resolved = .table(actions)
+                    } else {
+                        nativeWeapons.insert(weapon.identity)
+                        return
+                    }
                 }
                 guard case let .table(table) = resolved else {
                     throw LuaError.runtime(
@@ -898,6 +907,15 @@ public final class SourceCanonicalWeaponGameplayController {
                 activeWeaponByPlayer.removeValue(forKey: player.identity)
             }
             transitionCount = 1
+        }
+
+        do {
+            try native.tick(player)
+        } catch {
+            failures.append(.init(
+                weapon: currentActive ?? player.identity, className: "native_weapon",
+                invocation: .tick, message: GMLuaRuntime.describe(error)
+            ))
         }
 
         guard let currentActive,

@@ -108,6 +108,8 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
     private let lock = NSLock()
     private var authoritativeCommand: SourceUserCommand?
     private var tracerCount: UInt64 = 0
+    // Scoped by the native weapon call, on the serialized server Lua lane.
+    var nativeTraceSink: (([GMLuaFiredBulletTrace]) -> Void)?
 
     private init() {}
 
@@ -321,6 +323,7 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
                         pellets: pellets
                     )
                 ))
+                bridge.nativeTraceSink?(pellets)
                 return []
             },
             debugName: "Entity:FireBullets"
@@ -813,7 +816,7 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
         guard let targetHandle = trace.entityHandle else { return }
         let targetIdentity = SourceCanonicalEntityIdentity(handle: targetHandle)
         guard let target = host.canonicalSnapshot(for: targetIdentity),
-              target.combat.takeDamageMode != 0 else { return }
+              target.combat.takeDamageMode != 0 || target.kind == .propPhysics else { return }
 
         let physicsPushScale = try sourcePhysicsPushScale(state: state)
         let damageForce: SourceVector3
@@ -829,6 +832,18 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
                 "Entity:FireBullets damage force failed: " +
                     String(describing: error)
             )
+        }
+
+        // A prop without a health pool can still receive a VPhysics impulse.
+        // Damageable entities get this impulse once through TakeDamageInfo below.
+        if target.combat.takeDamageMode == 0 {
+            if let physics = host as? any SourceCanonicalPhysicsObjectLuaHost {
+                _ = try SourceCanonicalDamagePhysicsImpulse.enqueue(
+                    target: target, impulse: damageForce, worldPosition: trace.endPosition,
+                    physicsHost: physics
+                )
+            }
+            return
         }
 
         let targetValue = try liveEntityValue(
@@ -872,6 +887,13 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
             on: damageMetatable,
             receiver: damageInfo,
             arguments: [.number(Double(damage))],
+            state: state
+        )
+        try callMethod(
+            "SetDamageType",
+            on: damageMetatable,
+            receiver: damageInfo,
+            arguments: [.number(ammoType.name.lowercased() == "buckshot" ? 536_870_914 : 2)],
             state: state
         )
         try callMethod(

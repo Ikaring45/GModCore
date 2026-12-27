@@ -993,9 +993,9 @@ public enum GMLuaVectorAngle {
             if index == 3 { return .roll }
         case let .string(name):
             switch name.utf8String {
-            case "p", "pitch", "x": return .pitch
-            case "y", "yaw": return .yaw
-            case "r", "roll", "z": return .roll
+            case "p", "pitch", "Pitch", "x": return .pitch
+            case "y", "yaw", "Yaw": return .yaw
+            case "r", "roll", "Roll", "z": return .roll
             default: break
             }
         default: break

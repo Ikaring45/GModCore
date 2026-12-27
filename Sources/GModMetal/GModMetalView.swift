@@ -5962,9 +5962,7 @@ public struct GModMetalView:
                 if let layer { studioLayers[ObjectIdentifier(pose.model)] = layer }
                 encoder.setRenderPipelineState(pipelines.studio)
                 encoder.setVertexBuffer(resource.vertices,offset:0,index:0)
-                GModMetalStudioRig.rows(pose).withUnsafeBytes { bytes in
-                    encoder.setVertexBytes(bytes.baseAddress!,length:bytes.count,index:2)
-                }
+                guard GModMetalStudioRig.bindPalette(pose, encoder: encoder) else { return }
                 for (i,m) in pose.model.materials.enumerated() where !m.effects.noShadow && !m.translucent {
                     var cutoff: Float = m.effects.alphaTest ?? -1
                     encoder.setFragmentBytes(&cutoff,length:MemoryLayout<Float>.stride,index:0)
@@ -6335,8 +6333,18 @@ public struct GModMetalView:
                 case .axis: color = .init(0.38,0.95,0.66,1)
                 case .slider: color = .init(0.25,0.76,1,1)
                 case .socket: color = .init(0.81,0.46,1,1)
+                case .tracer: color = .init(1,0.85,0.45,1)
+                case .projectile: color = .init(0.94,0.67,0.22,1)
+                case .explosion: color = .init(1,0.37,0.04,1)
                 }
-                let radius: Float = beam ? 1.2 : (line.kind == .rope ? (line.rope?.width ?? 0.88) * 0.5 : 0.22)
+                let radius: Float
+                switch line.kind {
+                case .beam: radius = 1.2
+                case .rope: radius = (line.rope?.width ?? 0.88) * 0.5
+                case .projectile: radius = 1.25
+                case .explosion: radius = 0.8
+                default: radius = 0.22
+                }
                 var transported: V?
                 func span(_ from: V, _ to: V) {
                     let delta = to-from
@@ -6406,9 +6414,7 @@ public struct GModMetalView:
                     guard let cube = studioCubes.first(where: { $0.sample == pose.reflection }) else { continue }
                     encoder.setFragmentTexture(cube.texture, index: 4)
                     encoder.setVertexBuffer(resource.vertices, offset: 0, index: 0)
-                    GModMetalStudioRig.rows(pose).withUnsafeBytes { bytes in
-                        encoder.setVertexBytes(bytes.baseAddress!, length: bytes.count, index: 2)
-                    }
+                    guard GModMetalStudioRig.bindPalette(pose, encoder: encoder) else { continue }
                     for (i,m) in model.materials.enumerated() where m.translucent == blended {
                         let t = resource.textures[i]
                         encoder.setRenderPipelineState(m.effects.additive ? pipelines.studioAdditive :

@@ -1,13 +1,13 @@
 name: Build iPad package and Metal for arm64
 on:
   push:
-    branches: ["codex/ipad-validation-0.1.85"]
+    branches: ["codex/ipad-validation-0.1.86"]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ipad-device-validate-85
+  group: ipad-device-validate-86
   cancel-in-progress: true
 
 jobs:

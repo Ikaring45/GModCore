@@ -523,6 +523,7 @@ final class GModGameSessionModel: ObservableObject {
     private var foregroundSurfaceRetryBudget =
         GModGameForegroundSurfaceRetryBudget()
     private var lastForegroundSurfaceCompletionTime: TimeInterval?
+    private var unchangedSpawnMenuCaptures = 0
     private var overlaySurfaceFramePacer = GModGameOverlaySurfaceFramePacer()
     private var lastDynamicEntitySourceRevision: UInt64?
     private var pendingDynamicEntitySceneBuild:
@@ -1863,9 +1864,13 @@ final class GModGameSessionModel: ObservableObject {
         // Never reuse an unresolved scene: newly available assets must retry.
         if surfaceScene != nil, surfaceTokenIsCurrent(token),
            lastPublishedSurfaceSnapshot == snapshot {
+            if token.activeMenu == .spawn {
+                unchangedSpawnMenuCaptures = min(4, unchangedSpawnMenuCaptures + 1)
+            }
             lastForegroundSurfaceCompletionTime = ProcessInfo.processInfo.systemUptime
             return
         }
+        unchangedSpawnMenuCaptures = 0
         if token.activeMenu != nil {
             let needsResolvedPublication =
                 GModGameForegroundSurfacePublicationPolicy
@@ -2091,6 +2096,7 @@ final class GModGameSessionModel: ObservableObject {
         surfaceRefreshQueue.removeAll()
         pendingForegroundSurfaceBuild = nil
         lastForegroundSurfaceCompletionTime = nil
+        unchangedSpawnMenuCaptures = 0
         overlaySurfaceFramePacer.reset()
     }
 
@@ -2426,6 +2432,7 @@ final class GModGameSessionModel: ObservableObject {
             scope == .all && cause == .hostFrame &&
             surfaceScene == nil && lastSurfaceFailure != nil
         let now = ProcessInfo.processInfo.systemUptime
+        if cause != .hostFrame || activeClientMenu != .spawn { unchangedSpawnMenuCaptures = 0 }
         guard GModGameForegroundSurfaceCapturePolicy.shouldAdmit(
             scope: scope,
             cause: cause,
@@ -2433,7 +2440,10 @@ final class GModGameSessionModel: ObservableObject {
             lastCompletionTime: lastForegroundSurfaceCompletionTime,
             captureOrBuildInFlight:
                 initialForegroundSurfaceCaptureInFlight ||
-                surfaceRefreshTask != nil || foregroundSurfaceBuildTask != nil
+                surfaceRefreshTask != nil || foregroundSurfaceBuildTask != nil,
+            minimumPassiveInterval: GModGameForegroundSurfaceCapturePolicy.intervalForSpawnMenu(
+                unchangedCaptures: unchangedSpawnMenuCaptures
+            )
         ) else { return }
         guard overlaySurfaceFramePacer.shouldAdmit(
             scope: scope,

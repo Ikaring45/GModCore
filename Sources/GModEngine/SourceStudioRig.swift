@@ -73,7 +73,7 @@ public final class SourceStudioRig: Sendable, Equatable {
         let values = try properties.parse()
         var script = SourceKeyValuesParser(source: String(decoding: vehicleScript ?? Data(), as: UTF8.self))
         let config = try script.parse().blocks("vehicle").first ?? []
-        guard (1...80).contains(model.bones.count), !materials.isEmpty, !vertices.isEmpty,
+        guard (1...256).contains(model.bones.count), !materials.isEmpty, !vertices.isEmpty,
               indices.allSatisfy({ Int($0) < vertices.count }),
               materials.allSatisfy({ $0.firstIndex >= 0 && $0.count > 0 && $0.count <= indices.count &&
                                      $0.firstIndex <= indices.count - $0.count && $0.count % 3 == 0 }),
@@ -106,6 +106,7 @@ public struct SourceStudioRigPose: Equatable, Sendable {
     public let model: SourceStudioRig
     public let origin: SourceVector3
     public let palette: [SourceStudioMatrix3x4]
+    public internal(set) var entity: SourceCanonicalEntityIdentity? = nil
     public internal(set) var driverEye: SourceVector3?
     public internal(set) var reflection: SourceStudioCube?
     public internal(set) var ambient: SourceAmbientCube?

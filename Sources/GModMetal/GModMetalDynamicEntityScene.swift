@@ -101,6 +101,7 @@ public struct GModMetalDynamicEntityResourceID:
     public let lodIndex: Int
     public let bodyValue: Int
     public let skinFamilyIndex: Int
+    public let poseRevision: UInt64
     public let geometryIdentity: GModMetalStudioGeometryIdentity
 
     public init(
@@ -109,6 +110,7 @@ public struct GModMetalDynamicEntityResourceID:
         lodIndex: Int = 0,
         bodyValue: Int,
         skinFamilyIndex: Int,
+        poseRevision: UInt64 = 0,
         geometryIdentity: GModMetalStudioGeometryIdentity = .bindPose
     ) {
         self.normalizedModelPath = normalizedModelPath
@@ -116,6 +118,7 @@ public struct GModMetalDynamicEntityResourceID:
         self.lodIndex = lodIndex
         self.bodyValue = bodyValue
         self.skinFamilyIndex = skinFamilyIndex
+        self.poseRevision = poseRevision
         self.geometryIdentity = geometryIdentity
     }
 
@@ -132,6 +135,7 @@ public struct GModMetalDynamicEntityResourceID:
         if lhs.skinFamilyIndex != rhs.skinFamilyIndex {
             return lhs.skinFamilyIndex < rhs.skinFamilyIndex
         }
+        if lhs.poseRevision != rhs.poseRevision { return lhs.poseRevision < rhs.poseRevision }
         return lhs.geometryIdentity < rhs.geometryIdentity
     }
 }

@@ -30,7 +30,11 @@ public enum SourceCanonicalEntityKind: String, CaseIterable, Equatable, Hashable
         switch self {
         case .weapon:
             return Self.isStructurallyValidWeaponClassName(className)
-        case .world, .player, .propPhysics, .physicsConstraint, .playerHands:
+        case .propPhysics:
+            // Sandbox entities use the same body and EHANDLE replication as a
+            // prop, but retain the registered class across both realms.
+            return className == self.className || SandboxActorClass.valid(className)
+        case .world, .player, .physicsConstraint, .playerHands:
             return className == self.className
         }
     }

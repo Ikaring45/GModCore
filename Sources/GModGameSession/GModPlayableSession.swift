@@ -506,6 +506,9 @@ public final class GModPlayableSession {
     public let startupReport: GModPlayableSessionStartupReport
     public let staticWorldPhysicsAsset: SourceBSPAttestedStaticPhysicsAsset
     public let physicsEnvironment: SourceDeterministicPhysicsEnvironment
+    private let studioPoser: GMLuaStudioPoser
+    private let posedResources = GModPosedResources()
+    private let toolDevices: GMLuaSandboxDevices?
     public let serverToolActionBridge: SourceCanonicalToolActionBridge
     public let clientToolActionBridge: SourceCanonicalToolActionBridge
     public let serverWeldConstraintBridge:
@@ -545,6 +548,9 @@ public final class GModPlayableSession {
         GModFirstPersonHandsSceneProjector?
     private let propPhysicsCoordinator: SourceCanonicalPropPhysicsCoordinator
     private let weaponGameplayController: SourceCanonicalWeaponGameplayController
+    var nativeZoomed: Bool { weaponGameplayController.nativeZoomed }
+    public var nativeProjectileCount: Int { weaponGameplayController.nativeProjectileCount }
+    public var gravityGunHeldEntity: SourceCanonicalEntityIdentity? { weaponGameplayController.gravityGunHeldEntity }
     private let weaponPickupController: SourceCanonicalWeaponPickupController
     private let physgunGameplayController:
         SourceCanonicalPhysgunGameplayController
@@ -658,6 +664,12 @@ public final class GModPlayableSession {
         let tokens = source.split(whereSeparator: \.isWhitespace)
         if configuration.enableSandboxTools, try construction.enqueue(tokens) { return 1 }
         switch tokens.first?.lowercased() {
+        case "pad_key":
+            guard tokens.count == 3, let key = Int(tokens[1]), (0...255).contains(key),
+                  tokens[2] == "0" || tokens[2] == "1", let toolDevices
+            else { throw SourceDynamicsError.invalidCommand }
+            try toolDevices.key(key, down: tokens[2] == "1", player: playerIdentity)
+            return 1
         case "impulse" where tokens.count == 2 && tokens[1] == "100", "pad_flashlight":
             guard tokens.count == 1 || (tokens.count == 2 &&
                   (tokens[0].lowercased() == "impulse" || tokens[1] == "0" || tokens[1] == "1"))
@@ -1159,6 +1171,13 @@ public final class GModPlayableSession {
                 helpText: "Source horizontal field of view"
             ),
         ])
+        if trimmedGamemode == "sandbox" {
+            for name in ["ai_disabled","ai_ignoreplayers","ai_serverragdolls","npc_citizen_auto_player_squad"] {
+                try serverConVars.define(.init(name:name,defaultValue:name == "npc_citizen_auto_player_squad" ? "1" : "0",
+                                               minimum:0,maximum:1))
+                clientConVars.share(name,from:serverConVars)
+            }
+        }
         let server = GMLuaRuntime(
             realm: .server,
             logger: { logger(.server, $0) },
@@ -1571,6 +1590,22 @@ public final class GModPlayableSession {
                 runtime: server,
                 fileSystem: serverFiles
             ).start(targetGamemodeNamed: trimmedGamemode)
+            if trimmedGamemode == "sandbox" { try server.installSandboxActors(host:sourceAdapter) }
+            try server.installScriptedEntityDataTables(
+                serverHost: sourceAdapter, materialNames: loadedPhysicsMaterialCatalog?.nameTable ?? mountedPropMaterials
+            )
+            GMLuaScriptedEntityLoader.load(
+                runtime: server, fileSystem: serverFiles,
+                gamemodeLoadOrder: serverStartup.targetReport.loadOrder, logger: logger
+            )
+            let loadedPoser = GMLuaStudioPoser { model in
+                loadedStudioModelRepository?.renderAsset(for:model).asset?.renderPayload
+            }
+            if trimmedGamemode == "sandbox" { try loadedPoser.install(in: server) }
+            let loadedToolDevices = trimmedGamemode == "sandbox"
+                ? try GMLuaSandboxDevices(runtime: server, host: sourceAdapter, graph: toolConstraintGraph,
+                                           resolveImage: { loadedStudioModelRepository?.projectorCookie($0) })
+                : nil
             Self.logStartupReport(serverStartup, logger: logger)
             // Stock Sandbox owns the public reload hook and calls this Player
             // method. Replace its bundled body exactly once after gamemode
@@ -1603,6 +1638,14 @@ public final class GModPlayableSession {
             // mp_friendlyfire host route used during SERVER startup.
             server.consoleCommandDispatcher?.connectHost {
                 [weak sourceAdapter] invocation in
+                let aiName = invocation.command.lowercased()
+                if ["ai_disabled","ai_ignoreplayers","ai_serverragdolls","npc_citizen_auto_player_squad"].contains(aiName),
+                   serverConVars.contains(aiName) {
+                    if let value = invocation.arguments.first {
+                        _ = serverConVars.setCurrentValue((Float(value) ?? 0) == 0 ? "0" : "1", for:aiName)
+                    }
+                    return .handled
+                }
                 if invocation.command.caseInsensitiveCompare("mp_friendlyfire")
                     == .orderedSame {
                     if let value = invocation.arguments.first {
@@ -1644,6 +1687,13 @@ public final class GModPlayableSession {
             reportProgress(.init(stage: .startingClientLua))
 
             try client.loadFile("lua/includes/init.lua")
+            if trimmedGamemode == "sandbox" {
+                try loadedServerDuplicatorBridge.connectSaveGame(
+                    server: server, client: client, host: sourceAdapter, files: clientFiles,
+                    mapName: configuration.map.rawValue, playerIndex: configuration.playerEntityIndex,
+                    welds: loadedServerWeldConstraintBridge, ropes: loadedServerRopeConstraintBridge,
+                    pairs: loadedServerNoCollideConstraintBridge)
+            }
             try paint.install(in: client)
             let surfaceNames = loadedPhysicsMaterialCatalog?.nameTable ?? mountedPropMaterials
             try server.utilities.bindMap(bsp: loadedBSP, host: sourceAdapter, paint: paint, client: client,
@@ -1715,6 +1765,24 @@ public final class GModPlayableSession {
                     )
                 }
             ).start(targetGamemodeNamed: trimmedGamemode)
+            if trimmedGamemode == "sandbox" { try client.installLocalSandboxSavePanel() }
+            try client.installScriptedEntityDataTables()
+            GMLuaScriptedEntityLoader.load(
+                runtime: client, fileSystem: clientFiles,
+                gamemodeLoadOrder: clientStartup.targetReport.loadOrder, logger: logger
+            )
+            if trimmedGamemode == "sandbox" { try loadedPoser.install(in: client) }
+            if trimmedGamemode == "sandbox" {
+                // Spawn icons for unarmed NPCs have an empty weapon list.
+                // The generic table helper forwards [1,0] to math.random.
+                try client.execute("""
+                    local pick=table.Random
+                    table.Random=function(t)
+                        if t==nil or next(t)==nil then return nil end
+                        return pick(t)
+                    end
+                    """,sourceName:"=(Sandbox empty NPC equipment)")
+            }
             Self.logStartupReport(clientStartup, logger: logger)
             let delivered = playerConnectionDeliveries + (try Self.drain(
                 session,
@@ -1749,6 +1817,8 @@ public final class GModPlayableSession {
             spawnPoint = loadedSpawn
             staticWorldPhysicsAsset = loadedStaticWorldPhysicsAsset
             physicsEnvironment = loadedPhysicsEnvironment
+            studioPoser = loadedPoser
+            toolDevices = loadedToolDevices
             serverToolActionBridge = loadedServerToolActionBridge
             clientToolActionBridge = loadedClientToolActionBridge
             serverWeldConstraintBridge = loadedServerWeldConstraintBridge
@@ -1865,7 +1935,9 @@ public final class GModPlayableSession {
                 cursor: cursor, clientPropsRevision: clientRuntime.utilities.clientPropsRevision
             )
         }
-        guard let frame = projector.snapshot(ifChangedFrom: revision) else { return nil }
+        let baseRevision = revision.flatMap { $0 >= studioPoser.revision ? $0 - studioPoser.revision : nil }
+        guard let original = projector.snapshot(ifChangedFrom: baseRevision) else { return nil }
+        let frame = posedResources.apply(original, poser: studioPoser, repository: studioModelRepository)
         return GModDynamicEntityRenderSceneSnapshot(revision: frame.revision,
             sourceProjectionCursor: frame.sourceProjectionCursor, resources: frame.resources,
             instances: frame.instances.map { item in
@@ -2000,10 +2072,150 @@ public final class GModPlayableSession {
     private var piloting = false
     private var cockpit = false
 
+    private var actorRigs = [SourceStudioRig.Kind:SourceCanonicalEntityIdentity]()
+    private var examinedRigs = Set<SourceCanonicalEntityIdentity>()
+    private var occupiedVehicle: SourceCanonicalEntityIdentity?
+    private var vehicleUseHeld = false
+    public private(set) var sandboxRigWarnings = [String]()
+
+    /// The Studio solver has one articulated slot of each kind. Keep the
+    /// full canonical identity for undo, multiplayer-safe handle reuse and
+    /// removal. Other vehicles keep their own mounted solid and controls.
+    private func synchronizeSandboxRigs() throws {
+        let all = sourceAdapter.canonicalEntitySnapshots
+        let live = all.filter { $0.kind == .propPhysics && ($0.lifecycle == .active || $0.lifecycle == .spawned) &&
+            ($0.className == "prop_ragdoll" || $0.className.hasPrefix("prop_vehicle_")) }
+        guard !live.isEmpty || !actorRigs.isEmpty || occupiedVehicle != nil || !examinedRigs.isEmpty else { return }
+        let ids = Set(live.map(\.identity))
+        examinedRigs.formIntersection(ids)
+        if let id = occupiedVehicle, !ids.contains(id) { try exitSandboxVehicle() }
+        for (kind,id) in actorRigs where !ids.contains(id) {
+            physicsEnvironment.removeStudioDynamics(kind)
+            actorRigs.removeValue(forKey:kind)
+        }
+        guard let studioModelRepository else { return }
+        for ent in live {
+            guard let path = ent.model?.path.lowercased() else { continue }
+            let kind:SourceStudioRig.Kind = ent.className == "prop_ragdoll" ? .ragdoll : .vehicle
+            guard kind == .ragdoll || path == "models/vehicle.mdl" || path == "models/buggy.mdl",
+                  actorRigs[kind] == nil, examinedRigs.insert(ent.identity).inserted else { continue }
+            do {
+                let model = try studioModelRepository.dynamicsModel(kind,modelPath:path)
+                var pose = ent.transform
+                if kind == .ragdoll {
+                    // commands.lua rotates the entity for its ragdoll hull;
+                    // the Studio palette already includes the root bind basis.
+                    pose.angles.pitch = 0
+                    pose.origin.z += 4
+                }
+                try physicsEnvironment.spawnStudioDynamics(model,at:pose,
+                    velocity:ent.motion.linearVelocity, entity:ent.identity)
+                _ = try sourceAdapter.updateCanonicalEntity(ent.identity) {
+                    $0.moveType = .none
+                    $0.isNoDraw = true
+                    $0.isNotSolid = true
+                }
+                actorRigs[kind] = ent.identity
+                if studioReflections == nil { studioReflections = .init(map:bsp,pak:mapPakFileSystem) }
+            } catch {
+                if sandboxRigWarnings.count >= 16 { sandboxRigWarnings.removeFirst() }
+                sandboxRigWarnings.append(path + " " + String(describing:error))
+            }
+        }
+    }
+
+    private func publishRigTransforms() throws {
+        guard !actorRigs.isEmpty else { return }
+        let frame = physicsEnvironment.dynamicsFrame
+        for (kind,id) in actorRigs {
+            guard let actor = sourceAdapter.canonicalSnapshot(for:id),
+                  let part = frame.pieces.first(where: { kind == .vehicle ? $0.part == .chassis :
+                      ($0.part != .wheel && $0.part != .chassis) }), part.transform != actor.transform else { continue }
+            _ = try sourceAdapter.updateCanonicalEntity(id) { $0.transform = part.transform }
+        }
+    }
+
+    private func exitSandboxVehicle() throws {
+        if piloting { try? physicsEnvironment.driveSourceVehicle(throttle:0,steering:0,brake:1,handbrake:true) }
+        piloting = false
+        cockpit = false
+        let car = occupiedVehicle.flatMap { sourceAdapter.canonicalSnapshot(for:$0) }
+        occupiedVehicle = nil
+        _ = try sourceAdapter.updateCanonicalEntity(playerIdentity) { player in
+            player.vehicle = nil
+            guard let car else { return }
+            // Reject blocked exits and retain the last walkable position.
+            let start = car.transform.origin + SourceVector3(0,0,48)
+            let right = SourceQAngle(yaw:car.transform.angles.yaw).sourceBasis.forward
+            for offset:Float in [94,-94,145,-145] {
+                let end = start + right * offset
+                let ray = SourceRay(start:end,end:end-SourceVector3(0,0,170),
+                                    mins:.init(-16,-16,0),maxs:.init(16,16,72))
+                if let hit = try? projectorWorld.traceWorldWalk(ray,mask:SourceMasks.playerSolidBrushOnly),
+                   hit.fraction > 0 && hit.fraction < 1 {
+                    player.transform.origin = hit.endPosition + SourceVector3(0,0,1)
+                    break
+                }
+            }
+        }
+    }
+
+    private func useSandboxVehicle(_ input: GModPlayableMovementInput, player: SourceCanonicalEntitySnapshot) throws {
+        let use = input.buttons.contains(.use)
+        defer { vehicleUseHeld = use }
+        if let id = occupiedVehicle, sourceAdapter.canonicalSnapshot(for:id) == nil || player.combat.health <= 0 {
+            try exitSandboxVehicle()
+            return
+        }
+        guard use && !vehicleUseHeld && player.combat.health > 0 else { return }
+        if occupiedVehicle != nil { try exitSandboxVehicle(); return }
+        let eye = player.transform.origin + SourceVector3(0,0,60)
+        let aim = (input.viewAngles ?? player.transform.angles).sourceBasis.forward
+        var closest: (Float,SourceCanonicalEntityIdentity)?
+        for car in sourceAdapter.canonicalEntitySnapshots where car.className.hasPrefix("prop_vehicle_") &&
+            (car.lifecycle == .active || car.lifecycle == .spawned) {
+            let center = car.transform.origin + SourceVector3(0,0,18)
+            let delta = center - eye
+            let d = delta.dot(aim)
+            let off = (delta - aim*d).length
+            let width:Float = car.className == "prop_vehicle_prisoner_pod" ? 38 : 90
+            guard d > 0, d <= 120 + width, off < width else { continue }
+            let score = d + off*2
+            guard score < (closest?.0 ?? .infinity) else { continue }
+            let trace = try projectorWorld.traceWorldWalk(SourceRay(start:eye,end:center),mask:SourceMasks.playerSolidBrushOnly)
+            if trace.fraction >= 0.99 { closest = (score,car.identity) }
+        }
+        guard let id = closest?.1 else { return }
+        _ = try sourceAdapter.updateCanonicalEntity(playerIdentity) { $0.vehicle = id }
+        occupiedVehicle = id
+        piloting = actorRigs[.vehicle] == id
+        cockpit = false
+    }
+
+    private func driveSandboxBody(_ car:SourceCanonicalEntitySnapshot, throttle:Float, steer:Float, brake:Bool) throws {
+        guard car.className != "prop_vehicle_prisoner_pod",
+              let body = sourceAdapter.primaryCanonicalPhysicsObject(for:car.identity) else { return }
+        let flat = SourceQAngle(yaw:car.transform.angles.yaw)
+        let forward = car.className == "prop_vehicle_apc" ? flat.sourceBasis.forward : -flat.sourceBasis.right
+        let old = car.motion.linearVelocity
+        var velocity = old
+        let maxSpeed:Float = car.className == "prop_vehicle_airboat" ? 670 : 480
+        let speed = old.dot(forward)
+        let desired = maxSpeed * throttle
+        let change = min(9,max(-9,desired-speed))
+        velocity = forward * (brake ? speed*0.7 : speed + change)
+        velocity.z = old.z
+        try sourceAdapter.enqueueCanonicalPhysicsObjectMutation(.init(bodyID:body.bodyID,mutation:.setLinearVelocity(velocity)))
+        try sourceAdapter.enqueueCanonicalPhysicsObjectMutation(.init(bodyID:body.bodyID,
+            mutation:.setAngularVelocity(.init(0,0,-steer*80*(speed < -1 ? -1 : 1)))))
+    }
+
+
+
     /// Route only the movement axes to the IVP controller while piloting.
     /// The local player's authoritative position remains independent of the car.
     private func routedInput(_ input: GModPlayableMovementInput, speed: Float) throws -> GModPlayableMovementInput {
-        guard piloting else { return input }
+        guard piloting || occupiedVehicle != nil else { return input }
         let scale: Float = input.normalizedAxes ? 1 : max(speed,1)
         func axis(_ value: Float, _ positive: SourceInputButtons, _ negative: SourceInputButtons) throws -> Float {
             guard value.isFinite else { throw SourceDynamicsError.invalidControl }
@@ -2013,12 +2225,26 @@ public final class GModPlayableSession {
         let gas = try axis(input.forwardMove, .forward, .back)
         let turn = try axis(input.sideMove, .moveRight, .moveLeft)
         let brake = input.buttons.contains(.jump)
+        if let occupiedVehicle, !piloting, let car = sourceAdapter.canonicalSnapshot(for:occupiedVehicle) {
+            try driveSandboxBody(car,throttle:gas,steer:turn,brake:brake)
+            return .init(viewAngles:input.viewAngles)
+        }
         try physicsEnvironment.driveSourceVehicle(throttle: gas, steering: turn, brake: brake ? 1 : 0,
                                                   handbrake: input.buttons.contains(.duck))
         return .init(viewAngles: input.viewAngles)
     }
 
     private func chaseCamera(_ frame: SourceDynamicsFrame) throws -> SourceEntityTransform? {
+        if let occupiedVehicle, !piloting, let body = sourceAdapter.canonicalSnapshot(for:occupiedVehicle) {
+            let yaw = body.transform.angles.yaw + (body.className == "prop_vehicle_apc" ? 0 : 90)
+            let seat = body.className == "prop_vehicle_prisoner_pod"
+            let angles = SourceQAngle(pitch:seat ? 0 : 16,yaw:yaw)
+            let focus = body.transform.origin + SourceVector3(0,0,seat ? 50 : 58)
+            if seat { return .init(origin:focus,angles:sourceAdapter.canonicalSnapshot(for:playerIdentity)?.transform.angles ?? angles) }
+            let ray = SourceRay(start:focus,end:focus-angles.sourceBasis.forward*250,mins:.init(-4,-4,-4),maxs:.init(4,4,4))
+            let trace = try projectorWorld.traceWorldWalk(ray,mask:SourceMasks.playerSolidBrushOnly)
+            return .init(origin:trace.endPosition,angles:angles)
+        }
         guard piloting, let car = frame.pieces.first(where: { $0.part == .chassis }) else { return nil }
         let forward = car.transform.transformDirectionFromLocal(.init(0,1,0))
         let yaw = atan2(forward.y,forward.x) * (180 / Float.pi)
@@ -2111,6 +2337,7 @@ public final class GModPlayableSession {
                 playerSnapshot.motion.playerMovementSettings else {
             preconditionFailure("canonical Player movement state is unavailable")
         }
+        try useSandboxVehicle(movementInput,player:playerSnapshot)
         let movementInput = try routedInput(movementInput, speed: playerMovement.maximumSpeed(for: movementInput.buttons))
         let stateBeforeMovement = Self.playerWalkState(from: playerSnapshot)
         let maximumSpeed = playerMovement.maximumSpeed(for: movementInput.buttons)
@@ -2227,6 +2454,9 @@ public final class GModPlayableSession {
         if configuration.enableSandboxTools {
             construction.update(self, walk: movement.state, world: projectorWorld, piloting: piloting)
         }
+        try toolDevices?.tick(player: playerIdentity,
+                              use: command.buttons.contains(.use) && !movement.state.movement.isDead)
+        try synchronizeSandboxRigs()
         let physicsInputs = try sourceAdapter.prepareCanonicalPropPhysicsStep()
         physicsEnvironment.updateCollisionGroups(physicsInputs)
         let propPhysics = try propPhysicsCoordinator.step(
@@ -2234,6 +2464,7 @@ public final class GModPlayableSession {
             simulationTick: UInt64(sourceAdapter.serverGlobals.tickCount)
         )
         try sourceAdapter.commitCanonicalPropPhysicsStep(propPhysics)
+        try publishRigTransforms()
         let breaks = try sourceAdapter.retireBrokenConstraints(
             propPhysics.brokenConstraintIDs,
             welds: serverWeldConstraintBridge,
@@ -2274,6 +2505,8 @@ public final class GModPlayableSession {
                                                   physics: propPhysics, piloting: piloting)
         }
         frame.sandbox.lines += serverRopeConstraintBridge.renderLines(in: propPhysics, world: projectorWorld)
+        if let toolDevices { frame.sandbox.lines += toolDevices.lines }
+        frame.sandbox.lines += weaponGameplayController.nativeWeaponLines
         frame.sandbox.decals = paint.snapshots(entities: sourceAdapter.canonicalEntitySnapshots)
         let seconds = Double(propPhysics.simulationTick) * Double(SourceGlobalVars.intervalPerTick)
         frame.sandbox.trails = trailRegistry.sample(time: seconds)
@@ -2281,7 +2514,11 @@ public final class GModPlayableSession {
         collectToolTextures(into: &frame.sandbox)
         frame.brushes = brushController.frame
         frame.projectors = projectors.active
-        let camera = try chaseCamera(frame)
+        if let toolDevices {
+            let available = SourceFlashlight.maximumLights - frame.projectors.count - (flashlight == nil ? 0 : 1)
+            frame.projectors += toolDevices.lights.prefix(max(0,available))
+        }
+        let camera = try chaseCamera(frame) ?? toolDevices?.camera
         let studioEye = camera?.origin ?? movement.state.movement.origin + movement.state.viewOffset
         frame.viewModelAmbient = bsp.studioAmbient(at: studioEye, hdr: true)
             ?? bsp.studioAmbient(at: studioEye)
@@ -2301,6 +2538,8 @@ public final class GModPlayableSession {
                 flashlight = nil
             }
         }
+        studioPoser.clean(using: serverRuntime.entityRegistry)
+        studioPoser.apply(to: &frame)
         return GModPlayableFixedTickReport(
             movement: movement,
             inputButtons: inputButtons,

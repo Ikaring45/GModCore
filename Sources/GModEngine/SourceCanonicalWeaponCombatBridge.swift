@@ -71,6 +71,14 @@ private final class SourceCanonicalWeaponCombatWeakRegistry:
 
 final class SourceCanonicalDamageInfoValue: @unchecked Sendable {
     var damage: Float = 0
+    var damageType: Int32 = 0
+    var custom: Int32 = 0
+    var ammoType: Int32 = -1
+    var baseDamage: Float = 0
+    var hasBaseDamage = false
+    var maxDamage: Float = 0
+    var bonus: Float = 0
+    var reportedPosition: SourceVector3 = .zero
     var force: SourceVector3 = .zero
     var position: SourceVector3 = .zero
     var attacker: SourceCanonicalEntityIdentity?
@@ -573,10 +581,9 @@ public enum SourceCanonicalWeaponCombatBridge {
             }
         )
 
-        try setMethod("Entity:IsNPC", on: entityMetatable) { _ in
-            // NPC is not yet a canonical Entity kind. Returning false is the
-            // exact answer for every currently representable entity.
-            [.boolean(false)]
+        try setMethod("Entity:IsNPC", on: entityMetatable) { args in
+            let entity = try snapshot(args.first, function:"Entity:IsNPC")
+            return [.boolean(SandboxActorClass.isNPC(entity.className))]
         }
         for (name, component) in [
             ("GetForward", 0), ("GetRight", 1), ("GetUp", 2),
@@ -1136,8 +1143,89 @@ public enum SourceCanonicalWeaponCombatBridge {
                 function: "CTakeDamageInfo:GetDamage"
             ).damage))]
         }
+        typealias Damage = SourceCanonicalDamageInfoValue
+        let integerFields: [(String, ReferenceWritableKeyPath<Damage, Int32>)] = [
+            ("DamageType", \.damageType), ("DamageCustom", \.custom), ("AmmoType", \.ammoType)
+        ]
+        for (name, path) in integerFields {
+            let setter = "CTakeDamageInfo:Set" + name, getter = "CTakeDamageInfo:Get" + name
+            try setMethod(setter, on: damageMetatable) { args in
+                let info = try damageInfo(args.first, function: setter)
+                info[keyPath: path] = try int32(args, index: 1, function: setter)
+                return []
+            }
+            try setMethod(getter, on: damageMetatable) { args in
+                let info = try damageInfo(args.first, function: getter)
+                return [.number(Double(info[keyPath: path]))]
+            }
+        }
+        let floatFields: [(String, ReferenceWritableKeyPath<Damage, Float>)] = [
+            ("BaseDamage", \.baseDamage), ("MaxDamage", \.maxDamage), ("DamageBonus", \.bonus)
+        ]
+        for (name, path) in floatFields {
+            let setter = "CTakeDamageInfo:Set" + name, getter = "CTakeDamageInfo:Get" + name
+            try setMethod(setter, on: damageMetatable) { args in
+                let info = try damageInfo(args.first, function: setter)
+                info[keyPath: path] = try sourceFloat(args, index: 1, function: setter)
+                if name == "BaseDamage" { info.hasBaseDamage = true }
+                return []
+            }
+            try setMethod(getter, on: damageMetatable) { args in
+                let info = try damageInfo(args.first, function: getter)
+                let value = name == "BaseDamage" && !info.hasBaseDamage ? info.damage : info[keyPath: path]
+                return [.number(Double(value))]
+            }
+        }
+        for name in ["AddDamage", "SubtractDamage", "ScaleDamage"] {
+            let method = "CTakeDamageInfo:" + name
+            try setMethod(method, on: damageMetatable) { args in
+                let info = try damageInfo(args.first, function: method)
+                let amount = try sourceFloat(args, index: 1, function: method)
+                let result = name == "ScaleDamage" ? info.damage * amount :
+                    info.damage + (name == "AddDamage" ? amount : -amount)
+                guard result.isFinite else { throw LuaError.runtime("\(method) exceeds Source Float range") }
+                info.damage = result
+                return []
+            }
+        }
+        for name in ["IsDamageType", "IsBulletDamage", "IsExplosionDamage", "IsFallDamage"] {
+            let method = "CTakeDamageInfo:" + name
+            try setMethod(method, on: damageMetatable) { args in
+                let info = try damageInfo(args.first, function: method)
+                let mask: Int32
+                switch name {
+                case "IsBulletDamage": mask = 2 | (1 << 29)
+                case "IsExplosionDamage": mask = 64
+                case "IsFallDamage": mask = 32
+                default: mask = try int32(args, index: 1, function: method)
+                }
+                return [.boolean(info.damageType & mask != 0)]
+            }
+        }
+        for name in ["GetDamageForce", "GetDamagePosition", "GetReportedPosition"] {
+            let method = "CTakeDamageInfo:" + name
+            try setMethod(method, on: damageMetatable) { args in
+                let info = try damageInfo(args.first, function: method)
+                let point = name == "GetDamageForce" ? info.force :
+                    (name == "GetReportedPosition" ? info.reportedPosition : info.position)
+                return [try vector(point)]
+            }
+        }
+        for name in ["GetAttacker", "GetInflictor", "GetWeapon"] {
+            let method = "CTakeDamageInfo:" + name
+            try setMethod(method, on: damageMetatable) { args in
+                let info = try damageInfo(args.first, function: method)
+                let id = name == "GetAttacker" ? info.attacker : (name == "GetWeapon" ? info.weapon : info.inflictor)
+                guard let id, let registry = registryBox.value,
+                      registry.canonicalIdentity(at: id.entryIndex) == id else {
+                    return [state.getGlobal("NULL")]
+                }
+                return [registry.entity(at: id.entryIndex)]
+            }
+        }
         for (method, field) in [
             ("SetDamageForce", "force"), ("SetDamagePosition", "position"),
+            ("SetReportedPosition", "reported"),
         ] {
             try setMethod("CTakeDamageInfo:\(method)", on: damageMetatable) {
                 arguments in
@@ -1155,6 +1243,7 @@ public enum SourceCanonicalWeaponCombatBridge {
                     function: "CTakeDamageInfo:\(method)"
                 )
                 if field == "force" { info.force = value }
+                else if field == "reported" { info.reportedPosition = value }
                 else { info.position = value }
                 return []
             }

@@ -2276,6 +2276,12 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
 
         var remainingSpawnIconLookups = 128
         func paint(_ panel: GMLuaPanelRenderSnapshot) throws {
+            // Skip PaintTraverse outside the scissor. Still visit children
+            // that explicitly disable clipping. Think continues offscreen.
+            if panel.paintClipRect.width <= 0 || panel.paintClipRect.height <= 0 {
+                for child in byParent[panel.identifier] ?? [] { try paint(child) }
+                return
+            }
             let paintResult = try withinPanelContext(panel, clip: panel.paintClipRect) {
                 do {
                     return try callPanelMethodReturningValues(
@@ -4503,7 +4509,9 @@ public enum GMLuaVGUI {
                 let panel = try requiredTextPanel(arguments, "SetText")
                 let supplied = try requiredLuaString(arguments, 1, "SetText")
                 if panel.engineClassName == "Label" {
-                    panel.text = LuaString(bytes: Array(supplied.bytes.prefix(1_023)))
+                    let clipped = supplied.count <= 1023 ? supplied : LuaString(bytes: Array(supplied.bytes.prefix(1_023)))
+                    guard panel.text != clipped else { return [] }
+                    panel.text = clipped
                     try registry.invalidateLayout(identifier: panel.identifier, layoutNow: false)
                 } else {
                     panel.text = supplied

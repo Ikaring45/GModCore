@@ -73,7 +73,10 @@ extension GMLuaEngineRegistry {
         func store(_ data: Data, root: String, suffix: String, sidecar: Data, ext: String) throws -> Bool {
             guard let files else { return false }
             if !files.directoryExists(at:root) { try files.createDirectory(at:root) }
-            let path = root + "/" + UUID().uuidString.lowercased()
+            // Date sorting on the mounted client VFS falls back to the file
+            // name. Keep the UUID suffix so rapid saves never overwrite one another.
+            let stamp = root == "saves" ? String(Int64(Date().timeIntervalSince1970 * 1000)) + "-" : ""
+            let path = root + "/" + stamp + UUID().uuidString.lowercased()
             try files.writeFile(data,at:path+suffix)
             do { try files.writeFile(sidecar,at:path+ext) }
             catch { try? files.removeFile(at:path+suffix); throw error }

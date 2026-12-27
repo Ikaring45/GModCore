@@ -1,7 +1,8 @@
 import GModEngine
+import Metal
 
 /// Buffer(0) is uploaded once. Buffer(2) is replaced each tick with three
-/// float4 rows per Source bone. The 80-bone limit fits Metal's setVertexBytes.
+/// float4 rows per Source bone. Large palettes require a Metal buffer.
 enum GModMetalStudioRig {
     struct Vertex {
         let position, normal, tangent, weights: SIMD4<Float>
@@ -27,6 +28,20 @@ enum GModMetalStudioRig {
             weights = w
             joints = bones
             uv = .init(v.textureCoordinate.u,v.textureCoordinate.v)
+        }
+    }
+
+    static func bindPalette(_ pose: SourceStudioRigPose, encoder: MTLRenderCommandEncoder) -> Bool {
+        rows(pose).withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress, !bytes.isEmpty else { return false }
+            if bytes.count < 4096 {
+                encoder.setVertexBytes(base, length: bytes.count, index: 2)
+            } else {
+                guard let buffer = encoder.device.makeBuffer(bytes: base, length: bytes.count, options: .storageModeShared)
+                else { return false }
+                encoder.setVertexBuffer(buffer, offset: 0, index: 2)
+            }
+            return true
         }
     }
 

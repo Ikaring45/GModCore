@@ -1,0 +1,151 @@
+import Foundation
+import XCTest
+import GModEngine
+import GModLua
+import GModGameAssets
+@testable import GModGameSession
+
+final class GModMountedActorTests: XCTestCase {
+    private func open() throws -> GModPlayableSession {
+        guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
+            throw XCTSkip("Requires a local playable ZIP")
+        }
+        let session = try GModPlayableSession(configuration:.init(map:.flatgrass,contentPackURL:URL(fileURLWithPath:path)),logger:{_,_ in})
+        _ = try session.updateViewport(width:1280,height:920)
+        return session
+    }
+
+    func testQPointerSelectsRagdollUnarmedNPCAndVehicle() throws {
+        let session = try open()
+        defer { _ = try? session.close() }
+        var yaw: Float = 0
+        func tick(_ count:Int, draw:Bool = false) throws {
+            for _ in 0..<count {
+                let r = try session.runFixedTick(movementInput:.init(viewAngles:.init(pitch:24,yaw:yaw)))
+                XCTAssertTrue(r.actionFailures.isEmpty, String(describing:r.actionFailures))
+                if draw { _ = try session.renderClientVGUIFrame() }
+            }
+        }
+        try tick(1)
+        _ = try session.requestWeaponSelection(className:"weapon_physgun")
+        try tick(1)
+        try session.setSpawnMenuOpen(true)
+        try tick(16)
+        try tick(4,draw:true)
+        let registry = try XCTUnwrap(session.clientRuntime.vguiRegistry)
+        var time:Double = 1
+        func click(_ kind:String, _ label:String = "", index:Int = 0) throws {
+            let tree = registry.renderTree(viewportWidth:1280,viewportHeight:920)
+            let panels = tree.filter {
+                $0.requestedClassName == kind && (label.isEmpty || $0.text.utf8String == label)
+                    && $0.clipRect.height > 4 && $0.clipRect.width > 4
+            }
+            let item = try XCTUnwrap(panels.dropFirst(index).first,kind + " " + label)
+            let x = item.clipRect.x + item.clipRect.width/2, y = item.clipRect.y + item.clipRect.height/2
+            let hover = try session.dispatchClientVGUIPointerEvent(x:x,y:y,phase:.moved,timestamp:time)
+            XCTAssertEqual(hover.hitPanelIdentifier,item.identifier)
+            _ = try session.dispatchClientVGUIPointerEvent(x:x,y:y,phase:.began,timestamp:time+0.05)
+            _ = try session.dispatchClientVGUIPointerEvent(x:x,y:y,phase:.ended,timestamp:time+0.10)
+            time += 1
+            try tick(3,draw:true)
+        }
+        try click("DTree_Node_Button","Ragdolls")
+        try click("SpawnIcon")
+        let doll = try XCTUnwrap(session.clientCanonicalEntitySnapshots.first { $0.className == "prop_ragdoll" })
+        XCTAssertNotNil(doll.model)
+        XCTAssertTrue(session.physicsEnvironment.dynamicsFrame.studio.contains { $0.entity == doll.identity },
+                      session.sandboxRigWarnings.joined())
+        yaw += 85
+        try click("DTab","#spawnmenu.category.npcs")
+        try click("DTree_Node_Button","Zombies + Enemy Aliens")
+        try click("ContentIcon")
+        XCTAssertTrue(session.clientCanonicalEntitySnapshots.contains { $0.className.hasPrefix("npc_") && $0.combat.health>0 })
+        yaw += 85
+        try click("DTab","#spawnmenu.category.vehicles")
+        try click("DTree_Node_Button","Half-Life 2")
+        try click("ContentIcon",index:2)
+        let car = try XCTUnwrap(session.clientCanonicalEntitySnapshots.first { $0.className.hasPrefix("prop_vehicle_") })
+        XCTAssertTrue(session.physicsEnvironment.dynamicsFrame.studio.contains { $0.entity == car.identity },
+                      session.sandboxRigWarnings.joined())
+        try session.setSpawnMenuOpen(false)
+        _ = try session.executeClientConsoleCommandLine("undo")
+        try tick(4)
+        XCTAssertFalse(session.physicsEnvironment.dynamicsFrame.studio.contains { $0.entity == car.identity })
+    }
+
+    func testMountedNextBotRunsLuaMovementCoroutine() throws {
+        let session = try open()
+        defer { _ = try? session.close() }
+        func advance(_ n:Int) throws {
+            for _ in 0..<n {
+                let r = try session.runFixedTick(movementInput:.init(viewAngles:.init(pitch:24,yaw:0)))
+                XCTAssertTrue(r.actionFailures.isEmpty,String(describing:r.actionFailures))
+            }
+        }
+        try advance(2)
+        try session.serverRuntime.execute("math.randomseed(117)",sourceName:"=(NextBot movement seed)")
+        _ = try session.executeClientConsoleCommandLine("gmod_spawnnpc nb_example")
+        try advance(4)
+        let bot = try XCTUnwrap(session.sourceAdapter.canonicalEntitySnapshots.first { $0.className == "nb_example" })
+        try advance(45)
+        try session.serverRuntime.execute("""
+            local found=false
+            for _,e in pairs(ents.GetAll()) do
+                if e:GetClass()=="nb_example" then
+                    assert(e:IsNextBot())
+                    assert(not e.SandboxError,e.SandboxError)
+                    found=true
+                end
+            end
+            assert(found)
+            """,sourceName:"=(NextBot movement check)")
+        let next = try XCTUnwrap(session.sourceAdapter.canonicalSnapshot(for:bot.identity))
+        let delta = next.transform.origin - bot.transform.origin
+        XCTAssertGreaterThan(delta.x*delta.x + delta.y*delta.y, 16)
+    }
+
+    func testVehicleUseDriveExitAndNPCPursuitDamageDeath() throws {
+        let session = try open()
+        defer { _ = try? session.close() }
+        func step(_ n:Int, _ buttons: SourceInputButtons = []) throws {
+            for _ in 0..<n {
+                let r = try session.runFixedTick(movementInput:.init(viewAngles:.init(pitch:24,yaw:0),buttons:buttons))
+                XCTAssertTrue(r.actionFailures.isEmpty,String(describing:r.actionFailures))
+            }
+        }
+        func player() throws -> SourceCanonicalEntitySnapshot {
+            try XCTUnwrap(session.sourceAdapter.canonicalEntitySnapshots.first { $0.kind == .player })
+        }
+        try step(2)
+        _ = try session.executeClientConsoleCommandLine("gm_spawnvehicle Jalopy")
+        try step(6)
+        try step(1,.use)
+        let id = try XCTUnwrap(try player().vehicle)
+        let before = try XCTUnwrap(session.sourceAdapter.canonicalSnapshot(for:id)).transform.origin
+        try step(50,.forward)
+        let after = try XCTUnwrap(session.sourceAdapter.canonicalSnapshot(for:id)).transform.origin
+        XCTAssertGreaterThan((after-before).length,5)
+        try step(1,.use)
+        try step(4)
+        XCTAssertNil(try player().vehicle)
+        _ = try session.executeClientConsoleCommandLine("undo")
+        try step(4)
+        XCTAssertTrue(session.physicsEnvironment.dynamicsFrame.studio.isEmpty)
+        _ = try session.executeClientConsoleCommandLine("gmod_spawnnpc npc_zombie")
+        try step(4)
+        let zombie = try XCTUnwrap(session.sourceAdapter.canonicalEntitySnapshots.first { $0.className == "npc_zombie" })
+        let hp = try player().combat.health
+        try step(145)
+        let next = try XCTUnwrap(session.sourceAdapter.canonicalSnapshot(for:zombie.identity))
+        XCTAssertGreaterThan((next.transform.origin-zombie.transform.origin).length,20)
+        XCTAssertLessThan(try player().combat.health,hp)
+        try session.serverRuntime.execute("""
+            for _,npc in pairs(ents.GetAll()) do
+                if npc:IsNPC() then assert(not npc.SandboxError,npc.SandboxError) npc:SetHealth(0) end
+            end
+            """,sourceName:"=(NPC death)")
+        try step(7)
+        XCTAssertNil(session.sourceAdapter.canonicalSnapshot(for:zombie.identity))
+        XCTAssertTrue(session.sourceAdapter.canonicalEntitySnapshots.contains { $0.className == "prop_ragdoll" })
+    }
+}

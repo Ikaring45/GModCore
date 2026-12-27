@@ -584,6 +584,10 @@ public final class SourceCanonicalNoCollideConstraintGLuaBridge:
             commandQueue.rollbackCanonicalPhysicsConstraintCommands(commands)
             throw error
         }
+        detach(binding)
+    }
+
+    func detach(_ binding: SourceCanonicalNoCollideConstraintBinding) {
         removeConstraintLink(
             from: binding.first,
             slot: binding.firstConstraintSlot,

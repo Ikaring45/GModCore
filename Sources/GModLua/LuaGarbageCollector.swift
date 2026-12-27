@@ -88,20 +88,34 @@ final class LuaGarbageCollector {
 
     func adopt(_ value: LuaValue) {
         guard value.collectableObjectIdentifier != nil else { return }
-        adopt([value])
+        lock.lock(); defer { lock.unlock() }
+        guard closeReport == nil else { return }
+        adoptLocked(value)
     }
 
     func adopt(_ values: [LuaValue]) {
-        // Most surface calls return nothing, numbers or booleans. Only
-        // collectable references participate in this reachability walk.
+        // Empty and scalar return lists are ubiquitous in paint callbacks.
+        guard !values.isEmpty else { return }
+        if values.count == 1 { adopt(values[0]); return }
         guard values.contains(where: { $0.collectableObjectIdentifier != nil }) else { return }
         lock.lock(); defer { lock.unlock() }
         guard closeReport == nil else { return }
-        var seenObjects = Set<ObjectIdentifier>()
-        var seenEnvironments = Set<ObjectIdentifier>()
-        for value in values {
-            adopt(value, seenObjects: &seenObjects, seenEnvironments: &seenEnvironments)
-        }
+        for value in values { adoptLocked(value) }
+    }
+
+    func adopt(callable: LuaValue, arguments: [LuaValue]) {
+        lock.lock(); defer { lock.unlock() }
+        guard closeReport == nil else { return }
+        adoptLocked(callable)
+        for argument in arguments { adoptLocked(argument) }
+    }
+
+    func adopt(table: LuaTable, key: LuaValue, value: LuaValue) {
+        lock.lock(); defer { lock.unlock() }
+        guard closeReport == nil else { return }
+        adoptLocked(.table(table))
+        adoptLocked(key)
+        adoptLocked(value)
     }
 
     func memoryKilobytes() -> Double {
@@ -321,13 +335,11 @@ final class LuaGarbageCollector {
         return overflow ? Int.max : value
     }
 
-    private func adopt(
-        _ value: LuaValue,
-        seenObjects: inout Set<ObjectIdentifier>,
-        seenEnvironments: inout Set<ObjectIdentifier>
-    ) {
-        guard let identifier = value.collectableObjectIdentifier,
-              seenObjects.insert(identifier).inserted else { return }
+    // The heap maps double as the visited set during adoption. Install a
+    // strong entry before following any references, including native captures,
+    // so recursive object and closure cycles always stop at the first edge back.
+    private func adoptLocked(_ value: LuaValue) {
+        guard let identifier = value.collectableObjectIdentifier else { return }
 
         switch value {
         case let .table(table):
@@ -335,29 +347,29 @@ final class LuaGarbageCollector {
             if isCollecting { bornDuringCollection.insert(identifier) }
             tables[identifier] = table
             if let metatable = table.metatable {
-                adopt(.table(metatable), seenObjects: &seenObjects, seenEnvironments: &seenEnvironments)
+                adoptLocked(.table(metatable))
             }
             for (key, element) in table.gcPairs() {
-                adopt(key, seenObjects: &seenObjects, seenEnvironments: &seenEnvironments)
-                adopt(element, seenObjects: &seenObjects, seenEnvironments: &seenEnvironments)
+                adoptLocked(key)
+                adoptLocked(element)
             }
 
         case let .luaFunction(function):
             guard functions[identifier] == nil else { return }
             if isCollecting { bornDuringCollection.insert(identifier) }
             functions[identifier] = function
-            adopt(.table(function.environmentTable), seenObjects: &seenObjects, seenEnvironments: &seenEnvironments)
-            adopt(function.closure, seenObjects: &seenObjects, seenEnvironments: &seenEnvironments)
+            adoptLocked(.table(function.environmentTable))
+            adoptLocked(function.closure)
 
         case let .nativeFunction(function):
             guard nativeFunctions[identifier] == nil else { return }
             if isCollecting { bornDuringCollection.insert(identifier) }
             nativeFunctions[identifier] = function
             if let environment = function.environment {
-                adopt(.table(environment), seenObjects: &seenObjects, seenEnvironments: &seenEnvironments)
+                adoptLocked(.table(environment))
             }
             for reference in function.gcReferences() {
-                adopt(reference, seenObjects: &seenObjects, seenEnvironments: &seenEnvironments)
+                adoptLocked(reference)
             }
 
         case let .userdata(userdata):
@@ -367,10 +379,10 @@ final class LuaGarbageCollector {
             userdataSerial[identifier] = nextUserdataSerial
             userdatas[identifier] = userdata
             if let metatable = userdata.metatable {
-                adopt(.table(metatable), seenObjects: &seenObjects, seenEnvironments: &seenEnvironments)
+                adoptLocked(.table(metatable))
             }
             if let environment = userdata.environment {
-                adopt(.table(environment), seenObjects: &seenObjects, seenEnvironments: &seenEnvironments)
+                adoptLocked(.table(environment))
             }
 
         case let .thread(thread):
@@ -379,10 +391,10 @@ final class LuaGarbageCollector {
             threads[identifier] = thread
             let references = thread.gcReferences()
             for reference in references.values {
-                adopt(reference, seenObjects: &seenObjects, seenEnvironments: &seenEnvironments)
+                adoptLocked(reference)
             }
             for environment in references.environments {
-                adopt(environment, seenObjects: &seenObjects, seenEnvironments: &seenEnvironments)
+                adoptLocked(environment)
             }
 
         case .nilValue, .boolean, .number, .string:
@@ -390,22 +402,17 @@ final class LuaGarbageCollector {
         }
     }
 
-    private func adopt(
-        _ environment: LuaEnvironment,
-        seenObjects: inout Set<ObjectIdentifier>,
-        seenEnvironments: inout Set<ObjectIdentifier>
-    ) {
+    private func adoptLocked(_ environment: LuaEnvironment) {
         let identifier = ObjectIdentifier(environment)
-        guard seenEnvironments.insert(identifier).inserted,
-              environments[identifier] == nil else { return }
+        guard environments[identifier] == nil else { return }
         environments[identifier] = environment
         let references = environment.gcReferences()
-        adopt(.table(references.globalTable), seenObjects: &seenObjects, seenEnvironments: &seenEnvironments)
+        adoptLocked(.table(references.globalTable))
         if let parent = references.parent {
-            adopt(parent, seenObjects: &seenObjects, seenEnvironments: &seenEnvironments)
+            adoptLocked(parent)
         }
         for value in references.values {
-            adopt(value, seenObjects: &seenObjects, seenEnvironments: &seenEnvironments)
+            adoptLocked(value)
         }
     }
 
