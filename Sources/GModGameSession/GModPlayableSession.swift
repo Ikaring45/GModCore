@@ -194,6 +194,9 @@ public struct GModPlayableSessionConfiguration: Sendable, Equatable {
     /// The app boots the live Sandbox player. Low-level probes can still
     /// connect an empty player to exercise individual lifecycle operations.
     public let spawnLocalPlayer: Bool
+    /// Source leaves constraints without a breaksound key silent. The
+    /// Playgrounds app can opt in to original effects for these helpers.
+    public let useDefaultConstraintSounds: Bool
 
     public init(
         map: GModBundledMap = .construct,
@@ -210,7 +213,8 @@ public struct GModPlayableSessionConfiguration: Sendable, Equatable {
         languageCode: String = "en",
         languagePhrases: [String: String] = [:],
         hostName: String = "Garry's PAD",
-        spawnLocalPlayer: Bool? = nil
+        spawnLocalPlayer: Bool? = nil,
+        useDefaultConstraintSounds: Bool = false
     ) {
         self.map = map
         self.gamemodeName = gamemodeName
@@ -229,6 +233,7 @@ public struct GModPlayableSessionConfiguration: Sendable, Equatable {
         self.languagePhrases = languagePhrases
         self.hostName = hostName
         self.spawnLocalPlayer = spawnLocalPlayer ?? (contentPackURL != nil)
+        self.useDefaultConstraintSounds = useDefaultConstraintSounds
     }
 }
 
@@ -507,6 +512,7 @@ public final class GModPlayableSession {
     public private(set) var initialSpawnFailure: String?
     public private(set) var lastMoveHookFailures: [String] = []
     private let playerSurfaceCatalog: GModPlayerSurfaceCatalog?
+    private let constraintSoundCatalog: GModPlayerSurfaceCatalog
     private var playerFootsteps = SourcePlayerFootsteps()
     private var footstepDiagnostics = Set<String>()
     private let playerIdentity: SourceCanonicalEntityIdentity
@@ -1434,7 +1440,9 @@ public final class GModPlayableSession {
                     commandQueue: session.netTransport,
                     constraintGraph: toolConstraintGraph,
                     supportsBreakableFixedConstraints:
-                        loadedPhysicsEnvironment.supportsBreakableFixedConstraints
+                        loadedPhysicsEnvironment.supportsBreakableFixedConstraints,
+                    supportsJointConstraints: loadedPhysicsEnvironment.supportsJointConstraints,
+                    worldPhysicsBodyID: loadedStaticWorldPhysicsScene.bodyID
                 )
             let loadedServerRopeConstraintCommandQueue =
                 SourceCanonicalRopePhysicsCommandQueue(
@@ -1661,6 +1669,8 @@ public final class GModPlayableSession {
             weaponPickupController = loadedWeaponPickupController
             physgunGameplayController = loadedPhysgunGameplayController
             playerSurfaceCatalog = loadedPlayerSurfaceCatalog
+            constraintSoundCatalog = loadedPlayerSurfaceCatalog ??
+                GModPlayerSurfaceCatalog(files: loadedSourceGameFileSystem, properties: nil)
             var materialProvider: any SourceWorldWalkCollisionProvider = loadedWorldWalkCollisionProvider
             if let loadedPlayerSurfaceCatalog {
                 materialProvider = GModMaterialWorldWalkProvider(base: loadedWorldWalkCollisionProvider,
@@ -2066,11 +2076,28 @@ public final class GModPlayableSession {
             simulationTick: UInt64(sourceAdapter.serverGlobals.tickCount)
         )
         try sourceAdapter.commitCanonicalPropPhysicsStep(propPhysics)
-        try sourceAdapter.retireBrokenConstraints(
+        let breaks = try sourceAdapter.retireBrokenConstraints(
             propPhysics.brokenConstraintIDs,
             welds: serverWeldConstraintBridge,
             ropes: serverRopeConstraintBridge
         )
+        for event in breaks {
+            let wave: String?
+            if let name = event.sound {
+                if name.isEmpty {
+                    wave = nil
+                } else if name.lowercased().hasSuffix(".wav") || name.lowercased().hasSuffix(".mp3") {
+                    wave = name
+                } else {
+                    wave = try? constraintSoundCatalog.sound(named: name)?.waves.randomElement()
+                }
+            } else if configuration.useDefaultConstraintSounds {
+                wave = event.kind == .length ? GModConstraintSound.rope : GModConstraintSound.weld
+            } else {
+                wave = nil
+            }
+            try sourceAdapter.publishConstraintBreak(event, wave: wave)
+        }
         let delivery = try Self.drainReportingForwardedConsoleFailures(
             sharedSession,
             sourceAdapter: sourceAdapter,

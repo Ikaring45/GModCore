@@ -99,7 +99,7 @@ extension SourceSwiftDynamics {
 
     func beginUnits(_ bodies: inout [ID:Body], ids: [ID],
                     fixed: [CID:Host.FixedConstraintState], length: [CID:Host.LengthConstraintState],
-                    edges: [(ID,ID)], dt: Float) -> [SimulationUnit] {
+                    joints: [CID:Host.JointConstraintState], edges: [(ID,ID)], dt: Float) -> [SimulationUnit] {
         movementClock.time += Double(dt)
         var neighbours = [ID:[ID]]()
         func connect(_ i: ID, _ j: ID) {
@@ -109,6 +109,7 @@ extension SourceSwiftDynamics {
         }
         for c in fixed.values { connect(c.creation.referenceBodyID,c.creation.attachedBodyID) }
         for c in length.values { connect(c.creation.reference.bodyID,c.creation.attached.bodyID) }
+        for c in joints.values { connect(c.creation.reference.bodyID,c.creation.attached.bodyID) }
         for link in rig.links { connect(link.parent,link.child) }
         for (i,j) in edges { connect(i,j) }
         var seen = Set<ID>()

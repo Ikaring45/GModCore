@@ -16,12 +16,12 @@ final class GModPlayerSurfaceCatalog {
         let pitch: Double
     }
     private let files: SourceSearchPathFileSystem
-    private let properties: SourceSurfacePropertiesAttestation
+    private let properties: SourceSurfacePropertiesAttestation?
     private var surfaces: [String: Surface] = [:]
     private var absent = Set<String>()
     private var sounds: [String: Sound]?
 
-    init(files: SourceSearchPathFileSystem, properties: SourceSurfacePropertiesAttestation) {
+    init(files: SourceSearchPathFileSystem, properties: SourceSurfacePropertiesAttestation?) {
         self.files = files
         self.properties = properties
     }
@@ -43,7 +43,7 @@ final class GModPlayerSurfaceCatalog {
         var current: String? = name
         var visited = Set<String>()
         while let name = current, visited.insert(name.lowercased()).inserted,
-              let entry = properties.material(named: name) {
+              let entry = properties?.material(named: name) {
             if let value = entry.explicitProperties.last(where: { $0.key.caseInsensitiveCompare(key) == .orderedSame }) {
                 return value.value
             }
@@ -53,7 +53,7 @@ final class GModPlayerSurfaceCatalog {
     }
 
     func surface(named name: String) -> Surface? {
-        guard let material = properties.material(named: name) else { return nil }
+        guard let material = properties?.material(named: name) else { return nil }
         return Surface(friction: material.resolvedPhysics.friction,
             material: property(name, key: "gamematerial") ?? "",
             left: property(name, key: "stepleft"), right: property(name, key: "stepright"))

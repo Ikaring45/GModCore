@@ -698,6 +698,139 @@ final class SourceSwiftIVPTests: XCTestCase {
         }
     }
 
+    func testNativeMultiPointAndJoints() throws {
+        typealias V = SourceVector3
+        var csv = "case,step,px,py,pz,vx,vy,vz,wx,wy,wz,qx,qy,qz,qw,sleep,contacts\n"
+        for pass in 0..<18 {
+            let env = World(useNativeIVP:true)
+            var objects = [SourcePhysicsBodyCreationCommand]()
+            let count = pass == 4 ? 5 : pass == 12 ? 4 : (pass < 7 || pass == 10) ? 3 : 2
+            for k in 0..<count {
+                var p = V(0,0,48), v = V.zero, extent = V(8,8,8)
+                if pass >= 7 {
+                    p.x = 24*Float(k)
+                    let moving = k == count-1 && pass != 9
+                    let factor = Float(k+1)
+                    let inertia = (11...12).contains(pass) ? V(0.15,0.16,0.19)*factor : V(0.33,0.33,0.33)
+                    objects.append(try crate(at:p,velocity:moving ? V(27,38,-19) : .zero,
+                        angular:moving ? V(18,-27,51) : .zero,gravity:pass == 9 && k > 0,
+                        collide:false,drag:false,number:10+k,inertia:inertia,
+                        mass:(11...12).contains(pass) ? 6*factor : 12,immovable:pass == 9 && k == 0))
+                    continue
+                }
+                if pass < 4 {
+                    let side = Float(pass == 1 ? 1-k : k-1)
+                    p.x = 24*side
+                    if side == 1 && (pass == 2 || pass == 3) { p.x += pass == 2 ? 0.001 : -0.001 }
+                    v.x = -600*side
+                } else if pass == 4 {
+                    let d = [V(-1,0,0),.zero,V(1,0,0),V(0,-1,0),V(0,1,0)][k]
+                    p += d*24
+                    v = d * -600
+                } else if k == 1 {
+                    extent = V(8,28,8)
+                } else {
+                    p.y = Float(k-1)*12
+                    if pass == 5 { p.x = -24; v.x = 600 }
+                    else { p.z += 24; v.z = -600 }
+                }
+                objects.append(try crate(at:p,velocity:v,gravity:false,drag:false,number:10+k,extent:extent))
+            }
+            var commands = objects.map { SourcePhysicsCommandPayload.createBody($0) }
+            func pin(_ i: Int, _ axis: V?, _ offset: V, _ strength: Float = 1, friction: Float = 0) throws {
+                let kind = axis.map { SourcePhysicsJointKind.hinge(referenceAxis:$0,attachedAxis:$0) } ?? .ballSocket
+                commands.append(.createJointConstraint(try .init(constraintID:.init(rawValue:UInt64(i+1)),
+                    reference:.init(bodyID:objects[i].bodyID,kind:.body,localAnchor:offset+V(12,0,0)),
+                    attached:.init(bodyID:objects[i+1].bodyID,kind:.body,localAnchor:offset-V(12,0,0)),
+                    kind:kind,strength:strength,friction:friction,
+                    angularLimitsDegrees:pass == 15 || pass == 17 ? -5...8 : nil,
+                    motorSpeedDegreesPerSecond:pass >= 16 ? 90 : 0,motorTorque:pass >= 16 ? 1000 : 0)))
+            }
+            switch pass {
+            case 7: try pin(0,nil,V(0,3,1))
+            case 8: try pin(0,V(0,0,1),V(0,3,1))
+            case 9: try pin(0,V(0,1,0),.zero)
+            case 10:
+                try pin(0,nil,V(0,1,2))
+                try pin(1,V(0,0,1),V(0,-1,2))
+            case 11: try pin(0,V(1,2,-3),V(0,4,-2),0.65)
+            case 15...17: try pin(0,V(0,0,1),V(0,3,1))
+            case 13,14: try pin(0,V(0,0,1),V(0,3,1),friction:pass == 13 ? 0.02 : 1.5)
+            case 12:
+                try pin(2,nil,V(0,3,-1),0.75)
+                commands.append(.createLengthConstraint(try .init(constraintID:.init(rawValue:2),
+                    reference:.init(bodyID:objects[1].bodyID,kind:.body,localAnchor:.zero),
+                    attached:.init(bodyID:objects[2].bodyID,kind:.body,localAnchor:.zero),
+                    minimumLength:24,maximumLength:24)))
+                try pin(0,V(1,0,0),.zero)
+            default: break
+            }
+            _ = try env.execute(.init(commands:commands.enumerated().map {
+                .init(sequence:UInt64($0.offset+1),payload:$0.element)
+            }))
+            for tick: UInt64 in 1...60 {
+                let frame = try env.execute(.init(commands:[
+                    .init(sequence:UInt64(commands.count)+tick,payload:.simulate(.init(simulationTick:tick)))
+                ]))
+                if pass < 7 {
+                    // Equal masses, no external forces. This holds even for a
+                    // contact whose impulse is deferred until the next PSI.
+                    let sum = frame.bodies.reduce(V.zero) { $0 + $1.linearVelocity }
+                    let before = V(pass == 5 ? 1200 : 0,0,pass == 6 ? -1200 : 0)
+                    XCTAssertLessThan((sum-before).length,0.002)
+                    if pass != 4 {
+                        XCTAssertEqual(env.latestContacts.count,tick > 2 ? 0 : (pass < 4 ? 4 : 6))
+                    } else if tick == 1 {
+                        // C++ case 44 retains negative Y velocity after the
+                        // cross impact and is deflected toward positive X.
+                        let last = try XCTUnwrap(frame.bodies.first { $0.bodyID == objects[4].bodyID })
+                        XCTAssertLessThan(last.linearVelocity.y,0)
+                        XCTAssertGreaterThan(last.linearVelocity.x,0)
+                        for (i,axis) in [(0,V(-1,0,0)),(2,V(1,0,0)),(3,V(0,-1,0))] {
+                            let hit = try XCTUnwrap(frame.bodies.first { $0.bodyID == objects[i].bodyID })
+                            XCTAssertGreaterThan(hit.linearVelocity.dot(axis),0)
+                        }
+                    }
+                } else {
+                    XCTAssertEqual(frame.jointConstraints.count,pass == 10 || pass == 12 ? 2 : 1)
+                    XCTAssertEqual(frame.lengthConstraints.count,pass == 12 ? 1 : 0)
+                }
+                for (k,object) in objects.enumerated() {
+                    let body = try XCTUnwrap(frame.bodies.first { $0.bodyID == object.bodyID })
+                    let p = body.transform.origin, v = body.linearVelocity, w = body.angularVelocity
+                    let q = SourcePhysicsConstraintQuaternion(body.transform.angles)
+                    let values = [p.x,p.y,p.z,v.x,v.y,v.z,w.x,w.y,w.z,q.x,q.y,q.z,q.w]
+                    XCTAssertTrue(values.allSatisfy(\.isFinite))
+                    switch (pass,k,tick) {
+                    case (0,_,1):
+                        XCTAssertEqual(v.x,[Float(-168.48135),-41.62275,210.10408][k],accuracy:0.002)
+                    case (2,0,1): XCTAssertEqual(v.x,-168.4804,accuracy:0.002)
+                    case (3,0,1): XCTAssertEqual(v.x,-210.1084,accuracy:0.01)
+                    case (9,1,60):
+                        XCTAssertLessThan((p-V(22.93051,0,42.89902)).length,0.001)
+                    case (7...17,0,60):
+                        // C++ coupled.cpp, cases 70 through 170. Includes a
+                        // reversed mixed chain, friction, stops and drive.
+                        let end: [V] = [
+                            V(22.27569,7.34626,43.53368),V(21.92327,7.28929,43.34783),V(0,0,48),
+                            V(16.41698,-0.57791,49.00432),V(27.95944,9.41054,42.18394),
+                            V(17.87274,0.18468,47.88964),V(20.90815,6.58071,43.6468),
+                            V(20.82287,6.37857,43.728),V(20.58239,6.33692,43.74899),
+                            V(24.83976,10.03452,42.19928),V(21.30834,6.48848,43.67515)
+                        ]
+                        XCTAssertLessThan((p-end[pass-7]).length,0.001)
+                    default: break
+                    }
+                    csv += "\(10*pass+k),\(tick)," + values.map { String($0) }.joined(separator:",")
+                    csv += ",\(body.isSleeping ? 1 : 0),\(env.latestContacts.count)\n"
+                }
+            }
+        }
+        if let path = ProcessInfo.processInfo.environment["IVP_COUPLED_CSV"] {
+            try writeTrace(csv,to:path)
+        }
+    }
+
     func testFiniteEdgeAndVertexWitnesses() throws {
         typealias V = SourceVector3
         typealias Edge = SourceSwiftDynamics.EdgeWitness

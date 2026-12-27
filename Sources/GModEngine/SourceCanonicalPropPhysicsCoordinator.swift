@@ -27,6 +27,7 @@ public enum SourceCanonicalQueuedPhysicsBodyCommand: Equatable, Sendable {
 public enum SourceCanonicalQueuedPhysicsConstraintCommand: Equatable, Sendable {
     case createFixed(SourcePhysicsFixedConstraintCreationCommand)
     case createLength(SourcePhysicsLengthConstraintCreationCommand)
+    case createJoint(SourcePhysicsJointConstraintCreationCommand)
     case createNoCollide(SourcePhysicsNoCollideConstraintCreationCommand)
     case delete(SourcePhysicsConstraintDeletionCommand)
 
@@ -34,6 +35,7 @@ public enum SourceCanonicalQueuedPhysicsConstraintCommand: Equatable, Sendable {
         switch self {
         case let .createFixed(command): .createFixedConstraint(command)
         case let .createLength(command): .createLengthConstraint(command)
+        case let .createJoint(command): .createJointConstraint(command)
         case let .createNoCollide(command):
             .createNoCollideConstraint(command)
         case let .delete(command): .deleteConstraint(command)
@@ -311,6 +313,7 @@ public struct SourceCanonicalPropPhysicsStepSnapshot: Equatable, Sendable {
     public let bodies: [SourceCanonicalPropPhysicsMotionSnapshot]
     public let fixedConstraints: [SourcePhysicsFixedConstraintSnapshot]
     public let lengthConstraints: [SourcePhysicsLengthConstraintSnapshot]
+    public let jointConstraints: [SourcePhysicsJointConstraintSnapshot]
     public let brokenConstraintIDs: [SourcePhysicsConstraintID]
     public let noCollideConstraints: [
         SourcePhysicsNoCollideConstraintSnapshot
@@ -376,6 +379,9 @@ public final class SourceCanonicalPropPhysicsCoordinator {
     ] = [:]
     private var committedLengthConstraints: [
         SourcePhysicsConstraintID: SourcePhysicsLengthConstraintSnapshot
+    ] = [:]
+    private var committedJointConstraints: [
+        SourcePhysicsConstraintID: SourcePhysicsJointConstraintSnapshot
     ] = [:]
     private var committedNoCollideConstraints: [
         SourcePhysicsConstraintID: SourcePhysicsNoCollideConstraintSnapshot
@@ -535,6 +541,7 @@ public final class SourceCanonicalPropPhysicsCoordinator {
             bodies: motionSnapshots,
             fixedConstraints: environmentSnapshot.fixedConstraints,
             lengthConstraints: environmentSnapshot.lengthConstraints,
+            jointConstraints: environmentSnapshot.jointConstraints,
             brokenConstraintIDs: broken,
             noCollideConstraints: environmentSnapshot.noCollideConstraints
         )
@@ -550,6 +557,11 @@ public final class SourceCanonicalPropPhysicsCoordinator {
         )
         committedLengthConstraints = Dictionary(
             uniqueKeysWithValues: environmentSnapshot.lengthConstraints.map {
+                ($0.constraintID, $0)
+            }
+        )
+        committedJointConstraints = Dictionary(
+            uniqueKeysWithValues: environmentSnapshot.jointConstraints.map {
                 ($0.constraintID, $0)
             }
         )
@@ -645,10 +657,14 @@ public final class SourceCanonicalPropPhysicsCoordinator {
         var liveBodyIDs = Set(committedBodies.keys)
         var liveConstraintIDs = Set(committedFixedConstraints.keys)
         liveConstraintIDs.formUnion(committedLengthConstraints.keys)
+        liveConstraintIDs.formUnion(committedJointConstraints.keys)
         liveConstraintIDs.formUnion(committedNoCollideConstraints.keys)
         var breakableIDs = Set(committedLengthConstraints.values.compactMap {
             $0.creation.hasBreakLimit ? $0.constraintID : nil
         })
+        for joint in committedJointConstraints.values where joint.creation.hasBreakLimit {
+            breakableIDs.insert(joint.constraintID)
+        }
         for joint in committedFixedConstraints.values where joint.hasBreakLimit {
             breakableIDs.insert(joint.constraintID)
         }
@@ -690,6 +706,24 @@ public final class SourceCanonicalPropPhysicsCoordinator {
                         )
                 }
             case let .createLengthConstraint(creation):
+                guard liveConstraintIDs.insert(creation.constraintID).inserted else {
+                    throw SourceCanonicalPropPhysicsCoordinatorError
+                        .pendingConstraintAlreadyExists(creation.constraintID)
+                }
+                if creation.hasBreakLimit {
+                    breakableIDs.insert(creation.constraintID)
+                }
+                for endpoint in [creation.reference, creation.attached]
+                    where endpoint.kind == .body &&
+                        !liveBodyIDs.contains(endpoint.bodyID)
+                {
+                    throw SourceCanonicalPropPhysicsCoordinatorError
+                        .pendingConstraintBodyUnavailable(
+                            constraintID: creation.constraintID,
+                            bodyID: endpoint.bodyID
+                        )
+                }
+            case let .createJointConstraint(creation):
                 guard liveConstraintIDs.insert(creation.constraintID).inserted else {
                     throw SourceCanonicalPropPhysicsCoordinatorError
                         .pendingConstraintAlreadyExists(creation.constraintID)
@@ -782,6 +816,7 @@ public final class SourceCanonicalPropPhysicsCoordinator {
         let returnedConstraintIDs = Set(
             environmentSnapshot.fixedConstraints.map(\.constraintID) +
                 environmentSnapshot.lengthConstraints.map(\.constraintID) +
+                environmentSnapshot.jointConstraints.map(\.constraintID) +
                 environmentSnapshot.noCollideConstraints.map(\.constraintID)
         )
         guard returnedConstraintIDs == expectedConstraintIDs else {
@@ -872,6 +907,7 @@ public final class SourceCanonicalPropPhysicsCoordinator {
                 }
             case .createFixedConstraint,
                  .createLengthConstraint,
+                 .createJointConstraint,
                  .createNoCollideConstraint,
                  .deleteConstraint,
                  .simulate,
@@ -920,6 +956,7 @@ public final class SourceCanonicalPropPhysicsCoordinator {
                 states[command.bodyID] = state
             case .createFixedConstraint,
                  .createLengthConstraint,
+                 .createJointConstraint,
                  .createNoCollideConstraint,
                  .deleteConstraint,
                  .simulate,

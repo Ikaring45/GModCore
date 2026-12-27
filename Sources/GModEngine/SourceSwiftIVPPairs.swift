@@ -17,7 +17,13 @@ extension SourceSwiftDynamics {
     struct EdgeWitness: Equatable {
         let a, u, b, v: V
 
-        func contact(_ ca: V, _ cb: V, _ qa: Q, _ qb: Q, axis: V) -> FacePoint? {
+        // The point is on the vertex for PK. At a KK transition from
+        // a short edge against a wider support, keep the incident edge
+        // as K so friction and normal impulses share the same lever arm.
+        var incidentB = false
+        var onB: Bool { v == .zero || (u != .zero && incidentB) }
+
+        func contact(_ ca: V, _ cb: V, _ qa: Q, _ qb: Q, axis: V, recheck: Bool = true) -> FacePoint? {
             let p = qa.rotate(a), q = qb.rotate(b)
             let x = qa.rotate(u), y = qb.rotate(v)
             let delta = (cb-ca) + (q-p)
@@ -29,22 +35,24 @@ extension SourceSwiftDynamics {
                 guard area.isFinite, area > 1e-10 * xx * yy else { return nil }
                 let s = SourceSwiftDynamics.cross(delta,y).dot(w) / area
                 let t = SourceSwiftDynamics.cross(delta,x).dot(w) / area
-                guard s >= 0 && s <= 1 && t >= 0 && t <= 1 else { return nil }
+                guard s.isFinite && t.isFinite,
+                      !recheck || (s >= 0 && s <= 1 && t >= 0 && t <= 1) else { return nil }
                 let n = w * ((axis.dot(w) < 0 ? -1 : 1) / area.squareRoot())
-                let point = ca+(p+x*s), gap = delta.dot(n)
+                let point = onB ? cb+(q+y*t) : ca+(p+x*s)
+                let gap = delta.dot(n)
                 guard point.lengthSquared.isFinite, gap.isFinite else { return nil }
                 return FacePoint(position:point,normal:n,distance:gap)
             }
             let point, separation: V
             if xx > 0 {
                 let s = delta.dot(x) / xx
-                guard s >= 0 && s <= 1 else { return nil }
+                guard !recheck || (s >= 0 && s <= 1) else { return nil }
                 point = cb+q
                 separation = delta-x*s
             } else {
                 guard yy > 0 else { return nil }
                 let t = -delta.dot(y) / yy
-                guard t >= 0 && t <= 1 else { return nil }
+                guard !recheck || (t >= 0 && t <= 1) else { return nil }
                 point = ca+p
                 separation = delta+y*t
             }
@@ -55,7 +63,7 @@ extension SourceSwiftDynamics {
         }
 
         func basis(_ qa: Q, _ qb: Q, _ n: V) -> (V,V)? {
-            let line = u == .zero ? qb.rotate(v) : qa.rotate(u)
+            let line = (u == .zero || (v != .zero && onB)) ? qb.rotate(v) : qa.rotate(u)
             let direction = u == .zero || v == .zero ? SourceSwiftDynamics.cross(line,n) : line
             let magnitude = direction.length
             guard magnitude.isFinite, magnitude > 1e-10 else { return nil }
@@ -75,7 +83,10 @@ extension SourceSwiftDynamics {
         let adjacency: [[V]]
         let segments: [(Int,Int)]
 
-        init(_ part: SourcePhysicsMeshPartSnapshot, pivot: V) {
+        let coupled: Bool
+
+        init(_ part: SourcePhysicsMeshPartSnapshot, pivot: V, coupled: Bool = false) {
+            self.coupled = coupled
             let v = part.vertices.map { $0 - pivot }
             points = v
             radius = v.reduce(Float(0)) { max($0,$1.length) }
@@ -145,8 +156,15 @@ extension SourceSwiftDynamics {
             return depth > reach
         }
         func separated() -> PairFeature { .init(time:time,n:n,gap:depth,point:.zero,owner:0) }
-        for f in a.normals where test(qa.rotate(f)) { return separated() }
-        for f in b.normals where test(qb.rotate(f)) { return separated() }
+        // Tied face planes should keep the same physical normal after a
+        // reversal of insertion order. Use the lower support first.
+        if a.coupled && ca.x > cb.x && abs(ca.x-cb.x) > max(abs(ca.y-cb.y),abs(ca.z-cb.z)) {
+            for f in b.normals where test(qb.rotate(f)) { return separated() }
+            for f in a.normals where test(qa.rotate(f)) { return separated() }
+        } else {
+            for f in a.normals where test(qa.rotate(f)) { return separated() }
+            for f in b.normals where test(qb.rotate(f)) { return separated() }
+        }
         let be = b.edges.map { qb.rotate($0) }
         for e in a.edges {
             let u = qa.rotate(e)
@@ -161,6 +179,7 @@ extension SourceSwiftDynamics {
         let second = ib.map { bp[$0] + cb - n * depth }
         var best = Float.infinity
         var at = V.zero, owner = 0
+        var residual = V.zero
         var edgePair: EdgeWitness?
         func consider(_ p: V,_ q: V,_ side: Int, _ edge: EdgeWitness? = nil) {
             let dist = (p-q).lengthSquared
@@ -170,6 +189,7 @@ extension SourceSwiftDynamics {
                     (candidate.z == at.z && (candidate.y > at.y ||
                     (candidate.y == at.y && candidate.x > at.x))))))) {
                 at = candidate
+                residual = q-p
                 edgePair = edge
                 owner = side
                 best = dist
@@ -192,12 +212,13 @@ extension SourceSwiftDynamics {
         if ia.count <= 2 && ib.count <= 2 && ia.count + ib.count >= 3 {
             let u = a.points[ia.last!] - a.points[ia[0]]
             let v = b.points[ib.last!] - b.points[ib[0]]
-            let edge = EdgeWitness(a:a.points[ia[0]],u:u,b:b.points[ib[0]],v:v)
+            let edge = EdgeWitness(a:a.points[ia[0]],u:u,b:b.points[ib[0]],v:v,
+                                   incidentB:a.coupled && v.lengthSquared < u.lengthSquared)
             if let c = edge.contact(ca,cb,qa,qb,axis:n),
                ap.allSatisfy({ ($0-ap[ia[0]]).dot(c.normal) <= 0.00015 }),
                bp.allSatisfy({ ($0-bp[ib[0]]).dot(c.normal) >= -0.00015 }) {
                 return PairFeature(time:time,n:c.normal,gap:c.distance,point:c.position,
-                                   owner:v == .zero ? 1 : 0,edge:edge)
+                                   owner:edge.onB ? 1 : 0,edge:edge)
             }
         }
         for p in first where inside(p+n*depth,b,qb,cb) { consider(p,p,0) }
@@ -230,11 +251,67 @@ extension SourceSwiftDynamics {
                         let m = min(ia[i],ia[k]), h = min(ib[j],ib[l])
                         let edge = EdgeWitness(a:a.points[m],u:a.points[max(ia[i],ia[k])]-a.points[m],
                                                b:b.points[h],v:b.points[max(ib[j],ib[l])]-b.points[h])
-                        if edge.contact(ca,cb,qa,qb,axis:n) != nil { consider(p,q,0,edge) }
+                        if edge.contact(ca,cb,qa,qb,axis:n) != nil { consider(p,q,edge.onB ? 1 : 0,edge) }
                         else { consider(p,q,0) }
                     } else { consider(p,q,0) }
                 }
             }
+        }
+        // A triangulated face can supply a separating cross axis that
+        // misses the nearest vertex/edge sector. Test the incident edges
+        // of both supports before accepting its projected clearance.
+        if a.coupled && best.isFinite && best > 1e-8 && depth > 0 {
+            func closest(_ first: Bool) -> PairFeature? {
+                let vertices = first ? a.points : b.points
+                let corners = first ? ia : ib
+                let shape = first ? b : a
+                let side = first ? ib : ia
+                for (i,j) in shape.segments where side.contains(i) || side.contains(j) {
+                    let root = shape.points[min(i,j)]
+                    let line = shape.points[max(i,j)]-root
+                    let axis = (first ? qb : qa).rotate(line)
+                    let denominator = axis.lengthSquared
+                    guard denominator > 1e-10 else { continue }
+                    for k in corners {
+                        let d = first ? (ca-cb)+(ap[k]-qb.rotate(root)) : (cb-ca)+(bp[k]-qa.rotate(root))
+                        let t = d.dot(axis)/denominator
+                        guard t > 1e-6 && t < 1-1e-6 else { continue }
+                        let edge = first ? EdgeWitness(a:vertices[k],u:.zero,b:root,v:line)
+                                         : EdgeWitness(a:root,u:line,b:vertices[k],v:.zero)
+                        guard let c = edge.contact(ca,cb,qa,qb,axis:n) else { continue }
+                        let x = first ? ap[k] : ap[min(i,j)]
+                        let y = first ? bp[min(i,j)] : bp[k]
+                        if ap.allSatisfy({ ($0-x).dot(c.normal) <= 1e-5 }) &&
+                           bp.allSatisfy({ ($0-y).dot(c.normal) >= -1e-5 }) {
+                            return PairFeature(time:time,n:c.normal,gap:c.distance,point:c.position,
+                                               owner:first ? 0 : 1,edge:edge)
+                        }
+                    }
+                }
+                return nil
+            }
+            if let contact = closest(true) ?? closest(false) { return contact }
+        }
+        // Separated corners can be close on two orthogonal axes.
+        // Their actual clearance is the length of the separating vector,
+        // not its projection on the largest single SAT axis.
+        if a.coupled && best.isFinite && best > 1e-8 && depth > 0 {
+            let delta = n*depth + residual
+            let distance = delta.length
+            let axis = delta/distance
+            let p = (owner == 1 ? at-delta : at)
+            let q = p+delta
+            if ap.allSatisfy({ ($0-(p-ca)).dot(axis) <= 0.00015 }) &&
+               bp.allSatisfy({ ($0-(q-cb)).dot(axis) >= -0.00015 }) {
+                return PairFeature(time:time,n:axis,gap:distance,point:p,owner:0)
+            }
+        }
+        // The initial PP ordering of coincident box corners is geometric.
+        // Reversing the ID order must leave the lever arm on that corner.
+        if a.coupled && owner == 1 && best == 0 && (n.x < -0.999999 || n.y < -0.999999 || n.z < -0.999999) &&
+           first.contains(where: { ($0-(at-n*depth)).lengthSquared < 1e-8 }) {
+            at -= n*depth
+            owner = 0
         }
         return PairFeature(time:time,n:n,gap:depth,point:at,owner:owner,edge:edgePair)
     }
@@ -286,6 +363,49 @@ extension SourceSwiftDynamics {
         let t = min(upper,end + extra + 1e-7)
         let next = feature(a,b,fa,fb,time:t,reach:tolerance+0.001)
         return next.gap <= tolerance ? (t,next) : nil
+    }
+
+    // IVP_3D_Solver_PF_NPF. After a vertex strikes a moving face,
+    // an adjacent vertex can become the minimum before the original
+    // pair reaches real_coll_dist. Follow the face in its own frame.
+    private static func faceTransition(_ a: Ledge, _ b: Ledge, _ fa: Trajectory, _ fb: Trajectory,
+                                       _ initial: PairFeature, _ dt: Float) -> (Float,PairFeature)? {
+        guard initial.edge == nil, initial.gap > 0, fa.duration > 0 else { return nil }
+        let onB = initial.owner == 1
+        let point = onB ? b : a, face = onB ? a : b
+        let fp = onB ? fb : fa, ff = onB ? fa : fb
+        let n = onB ? initial.n : -initial.n
+        let local = fp.pose.inverse.rotate(initial.point-fp.center)
+        let opposite = ff.pose.inverse.rotate(initial.point-ff.center-n*initial.gap)
+        let normal = ff.pose.inverse.rotate(n)
+        guard face.radius > 0,
+              let i = point.points.firstIndex(where:{ ($0-local).lengthSquared < 1e-6 }),
+              !face.points.contains(where:{ ($0-opposite).lengthSquared < 1e-6 }),
+              face.normals.contains(where:{ abs($0.dot(normal)) > 0.999999 }) else { return nil }
+        let threshold = -0.1*min(initial.gap,tolerance)/(2*face.radius)
+        var end: Float = 1
+        for edge in point.adjacency[i] where edge.lengthSquared > 1e-12 {
+            let axis = edge/edge.length
+            func value(_ t: Float) -> Float {
+                fp.orientation(t).rotate(axis).dot(ff.orientation(t).rotate(normal))
+            }
+            guard value(0) > threshold, value(end) <= threshold else { continue }
+            var lo: Float = 0
+            for _ in 0..<20 {
+                let mid = (lo+end)*0.5
+                if value(mid) > threshold { lo = mid } else { end = mid }
+            }
+        }
+        guard end < 1 else { return nil }
+        let speed = fa.delta.length + fb.delta.length + a.deviation*fa.angle + b.deviation*fb.angle
+        guard speed > 0 else { return nil }
+        let switched = feature(a,b,fa,fb,time:end,reach:tolerance+0.001)
+        guard switched.gap > 0 && switched.gap <= tolerance else { return nil }
+        let gap = switched.gap-tolerance*0.1
+        let time = end + 0.1*max(0,gap)/speed + dt/fa.duration*(gap > 0 ? 1e-7 : 1e-5)
+        guard time < 1 else { return nil }
+        let next = feature(a,b,fa,fb,time:time,reach:tolerance+0.001)
+        return next.gap < switched.gap ? (time,next) : nil
     }
 
     // IVP_3D_Solver_PK_KK. Follow the normal from a moving edge to a
@@ -398,7 +518,7 @@ extension SourceSwiftDynamics {
     // lower bound for advancement. Include both tips' angular speeds, so a
     // rotating body with zero centre velocity can still schedule an event.
     static func pairEvent(_ a: Ledge, _ b: Ledge, _ fa: Trajectory, _ fb: Trajectory,
-                          previous: Bool) -> (Float,PairFeature)? {
+                          previous: Bool, dt: Float, reschedule: Bool = false) -> (Float,PairFeature)? {
         // Only the component perpendicular to the spin axis sweeps an
         // arc. The bounding sphere alone can exhaust the advancement
         // budget for slender rods rotating around their long axes.
@@ -418,14 +538,33 @@ extension SourceSwiftDynamics {
         let relative = fb.delta - fa.delta
         var t: Float = 0
         let minGap = tolerance * 0.1
+        func requeue(_ gap: Float) -> (Float,PairFeature)? {
+            guard reschedule, fa.duration > 0 else { return nil }
+            let travel = fa.delta.length + fb.delta.length + a.deviation*fa.angle + b.deviation*fb.angle
+            guard travel > 0 else { return nil }
+            let extra = gap-minGap
+            let time = max(0,extra)/travel + dt/fa.duration*(extra > 0 ? 1e-4 : 1e-3)
+            guard time > 0 && time < 1 else { return nil }
+            let hit = feature(a,b,fa,fb,time:time,reach:tolerance+0.001)
+            return hit.gap < gap ? (time,hit) : nil
+        }
+        var startGap: Float = 0
         var target = tolerance
         for _ in 0..<48 {
             if let transition, transition.0 < t { return transition }
             let point = feature(a,b,fa,fb,time:t,reach:tolerance+0.001)
+            if t == 0 { startGap = point.gap }
             if t == 0 && point.gap < tolerance + 0.0001 {
                 if !previous { return nil }
+                // A second exact mindist that reaches the safety band at
+                // the same instant is requeued when the first core is
+                // pushed (IVP_EH_BIG_DELAY). Use the updated surface speed
+                // and the full PSI for the minimum event-queue delay.
+                if let queued = requeue(point.gap) { return queued }
                 initial = point
-                transition = crossedFace(a,b,fa,fb,point) ?? edgeTransition(a,b,fa,fb,point)
+                transition = crossedFace(a,b,fa,fb,point)
+                    ?? (a.coupled ? faceTransition(a,b,fa,fb,point,dt) : nil)
+                    ?? edgeTransition(a,b,fa,fb,point)
                 target = minGap
             }
             if target == minGap && point.gap > tolerance+0.0001 {
@@ -434,7 +573,8 @@ extension SourceSwiftDynamics {
                 transition = nil
             }
             if point.gap <= target + 0.000002 {
-                if t == 0 { return nil }
+                if t == 0 { return a.coupled ? transition : nil }
+                if t*fa.duration < 1e-6, let queued = requeue(startGap) { return queued }
                 if let initial, let earlier = sectorEvent(a,b,fa,fb,initial,upper:t) { return earlier }
                 return (t,point)
             }
@@ -612,7 +752,7 @@ extension SourceSwiftDynamics {
             var event: (Float,PairFeature)?
             for x in shapeA {
                 for y in shapeB {
-                    if let h = pairEvent(x,y,fa,fb,previous:!anchors.isEmpty), h.0 < (event?.0 ?? 1) {
+                    if let h = pairEvent(x,y,fa,fb,previous:!anchors.isEmpty,dt:dt), h.0 < (event?.0 ?? 1) {
                         event = h
                     }
                 }

@@ -99,6 +99,8 @@ public struct SourcePhysicsReplayBudget: Equatable, Sendable {
 }
 
 public enum SourcePhysicsReplayError: Error, Equatable, Sendable {
+    /// The versioned replay format predates free joints.
+    case unsupportedJointConstraint(SourcePhysicsConstraintID)
     case invalidBudget(field: String, value: Int)
     case budgetExceeded(field: String, limit: Int, attempted: Int)
     case emptyCommandBatch(frame: Int)
@@ -578,6 +580,7 @@ private struct SourcePhysicsReplayTranscriptValidator {
                 break
             case .createFixedConstraint,
                  .createLengthConstraint,
+                 .createJointConstraint,
                  .createNoCollideConstraint,
                  .deleteConstraint:
                 break
@@ -608,6 +611,7 @@ private struct SourcePhysicsReplayTranscriptValidator {
                 switch command.payload {
                 case .createFixedConstraint,
                      .createLengthConstraint,
+                     .createJointConstraint,
                      .createNoCollideConstraint,
                      .deleteConstraint,
                      .simulate,
@@ -752,6 +756,8 @@ private struct SourcePhysicsReplayTranscriptValidator {
                     commandSequence: command.sequence,
                     command: creation
                 )
+            case let .createJointConstraint(creation):
+                throw SourcePhysicsReplayError.unsupportedJointConstraint(creation.constraintID)
             case let .createLengthConstraint(creation):
                 guard liveFixedConstraints[creation.constraintID] == nil,
                       liveLengthConstraints[creation.constraintID] == nil,
@@ -894,6 +900,9 @@ private struct SourcePhysicsReplayTranscriptValidator {
             )
         }
 
+        if let joint = snapshot.jointConstraints.first {
+            throw SourcePhysicsReplayError.unsupportedJointConstraint(joint.constraintID)
+        }
         try validateBodySnapshots(
             snapshot.bodies,
             simulationTick: currentSimulationTick
@@ -1612,6 +1621,8 @@ private struct SourcePhysicsReplayEncoder {
         case let .createFixedConstraint(creation):
             try writeUInt8(5)
             try write(creation)
+        case let .createJointConstraint(creation):
+            throw SourcePhysicsReplayError.unsupportedJointConstraint(creation.constraintID)
         case let .createLengthConstraint(creation):
             try writeUInt8(7)
             try write(creation)
@@ -1763,6 +1774,9 @@ private struct SourcePhysicsReplayEncoder {
     private mutating func write(
         _ snapshot: SourcePhysicsEnvironmentSnapshot
     ) throws {
+        if let joint = snapshot.jointConstraints.first {
+            throw SourcePhysicsReplayError.unsupportedJointConstraint(joint.constraintID)
+        }
         try writeUInt64(snapshot.simulationTick)
         if let sequence = snapshot.lastProcessedCommandSequence {
             try writeUInt8(1)

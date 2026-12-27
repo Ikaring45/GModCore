@@ -41,6 +41,47 @@ final class SourceCanonicalBreakableRopeConstraintTests: XCTestCase {
         return session
     }
 
+    func testBallAndAxisCommandsUseSharedWorldPivotAndSeparateAxes() throws {
+        let session = try makeSession()
+        defer { _ = try? session.close() }
+        try session.serverRuntime.execute(
+            """
+            BALL = constraint.Ballsocket(LEFT, RIGHT, 0, 0, Vector(-12,3,1), 22, 44, 0)
+            assert(IsValid(BALL) and BALL.Type == "Ballsocket" and BALL.LPos.y == 3)
+            assert(BALL.forcelimit == 22 and BALL.torquelimit == 44)
+            """,
+            sourceName: "=(create native ball socket)"
+        )
+        let ballFrame = try session.runFixedTick().propPhysics
+        let ball = try XCTUnwrap(ballFrame.jointConstraints.first?.creation)
+        XCTAssertEqual(ball.kind,.ballSocket)
+        XCTAssertEqual(ball.reference.localAnchor,SourceVector3(12,3,1))
+        XCTAssertEqual(ball.attached.localAnchor,SourceVector3(-12,3,1))
+        XCTAssertEqual(ball.forceLimitKilogramInchesPerSecond,10,accuracy:0.001)
+        XCTAssertEqual(ball.torqueLimitKilogramMetersSquaredDegreesPerSecond,0)
+        try session.serverRuntime.execute(
+            """
+            BALL:Remove()
+            assert(not constraint.Axis(LEFT, RIGHT, 0, 0, Vector(12,0,0), Vector(-12,0,0)))
+            AX = constraint.Axis(LEFT, RIGHT, 0, 0, Vector(12,0,0), Vector(0,0,0),
+                0, 0, 0.25, false, Vector(12,0,1))
+            assert(IsValid(AX) and AX.Type == "Axis" and AX.LocalAxis.z == 1)
+            assert(AX.friction == 0.25)
+            """,
+            sourceName: "=(replace socket with axis)"
+        )
+        let step = try session.runFixedTick().propPhysics
+        XCTAssertEqual(step.jointConstraints.count,1)
+        let axis = try XCTUnwrap(step.jointConstraints.first?.creation)
+        let z = SourceVector3(0,0,1)
+        XCTAssertEqual(axis.kind,.hinge(referenceAxis:z,attachedAxis:z))
+        XCTAssertEqual(axis.reference.localAnchor,SourceVector3(12,0,0))
+        XCTAssertEqual(axis.attached.localAnchor,SourceVector3(-12,0,0))
+        XCTAssertEqual(axis.friction,0.25)
+        try session.serverRuntime.execute("AX:Remove()",sourceName:"=(remove hinge)")
+        XCTAssertTrue(try session.runFixedTick().propPhysics.jointConstraints.isEmpty)
+    }
+
     func testAuthoredPoundsSurviveGLuaAndBreakRetiresGraphAndEntityOnce() throws {
         let session = try makeSession()
         defer { _ = try? session.close() }

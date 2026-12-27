@@ -76,3 +76,5 @@ if __name__ == "__main__":
     systems = [10*i+k for i in range(14) for k in range(2 if i < 3 else (4 if i in (11,13) else 3))]
     compare(path/"systems.csv",path/"systems-swift.csv",systems,120,["degrees","sleep","contacts"])
     compare(path/"limits.csv",path/"limits-swift.csv",range(34),60,["degrees","sleep","contacts","broken"])
+    coupled = [10*i+k for i,n in enumerate([3,3,3,3,5,3,3,2,2,2,3,2,4,2,2,2,2,2]) for k in range(n)]
+    compare(path/"coupled.csv",path/"coupled-swift.csv",coupled,60,["degrees","sleep","contacts"])

@@ -40,6 +40,8 @@ public enum SourcePhysicsContractError: Error, Equatable, Sendable {
     case duplicateBody(SourcePhysicsBodyID)
     case duplicateQueryID(UInt64)
     case invalidConstraintID(UInt64)
+    case hingeParametersRequireHinge
+    case conflictingHingeDrives
     case constraintReferencesSameBody(SourcePhysicsBodyID)
     case invalidConstraintLengthRange(minimum: Float, maximum: Float)
     case duplicateConstraint(SourcePhysicsConstraintID)
@@ -647,6 +649,7 @@ public enum SourcePhysicsCommandPayload: Equatable, Sendable {
     case mutateBody(SourcePhysicsBodyMutationCommand)
     case createFixedConstraint(SourcePhysicsFixedConstraintCreationCommand)
     case createLengthConstraint(SourcePhysicsLengthConstraintCreationCommand)
+    case createJointConstraint(SourcePhysicsJointConstraintCreationCommand)
     case createNoCollideConstraint(
         SourcePhysicsNoCollideConstraintCreationCommand
     )
@@ -843,6 +846,7 @@ public struct SourcePhysicsEnvironmentSnapshot: Equatable, Sendable {
     public let queryResults: [SourcePhysicsQueryResultSnapshot]
     public let fixedConstraints: [SourcePhysicsFixedConstraintSnapshot]
     public let lengthConstraints: [SourcePhysicsLengthConstraintSnapshot]
+    public let jointConstraints: [SourcePhysicsJointConstraintSnapshot]
     public let noCollideConstraints: [
         SourcePhysicsNoCollideConstraintSnapshot
     ]
@@ -854,6 +858,7 @@ public struct SourcePhysicsEnvironmentSnapshot: Equatable, Sendable {
         queryResults: [SourcePhysicsQueryResultSnapshot],
         fixedConstraints: [SourcePhysicsFixedConstraintSnapshot] = [],
         lengthConstraints: [SourcePhysicsLengthConstraintSnapshot] = [],
+        jointConstraints: [SourcePhysicsJointConstraintSnapshot] = [],
         noCollideConstraints: [
             SourcePhysicsNoCollideConstraintSnapshot
         ] = []
@@ -903,6 +908,22 @@ public struct SourcePhysicsEnvironmentSnapshot: Equatable, Sendable {
                 )
             }
         }
+        for constraint in jointConstraints {
+            guard constraintIDs.insert(constraint.constraintID).inserted else {
+                throw SourcePhysicsContractError.duplicateConstraint(
+                    constraint.constraintID
+                )
+            }
+            for endpoint in [
+                constraint.creation.reference,
+                constraint.creation.attached,
+            ] where endpoint.kind == .body && !bodyIDs.contains(endpoint.bodyID) {
+                throw SourcePhysicsContractError.constraintReferencesUnknownBody(
+                    constraintID: constraint.constraintID,
+                    bodyID: endpoint.bodyID
+                )
+            }
+        }
         for constraint in noCollideConstraints {
             guard constraintIDs.insert(constraint.constraintID).inserted else {
                 throw SourcePhysicsContractError.duplicateConstraint(
@@ -925,6 +946,7 @@ public struct SourcePhysicsEnvironmentSnapshot: Equatable, Sendable {
         self.queryResults = queryResults
         self.fixedConstraints = fixedConstraints
         self.lengthConstraints = lengthConstraints
+        self.jointConstraints = jointConstraints
         self.noCollideConstraints = noCollideConstraints
     }
 

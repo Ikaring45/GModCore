@@ -683,6 +683,13 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
         }
     }
 
+    package struct ConstraintBreak {
+        package let entity: SourceCanonicalEntityIdentity
+        package let origin: SourceVector3
+        package let kind: SourcePhysicsConstraintKind
+        package let sound: String?
+    }
+
     /// The solver already retired the controllers. Publish Entity removal in
     /// the same order, including interleaved weld and rope breaks, without
     /// submitting another delete command to physics.
@@ -690,9 +697,9 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
         _ ids: [SourcePhysicsConstraintID],
         welds: SourceCanonicalWeldConstraintGLuaBridge,
         ropes: SourceCanonicalRopeConstraintGLuaBridge
-    ) throws {
-        guard !ids.isEmpty else { return }
-        try withMutationBoundary {
+    ) throws -> [ConstraintBreak] {
+        guard !ids.isEmpty else { return [] }
+        return try withMutationBoundary {
             let fixed = Dictionary(uniqueKeysWithValues: welds.store.bindings.map {
                 ($0.physicsConstraintID, $0)
             })
@@ -700,12 +707,47 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
                 ($0.request.constraintID, $0)
             })
             // Controllers created outside GLua have no helper Entity.
-            let removals = ids.compactMap { id -> SourceCanonicalEntityIdentity? in
-                guard let identity = fixed[id]?.constraintEntity ?? length[id]?.constraintEntity,
+            let registry = try requiredServerRegistryLocked()
+            let events = try ids.compactMap { id -> ConstraintBreak? in
+                let weld = fixed[id], rope = length[id]
+                guard let identity = weld?.constraintEntity ?? rope?.constraintEntity,
                       let snapshot = canonicalEntities.snapshot(for: identity),
                       snapshot.lifecycle != .pendingRemoval else { return nil }
-                return identity
+                // CPhysConstraint::OnBreak uses the midpoint of object
+                // origins. A world endpoint takes the other object's position.
+                let first = (weld?.firstBodyID ?? rope?.request.first.bodyID)
+                    .flatMap { canonicalPhysicsBodySnapshots[$0]?.transform.origin }
+                let second = (weld?.secondBodyID ?? rope?.request.second.bodyID)
+                    .flatMap { canonicalPhysicsBodySnapshots[$0]?.transform.origin }
+                let origin = first ?? second ?? snapshot.transform.origin
+                let value = registry.entity(at: identity.entryIndex)
+                var sound: String?
+                if registry.canonicalIdentity(for: value) == identity,
+                   let table = registry.luaTable(for: value),
+                   case let .string(name) = try serverRuntime.state.rawTableValue(
+                    for: .string("breaksound"), in: table
+                   ) {
+                    if !name.bytes.isEmpty,
+                       let script = serverRuntime.sound?.script(named: name) {
+                        switch script.sound {
+                        case let .single(wave): sound = wave.utf8String
+                        case let .choices(waves): sound = waves.randomElement()?.utf8String ?? ""
+                        }
+                    } else {
+                        sound = name.utf8String
+                    }
+                }
+                let kind: SourcePhysicsConstraintKind
+                switch weld?.constraintType {
+                case "Ballsocket": kind = .ballSocket
+                case "Axis": kind = .hinge
+                case .none: kind = .length
+                default: kind = .fixed
+                }
+                return ConstraintBreak(entity: identity, origin: (origin + (second ?? origin)) * 0.5,
+                    kind: kind, sound: sound)
             }
+            let removals = events.map(\.entity)
             try preflightCanonicalMutationJournalLocked(
                 additionalOperations: removals.count * (isRunningCanonicalServerTick ? 2 : 1)
             )
@@ -717,7 +759,24 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
                 if let binding = fixed[id] { welds.detach(binding) }
                 if let binding = length[id] { ropes.detach(binding) }
             }
+            return events
         }
+    }
+
+    /// Dispatch outside mutation locks. The pending helper is still live
+    /// until cleanup, and a hook cannot queue a duplicate controller delete.
+    package func publishConstraintBreak(_ event: ConstraintBreak, wave: String?) throws {
+        if let wave, !wave.isEmpty, let endpoint = serverRuntime.netEndpoint {
+            try endpoint.broadcastGameplayEvent(.entitySound(.init(
+                entityIdentity: event.entity, sound: LuaString(wave),
+                origin: event.origin, level: 75, pitch: 100, volume: 1, channel: 6
+            )))
+        }
+        guard let registry = serverRuntime.entityRegistry else { return }
+        let helper = registry.entity(at: event.entity.entryIndex)
+        guard registry.canonicalIdentity(for: helper) == event.entity else { return }
+        // Host notification corresponding to the output's activator/caller.
+        serverRuntime.dispatchContainedHostHook(named: "OnBreak", arguments: [helper, helper])
     }
 
     /// Returns the injected filesystem/Studio verdict. A closed adapter or an

@@ -259,6 +259,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         case nonFiniteConstraintResult(SourcePhysicsConstraintID)
         case breakableLengthConstraintUnavailable(SourcePhysicsConstraintID)
         case breakableFixedConstraintUnavailable(SourcePhysicsConstraintID)
+        case jointConstraintUnavailable(SourcePhysicsConstraintID)
         case staticWorldConstraintEndpointUnavailable(
             constraintID: SourcePhysicsConstraintID,
             bodyID: SourcePhysicsBodyID
@@ -381,6 +382,13 @@ public final class SourceDeterministicPhysicsEnvironment:
         var constraintID: SourcePhysicsConstraintID {
             creation.constraintID
         }
+    }
+
+    struct JointConstraintState: Equatable {
+        let creationSequence: UInt64
+        let creation: SourcePhysicsJointConstraintCreationCommand
+        var motorReference: Float = 0
+        var constraintID: SourcePhysicsConstraintID { creation.constraintID }
     }
 
     struct NoCollideConstraintState: Equatable {
@@ -585,7 +593,9 @@ public final class SourceDeterministicPhysicsEnvironment:
 
     public var supportsBreakableFixedConstraints: Bool { supportsBreakableLengthConstraints }
 
-    /// Rope and weld breaks in simulation order for the last successfully committed
+    public var supportsJointConstraints: Bool { supportsBreakableLengthConstraints }
+
+    /// Rope, weld and joint breaks in simulation order for the last successfully committed
     /// batch. Each ID is retired and absent from the returned snapshot.
     public private(set) var latestBrokenConstraintIDs: [SourcePhysicsConstraintID] = []
 
@@ -659,6 +669,9 @@ public final class SourceDeterministicPhysicsEnvironment:
     ] = [:]
     private var lengthConstraints: [
         SourcePhysicsConstraintID: LengthConstraintState
+    ] = [:]
+    private var jointConstraints: [
+        SourcePhysicsConstraintID: JointConstraintState
     ] = [:]
     private var noCollideConstraints: [
         SourcePhysicsConstraintID: NoCollideConstraintState
@@ -892,6 +905,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         var candidateBodies = bodies
         var candidateFixedConstraints = fixedConstraints
         var candidateLengthConstraints = lengthConstraints
+        var candidateJointConstraints = jointConstraints
         var candidateNoCollideConstraints = noCollideConstraints
         var candidateRetiredConstraintIDs = retiredConstraintIDs
         var candidateTick = simulationTick
@@ -939,6 +953,22 @@ public final class SourceDeterministicPhysicsEnvironment:
                         constraintID: constraint.constraintID
                     )
                 }
+                if let constraint = candidateJointConstraints.values
+                    .filter({ state in
+                        [state.creation.reference, state.creation.attached]
+                            .contains { endpoint in
+                                endpoint.kind == .body &&
+                                    endpoint.bodyID == deletion.bodyID
+                            }
+                    })
+                    .min(by: {
+                        $0.constraintID.rawValue < $1.constraintID.rawValue
+                    }) {
+                    throw Error.bodyHasLiveConstraint(
+                        bodyID: deletion.bodyID,
+                        constraintID: constraint.constraintID
+                    )
+                }
                 if let constraint = candidateNoCollideConstraints.values
                     .filter({
                         $0.creation.firstBodyID == deletion.bodyID ||
@@ -966,6 +996,7 @@ public final class SourceDeterministicPhysicsEnvironment:
             case let .createFixedConstraint(creation):
                 guard candidateFixedConstraints[creation.constraintID] == nil,
                       candidateLengthConstraints[creation.constraintID] == nil,
+                      candidateJointConstraints[creation.constraintID] == nil,
                       candidateNoCollideConstraints[creation.constraintID] == nil else {
                     throw Error.duplicateConstraint(creation.constraintID)
                 }
@@ -1009,6 +1040,7 @@ public final class SourceDeterministicPhysicsEnvironment:
             case let .createLengthConstraint(creation):
                 guard candidateFixedConstraints[creation.constraintID] == nil,
                       candidateLengthConstraints[creation.constraintID] == nil,
+                      candidateJointConstraints[creation.constraintID] == nil,
                       candidateNoCollideConstraints[creation.constraintID] == nil else {
                     throw Error.duplicateConstraint(creation.constraintID)
                 }
@@ -1050,9 +1082,35 @@ public final class SourceDeterministicPhysicsEnvironment:
                         simulationTick: candidateTick
                     )
 
+            case let .createJointConstraint(creation):
+                guard supportsJointConstraints else {
+                    throw Error.jointConstraintUnavailable(creation.constraintID)
+                }
+                guard candidateFixedConstraints[creation.constraintID] == nil,
+                      candidateLengthConstraints[creation.constraintID] == nil,
+                      candidateJointConstraints[creation.constraintID] == nil,
+                      candidateNoCollideConstraints[creation.constraintID] == nil else {
+                    throw Error.duplicateConstraint(creation.constraintID)
+                }
+                guard !candidateRetiredConstraintIDs.contains(creation.constraintID) else {
+                    throw Error.retiredConstraint(creation.constraintID)
+                }
+                for endpoint in [creation.reference, creation.attached] {
+                    _ = try constraintEndpointTransform(endpoint, constraintID: creation.constraintID,
+                                                        bodies: candidateBodies)
+                    if var b = candidateBodies[endpoint.bodyID] {
+                        wake(&b)
+                        candidateBodies[endpoint.bodyID] = b
+                    }
+                }
+                candidateJointConstraints[creation.constraintID] = JointConstraintState(
+                    creationSequence: command.sequence, creation: creation
+                )
+
             case let .createNoCollideConstraint(creation):
                 guard candidateFixedConstraints[creation.constraintID] == nil,
                       candidateLengthConstraints[creation.constraintID] == nil,
+                      candidateJointConstraints[creation.constraintID] == nil,
                       candidateNoCollideConstraints[creation.constraintID] == nil else {
                     throw Error.duplicateConstraint(creation.constraintID)
                 }
@@ -1081,10 +1139,13 @@ public final class SourceDeterministicPhysicsEnvironment:
                 let removedLength = candidateLengthConstraints.removeValue(
                     forKey: deletion.constraintID
                 )
+                let removedJoint = candidateJointConstraints.removeValue(
+                    forKey: deletion.constraintID
+                )
                 let removedNoCollide = candidateNoCollideConstraints.removeValue(
                     forKey: deletion.constraintID
                 )
-                guard removedFixed != nil || removedLength != nil ||
+                guard removedFixed != nil || removedLength != nil || removedJoint != nil ||
                     removedNoCollide != nil else {
                     throw Error.missingConstraint(deletion.constraintID)
                 }
@@ -1093,6 +1154,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                     var endpoints = [SourcePhysicsBodyID]()
                     if let c = removedFixed?.creation { endpoints = [c.referenceBodyID,c.attachedBodyID] }
                     if let c = removedLength?.creation { endpoints = [c.reference.bodyID,c.attached.bodyID] }
+                    if let c = removedJoint?.creation { endpoints = [c.reference.bodyID,c.attached.bodyID] }
                     if let c = removedNoCollide?.creation { endpoints = [c.firstBodyID,c.secondBodyID] }
                     for id in endpoints {
                         if var b = candidateBodies[id] {
@@ -1116,6 +1178,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                     bodies: &candidateBodies,
                     fixedConstraints: &candidateFixedConstraints,
                     lengthConstraints: &candidateLengthConstraints,
+                    jointConstraints: &candidateJointConstraints,
                     noCollideConstraints: &candidateNoCollideConstraints,
                     broken: &candidateBreaks,
                     simulationTick: simulate.simulationTick
@@ -1140,6 +1203,7 @@ public final class SourceDeterministicPhysicsEnvironment:
             bodies: candidateBodies,
             fixedConstraints: candidateFixedConstraints,
             lengthConstraints: candidateLengthConstraints,
+            jointConstraints: candidateJointConstraints,
             noCollideConstraints: candidateNoCollideConstraints,
             simulationTick: candidateTick,
             lastProcessedCommandSequence: finalSequence,
@@ -1149,6 +1213,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         bodies = candidateBodies
         fixedConstraints = candidateFixedConstraints
         lengthConstraints = candidateLengthConstraints
+        jointConstraints = candidateJointConstraints
         noCollideConstraints = candidateNoCollideConstraints
         retiredConstraintIDs = candidateRetiredConstraintIDs
         simulationTick = candidateTick
@@ -1372,6 +1437,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         lengthConstraints: inout [
             SourcePhysicsConstraintID: LengthConstraintState
         ],
+        jointConstraints: inout [SourcePhysicsConstraintID: JointConstraintState],
         noCollideConstraints: inout [
             SourcePhysicsConstraintID: NoCollideConstraintState
         ],
@@ -1386,7 +1452,8 @@ public final class SourceDeterministicPhysicsEnvironment:
         var contacts = [ContactSnapshot]()
         for part in 0..<count {
             contacts = try simulateSubstep(bodies: &bodies, fixedConstraints: &fixedConstraints,
-                lengthConstraints: &lengthConstraints, noCollideConstraints: &noCollideConstraints,
+                lengthConstraints: &lengthConstraints, jointConstraints: &jointConstraints,
+                noCollideConstraints: &noCollideConstraints,
                 broken: &broken, simulationTick: simulationTick, part: part, count: count)
         }
         return contacts
@@ -1400,6 +1467,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         lengthConstraints: inout [
             SourcePhysicsConstraintID: LengthConstraintState
         ],
+        jointConstraints: inout [SourcePhysicsConstraintID: JointConstraintState],
         noCollideConstraints: inout [
             SourcePhysicsConstraintID: NoCollideConstraintState
         ],
@@ -1477,15 +1545,19 @@ public final class SourceDeterministicPhysicsEnvironment:
                 }
             }
         }
-        let units = ivp?.beginUnits(&bodies,ids:orderedIDs,fixed:fixedConstraints,length:lengthConstraints,
+        let units = ivp?.beginUnits(&bodies,ids:orderedIDs,fixed:fixedConstraints,length:lengthConstraints,joints:jointConstraints,
                                     edges:connections,dt:delta) ?? []
         var controlled = Set<SourcePhysicsBodyID>()
-        if let ivp, !fixedConstraints.isEmpty || !lengthConstraints.isEmpty {
+        if let ivp, !fixedConstraints.isEmpty || !lengthConstraints.isEmpty || !jointConstraints.isEmpty {
             for item in fixedConstraints.values {
                 controlled.insert(item.creation.referenceBodyID)
                 controlled.insert(item.creation.attachedBodyID)
             }
             for item in lengthConstraints.values {
+                controlled.insert(item.creation.reference.bodyID)
+                controlled.insert(item.creation.attached.bodyID)
+            }
+            for item in jointConstraints.values {
                 controlled.insert(item.creation.reference.bodyID)
                 controlled.insert(item.creation.attached.bodyID)
             }
@@ -1501,11 +1573,13 @@ public final class SourceDeterministicPhysicsEnvironment:
                                      pose:saved?.orientation ?? .init(b.transform.angles),dt:delta)
                 bodies[id] = b
             }
-            let snapped = try ivp.solveHavana(&bodies,fixed:fixedConstraints,length:lengthConstraints,dt:delta)
+            let snapped = try ivp.solveHavana(&bodies,fixed:fixedConstraints,length:lengthConstraints,joints:&jointConstraints,dt:delta)
             for id in snapped {
                 let endpoints: [SourcePhysicsBodyID]
                 if let link = lengthConstraints.removeValue(forKey:id)?.creation {
                     endpoints = [link.reference.bodyID, link.attached.bodyID]
+                } else if let joint = jointConstraints.removeValue(forKey:id)?.creation {
+                    endpoints = [joint.reference.bodyID, joint.attached.bodyID]
                 } else if let weld = fixedConstraints.removeValue(forKey:id)?.creation {
                     endpoints = [weld.referenceBodyID, weld.attachedBodyID]
                 } else { continue }
@@ -4286,6 +4360,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         lengthConstraints: [
             SourcePhysicsConstraintID: LengthConstraintState
         ],
+        jointConstraints: [SourcePhysicsConstraintID: JointConstraintState],
         noCollideConstraints: [
             SourcePhysicsConstraintID: NoCollideConstraintState
         ],
@@ -4330,6 +4405,9 @@ public final class SourceDeterministicPhysicsEnvironment:
                         constraint.creation.torqueLimitKilogramMetersSquaredDegreesPerSecond
                 )
             }
+        let jointConstraintSnapshots = jointConstraints.values
+            .sorted { $0.constraintID.rawValue < $1.constraintID.rawValue }
+            .map { SourcePhysicsJointConstraintSnapshot(creation: $0.creation, simulationTick: simulationTick) }
         let lengthConstraintSnapshots = lengthConstraints.values
             .sorted { $0.constraintID.rawValue < $1.constraintID.rawValue }
             .map { constraint in
@@ -4353,6 +4431,7 @@ public final class SourceDeterministicPhysicsEnvironment:
             queryResults: queryResults,
             fixedConstraints: constraintSnapshots,
             lengthConstraints: lengthConstraintSnapshots,
+            jointConstraints: jointConstraintSnapshots,
             noCollideConstraints: noCollideConstraintSnapshots
         )
     }

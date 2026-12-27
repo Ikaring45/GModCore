@@ -19,6 +19,8 @@ public struct SourcePhysicsConstraintID: Equatable, Hashable, Sendable {
 public enum SourcePhysicsConstraintKind: Equatable, Hashable, Sendable {
     case fixed
     case length
+    case ballSocket
+    case hinge
     case noCollide
 }
 
@@ -183,6 +185,110 @@ public struct SourcePhysicsLengthConstraintSnapshot: Equatable, Sendable {
 
     public var constraintID: SourcePhysicsConstraintID {
         creation.constraintID
+    }
+}
+
+/// A ball socket or a hinge. Anchors and directions are
+/// expressed in each object's local coordinates, including worldspawn.
+public enum SourcePhysicsJointKind: Equatable, Sendable {
+    case ballSocket
+    case hinge(referenceAxis: SourceVector3, attachedAxis: SourceVector3)
+}
+
+public struct SourcePhysicsJointConstraintCreationCommand: Equatable, Sendable {
+    public let constraintID: SourcePhysicsConstraintID
+    public let reference: SourcePhysicsLengthConstraintEndpoint
+    public let attached: SourcePhysicsLengthConstraintEndpoint
+    public let kind: SourcePhysicsJointKind
+    public let strength: Float
+    /// Source phys_hinge "hingefriction", before the game-side factor of 1000.
+    public let friction: Float
+    /// Hinge stops in degrees. Equal endpoints disable the stops in VPhysics.
+    public let angularLimitsDegrees: ClosedRange<Float>?
+    public let motorSpeedDegreesPerSecond: Float
+    /// Native hingeAxis.torque in kg m^2 degrees/s^2, before DEG2RAD.
+    public let motorTorque: Float
+    public let forceLimitKilogramInchesPerSecond: Float
+    public let torqueLimitKilogramMetersSquaredDegreesPerSecond: Float
+
+    var hasBreakLimit: Bool {
+        isBreakableLimit(forceLimitKilogramInchesPerSecond) ||
+        isBreakableLimit(torqueLimitKilogramMetersSquaredDegreesPerSecond)
+    }
+
+    public init(
+        constraintID: SourcePhysicsConstraintID,
+        reference: SourcePhysicsLengthConstraintEndpoint,
+        attached: SourcePhysicsLengthConstraintEndpoint,
+        kind: SourcePhysicsJointKind,
+        strength: Float = 1,
+        forceLimitKilogramInchesPerSecond: Float = 0,
+        torqueLimitKilogramMetersSquaredDegreesPerSecond: Float = 0,
+        friction: Float = 0,
+        angularLimitsDegrees: ClosedRange<Float>? = nil,
+        motorSpeedDegreesPerSecond: Float = 0,
+        motorTorque: Float = 0
+    ) throws {
+        guard reference.bodyID != attached.bodyID else {
+            throw SourcePhysicsContractError.constraintReferencesSameBody(reference.bodyID)
+        }
+        guard strength.isFinite, (friction * 1000).isFinite,
+              motorSpeedDegreesPerSecond.isFinite, motorTorque.isFinite,
+              angularLimitsDegrees?.lowerBound.isFinite != false,
+              angularLimitsDegrees?.upperBound.isFinite != false, forceLimitKilogramInchesPerSecond.isFinite,
+              torqueLimitKilogramMetersSquaredDegreesPerSecond.isFinite else {
+            throw SourcePhysicsContractError.nonFinite(field: "jointConstraint")
+        }
+        guard strength >= 0, friction >= 0, motorTorque >= 0, forceLimitKilogramInchesPerSecond >= 0,
+              torqueLimitKilogramMetersSquaredDegreesPerSecond >= 0 else {
+            throw SourcePhysicsContractError.negative(field: "jointConstraint")
+        }
+        guard friction == 0 || motorTorque == 0 else {
+            throw SourcePhysicsContractError.conflictingHingeDrives
+        }
+        guard motorSpeedDegreesPerSecond == 0 || motorTorque > 0 else {
+            throw SourcePhysicsContractError.nonPositive(field: "hinge.motorTorque")
+        }
+        func unit(_ v: SourceVector3) throws -> SourceVector3 {
+            let length = v.length
+            guard length.isFinite else {
+                throw SourcePhysicsContractError.nonFinite(field: "hinge.axis")
+            }
+            guard length > 0 else {
+                throw SourcePhysicsContractError.nonPositive(field: "hinge.axis")
+            }
+            return v / length
+        }
+        switch kind {
+        case .ballSocket:
+            guard friction == 0, motorTorque == 0, angularLimitsDegrees == nil else {
+                throw SourcePhysicsContractError.hingeParametersRequireHinge
+            }
+            self.kind = .ballSocket
+        case let .hinge(a, b):
+            self.kind = try .hinge(referenceAxis: unit(a), attachedAxis: unit(b))
+        }
+        self.constraintID = constraintID
+        self.reference = reference
+        self.attached = attached
+        self.strength = strength
+        self.friction = friction
+        self.angularLimitsDegrees = angularLimitsDegrees.flatMap { $0.lowerBound == $0.upperBound ? nil : $0 }
+        self.motorSpeedDegreesPerSecond = motorSpeedDegreesPerSecond
+        self.motorTorque = motorTorque
+        self.forceLimitKilogramInchesPerSecond = forceLimitKilogramInchesPerSecond
+        self.torqueLimitKilogramMetersSquaredDegreesPerSecond = torqueLimitKilogramMetersSquaredDegreesPerSecond
+    }
+}
+
+public struct SourcePhysicsJointConstraintSnapshot: Equatable, Sendable {
+    public let creation: SourcePhysicsJointConstraintCreationCommand
+    public let simulationTick: UInt64
+    public var constraintID: SourcePhysicsConstraintID { creation.constraintID }
+
+    public init(creation: SourcePhysicsJointConstraintCreationCommand, simulationTick: UInt64) {
+        self.creation = creation
+        self.simulationTick = simulationTick
     }
 }
 

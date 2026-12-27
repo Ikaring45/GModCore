@@ -27,13 +27,13 @@ def main():
     units = sorted((source / "Generated").glob("*.cpp"))
     files = [objects / (unit.stem + ".obj") for unit in units]
     files += [objects / "World.obj", objects / "SourceRuntime.obj"]
-    for name in ("reference","vehicle","joint","pairs","systems","limits"):
+    for name in ("reference","vehicle","joint","pairs","systems","limits","coupled"):
         exe = results / (name + ".exe")
         inputs = files
         includes = [source/"include"]
-        if name == "limits":
-            # This driver includes World.cpp to register a native constraint
-            # listener without changing the public C API of the reference.
+        if name in ("limits","coupled"):
+            # These drivers include World.cpp to use native Havana joints
+            # and callbacks without changing the public reference API.
             inputs = [f for f in files if f.name != "World.obj"]
             includes += [source, native/"Sources/PADSourceRuntime/include"]
             includes += [source/"Private"/d for d in (
@@ -47,7 +47,7 @@ def main():
     for variable, name in (("IVP_SWIFT_CSV","swift"),("IVP_VEHICLE_CSV","car-swift"),
                            ("IVP_JOINT_CSV","joint-swift"),("IVP_WORLD_CSV","world-swift"),
                            ("IVP_CONTACT_CSV","contact-swift"),("IVP_SYSTEMS_CSV","systems-swift"),
-                           ("IVP_LIMITS_CSV","limits-swift")):
+                           ("IVP_LIMITS_CSV","limits-swift"),("IVP_COUPLED_CSV","coupled-swift")):
         env[variable] = str(results / (name+".csv"))
     swift_test = shutil.which("swift-test")
     if not swift_test:

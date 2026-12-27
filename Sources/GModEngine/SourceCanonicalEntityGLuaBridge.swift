@@ -1756,6 +1756,20 @@ public enum SourceCanonicalEntityGLuaBridge {
                 index: 1,
                 function: "Entity:SetKeyValue"
             )
+            if snapshot.kind == .physicsConstraint,
+               key.caseInsensitiveCompare("breaksound") == .orderedSame {
+                _ = try requiredHost("Entity:SetKeyValue")
+                let name = try requiredString(arguments, index: 2, function: "Entity:SetKeyValue")
+                guard name.utf8.count < 260, !name.contains("\0"),
+                      let table = registryBox.value?.luaTable(for: arguments[0]) else {
+                    throw LuaError.runtime("invalid constraint breaksound")
+                }
+                // Keep the key on the exact helper Entity, including an
+                // explicit empty value which suppresses optional app sounds.
+                try state.setRawTableValue(.string(LuaString(name)),
+                    for: .string("breaksound"), in: table)
+                return []
+            }
             guard key.caseInsensitiveCompare("renderfx") == .orderedSame else {
                 throw LuaError.runtime(
                     "Entity:SetKeyValue canonical key '\(key)' is unsupported"

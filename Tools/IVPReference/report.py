@@ -1,9 +1,15 @@
 """Render the paired IVP traces as a self-contained, offline Japanese report."""
 import json
+import base64
 import argparse
 from pathlib import Path
 from compare import samples, rotation
 
+COUPLED = ["両側から同時に衝突", "左右を入れ替え", "右が 0.001 インチ遠い", "右が 0.001 インチ近い",
+           "四方向からの衝突", "横から板に衝突", "上から板に衝突", "球関節", "ヒンジ", "固定支点からの振り子",
+           "球関節とヒンジ", "斜めの軸", "ヒンジ・ロープ・球関節", "ヒンジの摩擦 0.02", "ヒンジの摩擦 1.5",
+           "ヒンジの角度制限", "モーター駆動", "角度制限とモーター"]
+COUNTS = [3,3,3,3,5,3,3,2,2,2,3,2,4,2,2,2,2,2]
 LIMITS = ["ロープ 51.9", "ロープ 52.1", "たるみのあるロープ", "重力で振れるロープ", "質量差と偏心ロープ",
           "ロープへの衝撃", "傾けた棒の交差", "回転だけで接触", "回転する棒の端", "回転しながら交差",
           "固定拘束の荷重 103", "固定拘束の荷重 105", "ねじり 29.6", "ねじり 29.8",
@@ -17,10 +23,11 @@ WORLD = {2:"箱の落下", 3:"水中・浮力あり", 4:"水中・浮力なし",
 FREE = {0:"並進と回転", 1:"空気抵抗", 5:"減衰", 6:"強い減衰", 7:"偏心と慣性",
         8:"速度上限", 9:"斜めの移動", 10:"異方性のある形状", 11:"静止判定"}
 
-def group(folder, native, swift, title, labels, steps):
+def group(folder, native, swift, title, labels, steps, subset=False):
     a = samples(folder / (native+".csv"))
     b = samples(folder / (swift+".csv"))
-    if set(b) != {(i,j) for i in labels for j in range(1,steps+1)}:
+    expected = {(i,j) for i in labels for j in range(1,steps+1)}
+    if not expected.issubset(b) or (not subset and set(b) != expected):
         raise ValueError("Incomplete coverage in "+swift)
     result = []
     for i, label in labels.items():
@@ -37,23 +44,39 @@ def group(folder, native, swift, title, labels, steps):
         result.append({"name":label, "id":i, "group":title, "file":swift+".csv", "rows":rows})
     return result
 
-def render(folder, baseline=None):
+def add_baseline(entry, previous, native):
+    i = entry["id"]
+    for j,row in enumerate(entry["rows"],1):
+        old = previous[i,j]
+        for key,values in row.items():
+            values.append(rotation(native[i,j],old) if key=="rotation" else old[key])
+
+def render(folder, baseline=None, impacts=None, sounds=None):
+    sets = []
+    for label,groupIDs in [("同時多点接触",range(7)),("球関節とヒンジ",range(7,18))]:
+        sets += group(folder,"coupled","coupled-swift",label,
+                      {10*i+k:f"{COUPLED[i]} ・ 物体 {k+1}" for i in groupIDs for k in range(COUNTS[i])},60,subset=True)
+    if impacts:
+        previous = samples(impacts)
+        native = samples(folder/"coupled.csv")
+        for entry in sets:
+            i = entry["id"]
+            if i < 70:
+                add_baseline(entry,previous,native)
     order = [8,7,9,6,0,1,2,3,4,5,10,11,12,13,14,15]
-    sets = group(folder,"limits","limits-swift","破断と回転接触",
+    edges = group(folder,"limits","limits-swift","破断と回転接触",
                  {2*i+k+(i==15):f"{LIMITS[i]} ・ 物体 {k+1}" for i in order for k in range(3 if i>=14 else 2)},60)
+    sets += edges
     if baseline:
         previous = samples(baseline)
         expected = {(i,j) for i in range(12,20) for j in range(1,61)}
         if not expected.issubset(previous):
             raise ValueError("Incomplete rotating edge baseline")
         native = samples(folder/"limits.csv")
-        for entry in sets:
+        for entry in edges:
             i = entry["id"]
             if 12 <= i < 20:
-                for j,row in enumerate(entry["rows"],1):
-                    old = previous[i,j]
-                    for key,values in row.items():
-                        values.append(rotation(native[i,j],old) if key=="rotation" else old[key])
+                add_baseline(entry,previous,native)
     sets += group(folder,"systems","systems-swift","連成・拘束",
                  {10*i+k:f"{SYSTEMS[i]} ・ 物体 {k+1}" for i in [6,5,13,9,10,11,12,7,8,3,0,1,2,4]
                   for k in range(2 if i<3 else (4 if i in (11,13) else 3))},120)
@@ -65,7 +88,14 @@ def render(folder, baseline=None):
     sets += group(folder,"reference","swift","単体",FREE,160)
     payload = json.dumps(sets,ensure_ascii=False,allow_nan=False,separators=(",",":"))
     output = folder/"trajectories.html"
-    output.write_text(PAGE.replace("__SAMPLES__",payload),encoding="utf-8")
+    preview = ""
+    if sounds:
+        preview = "<details open><summary>破断音を試聴する</summary><p>Playgrounds 用に Swift で合成した効果音です。</p>"
+        for label,filename in [("ロープ","constraint_rope_snap.wav"),("金属","constraint_weld_break.wav")]:
+            data = base64.b64encode((sounds/filename).read_bytes()).decode("ascii")
+            preview += f'<label>{label}<audio controls preload="none" src="data:audio/wav;base64,{data}"></audio></label>'
+        preview += "</details>"
+    output.write_text(PAGE.replace("__SAMPLES__",payload).replace("__AUDIO__",preview),encoding="utf-8")
     print(output, len(sets), "traces,", sum(len(s["rows"]) for s in sets), "samples")
 
 PAGE = r"""<!doctype html>
@@ -85,6 +115,9 @@ strong{display:block;font-size:clamp(18px,3vw,24px);letter-spacing:-.03em;color:
 main{font-variant-numeric:tabular-nums}canvas{display:block;width:100%;height:265px;touch-action:pan-y}
 input{width:100%;margin:7px 0 13px;accent-color:#154ca1}#step{font-weight:650}
 footer{margin-top:14px;overflow-wrap:anywhere} @media(max-width:540px){section{padding:12px}.metrics div{flex:1 1 144px;min-width:0}.metrics div:last-child{flex-basis:100%}}
+details{margin:18px 0;background:white;border:1px solid #d6e0ee;border-radius:12px;padding:15px}
+summary{cursor:pointer;color:#163e76;font-weight:650}details label{display:inline-block;width:min(100%,393px);padding:0 8px 0 0}
+audio{display:block;width:100%;margin-top:5px}
 </style></head><body><main>
 <small>Garry’s PAD　/　Swift IVP</small><h1>物理シミュレーションの比較</h1>
 <p id="summary"></p><section>
@@ -98,8 +131,9 @@ footer{margin-top:14px;overflow-wrap:anywhere} @media(max-width:540px){section{p
 <canvas aria-label="2つの時系列の折れ線グラフ" id="chart"></canvas>
 <label for="slider" id="step"></label>
 <input type="range" min="1" step="1" id="slider">
-<footer id="meta"></footer></section>
+<footer id="meta"></footer><footer id="mismatch" hidden></footer></section>
 <p>横軸はステップ数です。スライダーを動かすと各時点の値を読めます。青い実線は手元の C++ 版、橙色の破線は Swift 版です。姿勢差は四元数から求めた相対角で、青線は基準の 0 度です。位置差と速度差は 3 軸を合わせた距離です。</p>
+__AUDIO__
 <footer>Windows 上で同じ初期条件から比較しました。車両の軌跡は試験用の車体を使っています。実モデルの走行試験と iPad 実機の動作確認は別項目です。</footer>
 </main><script>
 "use strict";
@@ -125,12 +159,19 @@ function refresh(){
  el("sleep").textContent=field in series[0]?[0,1].map(i=>series.findIndex(r=>r[field][i]===1)+1||"なし").join(" / "):"記録対象外";
  if(isLimit && prior==="pz")m.value=trace.id>=24&&trace.id<=27?"wx":"vx";
  el("meta").textContent=trace.file+"　条件 "+trace.id+"　"+series.length+" ステップ";
+ const changed=series.flatMap((r,i)=>r.contacts && r.contacts[0]!==r.contacts[1]?[i+1]:[]);
+ el("mismatch").hidden=!changed.length;
+ if(changed.length){
+  const at=changed[0],counts=series[at-1].contacts;
+  el("mismatch").textContent="接触点数が "+changed.length+" ステップで異なります。最初の差はステップ "+at+" で、C++ が "+counts[0]+" 点、Swift が "+counts[1]+" 点です。";
+ }
  slider.max=series.length;slider.value=1+pos.indexOf(Math.max(...pos));draw()
 }
 function category(){
  const list=traces.map((t,i)=>[i,t.name,t.group]).filter(t=>t[2]===g.value);fill(c,list);
  if(g.value==="連成・拘束")c.value=list[2][0];
- refresh()
+ refresh();
+ m.value=g.value==="同時多点接触" ? "px" : "pz";draw()
 }
 function draw(){
  const overlay=!el("overlay").hidden && el("compare").checked;
@@ -171,5 +212,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder",type=Path)
     parser.add_argument("--baseline-edges",type=Path,help="Earlier Swift CSV for cases 12 through 19")
+    parser.add_argument("--baseline-impacts",type=Path,help="Earlier Swift CSV for simultaneous contacts")
+    parser.add_argument("--sounds",type=Path,help="Directory written by the IVP_SOUND_DIR sound test")
     args = parser.parse_args()
-    render(args.folder,args.baseline_edges)
+    render(args.folder,args.baseline_edges,args.baseline_impacts,args.sounds)

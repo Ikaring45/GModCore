@@ -16,6 +16,7 @@ extension GMLuaSourceRuntimeAdapter:
     SourceCanonicalUnpublishedEntityRollbackHost {}
 
 public struct SourceCanonicalWeldConstraintBinding: Equatable, Sendable {
+    public let constraintType: String
     public let graphIdentifier: UInt64
     public let physicsConstraintID: SourcePhysicsConstraintID
     public let constraintEntity: SourceCanonicalEntityIdentity
@@ -73,8 +74,10 @@ public final class SourceCanonicalWeldConstraintStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return bindingsByConstraintHandle.values.contains {
-            ($0.firstBodyID == firstBodyID && $0.secondBodyID == secondBodyID) ||
-            ($0.firstBodyID == secondBodyID && $0.secondBodyID == firstBodyID)
+            $0.constraintType == "Weld" && (
+                ($0.firstBodyID == firstBodyID && $0.secondBodyID == secondBodyID) ||
+                ($0.firstBodyID == secondBodyID && $0.secondBodyID == firstBodyID)
+            )
         }
     }
 
@@ -138,15 +141,9 @@ private final class SourceCanonicalWeldWeakCommandQueue: @unchecked Sendable {
     }
 }
 
-/// SERVER implementation of the public `constraint.Weld` route used by the
-/// bundled Sandbox weld tool.
-///
-/// The bundled implementation first creates `phys_constraintsystem` and sets
-/// additional solver iterations through `SetPhysConstraintSystem`. Those
-/// backend policies are not yet authenticated here, so this bridge replaces
-/// only the public Weld function and accepts the exact fixed-joint subset the
-/// current backend implements: two live canonical bodies, an optional force limit,
-/// collisions enabled, and no delete-on-break behavior.
+/// The SERVER routes for welds and pivot joints share the exact same
+/// helper entity, graph ID, deferred command and rollback lifecycle.
+/// Only the Swift IVP environment accepts pivot and hinge commands.
 public final class SourceCanonicalWeldConstraintGLuaBridge:
     @unchecked Sendable
 {
@@ -160,6 +157,8 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
     private let commandQueue: SourceCanonicalWeldWeakCommandQueue
     private let constraintGraph: SourceCanonicalConstraintGraph
     private let supportsBreakableFixedConstraints: Bool
+    private let supportsJointConstraints: Bool
+    private let worldPhysicsBodyID: SourcePhysicsBodyID?
 
     private init(
         runtime: GMLuaRuntime,
@@ -170,6 +169,8 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
             SourceCanonicalPropPhysicsMutationCommandQueue,
         constraintGraph: SourceCanonicalConstraintGraph,
         supportsBreakableFixedConstraints: Bool,
+        supportsJointConstraints: Bool,
+        worldPhysicsBodyID: SourcePhysicsBodyID?,
         store: SourceCanonicalWeldConstraintStore
     ) {
         self.runtime = runtime
@@ -180,6 +181,8 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
         self.commandQueue = SourceCanonicalWeldWeakCommandQueue(commandQueue)
         self.constraintGraph = constraintGraph
         self.supportsBreakableFixedConstraints = supportsBreakableFixedConstraints
+        self.supportsJointConstraints = supportsJointConstraints
+        self.worldPhysicsBodyID = worldPhysicsBodyID
         self.store = store
     }
 
@@ -192,6 +195,8 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
             SourceCanonicalPropPhysicsMutationCommandQueue,
         constraintGraph: SourceCanonicalConstraintGraph,
         supportsBreakableFixedConstraints: Bool = false,
+        supportsJointConstraints: Bool = false,
+        worldPhysicsBodyID: SourcePhysicsBodyID? = nil,
         store: SourceCanonicalWeldConstraintStore =
             SourceCanonicalWeldConstraintStore()
     ) throws -> SourceCanonicalWeldConstraintGLuaBridge {
@@ -212,6 +217,8 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
             commandQueue: commandQueue,
             constraintGraph: constraintGraph,
             supportsBreakableFixedConstraints: supportsBreakableFixedConstraints,
+            supportsJointConstraints: supportsJointConstraints,
+            worldPhysicsBodyID: worldPhysicsBodyID,
             store: store
         )
         try bridge.installFunctions(entityMetatable: entityMetatable)
@@ -226,13 +233,16 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
             constraintTable = LuaTable()
         }
 
-        try state.setRawTableValue(
-            native("constraint.Weld") { [self] arguments in
-                try createWeld(arguments: arguments)
-            },
-            for: .string("Weld"),
-            in: constraintTable
-        )
+        let functions: [JointFunction] = supportsJointConstraints ? [.weld, .socket, .axis] : [.weld]
+        for function in functions {
+            try state.setRawTableValue(
+                native("constraint.\(function.rawValue)") { [self] arguments in
+                    try create(function, arguments: arguments)
+                },
+                for: .string(LuaString(function.rawValue)),
+                in: constraintTable
+            )
+        }
         try state.setRawTableValue(
             native("constraint.RemoveAll") { [self] arguments in
                 guard let entity = canonicalSnapshot(arguments.first) else {
@@ -297,42 +307,115 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
         )
     }
 
-    private func createWeld(arguments: [LuaValue]) throws -> [LuaValue] {
-        guard arguments.count >= 4,
+    private func isZero(_ value: LuaValue) -> Bool {
+        if case .number(0) = value { return true }
+        return false
+    }
+
+    private enum JointFunction: String {
+        case weld = "Weld", socket = "Ballsocket", axis = "Axis"
+    }
+
+    private func vector(_ value: LuaValue, _ name: String) -> SourceVector3? {
+        guard let v = try? GMLuaVectorAngle.networkVectorComponents(from: value, function: name)
+        else { return nil }
+        let p = SourceVector3(Float(v.0), Float(v.1), Float(v.2))
+        return p.lengthSquared.isFinite ? p : nil
+    }
+
+    private func create(_ function: JointFunction, arguments: [LuaValue]) throws -> [LuaValue] {
+        let minimum = function == .weld ? 4 : function == .socket ? 5 : 6
+        guard arguments.count >= minimum,
               let firstEntity = canonicalSnapshot(arguments[0]),
               let secondEntity = canonicalSnapshot(arguments[1]),
-              firstEntity.kind == .propPhysics,
-              secondEntity.kind == .propPhysics,
               firstEntity.identity != secondEntity.identity,
               let firstSolid = exactNonNegativeInteger(arguments[2]),
               let secondSolid = exactNonNegativeInteger(arguments[3]),
-              let forceLimit = authoredForceLimit(arguments),
-              acceptsDisabledFlag(arguments, index: 5),
-              acceptsDisabledFlag(arguments, index: 6),
+              let forceLimit = authoredLimit(arguments, at: minimum),
               let physicsHost = physicsHost.value,
               let entityHost = entityHost.value,
-              let commandQueue = commandQueue.value else {
-            return [.boolean(false)]
-        }
+              let commandQueue = commandQueue.value else { return [.boolean(false)] }
 
-        let firstBodyID = try SourcePhysicsBodyID(
-            entityIdentity: firstEntity.identity,
-            solidIndex: firstSolid
-        )
-        let secondBodyID = try SourcePhysicsBodyID(
-            entityIdentity: secondEntity.identity,
-            solidIndex: secondSolid
-        )
-        guard firstBodyID != secondBodyID,
-              physicsHost.canonicalPhysicsObject(for: firstBodyID)?.bodyID ==
-                firstBodyID,
-              physicsHost.canonicalPhysicsObject(for: secondBodyID)?.bodyID ==
-                secondBodyID,
-              !store.contains(
-                firstBodyID: firstBodyID,
-                secondBodyID: secondBodyID
-              ) else {
-            return [.boolean(false)]
+        let firstBodyID = try SourcePhysicsBodyID(entityIdentity: firstEntity.identity, solidIndex: firstSolid)
+        let secondBodyID = try SourcePhysicsBodyID(entityIdentity: secondEntity.identity, solidIndex: secondSolid)
+        func transform(_ entity: SourceCanonicalEntitySnapshot, _ id: SourcePhysicsBodyID) -> SourceEntityTransform? {
+            if entity.kind == .world && function != .weld && id == worldPhysicsBodyID {
+                return entity.transform
+            }
+            guard entity.kind == .propPhysics, let body = physicsHost.canonicalPhysicsObject(for: id),
+                  body.bodyID == id else { return nil }
+            return body.transform
+        }
+        guard let a = transform(firstEntity, firstBodyID), let b = transform(secondEntity, secondBodyID)
+        else { return [.boolean(false)] }
+
+        let scale = SourcePhysicsContract.kilogramsPerPound
+        let build: (SourcePhysicsConstraintID) throws -> SourceCanonicalQueuedPhysicsConstraintCommand
+        var fields = [(String, LuaValue)]()
+        if function == .weld {
+            guard acceptsDisabledFlag(arguments, index: 5),
+                  acceptsDisabledFlag(arguments, index: 6),
+                  !store.contains(firstBodyID: firstBodyID, secondBodyID: secondBodyID)
+            else { return [.boolean(false)] }
+            build = { id in
+                .createFixed(try .init(constraintID: id, referenceBodyID: secondBodyID,
+                    attachedBodyID: firstBodyID, forceLimitKilogramInchesPerSecond: forceLimit * scale))
+            }
+        } else {
+            let pivot = function == .axis
+            let flag = pivot ? 9 : 7
+            guard let local = vector(arguments[4], function.rawValue),
+                  let torque = authoredLimit(arguments, at: minimum + 1),
+                  acceptsDisabledFlag(arguments, index: flag) || isZero(arguments[flag])
+            else { return [.boolean(false)] }
+            let localA, localB: SourceVector3
+            let kind: SourcePhysicsJointKind
+            let friction: Float
+            fields.append(("torquelimit", .number(Double(torque))))
+            if pivot {
+                guard let other = vector(arguments[5], function.rawValue),
+                      let value = authoredLimit(arguments, at: 8), (value * 1000).isFinite,
+                      acceptsDisabledFlag(arguments, index: 11),
+                      let types = runtime.typeSystem else { return [.boolean(false)] }
+                let point = a.transformPointFromLocal(local)
+                let tip: SourceVector3
+                // LocalAxis is a second position in Phys1's frame, not a direction.
+                if arguments.indices.contains(10), !arguments[10].isNil {
+                    guard let end = vector(arguments[10], function.rawValue) else { return [.boolean(false)] }
+                    tip = a.transformPointFromLocal(end)
+                } else {
+                    tip = b.transformPointFromLocal(other)
+                }
+                let line = tip - point
+                guard line.lengthSquared.isFinite && line.lengthSquared > 1e-12 else { return [.boolean(false)] }
+                localA = local
+                localB = b.inverseTransformPointToLocal(point)
+                kind = .hinge(referenceAxis: a.inverseTransformDirectionToLocal(line),
+                              attachedAxis: b.inverseTransformDirectionToLocal(line))
+                friction = value
+                let axis = a.inverseTransformPointToLocal(tip)
+                let axisValue = try GMLuaVectorAngle.makeNetworkVector(
+                    Double(axis.x), Double(axis.y), Double(axis.z), typeSystem: types)
+                fields += [("LPos1", arguments[4]), ("LPos2", arguments[5]), ("LocalAxis", axisValue),
+                           ("friction", .number(Double(value)))]
+            } else {
+                // The stock Ballsocket API supplies one anchor in Phys2 space.
+                localA = a.inverseTransformPointToLocal(b.transformPointFromLocal(local))
+                localB = local
+                kind = .ballSocket
+                friction = 0
+                fields.append(("LPos", arguments[4]))
+            }
+            build = { id in
+                .createJoint(try .init(constraintID: id,
+                    reference: .init(bodyID: firstBodyID, kind: firstEntity.kind == .world ? .staticWorld : .body,
+                                     localAnchor: localA),
+                    attached: .init(bodyID: secondBodyID, kind: secondEntity.kind == .world ? .staticWorld : .body,
+                                    localAnchor: localB),
+                    kind: kind, forceLimitKilogramInchesPerSecond: forceLimit * scale,
+                    // CPhysBallSocket clears the torque channel after GetBreakParams.
+                    torqueLimitKilogramMetersSquaredDegreesPerSecond: pivot ? torque * scale : 0, friction: friction))
+            }
         }
 
         let graphRecord: SourceCanonicalConstraintRecord
@@ -360,34 +443,25 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
             let luaConstraint = registry.entity(at: created.identity.entryIndex)
             guard registry.canonicalIdentity(for: luaConstraint) == created.identity else {
                 throw LuaError.runtime(
-                    "constraint.Weld failed to publish its exact constraint EHANDLE"
+                    "constraint failed to publish its exact constraint EHANDLE"
                 )
             }
 
-            queuedCommands = try commandQueue
-                .enqueueCanonicalPhysicsConstraintCommands([
-                    .createFixed(try SourcePhysicsFixedConstraintCreationCommand(
-                        constraintID: physicsConstraintID,
-                        referenceBodyID: secondBodyID,
-                        attachedBodyID: firstBodyID,
-                        forceLimitKilogramInchesPerSecond:
-                            forceLimit * SourcePhysicsContract.kilogramsPerPound
-                    )),
-                ])
-            queuedCommands += try commandQueue.enqueueCanonicalPhysicsBodyCommands([
-                .mutate(SourcePhysicsBodyMutationCommand(
-                    bodyID: firstBodyID,
-                    mutation: .wake
-                )),
-                .mutate(SourcePhysicsBodyMutationCommand(
-                    bodyID: secondBodyID,
-                    mutation: .wake
-                )),
+            queuedCommands = try commandQueue.enqueueCanonicalPhysicsConstraintCommands([
+                try build(physicsConstraintID)
             ])
+            let wake: [SourcePhysicsBodyID] = [firstBodyID, secondBodyID].filter { body in
+                guard let worldPhysicsBodyID else { return true }
+                return body != worldPhysicsBodyID
+            }
+            queuedCommands += try commandQueue.enqueueCanonicalPhysicsBodyCommands(
+                wake.map { .mutate(try SourcePhysicsBodyMutationCommand(bodyID: $0, mutation: .wake)) }
+            )
             _ = try entityHost.spawnCanonicalEntity(created.identity)
             _ = try entityHost.activateCanonicalEntity(created.identity)
 
             let binding = SourceCanonicalWeldConstraintBinding(
+                constraintType: function.rawValue,
                 graphIdentifier: graphRecord.identifier,
                 physicsConstraintID: physicsConstraintID,
                 constraintEntity: created.identity,
@@ -400,6 +474,7 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
             try populateLuaConstraintTables(
                 binding: binding,
                 constraintValue: luaConstraint,
+                extra: fields,
                 firstValue: arguments[0],
                 secondValue: arguments[1],
                 firstBone: firstSolid,
@@ -466,6 +541,7 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
     private func populateLuaConstraintTables(
         binding: SourceCanonicalWeldConstraintBinding,
         constraintValue: LuaValue,
+        extra: [(String, LuaValue)],
         firstValue: LuaValue,
         secondValue: LuaValue,
         firstBone: Int,
@@ -473,11 +549,11 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
     ) throws {
         guard let table = registry.luaTable(for: constraintValue) else {
             throw LuaError.runtime(
-                "constraint.Weld constraint Entity table is unavailable"
+                "constraint Entity table is unavailable"
             )
         }
         let fields: [(String, LuaValue)] = [
-            ("Type", .string("Weld")),
+            ("Type", .string(LuaString(binding.constraintType))),
             ("Ent1", firstValue),
             ("Ent2", secondValue),
             ("Bone1", .number(Double(firstBone))),
@@ -487,7 +563,7 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
             ("deleteonbreak", .boolean(false)),
             ("ConstraintID", .number(Double(binding.physicsConstraintID.rawValue))),
         ]
-        for (name, value) in fields {
+        for (name, value) in fields + extra {
             try state.setRawTableValue(
                 value,
                 for: .string(LuaString(name)),
@@ -559,9 +635,9 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
     }
 
     // Stock Weld sets only forcelimit. Torque is a separate native option.
-    private func authoredForceLimit(_ arguments: [LuaValue]) -> Float? {
-        guard arguments.indices.contains(4), !arguments[4].isNil else { return 0 }
-        guard case let .number(value) = arguments[4], value.isFinite,
+    private func authoredLimit(_ arguments: [LuaValue], at index: Int) -> Float? {
+        guard arguments.indices.contains(index), !arguments[index].isNil else { return 0 }
+        guard case let .number(value) = arguments[index], value.isFinite,
               value >= 0, value <= Double(Float.greatestFiniteMagnitude) else { return nil }
         if value == 0 { return 0 }
         let pounds = Float(value)

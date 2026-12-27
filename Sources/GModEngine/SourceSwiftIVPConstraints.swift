@@ -2,7 +2,7 @@
 import Foundation
 
 // Source VPhysics creates a separate hk_Local_Constraint_System for each
-// fixed or length constraint. Its controller runs after gravity, before PSI
+// independent constraint. Its controller runs after gravity, before PSI
 // integration. World-space distances and impulses here use SI units.
 extension SourceSwiftDynamics {
     typealias CID = SourcePhysicsConstraintID
@@ -129,37 +129,142 @@ extension SourceSwiftDynamics {
             rows.append(.init(linear:.zero,spinA:a.core.frame.inverse.rotate(axes[k]),
                 spinB:-b.core.frame.inverse.rotate(axes[k]),correction:error[k]/dt))
         }
-        // Factor the positive definite matrix once. Solve the residual at
-        // each pass without forming an explicit inverse or dropping torques.
-        var lower = [Float](repeating:0,count:36)
-        for i in 0..<6 {
-            for j in 0...i {
-                var v = rows[i].response(to:rows[j],a.core,b.core)
-                for k in 0..<j { v -= lower[i*6+k] * lower[j*6+k] }
-                if i == j {
-                    guard v.isFinite, v > 0 else { throw Failure.constraint }
-                    lower[i*6+i] = v.squareRoot()
-                } else { lower[i*6+j] = v / lower[j*6+j] }
-            }
-        }
         let link = state.creation
         let limits = link.hasBreakLimit ? BreakLimits(
             force: link.forceLimitKilogramInchesPerSecond,
             torque: link.torqueLimitKilogramMetersSquaredDegreesPerSecond
         ) : nil
-        var impulses = [Float](repeating:0,count:6)
+        return try solveRows(&a,&b,rows:rows,damping:1,limits:limits)
+    }
+
+    // hk_Vector3_Util::perp_vec in Source coordinates. IVP +Y is Source -Z.
+    private static func perpendicular(_ axis: V) -> V {
+        let t = cross(abs(axis.x) < 0.57 ? V(1,0,0) : V(0,0,-1),axis)
+        return t / t.length
+    }
+
+    // hk_Constraint_Limit_Util::do_angular_limit. The motor and hinge
+    // friction share a bounded impulse. Stops act on the resulting speed.
+    private static func hingeLimit(_ a: Endpoint, _ b: Endpoint, axis: V, angle: Float,
+                                   reference: inout Float, link: SourcePhysicsJointConstraintCreationCommand,
+                                   dt: Float) -> (ConstraintRow, Float)? {
+        let row = ConstraintRow(linear:.zero,spinA:a.core.frame.inverse.rotate(axis),
+                                spinB:-b.core.frame.inverse.rotate(axis),correction:0)
+        let response = row.response(to:row,a.core,b.core)
+        guard response > 0 else { return nil }
+        let virtualMass = 1 / response
+        let radians = Float.pi / 180
+        let velocity = row.velocity(a.core,b.core)
+        let torque = (link.friction > 0 ? link.friction * 1000 : link.motorTorque) * radians
+        var alpha = angle
+        var impulse: Float = 0
+        if torque > 0 {
+            // The current pass uses the old target. The speed advances it
+            // for the next PSI and saturation releases any excess drift.
+            var drift = reference - alpha
+            reference += link.motorSpeedDegreesPerSecond * radians * dt
+            if drift > .pi {
+                drift -= 2 * .pi
+                alpha += 2 * .pi
+            }
+            if drift < -.pi {
+                drift += 2 * .pi
+                alpha -= 2 * .pi
+            }
+            impulse = (drift * 0.8 / dt - velocity) * virtualMass
+            if abs(impulse) / dt > torque {
+                let factor = torque / abs(impulse) * dt
+                impulse *= factor
+                reference -= (1 - factor) * drift
+            }
+        }
+        if let range = link.angularLimitsDegrees {
+            let next = alpha + (velocity + impulse * response) * dt
+            let target = min(range.upperBound * radians, max(range.lowerBound * radians, next))
+            impulse -= virtualMass * ((next - target) / dt)
+        }
+        return (row,impulse)
+    }
+
+    // hk_Ball_Socket_Constraint and hk_Hinge_Constraint evaluate each
+    // Jacobian at its own anchor. Only a hinge adds angular rows.
+    private static func joint(_ a: inout Endpoint, _ b: inout Endpoint,
+                              _ state: inout Host.JointConstraintState, dt: Float) throws -> Bool {
+        let link = state.creation
+        let p = a.point(link.reference.localAnchor), q = b.point(link.attached.localAnchor)
+        let limits = link.hasBreakLimit ? BreakLimits(
+            force: link.forceLimitKilogramInchesPerSecond,
+            torque: link.torqueLimitKilogramMetersSquaredDegreesPerSecond
+        ) : nil
+        let tau: Float, damping: Float
+        switch link.kind {
+        case .ballSocket: tau = 1; damping = link.strength
+        case .hinge: tau = link.strength; damping = 1
+        }
+        let correction = (q-p) * (tau/dt)
+        var rows = [ConstraintRow]()
+        for axis in [V(1,0,0), V(0,0,-1), V(0,1,0)] {
+            rows.append(.init(linear:axis,
+                spinA:a.core.frame.inverse.rotate(cross(p-a.center,axis)),
+                spinB:b.core.frame.inverse.rotate(cross(b.center-q,axis)),
+                correction:correction.dot(axis)))
+        }
+        var shaftImpulse: (ConstraintRow, Float)?
+        if case let .hinge(localA,localB) = link.kind {
+            let shaft = a.core.frame.rotate(localA)
+            let x = a.core.frame.rotate(perpendicular(localA))
+            let y = cross(x,shaft)
+            let other = b.core.frame.rotate(localB)
+            if link.friction > 0 || link.motorTorque > 0 || link.angularLimitsDegrees != nil {
+                let attachedX = b.core.frame.rotate(perpendicular(localB))
+                let angle = atan2(attachedX.dot(y),attachedX.dot(x))
+                shaftImpulse = hingeLimit(a,b,axis:shaft,angle:angle,
+                    reference:&state.motorReference,link:link,dt:dt)
+            }
+            for (axis,error) in [(x,y.dot(other)), (y,-x.dot(other))] {
+                rows.append(.init(linear:.zero,spinA:a.core.frame.inverse.rotate(axis),
+                    spinB:-b.core.frame.inverse.rotate(axis),correction:error*(tau/dt)))
+            }
+        }
+        return try solveRows(&a,&b,rows:rows,damping:damping,limits:limits,shaftImpulse:shaftImpulse)
+    }
+
+    private static func solveRows(_ a: inout Endpoint, _ b: inout Endpoint,
+                                  rows: [ConstraintRow], damping: Float,
+                                  limits: BreakLimits?, shaftImpulse: (ConstraintRow, Float)? = nil) throws -> Bool {
+        let count = rows.count
+        // Factor the positive definite matrix once. Solve the residual at
+        // each pass without forming an explicit inverse or dropping torques.
+        var lower = [Float](repeating:0,count:count*count)
+        for i in 0..<count {
+            for j in 0...i {
+                var v = rows[i].response(to:rows[j],a.core,b.core)
+                for k in 0..<j { v -= lower[i*count+k] * lower[j*count+k] }
+                if i == j {
+                    guard v.isFinite, v > 0 else { throw Failure.constraint }
+                    lower[i*count+i] = v.squareRoot()
+                } else { lower[i*count+j] = v / lower[j*count+j] }
+            }
+        }
+        var impulses = [Float](repeating:0,count:count)
+        var initial = shaftImpulse
         return iterate(&a,&b,limits:limits) { first, second in
-            for i in 0..<6 {
-                var d = rows[i].correction - rows[i].velocity(first,second)
-                for k in 0..<i { d -= lower[i*6+k] * impulses[k] }
-                impulses[i] = d / lower[i*6+i]
+            // The shaft impulse runs once in setup, inside the first breakable pass.
+            if let (row, impulse) = initial {
+                row.apply(impulse,&first,&second)
+                initial = nil
             }
-            for i in (0..<6).reversed() {
+            for i in 0..<count {
+                var d = rows[i].correction - damping * rows[i].velocity(first,second)
+                for k in 0..<i { d -= lower[i*count+k] * impulses[k] }
+                impulses[i] = d / lower[i*count+i]
+            }
+            for i in (0..<count).reversed() {
                 var d = impulses[i]
-                for k in (i+1)..<6 { d -= lower[k*6+i] * impulses[k] }
-                impulses[i] = d / lower[i*6+i]
+                for k in (i+1)..<count { d -= lower[k*count+i] * impulses[k] }
+                impulses[i] = d / lower[i*count+i]
             }
-            for i in 0..<6 { rows[i].apply(impulses[i],&first,&second) }
+            for i in 0..<count { rows[i].apply(impulses[i],&first,&second) }
         }
     }
 
@@ -189,7 +294,8 @@ extension SourceSwiftDynamics {
     }
 
     func solveHavana(_ bodies: inout [ID:Body], fixed: [CID:Host.FixedConstraintState],
-                     length: [CID:Host.LengthConstraintState], dt: Float) throws -> [CID] {
+                     length: [CID:Host.LengthConstraintState],
+                     joints: inout [CID:Host.JointConstraintState], dt: Float) throws -> [CID] {
         var broken = [CID]()
         let world = host.staticCollisionScene?.transform ?? .init(origin:.zero)
         func run(_ i: ID, _ j: ID, _ solve: (inout Endpoint,inout Endpoint) throws -> Void) throws {
@@ -211,6 +317,9 @@ extension SourceSwiftDynamics {
             ($0.creationSequence,$0.constraintID,$0.creation.referenceBodyID,$0.creation.attachedBodyID)
         }
         for s in length.values {
+            links.append((s.creationSequence,s.constraintID,s.creation.reference.bodyID,s.creation.attached.bodyID))
+        }
+        for s in joints.values {
             links.append((s.creationSequence,s.constraintID,s.creation.reference.bodyID,s.creation.attached.bodyID))
         }
         links.sort { $0.sequence < $1.sequence }
@@ -244,6 +353,11 @@ extension SourceSwiftDynamics {
                 try run(c.a,c.b) { a,b in
                     if try Self.weld(&a,&b,state,dt:dt) { broken.append(c.id) }
                 }
+            } else if var state = joints[c.id] {
+                try run(c.a,c.b) { a,b in
+                    if try Self.joint(&a,&b,&state,dt:dt) { broken.append(c.id) }
+                }
+                joints[c.id] = state
             } else if let state = length[c.id] {
                 try run(c.a,c.b) { a,b in
                     if Self.rope(&a,&b,state.creation,dt:dt) { broken.append(c.id) }

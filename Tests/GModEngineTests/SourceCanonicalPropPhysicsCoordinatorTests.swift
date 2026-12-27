@@ -900,7 +900,8 @@ private final class RecordingPhysicsEnvironment: SourcePhysicsEnvironment {
                     by: mutation.mutation
                 )
             case .createFixedConstraint,
-                 .createLengthConstraint:
+                 .createLengthConstraint,
+                 .createJointConstraint:
                 break
             case let .createNoCollideConstraint(creation):
                 guard candidateNoCollideConstraints[creation.constraintID] == nil else {

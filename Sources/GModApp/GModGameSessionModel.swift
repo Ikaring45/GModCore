@@ -587,6 +587,8 @@ final class GModGameSessionModel: ObservableObject {
                 try runtimeFactory.mountedContentData(
                     for: logicalPath,
                     maximumByteCount: maximumByteCount
+                ) ?? GModConstraintSound.fallbackWAV(
+                    for: logicalPath, maximumByteCount: maximumByteCount
                 )
             },
             settingsStore: audioSettingsStore,
@@ -688,7 +690,8 @@ final class GModGameSessionModel: ObservableObject {
                         attestedPropPhysicsManifestURL: attestedPropPhysicsManifestURL,
                         languageCode: languageCode,
                         languagePhrases: languagePhrases,
-                        spawnLocalPlayer: contentPackURL != nil
+                        spawnLocalPlayer: contentPackURL != nil,
+                        useDefaultConstraintSounds: true
                     ),
                     logger: { [weak self] realm, message in
                         // Emit on the Lua worker before the MainActor hop so

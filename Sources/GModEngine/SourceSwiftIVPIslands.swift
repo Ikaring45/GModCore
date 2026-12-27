@@ -211,11 +211,13 @@ extension SourceSwiftDynamics {
             if reach > Self.frictionDistance {
                 // A box struck halfway through the step can in turn
                 // reach a third box outside the original swept bounds.
-                let margin = V(reach,reach,reach)*0.5
+                // Opposing movers can close the sum of their two paths.
+                let margin = V(reach,reach,reach)
                 let extended = boxes.map { SourcePhysicsDynamicBroadphaseEntry(
                     sourceOrder:$0.sourceOrder,minimums:$0.minimums-margin,maximums:$0.maximums+margin,
                     isMovable:true,isDynamic:true) }
                 var edges = [Int:[(Int,Float)]]()
+                var incoming = [Int:[Int]]()
                 for edge in SourcePhysicsDynamicSweepAndPrune.candidates(from:extended).candidatePairs {
                     let i = edge.firstSourceOrder, j = edge.secondSourceOrder
                     guard allowed(free[i],free[j]), allows(free[i],free[j]),
@@ -226,6 +228,14 @@ extension SourceSwiftDynamics {
                     for k in 0..<3 {
                         let d = max(x.minimums[k]-y.maximums[k],y.minimums[k]-x.maximums[k])
                         gap[k] = max(0,d+Self.releaseDistance-Self.tolerance)
+                    }
+                    // Two independent trajectories may arrive at a common
+                    // core even when neither body can reach the other on
+                    // its own. Link the two sweeps before choosing an event.
+                    if gap.length <= travel[i]+travel[j] &&
+                       (a.linearVelocity-b.linearVelocity).dot(b.worldMassCenter-a.worldMassCenter) > 0 {
+                        incoming[i,default:[]].append(j)
+                        incoming[j,default:[]].append(i)
                     }
                     if gap.length <= reach {
                         edges[i,default:[]].append((j,gap.length))
@@ -249,6 +259,9 @@ extension SourceSwiftDynamics {
                         }
                     }
                     if left.count >= 3 { nearby[i] = left.keys.filter { $0 != i } }
+                }
+                for (i,targets) in incoming where targets.count > 1 {
+                    nearby[i] = Array(Set(nearby[i] ?? []).union(targets)).sorted()
                 }
                 var seen = [ID:Set<ID>]()
                 for edge in pending { seen[edge.a,default:[]].insert(edge.b) }
@@ -323,7 +336,7 @@ extension SourceSwiftDynamics {
         let material: SourcePhysicsContactMaterialCoefficients
         var elapsed: Float?
 
-        func contact(_ bodies: [ImpactCore], _ positions: [V]) -> FacePoint? {
+        func contact(_ bodies: [ImpactCore], _ positions: [V], recheck: Bool = true) -> FacePoint? {
             if let f = floor {
                 let p = positions[j] + bodies[j].frame.rotate(f.arm)
                 return FacePoint(position:p,normal:f.normal,distance:p.dot(f.normal)-f.distance)
@@ -335,7 +348,7 @@ extension SourceSwiftDynamics {
             let r = p-positions[other]
             let n = bodies[other].frame.rotate(f.normal)
             if let edge = f.edge {
-                return edge.contact(positions[i],positions[j],bodies[i].frame,bodies[j].frame,axis:n)
+                return edge.contact(positions[i],positions[j],bodies[i].frame,bodies[j].frame,axis:n,recheck:recheck)
             }
             if let v = f.oppositeVertex {
                 let separation = r-bodies[other].frame.rotate(v)
@@ -475,7 +488,10 @@ extension SourceSwiftDynamics {
                     }
                     continue
                 }
-                if info[k] == nil, let point = f.contact(cores,positions) {
+                // IVP_CPBS_NEEDS_RECHECK is cleared when a friction point
+                // is admitted. Its supporting lines can still transmit
+                // impulses during this solve; recheck at the next PSI.
+                if info[k] == nil, let point = f.contact(cores,positions,recheck:false) {
                     // Newly reached cores still use the preceding PSI frame
                     // to express the lever arm until synchronized.
                     func local(_ i: Int) -> V {
@@ -577,7 +593,7 @@ extension SourceSwiftDynamics {
             previous.append(ImpactCore(initial,orientation:p.q))
             centers.append(p.center)
             inertia.append(b.massProperties.principalInertia)
-            let shapes = b.creation.shape.parts.map { Ledge($0,pivot:b.massProperties.massCenterLocal) }
+            let shapes = b.creation.shape.parts.map { Ledge($0,pivot:b.massProperties.massCenterLocal,coupled:true) }
             geometry.append(shapes)
             radii.append(shapes.map { $0.radius }.max() ?? 0)
             vertices.append(shapes.flatMap { $0.points }.sorted {
@@ -746,6 +762,7 @@ extension SourceSwiftDynamics {
         var samplePaths: [Trajectory]?, sampleCores: [ImpactCore]?, sampleContacts: [Support]?
         let tail = dt*(1-Self.sample)
         var sampleLeft = dt
+        var pushedCores = Set<Int>()
         for pass in 0..<32 {
             var event: Event?
             for j in 1..<count {
@@ -763,9 +780,15 @@ extension SourceSwiftDynamics {
                 }
             }
             for (i,j,mat) in pairs {
+                // IVP recalculates events only for cores changed by the
+                // last impulse. Unrelated simultaneous arrivals retain
+                // their queue time, including sub-microsecond ties.
+                let reschedule = (pushedCores.contains(i) || pushedCores.contains(j)) &&
+                    !contacts.contains(where: { $0.i == i && $0.j == j })
                 for a in geometry[i] {
                     for b in geometry[j] {
-                        guard let (t,p) = Self.pairEvent(a,b,paths[i],paths[j],previous:true),
+                        guard let (t,p) = Self.pairEvent(a,b,paths[i],paths[j],previous:true,
+                                                        dt:dt,reschedule:reschedule),
                               t < (event?.fraction ?? 1) else { continue }
                         let ca = centers[i]+paths[i].delta*t, cb = centers[j]+paths[j].delta*t
                         let hit = Self.pairSupport(i,j,p,ca,cb,paths[i].orientation(t),paths[j].orientation(t),[a],[b],mat)
@@ -812,8 +835,12 @@ extension SourceSwiftDynamics {
             hit.elapsed = left
             hit.floor?.elapsed = left
             contacts.insert(hit,at:0)
+            let incoming = cores
             let pushed = Self.propagate(&contacts,remaining:left,cores:&cores,positions:centers,radii:radii,
                                         original:&synchronized,centers:&origins,delayed:&delayed,dt:dt)
+            pushedCores = Set(cores.indices.filter {
+                cores[$0].velocity != incoming[$0].velocity || cores[$0].spin != incoming[$0].spin
+            })
             paths = try flight(left)
             if !pushed { break }
         }
@@ -847,7 +874,7 @@ extension SourceSwiftDynamics {
         }
         let shown = samplePaths?.map { $0.center } ?? centers
         for f in sampleContacts ?? contacts {
-            guard let a = f.pair, let p = f.contact(sampleCores ?? cores,shown) else { continue }
+            guard let a = f.pair, let p = f.contact(sampleCores ?? cores,shown,recheck:false) else { continue }
             let i = ids[f.i-1], j = ids[f.j-1]
             bodies[i]?.ivpFriction[j,default:[]].append(.init(anchor:a,elapsed:f.elapsed,point:p))
             record(i,j,p)
