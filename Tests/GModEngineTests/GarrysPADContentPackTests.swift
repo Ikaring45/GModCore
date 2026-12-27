@@ -480,7 +480,7 @@ final class GarrysPADContentPackTests: XCTestCase {
         }
 
         let top = try XCTUnwrap(
-            resolver.resolveWater(named: "gm_construct/water_13")
+            resolver.resolveWater(named: "gm_construct/water_13", mipPolicy: .authoredChain)
         )
         XCTAssertEqual(top.isAboveWater, true)
         XCTAssertEqual(top.fogEnabled, true)
@@ -498,17 +498,24 @@ final class GarrysPADContentPackTests: XCTestCase {
             },
             "the retained surface-bitmap adapter must not alter this normal map"
         )
-        XCTAssertEqual(
-            top.bumpTexture?.status,
-            .unsupportedImageFormat(.uv88)
-        )
-        XCTAssertNil(top.bumpTexture?.rgbaBytes)
+        let duDv = try XCTUnwrap(top.duDvTexture)
+        XCTAssertEqual(duDv, top.bumpTexture)
+        XCTAssertEqual(duDv.status, .decoded)
+        XCTAssertEqual(duDv.imageFormat, .uv88)
+        XCTAssertEqual(duDv.logicalPath, "materials/gm_construct/water_13_dudv.vtf")
+        XCTAssertEqual(duDv.mipImages.map(\.width), [256, 128, 64, 32, 16, 8, 4, 2, 1])
+        XCTAssertEqual(duDv.mipImages.map(\.height), duDv.mipImages.map(\.width))
+        XCTAssertEqual(Array(try XCTUnwrap(duDv.rgbaBytes).prefix(4)), [129, 122, 0, 255])
+        XCTAssertEqual(top.normalTexture?.mipImages.count, 9)
+        XCTAssertFalse(top.usesDX80DuDv)
+        XCTAssertEqual(top.scroll1, SIMD3<Float>(0.01, 0.01, 0.05))
+        XCTAssertEqual(top.scroll2, SIMD3<Float>(-0.025, 0.025, 0.075))
         XCTAssertEqual(top.textureScroll?.targetVariable.lowercased(), "$bumptransform")
         XCTAssertEqual(top.textureScroll?.rate, 0.02)
         XCTAssertEqual(top.textureScroll?.angleDegrees, 25)
 
         let beneath = try XCTUnwrap(
-            resolver.resolveWater(named: "gm_construct/water_13_beneath")
+            resolver.resolveWater(named: "gm_construct/water_13_beneath", mipPolicy: .authoredChain)
         )
         XCTAssertEqual(beneath.isAboveWater, false)
         XCTAssertEqual(beneath.fogColor, [24, 64, 72])
@@ -517,10 +524,10 @@ final class GarrysPADContentPackTests: XCTestCase {
         XCTAssertNil(beneath.reflectionAmount)
         XCTAssertEqual(beneath.refractionAmount, 1)
         XCTAssertEqual(beneath.normalTexture?.status, .decoded)
-        XCTAssertEqual(
-            beneath.bumpTexture?.status,
-            .unsupportedImageFormat(.uv88)
-        )
+        XCTAssertEqual(beneath.duDvTexture, duDv)
+        XCTAssertEqual(beneath.bumpTexture, duDv)
+        XCTAssertEqual(beneath.scroll1, top.scroll1)
+        XCTAssertEqual(beneath.scroll2, top.scroll2)
         XCTAssertEqual(
             beneath.textureScroll?.targetVariable.lowercased(),
             "$bumptransform"

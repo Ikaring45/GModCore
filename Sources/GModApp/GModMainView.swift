@@ -339,6 +339,7 @@ public struct GModMainView: View {
                         firstPersonViewModelScene:
                             game.firstPersonViewModelScene,
                         surfaceScene: game.surfaceScene,
+                        cameraCapture: game.cameraCapture,
                         preferredFramesPerSecond:
                             inputVideoSettings.preferredFramesPerSecond,
                         onFrame: { [frameTarget] request in

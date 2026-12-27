@@ -63,6 +63,18 @@ public final class GMLuaRuntime {
     /// `jpeg` command, exposed for the app renderer to drain at a frame boundary.
     public internal(set) var cameraCaptureRequests:
         SourceCanonicalCameraCaptureRequestState?
+    private(set) var cameraMouseInput: (player: Int, delta: SIMD2<Float>)?
+
+    /// Scope a touch sample to the current SERVER command. The camera SWEP
+    /// owns zoom, roll, clamping and reload through its ordinary Tick hook.
+    public func withCameraMouseDelta<T>(
+        _ delta: SIMD2<Float>, playerIndex: Int, _ body: () throws -> T
+    ) rethrows -> T {
+        let previous = cameraMouseInput
+        cameraMouseInput = delta.x.isFinite && delta.y.isFinite ? (playerIndex, delta) : nil
+        defer { cameraMouseInput = previous }
+        return try body()
+    }
     public private(set) var systemTimeSource: (any GMLuaSystemTimeSource)?
     private var realTimeSnapshot: Double = 0
 

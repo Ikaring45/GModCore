@@ -108,7 +108,7 @@ public enum SourceWaterDuDvDecodeError: Error, Sendable, Equatable {
 /// Water-only decoder for Source's `IMAGE_FORMAT_UV88` displacement maps.
 ///
 /// Generic VTF decoding intentionally continues to reject UV88: its two
-/// biased vector components are not a colour image and must not be presented
+/// signed vector components are not a colour image and must not be presented
 /// as a tangent-space normal. The Metal Water shader consumes only R/G from
 /// this RGBA8 transport image and reconstructs the signed DuDv offset there.
 public enum SourceWaterDuDvTextureDecoder {
@@ -172,8 +172,11 @@ public enum SourceWaterDuDvTextureDecoder {
             data.withUnsafeBytes { rawInput in
                 let input = rawInput.bindMemory(to: UInt8.self)
                 for pixel in 0..<pixels.partialValue {
-                    output[pixel * 4] = input[pixel * 2]
-                    output[pixel * 4 + 1] = input[pixel * 2 + 1]
+                    // Source writes signed bytes for D3DFMT_V8U8. Bias before
+                    // filtering so -1 and +1 interpolate through 0. Both -128
+                    // and -127 encode SNORM -1. The shader uses (byte-128)/127.
+                    output[pixel * 4] = max(1, input[pixel * 2] ^ 0x80)
+                    output[pixel * 4 + 1] = max(1, input[pixel * 2 + 1] ^ 0x80)
                     // B/A are transport lanes only. DuDv never enters the
                     // tangent-normal path, so no synthetic Z is implied.
                     output[pixel * 4 + 2] = 0

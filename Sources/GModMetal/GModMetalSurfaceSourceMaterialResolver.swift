@@ -437,21 +437,6 @@ public final class GModMetalSurfaceSourceMaterialResolver:
         }
         let decodedNormalBitmap = try bitmap(material.normalTexture)
         let decodedDuDvBitmap = try bitmap(material.duDvTexture)
-        let distortionBitmap: GModMetalSurfaceBitmap?
-        let distortionEncoding: GModMetalWaterDistortionEncoding
-        if let decodedNormalBitmap {
-            // Native Water consumes `$normalmap`; `$dudvmap` remains a
-            // compatibility path only when no decoded normal is available.
-            distortionBitmap = decodedNormalBitmap
-            distortionEncoding = .tangentSpaceNormal
-        } else if let decodedDuDvBitmap {
-            distortionBitmap = decodedDuDvBitmap
-            distortionEncoding = .duDvRG
-        } else {
-            distortionBitmap = nil
-            distortionEncoding = .none
-        }
-
         let unsupportedBumpTextureFormat: String?
         if case let .unsupportedImageFormat(format)? = material.bumpTexture?.status {
             unsupportedBumpTextureFormat = String(describing: format)
@@ -499,6 +484,18 @@ public final class GModMetalSurfaceSourceMaterialResolver:
             ) == .orderedSame
             return isWaterNormalTransform || isDuDvTransform ? scroll : nil
         }
+        let overlay = try material.underwaterOverlay.map { value in
+            GModMetalWaterOverlay(
+                materialPath: value.materialPath,
+                normalBitmap: try bitmap(value.normalTexture),
+                duDvBitmap: try bitmap(value.duDvTexture),
+                usesSignedDuDv: value.duDvTexture?.imageFormat == .uv88,
+                refractionAmount: value.refractionAmount,
+                blurAmount: min(1, max(0, value.blurAmount)),
+                textureScrollRate: value.textureScroll?.rate ?? 0,
+                textureScrollAngleDegrees: value.textureScroll?.angleDegrees ?? 0
+            )
+        }
         return GModMetalWorldWaterMaterial(
             resourceIdentifier: material.materialPath,
             isAboveWater: isAboveWater,
@@ -512,7 +509,7 @@ public final class GModMetalSurfaceSourceMaterialResolver:
             fogEnd: material.fogEnd,
             reflectionAmount: material.reflectionAmount,
             refractionAmount: material.refractionAmount,
-            normalBitmap: distortionBitmap,
+            normalBitmap: decodedNormalBitmap,
             textureScrollRate: textureScroll?.rate,
             textureScrollAngleDegrees: textureScroll?.angleDegrees,
             unsupportedBumpTextureFormat: unsupportedBumpTextureFormat,
@@ -527,8 +524,13 @@ public final class GModMetalSurfaceSourceMaterialResolver:
                     SourceWaterShaderContract.refractionRenderTargetName
             ),
             reflectionEntityMode: reflectionEntityMode,
-            distortionEncoding: distortionEncoding,
-            unsupportedDuDvTextureFormat: unsupportedDuDvTextureFormat
+            unsupportedDuDvTextureFormat: unsupportedDuDvTextureFormat,
+            duDvBitmap: decodedDuDvBitmap,
+            usesSignedDuDv: material.duDvTexture?.imageFormat == .uv88,
+            usesDX80DuDv: material.usesDX80DuDv,
+            scroll1: material.scroll1,
+            scroll2: material.scroll2,
+            underwaterOverlay: overlay
         )
     }
 

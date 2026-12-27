@@ -27,6 +27,8 @@ public enum GModFirstPersonViewModelProjectionStatus: Sendable, Equatable {
     case unavailableInvalidActiveWeapon(SourceCanonicalEntityIdentity)
     case unavailableDefinition(className: String, reason: String)
     case unavailableNoViewModel(className: String)
+    /// An animation rig without drawable Studio body parts.
+    case animationOnly(model: SourceEntityModelReference)
     /// A decoded resource without any render geometry is not a GPU mesh.
     /// Keep the authored model diagnostic; do not substitute another model.
     case unavailableEmptyGeometry(model: SourceEntityModelReference)
@@ -297,7 +299,10 @@ private extension GModFirstPersonViewModelSceneProjector {
                     definition.viewModelFieldOfViewDegrees
                 )
         }
-        guard let viewModel = definition.viewModel else {
+        guard let viewModel = definition.drawableViewModel else {
+            if let rig = definition.viewModel {
+                return Candidate(projection: nil, status: .animationOnly(model: rig))
+            }
             return Candidate(
                 projection: nil,
                 status: .unavailableNoViewModel(className: weapon.className)

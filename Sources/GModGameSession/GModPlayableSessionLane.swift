@@ -118,6 +118,8 @@ public struct GModPlayableHostFrameReport: Sendable, Equatable {
     /// this value changes, rather than sorted and copied every display frame.
     public let canonicalEntityCursor: SourceEntityReplicationCursor?
     public let worldHorizontalFieldOfViewDegrees: Float
+    public let cameraView: GModCameraWeaponView?
+    public let cameraCaptureRequests: [SourceCanonicalCameraCaptureRequest]
 
     public init(
         fixedTicks: [GModPlayableFixedTickReport],
@@ -132,7 +134,9 @@ public struct GModPlayableHostFrameReport: Sendable, Equatable {
         playerWalkState: SourceWorldWalkState,
         canonicalEntityCursor: SourceEntityReplicationCursor?,
         worldHorizontalFieldOfViewDegrees: Float =
-            GModPlayableWorldFieldOfView.defaultHorizontalDegrees
+            GModPlayableWorldFieldOfView.defaultHorizontalDegrees,
+        cameraView: GModCameraWeaponView? = nil,
+        cameraCaptureRequests: [SourceCanonicalCameraCaptureRequest] = []
     ) {
         self.fixedTicks = fixedTicks
         self.inputButtons = inputButtons
@@ -144,6 +148,8 @@ public struct GModPlayableHostFrameReport: Sendable, Equatable {
         self.viewportChanged = viewportChanged
         self.playerWalkState = playerWalkState
         self.canonicalEntityCursor = canonicalEntityCursor
+        self.cameraView = cameraView
+        self.cameraCaptureRequests = cameraCaptureRequests
         self.worldHorizontalFieldOfViewDegrees =
             worldHorizontalFieldOfViewDegrees
     }
@@ -342,6 +348,7 @@ public actor GModPlayableSessionLane {
         renderClientVGUIFrame: Bool = false,
         viewport: GMLuaViewportSize? = nil,
         movementInput: GModPlayableMovementInput = .idle,
+        cameraMouseDelta: SIMD2<Float> = .zero,
         expectedGeneration: UInt64? = nil,
         expectedInputEpoch: UInt64? = nil,
         maximumDeliveries: Int = 10_000
@@ -380,14 +387,20 @@ public actor GModPlayableSessionLane {
             )
         } else {
             for tickIndex in 0..<fixedTickCount {
-                fixedTicks.append(
+                // Touch deltas are accumulated, not held across catch-up ticks.
+                let delta = tickIndex == 0 && movementInput.buttons.contains(.attack2)
+                    && session.clientCameraView != nil ? cameraMouseDelta : .zero
+                let tick = try session.serverRuntime.withCameraMouseDelta(
+                    delta, playerIndex: session.configuration.playerEntityIndex
+                ) {
                     try session.runFixedTick(
                         movementInput: movementInput.fixedTickInput(
                             at: tickIndex
                         ),
                         maximumDeliveries: maximumDeliveries
                     )
-                )
+                }
+                fixedTicks.append(tick)
             }
             inputButtons = fixedTicks[fixedTicks.count - 1].inputButtons
         }
@@ -416,7 +429,9 @@ public actor GModPlayableSessionLane {
             playerWalkState: session.playerWalkState,
             canonicalEntityCursor: session.clientCanonicalEntityReplicationCursor,
             worldHorizontalFieldOfViewDegrees:
-                session.clientWorldHorizontalFieldOfViewDegrees
+                session.clientWorldHorizontalFieldOfViewDegrees,
+            cameraView: session.clientCameraView,
+            cameraCaptureRequests: session.clientRuntime.cameraCaptureRequests?.drain() ?? []
         )
     }
 

@@ -265,9 +265,12 @@ final class GModMetalWaterSourceContractTests: XCTestCase {
         )
 
         XCTAssertEqual(water.distortionEncoding, .duDvRG)
+        XCTAssertNil(water.normalBitmap)
+        XCTAssertTrue(water.usesSignedDuDv)
+        XCTAssertEqual(water.shaderDistortionMode, 3)
         XCTAssertEqual(
-            water.normalBitmap?.premultipliedRGBA8,
-            Data([16, 240, 0, 255])
+            water.duDvBitmap?.premultipliedRGBA8,
+            Data([144, 112, 0, 255])
         )
         XCTAssertEqual(
             water.reflectionTextureBinding,

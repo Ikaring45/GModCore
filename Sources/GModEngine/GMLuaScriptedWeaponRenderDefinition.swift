@@ -11,6 +11,18 @@ public struct GMLuaScriptedWeaponRenderDefinition: Sendable, Equatable {
     public let viewModelFieldOfViewDegrees: Float
     public let useHands: Bool
 
+    /// The stock camera's c_arms_animations.mdl carries sequences and bones
+    /// but zero Studio body parts. Preserve the SWEP's authored model for
+    /// animation while skipping mesh and hands passes for its clear view.
+    public var drawableViewModel: SourceEntityModelReference? {
+        if className == "gmod_camera",
+           viewModel?.path.replacingOccurrences(of: "\\", with: "/").lowercased()
+            == "models/weapons/c_arms_animations.mdl" {
+            return nil
+        }
+        return viewModel
+    }
+
     public init(
         className: String,
         viewModel: SourceEntityModelReference?,

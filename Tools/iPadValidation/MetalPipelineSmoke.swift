@@ -24,9 +24,10 @@ enum MetalPipelineSmoke {
             guard let commandQueue = device.makeCommandQueue() else {
                 throw SmokeError.commandQueueCreationFailed
             }
-            _ = commandQueue
+
 
             let library = try device.makeLibrary(source: shaderSource, options: nil)
+            try checkWaterPixels(device: device, queue: commandQueue, library: library)
             let worldVertex = try function(named: "worldVertexMain", in: library)
             let dynamicEntityVertex = try function(
                 named: "dynamicEntityVertexMain",
@@ -314,11 +315,85 @@ enum MetalPipelineSmoke {
         case straightAdditive
     }
 
+    /// Render the production Refract pass. Compare against its own unwarped
+    /// output so the test remains independent of the display transfer curve.
+    private static func checkWaterPixels(
+        device: MTLDevice, queue: MTLCommandQueue, library: MTLLibrary
+    ) throws {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = try function(named: "worldSceneCopyVertexMain", in: library)
+        descriptor.fragmentFunction = try function(named: "worldSceneCopyFragmentMain", in: library)
+        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+        let pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm, width: 16, height: 4, mipmapped: false
+        )
+        desc.storageMode = device.hasUnifiedMemory ? .shared : .managed
+        desc.usage = .shaderRead
+        guard let color = device.makeTexture(descriptor: desc),
+              let normal = device.makeTexture(descriptor: desc) else { throw SmokeError.waterPixels }
+        desc.pixelFormat = .bgra8Unorm
+        desc.usage = .renderTarget
+        guard let target = device.makeTexture(descriptor: desc) else { throw SmokeError.waterPixels }
+        let area = MTLRegionMake2D(0, 0, 16, 4)
+        var row = [UInt8]()
+        for x in 0..<16 { row += [UInt8(16 * x), 0, 0, 255] }
+        let gradient = Array(repeating: row, count: 4).flatMap { $0 }
+        gradient.withUnsafeBytes {
+            color.replace(region: area, mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: 64)
+        }
+        func render(_ u: UInt8, _ mode: Float) throws -> [Int] {
+            let pixel: [UInt8] = [u, 128, 0, 255]
+            let offsets = Array(repeating: pixel, count: 64).flatMap { $0 }
+            offsets.withUnsafeBytes {
+                normal.replace(region: area, mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: 64)
+            }
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = target
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].storeAction = .store
+            guard let command = queue.makeCommandBuffer(),
+                  let encoder = command.makeRenderCommandEncoder(descriptor: pass) else {
+                throw SmokeError.waterPixels
+            }
+            var warp = SIMD4<Float>(0, 0, 0.125, mode)
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setFragmentBytes(&warp, length: MemoryLayout<SIMD4<Float>>.stride, index: 2)
+            encoder.setFragmentTexture(color, index: 2)
+            encoder.setFragmentTexture(normal, index: 4)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            encoder.endEncoding()
+            if target.storageMode == .managed {
+                guard let sync = command.makeBlitCommandEncoder() else { throw SmokeError.waterPixels }
+                sync.synchronize(resource: target)
+                sync.endEncoding()
+            }
+            command.commit()
+            command.waitUntilCompleted()
+            guard command.status == .completed else { throw SmokeError.waterPixels }
+            var bytes = [UInt8](repeating: 0, count: 256)
+            bytes.withUnsafeMutableBytes {
+                target.getBytes($0.baseAddress!, bytesPerRow: 64, from: area, mipmapLevel: 0)
+            }
+            return (0..<16).map { Int(bytes[64 + $0 * 4 + 2]) }
+        }
+        let reference = try render(128, 0)
+        guard reference[10] > reference[6],
+              try render(128, 3) == reference,
+              abs(try render(1, 3)[8] - reference[6]) <= 2,
+              abs(try render(255, 3)[8] - reference[10]) <= 2,
+              abs(try render(255, 5)[8] - reference[10]) <= 2 else {
+            throw SmokeError.waterPixels
+        }
+        print("Water pixel readback passed for neutral, negative, positive UV88 and blurred normal")
+    }
+
     private static func writeStandardError(_ message: String) {
         FileHandle.standardError.write(Data(message.utf8))
     }
 
     private enum SmokeError: Error, CustomStringConvertible {
+        case waterPixels
         case invalidArguments
         case commandQueueCreationFailed
         case missingFunction(String)
@@ -326,6 +401,7 @@ enum MetalPipelineSmoke {
 
         var description: String {
             switch self {
+            case .waterPixels: return "Refract GPU readback failed"
             case .invalidArguments:
                 return "expected the extracted Metal source path"
             case .commandQueueCreationFailed:

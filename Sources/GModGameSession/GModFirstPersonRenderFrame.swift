@@ -13,7 +13,7 @@ public struct GModFirstPersonRenderFrame: Sendable, Equatable {
     public let animation: SourceCanonicalWeaponRuntimeState?
     public let viewModel: GModFirstPersonViewModelSceneSnapshot?
     public let hands: GModFirstPersonHandsSceneSnapshot?
-    public var handsEnabled: Bool { definition?.useHands == true && definition?.viewModel != nil }
+    public var handsEnabled: Bool { definition?.useHands == true && definition?.drawableViewModel != nil }
 
     /// Uses the same immutable CLIENT observation as the selected viewmodel.
     /// Missing authored sequence timing is not replaced with a guessed frame.
@@ -43,7 +43,7 @@ extension GModPlayableSession {
         }
         let definition = try weapon.map { try clientRuntime.scriptedWeaponRenderDefinition(className: $0.className) }
         let viewModel = try clientFirstPersonViewModelScene(ifChangedFrom: nil)
-        let hands = definition?.useHands == true && definition?.viewModel != nil
+        let hands = definition?.useHands == true && definition?.drawableViewModel != nil
             ? try clientFirstPersonHandsScene(ifChangedFrom: nil) : nil
         return GModFirstPersonRenderFrame(cursor: cursor, activeWeapon: weapon?.identity,
             definition: definition, animation: weapon?.weaponRuntime, viewModel: viewModel, hands: hands)

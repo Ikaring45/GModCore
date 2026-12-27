@@ -74,6 +74,7 @@ public struct GModMetalView:
     private let surfaceScene: GModMetalSurfaceScene?
     private let preferredFramesPerSecond: Int
     private let transparentBackground: Bool
+    private let cameraCapture: GModCameraCapture?
     private let onFrame: @Sendable (GModMetalFrameRequest) -> Void
     private let onWorldFrameEvent: @Sendable (GModMetalWorldFrameEvent) -> Void
     private let onWorldFramePresented: @Sendable (String) -> Void
@@ -86,6 +87,7 @@ public struct GModMetalView:
         firstPersonViewModelScene:
             GModMetalFirstPersonViewModelScene? = nil,
         surfaceScene: GModMetalSurfaceScene? = nil,
+        cameraCapture: GModCameraCapture? = nil,
         preferredFramesPerSecond: Int = 120,
         transparentBackground: Bool = false,
         onFrame: @escaping @Sendable (GModMetalFrameRequest) -> Void = { _ in },
@@ -101,6 +103,7 @@ public struct GModMetalView:
         self.surfaceScene = surfaceScene
         self.preferredFramesPerSecond = preferredFramesPerSecond <= 60 ? 60 : 120
         self.transparentBackground = transparentBackground
+        self.cameraCapture = cameraCapture
         self.onFrame = onFrame
         self.onWorldFrameEvent = onWorldFrameEvent
         self.onWorldFramePresented = onWorldFramePresented
@@ -116,6 +119,7 @@ public struct GModMetalView:
             dynamics: dynamics,
             firstPersonViewModelScene: firstPersonViewModelScene,
             surfaceScene: surfaceScene,
+            cameraCapture: cameraCapture,
             onFrame: onFrame,
             onWorldFrameEvent: onWorldFrameEvent,
             onWorldFramePresented: onWorldFramePresented
@@ -157,6 +161,7 @@ public struct GModMetalView:
         let depthPixelFormat: MTLPixelFormat =
             .depth32Float
 
+        if cameraCapture != nil { view.framebufferOnly = false }
         view.colorPixelFormat =
             colorPixelFormat
 
@@ -577,7 +582,10 @@ public struct GModMetalView:
             let cameraEyeAndTargetFlags: SIMD4<Float>
             /// Authored fog start/end, above-water bit, enabled bit.
             let fogStartEndAboveAndEnabled: SIMD4<Float>
-            /// Camera forward and distortion encoding (normal=1, DuDv=2).
+            /// Source Water_vs20 extra coordinates use the original UVs.
+            let extraNormalScrollRates: SIMD4<Float>
+            /// 0 solid, 1 normal, 2/3 DuDv, 4/5 DX80 normal + DuDv.
+            /// Modes 3 and 5 use Source's signed V8U8 encoding.
             let cameraForwardAndDistortionEncoding: SIMD4<Float>
         }
 
@@ -1040,6 +1048,7 @@ public struct GModMetalView:
             PendingFirstPersonViewModelScene?
 
         /// Accessed only by MTKView's serialized draw callback.
+        private let cameraCapture: GModCameraCapture?
         private var activeWorldScene:
             GModMetalWorldScene?
 
@@ -1215,12 +1224,14 @@ public struct GModMetalView:
             firstPersonViewModelScene:
                 GModMetalFirstPersonViewModelScene? = nil,
             surfaceScene: GModMetalSurfaceScene? = nil,
+            cameraCapture: GModCameraCapture? = nil,
             onFrame: @escaping @Sendable (GModMetalFrameRequest) -> Void,
             onWorldFrameEvent: @escaping @Sendable
                 (GModMetalWorldFrameEvent) -> Void,
             onWorldFramePresented: @escaping @Sendable (String) -> Void
         ) {
             statsSink = StatsSink(stats: stats)
+            self.cameraCapture = cameraCapture
             self.onFrame = onFrame
             worldFramePresentationSink = WorldFramePresentationSink(
                 eventCallback: onWorldFrameEvent,
@@ -2876,7 +2887,9 @@ public struct GModMetalView:
                         material.fogStart?.isFinite ?? true,
                         material.fogEnd?.isFinite ?? true,
                         material.textureScrollRate?.isFinite ?? true,
-                        material.textureScrollAngleDegrees?.isFinite ?? true else {
+                        material.textureScrollAngleDegrees?.isFinite ?? true,
+                        material.scroll1.map({ $0.x.isFinite && $0.y.isFinite }) ?? true,
+                        material.scroll2.map({ $0.x.isFinite && $0.y.isFinite }) ?? true else {
                             throw WorldSceneError.invalidWaterMaterialRange(index: index)
                         }
                     }
@@ -3077,11 +3090,14 @@ public struct GModMetalView:
                        surface: surface,
                        cameraZ: waterCameraZ
                    ),
-                   let normalBitmap = material.normalBitmap {
+                   let normalBitmap = material.primaryBitmap {
                     required[Self.worldTextureKey(
                         for: normalBitmap,
                         isSRGB: false
                     )] = normalBitmap
+                    if let offset = material.secondSamplerBitmap {
+                        required[Self.worldTextureKey(for: offset, isSRGB: false)] = offset
+                    }
                 }
             }
             if GModMetalSkyVisibilityRenderContract.draws2D(
@@ -3899,9 +3915,28 @@ public struct GModMetalView:
                 foregroundEncoder.setRenderPipelineState(worldSceneCopyPipeline)
                 foregroundEncoder.setDepthStencilState(surfaceDepthState)
                 foregroundEncoder.setCullMode(.none)
-                foregroundEncoder.setFragmentTexture(linearScene,index:2)
-                foregroundEncoder.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:3)
-                foregroundEncoder.setFragmentTexture(nil,index:2)
+                // The underwater Refract pass samples the linear scene before
+                // the viewmodel, VGUI and the host's touch controls are drawn.
+                var warp = SIMD4<Float>.zero
+                var overlayTexture = linearScene
+                if eyeIsBelowPlannedWater, let scene = worldPair?.scene,
+                   let overlay = scene.underwaterOverlay(at: scene.cameraEye),
+                   let bitmap = overlay.bitmap,
+                   let texture = worldTexture(for: bitmap, device: device,
+                                              uploadBudget: &worldUploadBudget, isSRGB: false) {
+                    let angle = overlay.textureScrollAngleDegrees * .pi / 180
+                    let phase = scene.sourceFixedTime * overlay.textureScrollRate
+                    let mode: Float = overlay.normalBitmap != nil ? 1 : (overlay.usesSignedDuDv ? 3 : 2)
+                    warp = SIMD4(cos(angle) * phase, sin(angle) * phase,
+                                 overlay.refractionAmount, mode + Float(overlay.blurAmount * 4))
+                    overlayTexture = texture
+                }
+                foregroundEncoder.setFragmentBytes(&warp, length: MemoryLayout<SIMD4<Float>>.stride, index: 2)
+                foregroundEncoder.setFragmentTexture(linearScene, index: 2)
+                foregroundEncoder.setFragmentTexture(overlayTexture, index: 4)
+                foregroundEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                foregroundEncoder.setFragmentTexture(nil, index: 4)
+                foregroundEncoder.setFragmentTexture(nil, index: 2)
             }
             if let viewModel = activeFirstPersonViewModelScene {
                 drawFirstPersonViewModel(
@@ -3931,6 +3966,9 @@ public struct GModMetalView:
                 lastSurfaceDroppedDrawCount = 0
             }
             foregroundEncoder.endEncoding()
+            if worldPair != nil {
+                cameraCapture?.encodeIfNeeded(texture: drawable.texture, commandBuffer: commandBuffer)
+            }
 
             if let encodedWorldIdentifier,
                worldFramePresentationSink.reserve(encodedWorldIdentifier) {
@@ -4290,11 +4328,10 @@ public struct GModMetalView:
                         material.isAboveWater ? 1 : 0,
                         hasValidWaterFog ? 1 : 0
                     ),
+                    extraNormalScrollRates: material.extraNormalScrollRates,
                     cameraForwardAndDistortionEncoding: SIMD4<Float>(
                         metalCameraForward,
-                        material.distortionEncoding == .duDvRG ? 2 :
-                            material.distortionEncoding == .tangentSpaceNormal
-                                ? 1 : 0
+                        material.shaderDistortionMode
                     )
                 )
                 withUnsafeBytes(of: &uniforms) { bytes in
@@ -4305,7 +4342,7 @@ public struct GModMetalView:
                         index: 2
                     )
                 }
-                if let normalBitmap = material.normalBitmap,
+                if let normalBitmap = material.primaryBitmap,
                    let normalTexture = worldTexture(
                     for: normalBitmap,
                     device: device,
@@ -4931,11 +4968,10 @@ public struct GModMetalView:
                         material.isAboveWater ? 1 : 0,
                         hasValidWaterFog ? 1 : 0
                     ),
+                    extraNormalScrollRates: material.extraNormalScrollRates,
                     cameraForwardAndDistortionEncoding: SIMD4<Float>(
                         metalCameraForward,
-                        material.distortionEncoding == .duDvRG ? 2 :
-                            material.distortionEncoding == .tangentSpaceNormal
-                                ? 1 : 0
+                        material.shaderDistortionMode
                     )
                 )
                 withUnsafeBytes(of: &uniforms) { bytes in
@@ -4947,7 +4983,7 @@ public struct GModMetalView:
                     )
                 }
 
-                if let normalBitmap = material.normalBitmap {
+                if let normalBitmap = material.primaryBitmap {
                     if let normalTexture = worldTexture(
                         for: normalBitmap,
                         device: device,
@@ -5150,11 +5186,10 @@ public struct GModMetalView:
                         material.isAboveWater ? 1 : 0,
                         hasRenderableWaterFog ? 1 : 0
                     ),
+                    extraNormalScrollRates: material.extraNormalScrollRates,
                     cameraForwardAndDistortionEncoding: SIMD4<Float>(
                         scene.metalCameraForward,
-                        material.distortionEncoding == .duDvRG ? 2 :
-                            material.distortionEncoding == .tangentSpaceNormal
-                                ? 1 : 0
+                        material.shaderDistortionMode
                     )
                 )
                 withUnsafeBytes(of: &waterUniforms) { bytes in
@@ -5166,15 +5201,26 @@ public struct GModMetalView:
                     )
                 }
 
-                if let normalBitmap = material.normalBitmap {
-                    if let normalTexture = worldTexture(
-                        for: normalBitmap,
-                        device: device,
-                        uploadBudget: &uploadBudget,
-                        isSRGB: false
-                    ) {
+                if let normalBitmap = material.primaryBitmap {
+                    let secondary = material.secondSamplerBitmap
+                    let offsetTexture = secondary.flatMap { bitmap in
+                        worldTexture(for: bitmap, device: device, uploadBudget: &uploadBudget, isSRGB: false)
+                    }
+                    if secondary == nil || offsetTexture != nil,
+                       let normalTexture = worldTexture(
+                            for: normalBitmap, device: device, uploadBudget: &uploadBudget, isSRGB: false
+                       ) {
                         encoder.setRenderPipelineState(normalPipeline)
                         encoder.setFragmentTexture(normalTexture, index: 0)
+                        // Bind a valid texture in both slots even with dynamic branching.
+                        encoder.setFragmentTexture(offsetTexture ?? normalTexture, index: 4)
+                        let offsetSampler = secondary.flatMap {
+                            samplerStateForWorldTexture(
+                                for: GModMetalWorldSamplerConfiguration(bitmap: $0, renderLayer: range.renderLayer),
+                                device: device
+                            )
+                        }
+                        encoder.setFragmentSamplerState(offsetSampler ?? worldSampler, index: 1)
                         let configuration = GModMetalWorldSamplerConfiguration(
                             bitmap: normalBitmap,
                             renderLayer: range.renderLayer
@@ -7495,6 +7541,7 @@ public struct GModMetalView:
             float4 sourceAmountsAndViewport;
             float4 cameraEyeAndTargetFlags;
             float4 fogStartEndAboveAndEnabled;
+            float4 extraNormalScrollRates;
             float4 cameraForwardAndDistortionEncoding;
         };
 
@@ -9167,19 +9214,38 @@ public struct GModMetalView:
 
         fragment float4 worldSceneCopyFragmentMain(
             WorldSceneCopyVertexOutput input [[stage_in]],
-            texture2d<float> sceneColor [[texture(2)]]
+            texture2d<float> sceneColor [[texture(2)]],
+            texture2d<float> warpMap [[texture(4)]],
+            constant float4 &warp [[buffer(2)]]
         )
         {
-            constexpr sampler sceneSampler(
-                coord::normalized,
-                address::clamp_to_edge,
-                filter::linear
-            );
-            float2 size = float2(
-                sceneColor.get_width(),
-                sceneColor.get_height()
-            );
-            float4 scene = sceneColor.sample(sceneSampler, input.position.xy / size);
+            constexpr sampler sceneSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+            constexpr sampler bumpSampler(coord::normalized, address::repeat, filter::linear, mip_filter::linear);
+            float2 size = float2(sceneColor.get_width(), sceneColor.get_height());
+            float2 uv = input.position.xy / size;
+            uint mode = uint(warp.w) & 3u;
+            float4 scene = sceneColor.sample(sceneSampler, uv);
+            if (mode != 0u)
+            {
+                float4 n = warpMap.sample(bumpSampler, uv + warp.xy);
+                float2 shift = mode == 3u
+                    ? max((n.rg * 255.0 - 128.0) / 127.0, float2(-1.0))
+                    : n.rg * 2.0 - 1.0;
+                float strength = mode == 1u ? n.a : 1.0;
+                float2 p = uv + shift * (strength * warp.z);
+                float3 warped;
+                if (warp.w >= 4.0)
+                {
+                    // Refract DX9 BLUR=1: four bilinear taps cover the 3x3 kernel.
+                    float2 d = float2(-0.5, 1.0) / 512.0;
+                    warped = (4.0 * sceneColor.sample(sceneSampler, p + d.xx).rgb +
+                              2.0 * sceneColor.sample(sceneSampler, p + d.yx).rgb +
+                              2.0 * sceneColor.sample(sceneSampler, p + d.xy).rgb +
+                                    sceneColor.sample(sceneSampler, p + d.yy).rgb) / 9.0;
+                }
+                else { warped = sceneColor.sample(sceneSampler, p).rgb; }
+                scene.rgb = mix(scene.rgb, warped, strength);
+            }
             return gmodWorldOutput(scene.rgb, scene.a);
         }
 
@@ -9354,6 +9420,8 @@ public struct GModMetalView:
             WorldVertexOutput input [[stage_in]],
             constant WorldWaterUniforms &water [[buffer(2)]],
             texture2d<float> normalTexture [[texture(0)]],
+            texture2d<float> uvTexture [[texture(4)]],
+            sampler uvSampler [[sampler(1)]],
             sampler normalSampler [[sampler(0)]],
             texture2d<float> refractionColor [[texture(2)]],
             texture2d<float> reflectionColor [[texture(3)]]
@@ -9363,42 +9431,34 @@ public struct GModMetalView:
             float rate = water.scrollDirectionRateAndTime.z;
             float sourceTime = water.scrollDirectionRateAndTime.w;
             float2 animatedUV = input.uv + direction * rate * sourceTime;
-            float4 normalSample = normalTexture.sample(
-                normalSampler,
-                animatedUV
-            );
-            uint distortionEncoding = uint(max(
-                water.cameraForwardAndDistortionEncoding.w,
-                0.0
-            ) + 0.5);
-            if (distortionEncoding == 2u)
+            uint mode = uint(max(water.cameraForwardAndDistortionEncoding.w, 0.0) + 0.5);
+            float4 texel = normalTexture.sample(normalSampler, animatedUV);
+            float4 rates = water.extraNormalScrollRates;
+            if (mode == 1u && abs(rates.x) > 0.0)
             {
-                // UV88/RG is a signed displacement field only. Fresnel keeps
-                // the geometric water normal instead of treating DuDv as a
-                // fabricated tangent-space normal.
-                return gmodWaterRenderTargetComposite(
-                    input,
-                    water,
-                    float3(0.0, 0.0, 1.0),
-                    normalSample.rg * 2.0 - 1.0,
-                    1.0,
-                    refractionColor,
-                    reflectionColor
-                );
+                // Water_vs20 uses rotated, then transposed, untransformed UVs.
+                float2 a = 0.1 * float2(input.uv.x + input.uv.y, input.uv.y - input.uv.x);
+                float2 b = 0.45 * input.uv.yx;
+                float4 extraA = normalTexture.sample(normalSampler, a + rates.xy * sourceTime);
+                float4 extraB = normalTexture.sample(normalSampler, b + rates.zw * sourceTime);
+                texel = (texel + extraA + extraB) * 0.33;
             }
-            float3 decodedNormal = normalSample.xyz * 2.0 - 1.0;
-            float normalLengthSquared = dot(decodedNormal, decodedNormal);
-            float3 tangentNormal = normalLengthSquared > 1.0e-12
-                ? decodedNormal * rsqrt(normalLengthSquared)
-                : float3(0.0, 0.0, 1.0);
+
+            bool onlyDuDv = mode == 2u || mode == 3u;
+            float3 normal = onlyDuDv ? float3(0, 0, 1) : texel.rgb * 2.0 - 1.0;
+            float2 offset = normal.xy;
+            float alpha = texel.a;
+            if (mode >= 2u)
+            {
+                float2 rg = onlyDuDv ? texel.rg : uvTexture.sample(uvSampler, animatedUV).rg;
+                // Decode biased V8U8 after linear filtering. Zero is 128/255.
+                offset = mode == 3u || mode == 5u
+                    ? max((rg * 255.0 - 128.0) / 127.0, float2(-1.0))
+                    : rg * 2.0 - 1.0;
+                alpha = 1.0;
+            }
             return gmodWaterRenderTargetComposite(
-                input,
-                water,
-                tangentNormal,
-                tangentNormal.xy,
-                normalSample.a,
-                refractionColor,
-                reflectionColor
+                input, water, normal, offset, alpha, refractionColor, reflectionColor
             );
         }
 

@@ -44,7 +44,18 @@ final class GModPlayableWeaponSelectorIntegrationTests: XCTestCase {
         try verifySelection(session.requestPreviousWeapon(), expected: "weapon_pistol")
         try verifySelection(session.requestNextWeapon(), expected: "weapon_357")
         try verifySelection(session.requestWeaponSelection(className: "weapon_physgun"), expected: "weapon_physgun")
+        XCTAssertEqual(try session.requestWeaponSelection(className: "gmod_camera"), "gmod_camera")
+        let click = try session.runFixedTick()
+        XCTAssertTrue(click.actionFailures.isEmpty)
+        let frame = try XCTUnwrap(session.clientFirstPersonRenderFrame())
+        let rig = try XCTUnwrap(frame.definition?.viewModel)
+        XCTAssertEqual(rig.path.lowercased(), "models/weapons/c_arms_animations.mdl")
+        XCTAssertEqual(frame.viewModel?.status, .animationOnly(model: rig))
+        XCTAssertNil(frame.viewModel?.projection)
+        XCTAssertNil(frame.hands)
+        XCTAssertNotNil(session.clientCameraView)
         try verifySelection(session.requestWeaponSelection(className: "gmod_tool"), expected: "gmod_tool")
+        XCTAssertNil(session.clientCameraView)
     }
 
     func testLaneCatalogQueuesNextAndOrderedDrainUpdatesBothRealms() async throws {

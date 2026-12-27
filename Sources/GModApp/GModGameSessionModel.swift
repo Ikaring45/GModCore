@@ -466,6 +466,9 @@ final class GModGameSessionModel: ObservableObject {
     private var sideAxis: Float = 0
     private var jumpPressed = false
     private var heldActionButtons: SourceInputButtons = []
+    let cameraCapture = GModCameraCapture()
+    private var cameraView: GModCameraWeaponView?
+    private var cameraMouseDelta = SIMD2<Float>.zero
     private var touchLookFrameState = GModTouchLookFrameState()
     private var isHostPopupPresented = false
     private var sessionGeneration: UInt64 = 0
@@ -647,6 +650,8 @@ final class GModGameSessionModel: ObservableObject {
         studioError = nil
         dynamics = .empty
         vehicleCamera = nil
+        cameraView = nil
+        cameraMouseDelta = .zero
         dynamicEntityScene = nil
         firstPersonViewModelScene = nil
         lastRendererFailure = nil
@@ -1061,9 +1066,16 @@ final class GModGameSessionModel: ObservableObject {
             rejectLateWorldInput()
             return
         }
+        guard deltaX.isFinite, deltaY.isFinite else { return }
+        if cameraView != nil && heldActionButtons.contains(.attack2) {
+            let sum = cameraMouseDelta + SIMD2(deltaX, deltaY)
+            if sum.x.isFinite && sum.y.isFinite { cameraMouseDelta = sum }
+            return
+        }
+        let scale = cameraView?.sensitivity ?? 1
         guard touchLookFrameState.adjust(
-            deltaX: deltaX,
-            deltaY: deltaY,
+            deltaX: deltaX * scale,
+            deltaY: deltaY * scale,
             sensitivity: inputVideoSettings.touchLookSensitivity,
             invertY: inputVideoSettings.invertTouchLookY
         ) else { return }
@@ -1166,6 +1178,8 @@ final class GModGameSessionModel: ObservableObject {
         lastDeliveredMessages = 0
         playerOrigin = .zero
         viewAngles = .zero
+        cameraView = nil
+        cameraMouseDelta = .zero
         touchLookFrameState.reset(to: .zero)
         cameraFrameMailbox.clear()
         worldHorizontalFieldOfViewDegrees =
@@ -1248,6 +1262,8 @@ final class GModGameSessionModel: ObservableObject {
         lastDeliveredMessages = 0
         playerOrigin = .zero
         viewAngles = .zero
+        cameraView = nil
+        cameraMouseDelta = .zero
         touchLookFrameState.reset(to: .zero)
         cameraFrameMailbox.clear()
         worldHorizontalFieldOfViewDegrees =
@@ -1599,6 +1615,10 @@ final class GModGameSessionModel: ObservableObject {
         }
         let activeToken = batch.token
         do {
+            // Sample only on a simulation tick. Host frames without a tick
+            // must not consume touches, and a catch-up batch consumes once.
+            let delta = batch.fixedTickCount > 0 ? cameraMouseDelta : .zero
+            if batch.fixedTickCount > 0 { cameraMouseDelta = .zero }
             let report = try await lane.runHostFrame(
                 fixedTickCount: batch.fixedTickCount,
                 // Keep this false until the strict Sandbox VGUI slice can
@@ -1608,6 +1628,7 @@ final class GModGameSessionModel: ObservableObject {
                 renderClientVGUIFrame: false,
                 viewport: batch.viewport,
                 movementInput: batch.movementInput,
+                cameraMouseDelta: delta,
                 expectedGeneration: activeToken.generation.lane,
                 expectedInputEpoch: activeToken.inputEpoch
             )
@@ -1630,6 +1651,8 @@ final class GModGameSessionModel: ObservableObject {
                 if tick.dynamics != dynamics { dynamics = tick.dynamics }
                 if tick.vehicleCamera != vehicleCamera { vehicleCamera = tick.vehicleCamera }
             }
+            cameraView = report.cameraView
+            if cameraView == nil { cameraMouseDelta = .zero }
             reportMovementResults(report.fixedTicks)
             publishCameraScene()
             for tick in report.fixedTicks {
@@ -1655,6 +1678,19 @@ final class GModGameSessionModel: ObservableObject {
                 applicationGeneration: activeToken.generation.application,
                 laneGeneration: activeToken.generation.lane
             )
+            guard activeToken.matches(application: sessionGeneration, lane: laneGeneration,
+                                      inputEpoch: inputEpoch), isReady, !isInputSuspended else { return }
+            for request in report.cameraCaptureRequests {
+                cameraCapture.request { [weak self] result in
+                    guard let self, self.sessionGeneration == activeToken.generation.application else { return }
+                    switch result {
+                    case let .success(url):
+                        self.appendLog("[Camera] #\(request.sequence) screenshots/\(url.lastPathComponent)")
+                    case let .failure(error):
+                        self.appendLog("[Camera] #\(request.sequence) \(error.localizedDescription)")
+                    }
+                }
+            }
             let hasVisibleOverlayPanels = try await lane
                 .hasVisibleClientOverlayPanels(includeHUD:true,
                     expectedGeneration: activeToken.generation.lane
@@ -2745,6 +2781,7 @@ final class GModGameSessionModel: ObservableObject {
         sideAxis = 0
         jumpPressed = false
         heldActionButtons = []
+        cameraMouseDelta = .zero
     }
 
     private func publishMovementInput() {
@@ -2776,7 +2813,8 @@ final class GModGameSessionModel: ObservableObject {
         guard let worldScene else { return }
         let eye = vehicleCamera.map { SIMD3<Float>($0.origin.x, $0.origin.y, $0.origin.z) }
             ?? Self.cameraEye(for: playerOrigin, offset: playerViewOffset)
-        let presentationAngles = vehicleCamera?.angles ?? viewAngles
+        var presentationAngles = vehicleCamera?.angles ?? viewAngles
+        if vehicleCamera == nil { presentationAngles.roll += cameraView?.rollDegrees ?? 0 }
         let sourceEye = SourceVector3(eye.x, eye.y, eye.z)
         let skyboxVisibility = Self.metalSkyboxVisibility(
             worldSkyVisibility?.visibility(at: sourceEye) ?? .notVisible
@@ -2865,21 +2903,20 @@ final class GModGameSessionModel: ObservableObject {
                 return (nil, .notApplicable)
             }
             guard let resolved else { return (nil, .notApplicable) }
-            guard let normalBitmap = resolved.normalBitmap else {
-                return (resolved, .notApplicable)
+            // Share each side's two immutable textures. Keep a usable
+            // displacement when only the normal fails the memory budget.
+            var diagnostic: GModMetalWorldMaterialResolution = .notApplicable
+            func admit(_ bitmap: GModMetalSurfaceBitmap?) -> GModMetalSurfaceBitmap? {
+                guard let bitmap else { return nil }
+                let result = retainWorldResolution(.resolved(bitmap))
+                if result.bitmap == nil { diagnostic = result }
+                return result.bitmap
             }
-            let requiredByteCount = normalBitmap.totalByteCount
-            guard retentionBudget.retain(normalBitmap) else {
-                return (
-                    resolved.withoutNormalBitmap(),
-                    .retentionCapacityExceeded(
-                        requiredByteCount: requiredByteCount,
-                        retainedByteCount: retentionBudget.retainedByteCount,
-                        maximumByteCount: retentionBudget.maximumByteCount
-                    )
-                )
-            }
-            return (resolved, .notApplicable)
+            let normal = admit(resolved.normalBitmap)
+            let displacement = admit(resolved.duDvBitmap)
+            let retained = resolved.replacingBitmaps(normal: normal, duDv: displacement)
+                .retainingOverlay(admit)
+            return (retained, diagnostic)
         }
         var probeCache: [String:SourceStudioCube] = [:]
         // Eight 256-square RGBA16F probes, including their authored mip chains.

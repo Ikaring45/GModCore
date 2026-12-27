@@ -90,10 +90,13 @@ private final class SourceCanonicalViewModelValue: @unchecked Sendable {
 final class SourceCanonicalUserCommandValue: @unchecked Sendable {
     let player: SourceCanonicalEntityIdentity
     let command: SourceUserCommand?
+    let mouseDelta: SIMD2<Float>
 
-    init(player: SourceCanonicalEntityIdentity, command: SourceUserCommand? = nil) {
+    init(player: SourceCanonicalEntityIdentity, command: SourceUserCommand? = nil,
+         mouseDelta: SIMD2<Float> = .zero) {
         self.player = player
         self.command = command
+        self.mouseDelta = mouseDelta
     }
 }
 
@@ -1061,15 +1064,19 @@ public enum SourceCanonicalWeaponCombatBridge {
         try setMethod(
             "Player:GetCurrentCommand",
             on: playerMetatable
-        ) { arguments in
+        ) { [weak runtime] arguments in
             let player = try snapshot(
                 arguments.first,
                 function: "Player:GetCurrentCommand",
                 kind: .player
             )
+            let sample = runtime?.cameraMouseInput
             return [try typeSystem.makeObject(
                 metaName: "CUserCmd",
-                payload: SourceCanonicalUserCommandValue(player: player.identity)
+                payload: SourceCanonicalUserCommandValue(
+                    player: player.identity,
+                    mouseDelta: sample?.player == player.identity.entryIndex ? sample?.delta ?? .zero : .zero
+                )
             )]
         }
         try setMethod("CUserCmd:KeyDown", on: commandMetatable) { arguments in
@@ -1091,12 +1098,12 @@ public enum SourceCanonicalWeaponCombatBridge {
         }
         for name in ["GetMouseX", "GetMouseY"] {
             try setMethod("CUserCmd:\(name)", on: commandMetatable) { arguments in
-                _ = try commandPayload(
+                let command = try commandPayload(
                     arguments.first,
                     function: "CUserCmd:\(name)"
                 )
-                // Touch look is angular input, not a fabricated mouse delta.
-                return [.number(0)]
+                let delta = command.mouseDelta
+                return [.number(Double(name == "GetMouseX" ? delta.x : delta.y))]
             }
         }
 

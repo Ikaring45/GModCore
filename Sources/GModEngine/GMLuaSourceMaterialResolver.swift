@@ -335,10 +335,22 @@ public enum GMLuaSourceWaterTextureReference: Sendable, Equatable {
     }
 }
 
+/// A single Refract overlay referenced by Water. This is independent of the
+/// water surface's normal and refraction render target.
+public struct GMLuaResolvedSourceUnderwaterOverlay: Sendable, Equatable {
+    public let materialPath: String
+    public let normalTexture: GMLuaResolvedSourceTexture?
+    public let duDvTexture: GMLuaResolvedSourceTexture?
+    public let refractionAmount: Float
+    public let blurAmount: Int
+    public let textureScroll: GMLuaSourceTextureScroll?
+}
+
 /// Shader-specific Water inputs parsed from the real resolved VMT. Optional
 /// values remain absent rather than being replaced with invented defaults.
 public struct GMLuaResolvedSourceWaterMaterial: Sendable, Equatable {
     public let materialPath: String
+    public let usesDX80DuDv: Bool
     public let isAboveWater: Bool?
     public let fogEnabled: Bool?
     /// Raw Source 0...255 VMT color components.
@@ -351,9 +363,13 @@ public struct GMLuaResolvedSourceWaterMaterial: Sendable, Equatable {
     public let refractionTexture: GMLuaSourceWaterTextureReference
     public let reflectEntities: Bool?
     public let normalTexture: GMLuaResolvedSourceTexture?
+    /// Explicit $dudvmap or the legacy Water $bumpmap when it stores UV88.
     public let duDvTexture: GMLuaResolvedSourceTexture?
     public let bumpTexture: GMLuaResolvedSourceTexture?
     public let textureScroll: GMLuaSourceTextureScroll?
+    public let scroll1: SIMD3<Float>?
+    public let scroll2: SIMD3<Float>?
+    public let underwaterOverlay: GMLuaResolvedSourceUnderwaterOverlay?
 }
 
 /// Bounded Source VMT/VTF material resolver. It resolves the explicit VMT
@@ -613,9 +629,14 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         mipPolicy: GMLuaSourceTextureMipPolicy = .mipZeroOnly
     ) throws -> GMLuaResolvedSourceWaterMaterial? {
         guard let logicalPath = try Self.normalizedMaterialPath(materialName),
-              let document = try loadVMTDocument(logicalPath: logicalPath),
-              document.shader.caseInsensitiveCompare("Water") == .orderedSame else {
+              let document = try loadVMTDocument(logicalPath: logicalPath) else {
             return nil
+        }
+        let usesDX80DuDv: Bool
+        switch document.shader.lowercased() {
+        case "water_dx80": usesDX80DuDv = true
+        case "water", "water_dx81", "water_dx90": usesDX80DuDv = false
+        default: return nil
         }
 
         func float(_ name: String) throws -> Float? {
@@ -626,20 +647,34 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
             }
             return converted
         }
+        func waterScroll(_ name: String) throws -> SIMD3<Float>? {
+            guard let values = try document.vector(named: name, componentCount: 3...3) else {
+                return nil
+            }
+            let vector = SIMD3(Float(values[0]), Float(values[1]), Float(values[2]))
+            guard vector.x.isFinite, vector.y.isFinite, vector.z.isFinite else {
+                throw SourceVMTError.invalidVector(name, try document.string(named: name) ?? "")
+            }
+            return vector
+        }
         let fogColor = try document.vector(named: "$fogcolor", componentCount: 3...3)?
             .map { Float($0) }
         let normalTexture = try document.string(named: "$normalmap")
             .flatMap { try resolveSourceTexture(named: $0, mipPolicy: mipPolicy) }
-        let duDvTexture = try document.string(named: "$dudvmap")
-            .flatMap {
-                try resolveSourceTexture(
-                    named: $0,
-                    mipPolicy: mipPolicy,
-                    semantic: .waterDuDv
-                )
-            }
+        // Legacy Water materials store a V8U8 displacement field in $bumpmap
+        // alongside an independent $normalmap. Keep both original bindings.
         let bumpTexture = try document.string(named: "$bumpmap")
-            .flatMap { try resolveSourceTexture(named: $0, mipPolicy: mipPolicy) }
+            .flatMap { try resolveSourceTexture(named: $0, mipPolicy: mipPolicy, semantic: .waterDuDv) }
+        let duDvTexture: GMLuaResolvedSourceTexture?
+        if let name = try document.string(named: "$dudvmap") {
+            if let bumpTexture, try Self.normalizedVTFPath(name) == bumpTexture.logicalPath {
+                duDvTexture = bumpTexture
+            } else {
+                duDvTexture = try resolveSourceTexture(named: name, mipPolicy: mipPolicy, semantic: .waterDuDv)
+            }
+        } else {
+            duDvTexture = bumpTexture?.imageFormat == .uv88 ? bumpTexture : nil
+        }
         let reflectionTexture: GMLuaSourceWaterTextureReference
         if let authored = try document.string(named: "$reflecttexture") {
             reflectionTexture = .authored(authored)
@@ -657,7 +692,59 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
             )
         }
 
-        let textureScroll = document.proxies.first(where: {
+        // An unavailable optional screen effect must not suppress the surface.
+        let overlay = try? resolveUnderwaterOverlay(document, mipPolicy: mipPolicy)
+        return GMLuaResolvedSourceWaterMaterial(
+            materialPath: logicalPath,
+            usesDX80DuDv: usesDX80DuDv,
+            isAboveWater: try document.boolean(named: "$abovewater"),
+            fogEnabled: try document.boolean(named: "$fogenable"),
+            fogColor: fogColor,
+            fogStart: try float("$fogstart"),
+            fogEnd: try float("$fogend"),
+            reflectionAmount: try float("$reflectamount"),
+            refractionAmount: try float("$refractamount"),
+            reflectionTexture: reflectionTexture,
+            refractionTexture: refractionTexture,
+            reflectEntities: try document.boolean(named: "$reflectentities"),
+            normalTexture: normalTexture,
+            duDvTexture: duDvTexture,
+            bumpTexture: bumpTexture,
+            textureScroll: Self.textureScroll(document),
+            scroll1: try waterScroll("$scroll1"),
+            scroll2: try waterScroll("$scroll2"),
+            underwaterOverlay: overlay
+        )
+    }
+
+    private func resolveUnderwaterOverlay(
+        _ water: SourceVMTDocument, mipPolicy: GMLuaSourceTextureMipPolicy
+    ) throws -> GMLuaResolvedSourceUnderwaterOverlay? {
+        guard let name = try water.string(named: "$underwateroverlay"),
+              let path = try Self.normalizedMaterialPath(name),
+              let doc = try loadVMTDocument(logicalPath: path),
+              doc.shader.caseInsensitiveCompare("Refract") == .orderedSame,
+              let amount = try doc.number(named: "$refractamount"), Float(amount).isFinite,
+              let blur = Int(exactly: try doc.number(named: "$bluramount") ?? 0),
+              blur >= 0 else { return nil }
+        let normal = try doc.string(named: "$normalmap")
+            .flatMap { try resolveSourceTexture(named: $0, mipPolicy: mipPolicy) }
+        let explicit = try doc.string(named: "$dudvmap")
+        let flow = try (explicit ?? doc.string(named: "$bumpmap")).flatMap {
+            try resolveSourceTexture(named: $0, mipPolicy: mipPolicy, semantic: .waterDuDv)
+        }
+        return GMLuaResolvedSourceUnderwaterOverlay(
+            materialPath: path,
+            normalTexture: normal,
+            duDvTexture: explicit != nil || flow?.imageFormat == .uv88 ? flow : nil,
+            refractionAmount: Float(amount),
+            blurAmount: blur,
+            textureScroll: Self.textureScroll(doc)
+        )
+    }
+
+    private static func textureScroll(_ document: SourceVMTDocument) -> GMLuaSourceTextureScroll? {
+        document.proxies.first(where: {
             $0.name.caseInsensitiveCompare("TextureScroll") == .orderedSame
         }).flatMap { proxy -> GMLuaSourceTextureScroll? in
             func value(_ name: String) -> String? {
@@ -679,23 +766,6 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
                 angleDegrees: angle
             )
         }
-        return GMLuaResolvedSourceWaterMaterial(
-            materialPath: logicalPath,
-            isAboveWater: try document.boolean(named: "$abovewater"),
-            fogEnabled: try document.boolean(named: "$fogenable"),
-            fogColor: fogColor,
-            fogStart: try float("$fogstart"),
-            fogEnd: try float("$fogend"),
-            reflectionAmount: try float("$reflectamount"),
-            refractionAmount: try float("$refractamount"),
-            reflectionTexture: reflectionTexture,
-            refractionTexture: refractionTexture,
-            reflectEntities: try document.boolean(named: "$reflectentities"),
-            normalTexture: normalTexture,
-            duDvTexture: duDvTexture,
-            bumpTexture: bumpTexture,
-            textureScroll: textureScroll
-        )
     }
 
     private func resolveVMT(

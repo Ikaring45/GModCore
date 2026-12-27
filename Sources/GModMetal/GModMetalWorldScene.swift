@@ -580,6 +580,27 @@ public enum GModMetalWaterDistortionEncoding: Sendable, Equatable {
     case duDvRG
 }
 
+public struct GModMetalWaterOverlay: Sendable, Equatable {
+    public let materialPath: String
+    public let normalBitmap: GModMetalSurfaceBitmap?
+    public let duDvBitmap: GModMetalSurfaceBitmap?
+    public let usesSignedDuDv: Bool
+    public let refractionAmount: Float
+    public let blurAmount: Int
+    public let textureScrollRate: Float
+    public let textureScrollAngleDegrees: Float
+
+    var bitmap: GModMetalSurfaceBitmap? { normalBitmap ?? duDvBitmap }
+
+    public func retaining(_ admit: (GModMetalSurfaceBitmap?) -> GModMetalSurfaceBitmap?) -> Self {
+        Self(materialPath: materialPath,
+             normalBitmap: admit(normalBitmap), duDvBitmap: admit(duDvBitmap),
+             usesSignedDuDv: usesSignedDuDv, refractionAmount: refractionAmount,
+             blurAmount: blurAmount, textureScrollRate: textureScrollRate,
+             textureScrollAngleDegrees: textureScrollAngleDegrees)
+    }
+}
+
 public struct GModMetalWorldWaterMaterial: Sendable, Equatable {
     public let resourceIdentifier: String
     public let isAboveWater: Bool
@@ -592,8 +613,38 @@ public struct GModMetalWorldWaterMaterial: Sendable, Equatable {
     public let reflectionTextureBinding: GModMetalWaterRenderTargetBinding
     public let refractionTextureBinding: GModMetalWaterRenderTargetBinding
     public let reflectionEntityMode: GModMetalWaterReflectionEntityMode
-    public let normalBitmap: GModMetalSurfaceBitmap?
-    public let distortionEncoding: GModMetalWaterDistortionEncoding
+    public private(set) var normalBitmap: GModMetalSurfaceBitmap?
+    public private(set) var duDvBitmap: GModMetalSurfaceBitmap?
+    public let usesSignedDuDv: Bool
+    public let usesDX80DuDv: Bool
+    public private(set) var underwaterOverlay: GModMetalWaterOverlay?
+    public let scroll1: SIMD3<Float>?
+    public let scroll2: SIMD3<Float>?
+
+    public var distortionEncoding: GModMetalWaterDistortionEncoding {
+        if normalBitmap != nil { return .tangentSpaceNormal }
+        return duDvBitmap == nil ? .none : .duDvRG
+    }
+    var primaryBitmap: GModMetalSurfaceBitmap? { normalBitmap ?? duDvBitmap }
+    // Water_DX80 samples the signed displacement for texbem and the
+    // separate normal for Fresnel. DX9 derives both from the normal.
+    var secondSamplerBitmap: GModMetalSurfaceBitmap? {
+        usesDX80DuDv && normalBitmap != nil ? duDvBitmap : nil
+    }
+    var shaderDistortionMode: Float {
+        if secondSamplerBitmap != nil { return usesSignedDuDv ? 5 : 4 }
+        switch distortionEncoding {
+        case .none: return 0
+        case .tangentSpaceNormal: return 1
+        case .duDvRG: return usesSignedDuDv ? 3 : 2
+        }
+    }
+    var extraNormalScrollRates: SIMD4<Float> {
+        guard !usesDX80DuDv, let first = scroll1, abs(first.x) > 0,
+              normalBitmap != nil else { return .zero }
+        let second = scroll2 ?? .zero
+        return SIMD4(first.x, first.y, second.x, second.y)
+    }
     public let textureScrollRate: Float?
     public let textureScrollAngleDegrees: Float?
     public let unsupportedBumpTextureFormat: String?
@@ -619,7 +670,13 @@ public struct GModMetalWorldWaterMaterial: Sendable, Equatable {
         reflectionEntityMode: GModMetalWaterReflectionEntityMode =
             .sourceShaderDefaultDisabled,
         distortionEncoding: GModMetalWaterDistortionEncoding? = nil,
-        unsupportedDuDvTextureFormat: String? = nil
+        unsupportedDuDvTextureFormat: String? = nil,
+        duDvBitmap: GModMetalSurfaceBitmap? = nil,
+        usesSignedDuDv: Bool = false,
+        usesDX80DuDv: Bool = false,
+        scroll1: SIMD3<Float>? = nil,
+        scroll2: SIMD3<Float>? = nil,
+        underwaterOverlay: GModMetalWaterOverlay? = nil
     ) {
         self.resourceIdentifier = resourceIdentifier
         self.isAboveWater = isAboveWater
@@ -632,39 +689,39 @@ public struct GModMetalWorldWaterMaterial: Sendable, Equatable {
         self.reflectionTextureBinding = reflectionTextureBinding
         self.refractionTextureBinding = refractionTextureBinding
         self.reflectionEntityMode = reflectionEntityMode
-        self.normalBitmap = normalBitmap
-        self.distortionEncoding = normalBitmap == nil
-            ? .none
-            : distortionEncoding ?? .tangentSpaceNormal
+        // Accept older callers that supplied a DuDv map in the single slot.
+        self.normalBitmap = distortionEncoding == .duDvRG ? nil : normalBitmap
+        self.duDvBitmap = duDvBitmap ?? (distortionEncoding == .duDvRG ? normalBitmap : nil)
+        self.usesSignedDuDv = usesSignedDuDv
+        self.usesDX80DuDv = usesDX80DuDv
+        self.scroll1 = scroll1
+        self.scroll2 = scroll2
+        self.underwaterOverlay = underwaterOverlay
         self.textureScrollRate = textureScrollRate
         self.textureScrollAngleDegrees = textureScrollAngleDegrees
         self.unsupportedBumpTextureFormat = unsupportedBumpTextureFormat
         self.unsupportedDuDvTextureFormat = unsupportedDuDvTextureFormat
     }
 
-    /// Preserves every authored Water VMT value while allowing the shared
-    /// scene-retention boundary to fall back to the solid-water pipeline.
+    public func replacingBitmaps(
+        normal: GModMetalSurfaceBitmap?, duDv: GModMetalSurfaceBitmap?
+    ) -> Self {
+        var result = self
+        result.normalBitmap = normal
+        result.duDvBitmap = duDv
+        return result
+    }
+
+    public func retainingOverlay(
+        _ admit: (GModMetalSurfaceBitmap?) -> GModMetalSurfaceBitmap?
+    ) -> Self {
+        var result = self
+        result.underwaterOverlay = underwaterOverlay?.retaining(admit)
+        return result
+    }
+
     public func withoutNormalBitmap() -> Self {
-        guard normalBitmap != nil else { return self }
-        return Self(
-            resourceIdentifier: resourceIdentifier,
-            isAboveWater: isAboveWater,
-            fogColor: fogColor,
-            fogEnabled: fogEnabled,
-            fogStart: fogStart,
-            fogEnd: fogEnd,
-            reflectionAmount: reflectionAmount,
-            refractionAmount: refractionAmount,
-            normalBitmap: nil,
-            textureScrollRate: textureScrollRate,
-            textureScrollAngleDegrees: textureScrollAngleDegrees,
-            unsupportedBumpTextureFormat: unsupportedBumpTextureFormat,
-            reflectionTextureBinding: reflectionTextureBinding,
-            refractionTextureBinding: refractionTextureBinding,
-            reflectionEntityMode: reflectionEntityMode,
-            distortionEncoding: GModMetalWaterDistortionEncoding.none,
-            unsupportedDuDvTextureFormat: unsupportedDuDvTextureFormat
-        )
+        replacingBitmaps(normal: nil, duDv: duDvBitmap)
     }
 }
 
@@ -717,6 +774,13 @@ enum GModMetalWorldTextureCacheContract {
                 if let base = glass.base { keys.insert(key(for: base, isSRGB: true)) }
                 if let bump = glass.bump { keys.insert(key(for: bump, isSRGB: false)) }
                 if let mask = glass.mask { keys.insert(key(for: mask, isSRGB: false)) }
+            }
+            if let overlay = range.waterMaterial?.underwaterOverlay {
+                if let normal = overlay.normalBitmap { keys.insert(key(for: normal, isSRGB: false)) }
+                if let offset = overlay.duDvBitmap { keys.insert(key(for: offset, isSRGB: false)) }
+            }
+            if let duDv = range.waterMaterial?.duDvBitmap {
+                keys.insert(key(for: duDv, isSRGB: false))
             }
             if let normalBitmap = range.waterMaterial?.normalBitmap {
                 keys.insert(key(for: normalBitmap, isSRGB: false))
@@ -2374,5 +2438,34 @@ public struct GModMetalWorldScene: Sendable, Equatable {
                 return range.materialName
             }.sorted()
         )
+    }
+}
+
+
+extension GModMetalWorldScene {
+    /// A camera below the plane can also be on dry land. Restrict the
+    /// screen overlay to the actual triangles of the underwater surface.
+    func underwaterOverlay(at eye: SIMD3<Float>) -> GModMetalWaterOverlay? {
+        for range in materialRanges where range.renderLayer == .world {
+            guard let surface = range.waterSurface, let water = range.waterMaterial,
+                  !water.isAboveWater, let overlay = water.underwaterOverlay,
+                  eye.z < surface.surfaceZ, eye.z >= surface.minimumZ,
+                  range.firstIndex >= 0, range.indexCount >= 3,
+                  range.firstIndex <= indices.count - range.indexCount else { continue }
+            func side(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Float {
+                (b.x - a.x) * (eye.y - a.y) - (b.y - a.y) * (eye.x - a.x)
+            }
+            let end = range.firstIndex + range.indexCount
+            for i in stride(from: range.firstIndex, to: end - 2, by: 3) {
+                let a = Int(indices[i]), b = Int(indices[i + 1]), c = Int(indices[i + 2])
+                guard a < sourcePositions.count, b < sourcePositions.count, c < sourcePositions.count else { continue }
+                let u = side(sourcePositions[a], sourcePositions[b])
+                let v = side(sourcePositions[b], sourcePositions[c])
+                let w = side(sourcePositions[c], sourcePositions[a])
+                guard abs(u + v + w) > 1e-6 else { continue }
+                if (min(u,v,w) >= 0 || max(u,v,w) <= 0) { return overlay }
+            }
+        }
+        return nil
     }
 }

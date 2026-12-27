@@ -129,21 +129,21 @@ final class SourceWaterShaderContractTests: XCTestCase {
 
     func testUV88DecoderKeepsDuDvOutOfNormalSemantics() throws {
         let image = try SourceWaterDuDvTextureDecoder.decodeUV88(
-            data: Data([0, 255, 128, 64]),
-            width: 2,
+            data: Data([0, 255, 128, 64, 129, 127]),
+            width: 3,
             height: 1,
             allocationLimits: SourceVTFAllocationLimits(
-                maximumEncodedBytes: 4,
-                maximumPixelCount: 2,
-                maximumDecodedBytes: 8
+                maximumEncodedBytes: 6,
+                maximumPixelCount: 3,
+                maximumDecodedBytes: 12
             )
         )
 
-        XCTAssertEqual(image.width, 2)
+        XCTAssertEqual(image.width, 3)
         XCTAssertEqual(image.height, 1)
         XCTAssertEqual(
             Array(image.rgbaBytes),
-            [0, 255, 0, 255, 128, 64, 0, 255]
+            [128, 127, 0, 255, 1, 192, 0, 255, 1, 255, 0, 255]
         )
         XCTAssertThrowsError(try SourceWaterDuDvTextureDecoder.decodeUV88(
             data: Data([0, 1]),
@@ -201,7 +201,7 @@ final class SourceWaterShaderContractTests: XCTestCase {
         XCTAssertEqual(authored.duDvTexture?.status, .decoded)
         XCTAssertEqual(
             authored.duDvTexture?.rgbaBytes.map { Array($0) },
-            [32, 224, 0, 255]
+            [160, 96, 0, 255]
         )
 
         let defaults = try XCTUnwrap(
@@ -220,6 +220,123 @@ final class SourceWaterShaderContractTests: XCTestCase {
             )
         )
         XCTAssertNil(defaults.reflectEntities)
+        XCTAssertNil(defaults.scroll1)
+        XCTAssertNil(defaults.scroll2)
+    }
+
+    func testWaterBumpUV88ResolvesAuthoredMipsAndPreservesShaderSelection() throws {
+        // VTF stores smallest mip first. Here the top image is 2x1.
+        var texture = makeUV88VTF(u: 240, v: 16)
+        texture[16] = 2
+        texture[56] = 2
+        texture.append(contentsOf: [0, 255, 127, 128])
+        for shader in ["Water", "Water_DX80", "wAtEr_dX81", "Water_DX90"] {
+            let files = [
+                "materials/water/row.vmt": Data("""
+                    "\(shader)"
+                    {
+                        "$bumpmap" "water/flow"
+                        "$scroll1" "[.01 .01 .05]"
+                        "$scroll2" "[-.025 .025 .075]"
+                    }
+                    """.utf8),
+                "materials/water/flow.vtf": texture
+            ]
+            let resolver = GMLuaSourceMaterialResolver { files[$0] }
+            let top = try XCTUnwrap(resolver.resolveWater(named: "water/row"))
+            XCTAssertEqual(top.usesDX80DuDv, shader == "Water_DX80")
+            XCTAssertNil(top.normalTexture)
+            XCTAssertEqual(top.scroll1, SIMD3<Float>(0.01, 0.01, 0.05))
+            XCTAssertEqual(top.scroll2, SIMD3<Float>(-0.025, 0.025, 0.075))
+            XCTAssertEqual(top.duDvTexture?.mipImages.count, 1)
+            let full = try XCTUnwrap(resolver.resolveWater(named: "water/row", mipPolicy: .authoredChain))
+            let duDv = try XCTUnwrap(full.duDvTexture)
+            XCTAssertEqual(duDv, full.bumpTexture)
+            XCTAssertEqual(duDv.status, .decoded)
+            XCTAssertEqual(duDv.imageFormat, .uv88)
+            XCTAssertEqual(duDv.mipImages.map(\.rgbaBytes), [
+                Data([128, 127, 0, 255, 255, 1, 0, 255]),
+                Data([112, 144, 0, 255])
+            ])
+        }
+    }
+
+    func testWaterResolvesOneRefractOverlayWithoutFollowingNestedReferences() throws {
+        var normal = makeUV88VTF(u: 254, v: 120)
+        normal[52] = UInt8(SourceVTFImageFormat.bgra8888.rawValue)
+        normal.append(contentsOf: [128, 255])
+        let files = [
+            "materials/water/below.vmt": Data("""
+                "Water" {
+                    "$abovewater" 0
+                    "$refractamount" 1
+                    "$underwateroverlay" "effects/warp"
+                }
+                """.utf8),
+            "materials/effects/warp.vmt": Data("""
+                "Refract" {
+                    "$refractamount" ".04"
+                    "$bluramount" 1
+                    "$bumpmap" "effects/flow"
+                    "$normalmap" "effects/normal"
+                    "$underwateroverlay" "water/below"
+                    "Proxies" {
+                        "TextureScroll" {
+                            "texturescrollvar" "$bumptransform"
+                            "texturescrollrate" .1
+                            "texturescrollangle" 45
+                        }
+                    }
+                }
+                """.utf8),
+            "materials/effects/normal.vtf": normal,
+            "materials/effects/flow.vtf": makeUV88VTF(u: 1, v: 250),
+            "materials/water/self.vmt": Data(#""Water" { "$underwateroverlay" "water/self" }"#.utf8),
+            "materials/water/absent.vmt": Data(#""Water" { "$underwateroverlay" "effects/missing" }"#.utf8)
+        ]
+        let resolver = GMLuaSourceMaterialResolver { files[$0] }
+        let water = try XCTUnwrap(resolver.resolveWater(named: "water/below", mipPolicy: .authoredChain))
+        XCTAssertEqual(water.refractionAmount, 1)
+        XCTAssertNil(water.textureScroll)
+        XCTAssertNil(water.normalTexture)
+        let effect = try XCTUnwrap(water.underwaterOverlay)
+        XCTAssertEqual(effect.materialPath, "materials/effects/warp.vmt")
+        XCTAssertEqual(effect.refractionAmount, 0.04)
+        XCTAssertEqual(effect.blurAmount, 1)
+        XCTAssertEqual(effect.textureScroll?.targetVariable, "$bumptransform")
+        XCTAssertEqual(effect.textureScroll?.rate, 0.1)
+        XCTAssertEqual(effect.textureScroll?.angleDegrees, 45)
+        XCTAssertEqual(effect.normalTexture?.rgbaBytes, Data([128, 120, 254, 255]))
+        XCTAssertEqual(effect.duDvTexture?.rgbaBytes, Data([129, 122, 0, 255]))
+        for name in ["water/self", "water/absent"] {
+            let surface = try XCTUnwrap(resolver.resolveWater(named: name))
+            XCTAssertNil(surface.underwaterOverlay)
+        }
+    }
+
+    func testExplicitWaterDuDvWinsWithoutReinterpretingOtherShadersOrNormals() throws {
+        let files = [
+            "materials/water/both.vmt": Data("""
+                "Water" {
+                    "$bumpmap" "water/bump"
+                    "$normalmap" "water/bump"
+                    "$dudvmap" "water/flow"
+                }
+                """.utf8),
+            "materials/water/other.vmt": Data(#""LightmappedGeneric" { "$bumpmap" "water/bump" }"#.utf8),
+            "materials/water/overflow.vmt": Data(#""Water" { "$scroll1" "[1e90 1 0]" }"#.utf8),
+            "materials/water/flow.vtf": makeUV88VTF(u: 0, v: 1),
+            "materials/water/bump.vtf": makeUV88VTF(u: 2, v: 3)
+        ]
+        let resolver = GMLuaSourceMaterialResolver { files[$0] }
+        let water = try XCTUnwrap(resolver.resolveWater(named: "water/both"))
+        XCTAssertEqual(water.bumpTexture?.rgbaBytes, Data([130, 131, 0, 255]))
+        XCTAssertEqual(water.duDvTexture?.rgbaBytes, Data([128, 129, 0, 255]))
+        XCTAssertEqual(water.normalTexture?.status, .unsupportedImageFormat(.uv88))
+        XCTAssertNil(try resolver.resolveWater(named: "water/other"))
+        XCTAssertThrowsError(try resolver.resolveWater(named: "water/overflow")) { error in
+            XCTAssertEqual(error as? SourceVMTError, .invalidVector("$scroll1", "[1e90 1 0]"))
+        }
     }
 }
 
