@@ -1086,6 +1086,8 @@ public final class GModPlayableSession {
         ])
         let clientConVars = try GMLuaEngineConVarCatalog(descriptors: [
             GMLuaEngineConVarDescriptor(name: "sv_footsteps", defaultValue: "1"),
+            // The base client's death-notice code captures this at load time.
+            GMLuaEngineConVarDescriptor(name: "cl_drawhud", defaultValue: "1"),
             GMLuaEngineConVarDescriptor(
                 name: "gmod_language",
                 defaultValue: configuration.languageCode

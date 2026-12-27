@@ -475,12 +475,50 @@ final class GMLuaVGUIRegistryTests: XCTestCase {
         }
         XCTAssertEqual(rect, GMLuaPanelRect(x: 130, y: 64, width: 20, height: 12))
         XCTAssertEqual(uv, GMLuaPanelRect(x: 1, y: 1, width: -1, height: -1))
-        try runtime.execute("arrow.Paint = function() surface.DrawTexturedRectRotated(40, 20, 20, 12, 45) end")
-        let registry = try XCTUnwrap(runtime.vguiRegistry)
-        XCTAssertThrowsError(try registry.renderFrame(
-            surface: XCTUnwrap(runtime.surfaceCommandState),
-            viewportWidth: 1_024, viewportHeight: 768
-        ))
+        try runtime.execute("""
+            arrow.Paint = function()
+                surface.SetTexture(surface.GetTextureID("gui/point"))
+                surface.DrawTexturedRectRotated(40, 20, 20, 12, 45)
+            end
+            """)
+        let rotated = try runtime.renderVGUIFrame(viewportWidth: 1_024, viewportHeight: 768)
+        guard case let .geometry(mesh, texture, _, _)? = rotated.commands.first else {
+            return XCTFail("missing rotated arrow geometry")
+        }
+        XCTAssertEqual(texture, "gui/point")
+        XCTAssertFalse(mesh.lines)
+        XCTAssertEqual(mesh.vertices.count, 6)
+        // At 45 degrees each horizontal or vertical unit contributes 1/sqrt(2).
+        // Recover the unrotated local offsets and check all four UV corners.
+        let scale = Float(0.5).squareRoot()
+        var corners = Set<SIMD2<Float>>()
+        for point in mesh.vertices {
+            let x = point.x - 140, y = point.y - 70
+            XCTAssertEqual((x - y) * scale, (point.z - 0.5) * 20, accuracy: 0.0001)
+            XCTAssertEqual((x + y) * scale, (point.w - 0.5) * 12, accuracy: 0.0001)
+            corners.insert(.init(point.z, point.w))
+        }
+        XCTAssertEqual(corners, [.init(0, 0), .init(1, 0), .init(1, 1), .init(0, 1)])
+    }
+
+    func testFrameNumberFollowsSurfaceFrames() throws {
+        let runtime = GMLuaRuntime(realm: .client, logger: { _ in }, bootstrapMode: .strict)
+        defer { _ = runtime.close() }
+        try runtime.execute("""
+            start = FrameNumber()
+            painted = {}
+            panel = vgui.Create("Panel")
+            panel:SetSize(80, 40)
+            panel.Paint = function()
+                local frame = FrameNumber()
+                assert(FrameNumber() == frame)
+                table.insert(painted, frame)
+            end
+            """)
+        _ = try runtime.renderVGUIFrame(viewportWidth: 640, viewportHeight: 480)
+        try runtime.execute("assert(painted[1] == start + 1 and FrameNumber() == painted[1])")
+        _ = try runtime.renderVGUIFrame(viewportWidth: 640, viewportHeight: 480)
+        try runtime.execute("assert(painted[2] == start + 2 and FrameNumber() == painted[2])")
     }
 
     func testBrokenHintCallbacksDoNotBlankIndependentMenuAndAreLoggedOnce() throws {

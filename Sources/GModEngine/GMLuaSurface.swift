@@ -325,7 +325,7 @@ public final class GMLuaSurfaceCommandState: @unchecked Sendable {
     private var attemptedSoundRequestCount = 0
     private var droppedSoundRequestCount = 0
     private var estimatedSoundRequestByteCount = 0
-    private var currentSoundFrameNumber: UInt64 = 0
+    private var currentFrameNumber: UInt64 = 0
     private var nextSoundEventIndex = 0
     private var nextSoundRequestSequence: UInt64 = 0
     private let textMeasurer: any GMLuaTextMeasurer
@@ -487,9 +487,17 @@ public final class GMLuaSurfaceCommandState: @unchecked Sendable {
         return textMeasurer.measure(text, using: descriptor)
     }
 
+    // Player:GetEyeTrace caches its result for the current client frame.
+    // Read the same sequence that timestamps UI sound requests.
+    fileprivate var frameNumber: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentFrameNumber
+    }
+
     public func beginFrame(viewportWidth: Int, viewportHeight: Int) {
         lock.lock()
-        currentSoundFrameNumber &+= 1
+        currentFrameNumber &+= 1
         nextSoundEventIndex = 0
         self.viewportWidth = max(0, viewportWidth)
         self.viewportHeight = max(0, viewportHeight)
@@ -855,7 +863,7 @@ public final class GMLuaSurfaceCommandState: @unchecked Sendable {
         }
         pendingSoundRequests.append(GMLuaSurfaceSoundRequest(
             sequenceNumber: sequenceNumber,
-            frameNumber: currentSoundFrameNumber,
+            frameNumber: currentFrameNumber,
             eventIndex: eventIndex,
             soundPath: soundPath
         ))
@@ -1663,6 +1671,10 @@ public enum GMLuaSurface {
         // shipped Derma Lua to call a non-existent namespaced API.
         state.setGlobal("DisableClipping", value: .nativeFunction(disableClipping))
         state.setGlobal("surface", value: .table(surfaceTable))
+        state.setGlobal("FrameNumber", value: .nativeFunction(LuaNativeFunctionBox(
+            { [commandState] _ in [.number(Double(commandState.frameNumber))] },
+            debugName: "FrameNumber"
+        )))
 
         let textureFilters = LuaTable()
         for (name, rawValue) in [
