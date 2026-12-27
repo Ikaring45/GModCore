@@ -1,0 +1,38 @@
+"""Check iPad sources with plain swiftc after building the Xcode host.
+
+SwiftPM and Xcode usually pass -package-name. An iPad Playgrounds build can
+omit it, so repeat type checking outside both drivers. Reuse the built modules
+and real resource accessors for Bundle.module.
+"""
+from pathlib import Path
+import subprocess
+import sys
+
+
+def main():
+    root = Path(__file__).resolve().parents[2]
+    build = Path(sys.argv[1]).resolve() / "Build"
+    products = build / "Products" / "Debug-iphoneos"
+    generated = list((build / "Intermediates.noindex").rglob("resource_bundle_accessor.swift"))
+    sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+    command = [
+        "xcrun", "--sdk", "iphoneos", "swiftc", "-typecheck", "-whole-module-optimization",
+        "-parse-as-library", "-swift-version", "5", "-target", "arm64-apple-ios16.0",
+        "-sdk", sdk, "-I", str(products), "-F", str(products), "-D", "DEBUG", "-D", "SWIFT_PACKAGE",
+    ]
+    modules = ("GModLua", "GModGameAssets", "GModEngine", "GModGameSession", "GModMetal", "GModApp")
+    for name in modules:
+        files = sorted((root / "Sources" / name).rglob("*.swift"))
+        if not files:
+            raise SystemExit(f"No Swift sources found for {name}")
+        if name in {"GModGameAssets", "GModEngine", "GModApp"}:
+            accessors = [p for p in generated if f"{name}.build" in p.parts or f"{name}-t.build" in p.parts]
+            if len(accessors) != 1:
+                raise SystemExit(f"Missing or ambiguous generated accessor for {name}: {generated}")
+            files.extend(accessors)
+        print(f"Checking {name} without -package-name ({len(files)} files)", flush=True)
+        subprocess.run([*command, "-module-name", name, *files], check=True)
+
+
+if __name__ == "__main__":
+    main()

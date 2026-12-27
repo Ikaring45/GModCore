@@ -2,7 +2,7 @@
 
 ## 最初の1分
 
-1. `GarrysPAD-0.1.78-Offline.swiftpm.zip` を iPad の「ファイル」で展開し、出てきた `GarrysPAD-0.1.78-Offline.swiftpm` を Swift Playgrounds で開いて実行します。パッケージ URL の追加は不要です。
+1. `GarrysPAD-0.1.79-Offline.swiftpm.zip` を iPad の「ファイル」で展開し、出てきた `GarrysPAD-0.1.79-Offline.swiftpm` を Swift Playgrounds で開いて実行します。パッケージ URL の追加は不要です。
 2. 追加コンテンツ未選択のホームで「gm_flatgrass」→「ゲームを開始」。英語表示ならホーム右上の「日本語」で切り替えられます。既に ZIP を選んでいる場合は通常のホームから同梱マップを開始できます。
 3. 見通しのよい平らな場所で、左上のハンマー「組み立て」→「ドミノ」。先頭の1枚を押すと、残りの5枚は接触で倒れます。左下で歩き、右下で見回します。少し下を向くと全体が見えます。
 4. 戻る矢印でドミノを一括撤去し、「パーツ」→「3段積み」。塔の中央を狙って「ブロック」を出し、「投げる」で崩せます。前が狭い場合は少し下がります。
@@ -48,7 +48,7 @@ Windows でパッケージから `GModGameSession` をビルドし、同じオ�
 ```powershell
 swift test --filter 'SourceSandboxPlayTests|SourceCanonicalPhysgunGameplayTests|SourcePhysicsDeterministicReplayTests'
 python Tools/IVPReference/playgrounds.py NewSandboxBuild
-swift build --package-path NewSandboxBuild/GarrysPAD-0.1.78-Offline.swiftpm --target GModGameSession
+swift build --package-path NewSandboxBuild/GarrysPAD-0.1.79-Offline.swiftpm --target GModGameSession
 ```
 
 同梱の記録を再現するには環境変数 `PAD_DOMINO_CSV` に出力先のファイル名を指定し、`SourceSandboxPlayTests.testStarterScenesOnActualGround` を実行します。保存や描画などのアプリ向け機能を独自のセッションでも使う場合は `enableSandboxTools` を有効にします。アプリ外で `sandboxSaveDirectory` を指定しないと、保存先はそのセッションのメモリ内だけです。

@@ -40,6 +40,8 @@ jobs:
             -o Sources/GModApp/Resources/GModCore.wasm
 
       - name: Commit WASM
+        # Tags and iPad validation branches must keep the tested commit.
+        if: github.ref_type == 'branch' && !startsWith(github.ref_name, 'codex/ipad-validation-')
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

@@ -13,7 +13,7 @@ if len(sys.argv) != 2:
     raise SystemExit("usage: playgrounds.py <new output directory>")
 p = Path(sys.argv[1]).resolve()
 p.mkdir(exist_ok=True, parents=True)
-name = "GarrysPAD-0.1.78-Offline.swiftpm"
+name = "GarrysPAD-0.1.79-Offline.swiftpm"
 dest = p/name
 if dest.exists() or (p/(name+".zip")).exists():
     raise SystemExit("Pick a new destination for this build")
@@ -26,8 +26,8 @@ let app: Product = .iOSApplication(
     name: "GarrysPAD",
     targets: ["AppModule"],
     bundleIdentifier: "org.example.GarrysPAD.SwiftIVP",
-    displayVersion: "0.1.78",
-    bundleVersion: "78",
+    displayVersion: "0.1.79",
+    bundleVersion: "79",
     appIcon: .placeholder(icon: .pencil),
     accentColor: .presetColor(.blue),
     supportedDeviceFamilies: [.pad],

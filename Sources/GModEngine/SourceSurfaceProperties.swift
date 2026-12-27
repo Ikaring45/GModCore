@@ -268,7 +268,7 @@ public enum SourceSurfacePropertiesLoader {
     /// copies the physics of its named base, previous value, or default, in
     /// that order. Earlier derived surfaces keep their copied values. Never
     /// use these local names as attested runtime indices.
-    package static func mountedPhysics(
+    public static func mountedPhysics(
         read: (String) throws -> Data?
     ) throws -> [String:SourceSurfacePhysicsProperties] {
         let path = defaultManifestPath

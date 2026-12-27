@@ -683,17 +683,17 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
         }
     }
 
-    package struct ConstraintBreak {
-        package let entity: SourceCanonicalEntityIdentity
-        package let origin: SourceVector3
-        package let kind: SourcePhysicsConstraintKind
-        package let sound: String?
+    public struct ConstraintBreak {
+        let entity: SourceCanonicalEntityIdentity
+        let origin: SourceVector3
+        public let kind: SourcePhysicsConstraintKind
+        public let sound: String?
     }
 
     /// The solver already retired the controllers. Publish Entity removal in
     /// the same order, including interleaved weld and rope breaks, without
     /// submitting another delete command to physics.
-    package func retireBrokenConstraints(
+    public func retireBrokenConstraints(
         _ ids: [SourcePhysicsConstraintID],
         welds: SourceCanonicalWeldConstraintGLuaBridge,
         ropes: SourceCanonicalRopeConstraintGLuaBridge
@@ -768,7 +768,7 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
 
     /// Dispatch outside mutation locks. The pending helper is still live
     /// until cleanup, and a hook cannot queue a duplicate controller delete.
-    package func publishConstraintBreak(_ event: ConstraintBreak, wave: String?) throws {
+    public func publishConstraintBreak(_ event: ConstraintBreak, wave: String?) throws {
         if let wave, !wave.isEmpty, let endpoint = serverRuntime.netEndpoint {
             try endpoint.broadcastGameplayEvent(.entitySound(.init(
                 entityIdentity: event.entity, sound: LuaString(wave),

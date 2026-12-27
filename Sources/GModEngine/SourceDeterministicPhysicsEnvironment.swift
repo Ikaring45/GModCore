@@ -613,12 +613,12 @@ public final class SourceDeterministicPhysicsEnvironment:
     public func updateBrushes(_ frame: SourceBrushFrame) {
         ivp?.brushFrame = frame
     }
-    package func buildInlineBrushGeometry(_ map: SourceBSP) throws {
+    public func buildInlineBrushGeometry(_ map: SourceBSP) throws {
         try ivp?.buildInlineGeometry(map)
     }
 
     /// Called by the game-session loader only after hashing the actual BSP.
-    package func importVerifiedWorld(
+    public func importVerifiedWorld(
         _ lump: SourceBSPLump, solidCount: Int, totalCount: Int,
         worldMaterials: [Int: SourceSurfacePhysicsProperties],
         runtimeMaterials: [Int: SourceSurfacePhysicsProperties], waterDensity: Float?,

@@ -1,13 +1,13 @@
 name: Build iPad package and Metal for arm64
 on:
   push:
-    branches: ["codex/ipad-validation-0.1.78"]
+    branches: ["codex/ipad-validation-0.1.79"]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ipad-device-validate-78
+  group: ipad-device-validate-79
   cancel-in-progress: true
 
 jobs:
@@ -39,6 +39,8 @@ jobs:
             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES IPHONEOS_DEPLOYMENT_TARGET=16.0 \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
           test "$(xcrun lipo -archs "$RUNNER_TEMP/ipad/Build/Products/Debug-iphoneos/GarrysPAD.app/GarrysPAD")" = "arm64"
+      - name: Check Swift Playgrounds without the package name compiler option
+        run: python3 Tools/iPadValidation/verify-playgrounds-access.py "$RUNNER_TEMP/ipad"
       - name: Check the embedded Metal library
         if: always()
         run: bash Tools/iPadValidation/verify-embedded-metal.sh "$GITHUB_WORKSPACE"
