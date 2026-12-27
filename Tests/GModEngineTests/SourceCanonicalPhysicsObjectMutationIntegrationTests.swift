@@ -268,7 +268,9 @@ final class SourceCanonicalPhysicsObjectMutationIntegrationTests: XCTestCase {
         XCTAssertEqual(firstBody.damping.angular, 4)
         // ApplyForceCenter supplies an impulse once. The deterministic
         // replay backend then damps the resulting speed over its 15 ms step.
-        let expectedSpeed: Float = (10 + 5 + 190 / 19) * (1 - 2 * 0.015)
+        let impulseSpeed: Float = 190 / 19
+        let dampingFactor: Float = 1 - 2 * 0.015
+        let expectedSpeed: Float = (10 + 5 + impulseSpeed) * dampingFactor
         XCTAssertEqual(firstBody.linearVelocity.x, expectedSpeed, accuracy: 0.000_01)
         XCTAssertEqual(
             firstBody.angularVelocity,

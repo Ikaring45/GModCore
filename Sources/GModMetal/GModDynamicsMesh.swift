@@ -178,7 +178,9 @@ extension GModDynamicsMesh {
     // A shallow raised strip in an arbitrary local plane. The frame is
     // right-handed, so cap and side normals agree on both sides of a prop.
     private mutating func strip(_ center: V, _ u: V, _ v: V, _ n: V, _ color: V) {
-        let ring = [center-u-v,center+u-v,center+u+v,center-u+v]
+        let left: V = center - u
+        let right: V = center + u
+        let ring: [V] = [left - v, right - v, right + v, left + v]
         shell([ring.map { $0-n },ring.map { $0+n }],color)
     }
 
