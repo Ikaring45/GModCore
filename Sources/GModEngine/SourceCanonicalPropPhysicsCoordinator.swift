@@ -311,6 +311,7 @@ public struct SourceCanonicalPropPhysicsStepSnapshot: Equatable, Sendable {
     public let bodies: [SourceCanonicalPropPhysicsMotionSnapshot]
     public let fixedConstraints: [SourcePhysicsFixedConstraintSnapshot]
     public let lengthConstraints: [SourcePhysicsLengthConstraintSnapshot]
+    public let brokenConstraintIDs: [SourcePhysicsConstraintID]
     public let noCollideConstraints: [
         SourcePhysicsNoCollideConstraintSnapshot
     ]
@@ -492,12 +493,23 @@ public final class SourceCanonicalPropPhysicsCoordinator {
 
         let batch = try SourcePhysicsCommandBatch(commands: commands)
         let environmentSnapshot = try environment.execute(batch)
+        let broken = environment.latestBrokenConstraintIDs
+        var expectedConstraintIDs = pendingValidation.constraintIDs
+        // The backend can only retire a live, explicitly breakable joint.
+        // Missing unreported constraints still invalidate the entire step.
+        for id in broken {
+            guard pendingValidation.breakableIDs.contains(id),
+                  expectedConstraintIDs.remove(id) != nil else {
+                throw SourceCanonicalPropPhysicsCoordinatorError
+                    .environmentConstraintSetMismatch
+            }
+        }
         let candidateBodies = try validate(
             environmentSnapshot: environmentSnapshot,
             desiredBodies: desiredBodies,
             expectedMassStates: expectedMassStates(after: commands),
             expectedMutableStates: try expectedMutableStates(after: commands),
-            expectedConstraintIDs: pendingValidation.constraintIDs,
+            expectedConstraintIDs: expectedConstraintIDs,
             deletedBodyIDs: deletions,
             finalCommandSequence: sequences[commandIndex],
             simulationTick: simulationTick
@@ -523,6 +535,7 @@ public final class SourceCanonicalPropPhysicsCoordinator {
             bodies: motionSnapshots,
             fixedConstraints: environmentSnapshot.fixedConstraints,
             lengthConstraints: environmentSnapshot.lengthConstraints,
+            brokenConstraintIDs: broken,
             noCollideConstraints: environmentSnapshot.noCollideConstraints
         )
 
@@ -626,12 +639,19 @@ public final class SourceCanonicalPropPhysicsCoordinator {
         desiredBodies: [SourcePhysicsBodyID: DesiredBody]
     ) throws -> (
         createdBodyIDs: [SourcePhysicsBodyID],
-        constraintIDs: Set<SourcePhysicsConstraintID>
+        constraintIDs: Set<SourcePhysicsConstraintID>,
+        breakableIDs: Set<SourcePhysicsConstraintID>
     ) {
         var liveBodyIDs = Set(committedBodies.keys)
         var liveConstraintIDs = Set(committedFixedConstraints.keys)
         liveConstraintIDs.formUnion(committedLengthConstraints.keys)
         liveConstraintIDs.formUnion(committedNoCollideConstraints.keys)
+        var breakableIDs = Set(committedLengthConstraints.values.compactMap {
+            $0.creation.hasBreakLimit ? $0.constraintID : nil
+        })
+        for joint in committedFixedConstraints.values where joint.hasBreakLimit {
+            breakableIDs.insert(joint.constraintID)
+        }
         var createdBodyIDs: [SourcePhysicsBodyID] = []
         for command in commands {
             switch command.payload {
@@ -657,6 +677,9 @@ public final class SourceCanonicalPropPhysicsCoordinator {
                     throw SourceCanonicalPropPhysicsCoordinatorError
                         .pendingConstraintAlreadyExists(creation.constraintID)
                 }
+                if creation.hasBreakLimit {
+                    breakableIDs.insert(creation.constraintID)
+                }
                 for bodyID in [creation.referenceBodyID, creation.attachedBodyID]
                     where !liveBodyIDs.contains(bodyID)
                 {
@@ -670,6 +693,9 @@ public final class SourceCanonicalPropPhysicsCoordinator {
                 guard liveConstraintIDs.insert(creation.constraintID).inserted else {
                     throw SourceCanonicalPropPhysicsCoordinatorError
                         .pendingConstraintAlreadyExists(creation.constraintID)
+                }
+                if creation.hasBreakLimit {
+                    breakableIDs.insert(creation.constraintID)
                 }
                 for endpoint in [creation.reference, creation.attached]
                     where endpoint.kind == .body &&
@@ -700,6 +726,7 @@ public final class SourceCanonicalPropPhysicsCoordinator {
                     throw SourceCanonicalPropPhysicsCoordinatorError
                         .pendingConstraintUnavailable(deletion.constraintID)
                 }
+                breakableIDs.remove(deletion.constraintID)
             case .deleteBody,
                  .simulate,
                  .query:
@@ -707,7 +734,7 @@ public final class SourceCanonicalPropPhysicsCoordinator {
                     .unsupportedPendingCommand(command.sequence)
             }
         }
-        return (createdBodyIDs, liveConstraintIDs)
+        return (createdBodyIDs, liveConstraintIDs, breakableIDs)
     }
 
     private func requiresReplacement(

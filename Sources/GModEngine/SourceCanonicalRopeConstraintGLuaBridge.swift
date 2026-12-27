@@ -716,6 +716,10 @@ public final class SourceCanonicalRopeConstraintGLuaBridge:
             queue.rollbackCanonicalRopeConstraintCommands(queued)
             throw error
         }
+        detach(binding)
+    }
+
+    func detach(_ binding: SourceCanonicalRopeConstraintBinding) {
         _ = store.remove(constraintEntity: binding.constraintEntity)
         _ = constraintGraph.remove(identifier: binding.graphIdentifier)
     }

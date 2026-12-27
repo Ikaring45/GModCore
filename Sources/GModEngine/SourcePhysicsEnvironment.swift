@@ -11,6 +11,9 @@ public enum SourcePhysicsContract {
     /// Bounds published by Source SDK `vphysics_interface.h`.
     public static let minimumMassKilograms: Float = 0.1
     public static let maximumMassKilograms: Float = 50_000
+
+    /// CPhysConstraint::GetBreakParams uses lbs2kg from vphysics_interface.h.
+    static let kilogramsPerPound: Float = 1 / 2.2
 }
 
 public enum SourcePhysicsContractError: Error, Equatable, Sendable {
@@ -934,9 +937,17 @@ public struct SourcePhysicsEnvironmentSnapshot: Equatable, Sendable {
 /// order atomically or report failure; partial-success snapshots are not part
 /// of this contract.
 public protocol SourcePhysicsEnvironment: AnyObject {
+    /// Constraints retired by the most recent successful batch, in break
+    /// order. Explicitly deleted constraints are never included.
+    var latestBrokenConstraintIDs: [SourcePhysicsConstraintID] { get }
+
     func execute(
         _ batch: SourcePhysicsCommandBatch
     ) throws -> SourcePhysicsEnvironmentSnapshot
+}
+
+public extension SourcePhysicsEnvironment {
+    var latestBrokenConstraintIDs: [SourcePhysicsConstraintID] { [] }
 }
 
 private func sourcePhysicsRequireFinite(

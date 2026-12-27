@@ -23,6 +23,7 @@ public struct SourceCanonicalWeldConstraintBinding: Equatable, Sendable {
     public let secondEntity: SourceCanonicalEntityIdentity
     public let firstBodyID: SourcePhysicsBodyID
     public let secondBodyID: SourcePhysicsBodyID
+    public let forceLimit: Float
 }
 
 /// Engine-owned cross-reference between Source's constraint Entity, the
@@ -144,7 +145,7 @@ private final class SourceCanonicalWeldWeakCommandQueue: @unchecked Sendable {
 /// additional solver iterations through `SetPhysConstraintSystem`. Those
 /// backend policies are not yet authenticated here, so this bridge replaces
 /// only the public Weld function and accepts the exact fixed-joint subset the
-/// current backend implements: two live canonical bodies, zero force limit,
+/// current backend implements: two live canonical bodies, an optional force limit,
 /// collisions enabled, and no delete-on-break behavior.
 public final class SourceCanonicalWeldConstraintGLuaBridge:
     @unchecked Sendable
@@ -158,6 +159,7 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
     private let physicsHost: SourceCanonicalWeldWeakPhysicsHost
     private let commandQueue: SourceCanonicalWeldWeakCommandQueue
     private let constraintGraph: SourceCanonicalConstraintGraph
+    private let supportsBreakableFixedConstraints: Bool
 
     private init(
         runtime: GMLuaRuntime,
@@ -167,6 +169,7 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
         commandQueue: any SourceCanonicalPhysicsConstraintCommandQueue &
             SourceCanonicalPropPhysicsMutationCommandQueue,
         constraintGraph: SourceCanonicalConstraintGraph,
+        supportsBreakableFixedConstraints: Bool,
         store: SourceCanonicalWeldConstraintStore
     ) {
         self.runtime = runtime
@@ -176,6 +179,7 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
         self.physicsHost = SourceCanonicalWeldWeakPhysicsHost(physicsHost)
         self.commandQueue = SourceCanonicalWeldWeakCommandQueue(commandQueue)
         self.constraintGraph = constraintGraph
+        self.supportsBreakableFixedConstraints = supportsBreakableFixedConstraints
         self.store = store
     }
 
@@ -187,6 +191,7 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
         commandQueue: any SourceCanonicalPhysicsConstraintCommandQueue &
             SourceCanonicalPropPhysicsMutationCommandQueue,
         constraintGraph: SourceCanonicalConstraintGraph,
+        supportsBreakableFixedConstraints: Bool = false,
         store: SourceCanonicalWeldConstraintStore =
             SourceCanonicalWeldConstraintStore()
     ) throws -> SourceCanonicalWeldConstraintGLuaBridge {
@@ -206,6 +211,7 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
             physicsHost: physicsHost,
             commandQueue: commandQueue,
             constraintGraph: constraintGraph,
+            supportsBreakableFixedConstraints: supportsBreakableFixedConstraints,
             store: store
         )
         try bridge.installFunctions(entityMetatable: entityMetatable)
@@ -300,7 +306,7 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
               firstEntity.identity != secondEntity.identity,
               let firstSolid = exactNonNegativeInteger(arguments[2]),
               let secondSolid = exactNonNegativeInteger(arguments[3]),
-              acceptsZeroForceLimit(arguments),
+              let forceLimit = authoredForceLimit(arguments),
               acceptsDisabledFlag(arguments, index: 5),
               acceptsDisabledFlag(arguments, index: 6),
               let physicsHost = physicsHost.value,
@@ -363,7 +369,9 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
                     .createFixed(try SourcePhysicsFixedConstraintCreationCommand(
                         constraintID: physicsConstraintID,
                         referenceBodyID: secondBodyID,
-                        attachedBodyID: firstBodyID
+                        attachedBodyID: firstBodyID,
+                        forceLimitKilogramInchesPerSecond:
+                            forceLimit * SourcePhysicsContract.kilogramsPerPound
                     )),
                 ])
             queuedCommands += try commandQueue.enqueueCanonicalPhysicsBodyCommands([
@@ -386,7 +394,8 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
                 firstEntity: firstEntity.identity,
                 secondEntity: secondEntity.identity,
                 firstBodyID: firstBodyID,
-                secondBodyID: secondBodyID
+                secondBodyID: secondBodyID,
+                forceLimit: forceLimit
             )
             try populateLuaConstraintTables(
                 binding: binding,
@@ -446,6 +455,10 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
             queue.rollbackCanonicalPhysicsConstraintCommands(commands)
             throw error
         }
+        detach(binding)
+    }
+
+    func detach(_ binding: SourceCanonicalWeldConstraintBinding) {
         _ = store.remove(constraintEntity: binding.constraintEntity)
         _ = constraintGraph.remove(identifier: binding.graphIdentifier)
     }
@@ -469,7 +482,7 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
             ("Ent2", secondValue),
             ("Bone1", .number(Double(firstBone))),
             ("Bone2", .number(Double(secondBone))),
-            ("forcelimit", .number(0)),
+            ("forcelimit", .number(Double(binding.forceLimit))),
             ("nocollide", .boolean(false)),
             ("deleteonbreak", .boolean(false)),
             ("ConstraintID", .number(Double(binding.physicsConstraintID.rawValue))),
@@ -545,16 +558,16 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
         return result
     }
 
-    private func acceptsZeroForceLimit(_ arguments: [LuaValue]) -> Bool {
-        guard arguments.indices.contains(4) else { return true }
-        switch arguments[4] {
-        case .nilValue:
-            return true
-        case let .number(value):
-            return value.isFinite && value == 0
-        default:
-            return false
-        }
+    // Stock Weld sets only forcelimit. Torque is a separate native option.
+    private func authoredForceLimit(_ arguments: [LuaValue]) -> Float? {
+        guard arguments.indices.contains(4), !arguments[4].isNil else { return 0 }
+        guard case let .number(value) = arguments[4], value.isFinite,
+              value >= 0, value <= Double(Float.greatestFiniteMagnitude) else { return nil }
+        if value == 0 { return 0 }
+        let pounds = Float(value)
+        guard supportsBreakableFixedConstraints,
+              pounds * SourcePhysicsContract.kilogramsPerPound > 0 else { return nil }
+        return pounds
     }
 
     private func acceptsDisabledFlag(

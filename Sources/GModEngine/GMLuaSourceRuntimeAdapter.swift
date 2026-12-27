@@ -683,6 +683,43 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
         }
     }
 
+    /// The solver already retired the controllers. Publish Entity removal in
+    /// the same order, including interleaved weld and rope breaks, without
+    /// submitting another delete command to physics.
+    package func retireBrokenConstraints(
+        _ ids: [SourcePhysicsConstraintID],
+        welds: SourceCanonicalWeldConstraintGLuaBridge,
+        ropes: SourceCanonicalRopeConstraintGLuaBridge
+    ) throws {
+        guard !ids.isEmpty else { return }
+        try withMutationBoundary {
+            let fixed = Dictionary(uniqueKeysWithValues: welds.store.bindings.map {
+                ($0.physicsConstraintID, $0)
+            })
+            let length = Dictionary(uniqueKeysWithValues: ropes.store.bindings.map {
+                ($0.request.constraintID, $0)
+            })
+            // Controllers created outside GLua have no helper Entity.
+            let removals = ids.compactMap { id -> SourceCanonicalEntityIdentity? in
+                guard let identity = fixed[id]?.constraintEntity ?? length[id]?.constraintEntity,
+                      let snapshot = canonicalEntities.snapshot(for: identity),
+                      snapshot.lifecycle != .pendingRemoval else { return nil }
+                return identity
+            }
+            try preflightCanonicalMutationJournalLocked(
+                additionalOperations: removals.count * (isRunningCanonicalServerTick ? 2 : 1)
+            )
+            try preflightCanonicalCleanupRegistryLocked(removals)
+            for identity in removals {
+                _ = try markCanonicalEntityForRemovalLocked(identity)
+            }
+            for id in ids {
+                if let binding = fixed[id] { welds.detach(binding) }
+                if let binding = length[id] { ropes.detach(binding) }
+            }
+        }
+    }
+
     /// Returns the injected filesystem/Studio verdict. A closed adapter or an
     /// omitted validator remains unavailable and is never promoted to valid.
     public func validateCanonicalModel(

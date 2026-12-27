@@ -9,16 +9,21 @@ public final class SourceCanonicalRopePhysicsCommandQueue:
     @unchecked Sendable
 {
     private let transport: GMLuaNetTransport
+    private let supportsBreakableLengthConstraints: Bool
 
-    public init(transport: GMLuaNetTransport) {
+    public init(
+        transport: GMLuaNetTransport,
+        supportsBreakableLengthConstraints: Bool = false
+    ) {
         self.transport = transport
+        self.supportsBreakableLengthConstraints = supportsBreakableLengthConstraints
     }
 
     @discardableResult
     public func enqueueCanonicalRopeConstraintCommands(
         _ commands: [SourceCanonicalRopeConstraintCommand]
     ) throws -> [SourceCanonicalQueuedRopeConstraintCommand] {
-        let mapped = try commands.map(Self.physicsPayload)
+        let mapped = try commands.map(physicsPayload)
         var accepted: [SourcePhysicsCommand] = []
         accepted.reserveCapacity(mapped.count)
         do {
@@ -61,7 +66,7 @@ public final class SourceCanonicalRopePhysicsCommandQueue:
         _ commands: [SourceCanonicalQueuedRopeConstraintCommand]
     ) {
         let physics = commands.map { queued -> SourcePhysicsCommand in
-            guard let payload = try? Self.physicsPayload(queued.command) else {
+            guard let payload = try? physicsPayload(queued.command) else {
                 preconditionFailure(
                     "only validated rope commands may reach FIFO rollback"
                 )
@@ -74,17 +79,20 @@ public final class SourceCanonicalRopePhysicsCommandQueue:
         transport.rollbackCanonicalPhysicsConstraintCommands(physics)
     }
 
-    private static func physicsPayload(
+    private func physicsPayload(
         _ command: SourceCanonicalRopeConstraintCommand
     ) throws -> SourcePhysicsCommandPayload {
         switch command {
         case let .create(request):
-            guard request.forceLimit == 0 else {
+            let limit = request.forceLimit * SourcePhysicsContract.kilogramsPerPound
+            guard request.forceLimit == 0 ||
+                (supportsBreakableLengthConstraints && limit.isFinite && limit > 0)
+            else {
                 throw SourceCanonicalRopeConstraintBackendError
                     .breakableLengthConstraintUnavailable
             }
-            let first = try endpoint(request.first)
-            let second = try endpoint(request.second)
+            let first = try Self.endpoint(request.first)
+            let second = try Self.endpoint(request.second)
             // CPhysConstraint consistently places the world object in slot 0.
             let reference: SourcePhysicsLengthConstraintEndpoint
             let attached: SourcePhysicsLengthConstraintEndpoint
@@ -103,7 +111,7 @@ public final class SourceCanonicalRopePhysicsCommandQueue:
                     attached: attached,
                     minimumLength: minimumLength,
                     maximumLength: request.maximumLength,
-                    forceLimitKilogramInchesPerSecond: 0
+                    forceLimitKilogramInchesPerSecond: limit
                 )
             )
         case let .wake(bodyID):

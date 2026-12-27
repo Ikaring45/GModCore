@@ -24,7 +24,7 @@ final class SourceSwiftIVPTests: XCTestCase {
                        buoyancy: SourcePhysicsBuoyancyRatio = .automatic,
                        extent: SourceVector3 = .init(8,8,8), inertia: SourceVector3 = .init(0.33,0.33,0.33),
                        center: SourceVector3 = .zero, damping: SourcePhysicsDamping = .zero, mass: Float = 12,
-                       index: Int = 0, immovable: Bool = false) throws -> SourcePhysicsBodyCreationCommand {
+                       index: Int = 0, immovable: Bool = false, angles: SourceQAngle = .zero) throws -> SourcePhysicsBodyCreationCommand {
         let vertices = [
             SourceVector3(-8,-8,-8), .init(8,-8,-8), .init(8,8,-8), .init(-8,8,-8),
             .init(-8,-8,8), .init(8,-8,8), .init(8,8,8), .init(-8,8,8)
@@ -39,7 +39,7 @@ final class SourceSwiftIVPTests: XCTestCase {
             bodyID: .init(entityIdentity: identity, solidIndex: index),
             shape: .init(topology: .convexParts, parts: [part]),
             massProperties: .init(massKilograms: mass, principalInertia: inertia, massCenterLocal: center),
-            transform: .init(origin: p), linearVelocity: velocity, angularVelocity: angular,
+            transform: .init(origin: p, angles: angles), linearVelocity: velocity, angularVelocity: angular,
             damping: damping, motionType: immovable ? .staticBody : .dynamicBody, materialIndex: 0,
             isGravityEnabled: gravity, isCollisionEnabled: collide, startsAwake: !immovable, isDragEnabled: drag, buoyancyRatio: buoyancy
         )
@@ -582,6 +582,144 @@ final class SourceSwiftIVPTests: XCTestCase {
         let top = try XCTUnwrap(frame.bodies.first { $0.bodyID == boxes[2].bodyID })
         XCTAssertEqual(top.linearVelocity.z,-1.86844,accuracy:0.005)
         XCTAssertEqual(top.angularVelocity.x,-9.42495,accuracy:0.01)
+    }
+
+    func testNativeEdgesAndLimits() throws {
+        typealias V = SourceVector3
+        let limits: [Float] = [51.9,52.1,40,25,20,70]
+        let breaks: [UInt64] = [1,0,6,12,1,1,0,0,0,0,1,0,1,0,1,1]
+        var csv = "case,step,px,py,pz,vx,vy,vz,wx,wy,wz,qx,qy,qz,qw,sleep,contacts,broken\n"
+        for pass in 0..<16 {
+            let env = World(useNativeIVP:true)
+            let bars = (6...9).contains(pass), tilted = pass == 6 || pass == 9
+            let spinOnly = pass == 7 || pass == 8
+            let a = try crate(at:V(0,0,48),
+                              angular:spinOnly ? V(1000,0,0) : V(0,0,pass == 9 ? 75 : 0),
+                              gravity:false,drag:false,number:10,extent:bars ? V(20,2,2) : V(8,8,8),
+                              mass:pass == 4 ? 4 : 12,immovable:pass == 3,
+                              angles:.init(roll:tilted ? 20 : 0))
+            let speeds: [V] = [V(60,0,0),V(60,0,0),V(75,0,0),.zero,V(70,18,-6),V(120,0,0)]
+            let axial = pass == 12 || pass == 13
+            let drive = pass < 6 ? speeds[pass] : axial ? V.zero : V(60,0,0)
+            let start = bars ? V(pass == 8 ? 19 : 5,3,tilted ? 55 : 53) : V(24,0,48)
+            let b = try crate(at:start,velocity:bars ? V(0,0,tilted ? -130 : 0) : drive,
+                              angular:spinOnly ? V(0,-1000,0) : V(axial ? 180 : pass == 9 ? 120 : 0,0,0),
+                              gravity:pass == 3,drag:false,number:11,extent:bars ? V(2,20,2) : V(8,8,8),
+                              mass:pass == 4 ? 18 : 12,angles:.init(pitch:tilted ? -30 : 0))
+            var objects = [a,b]
+            if pass >= 14 {
+                objects.append(try crate(at:V(48,0,48),velocity:V(-30,18,-12),gravity:false,drag:false,number:12))
+            }
+            var commands = objects.map { SourcePhysicsCommandPayload.createBody($0) }
+            if pass >= 10 && pass != 14 {
+                let force: Float = axial ? 0 : pass == 11 ? 105 : 103
+                let torque: Float = pass == 12 ? 29.6 : pass == 13 ? 29.8 : 0
+                commands.append(.createFixedConstraint(try .init(constraintID:.init(rawValue:1),
+                    referenceBodyID:a.bodyID,attachedBodyID:b.bodyID,
+                    forceLimitKilogramInchesPerSecond:force,
+                    torqueLimitKilogramMetersSquaredDegreesPerSecond:torque)))
+            } else if !bars {
+                let anchor = V(0,pass == 4 ? 5 : 0,0)
+                commands.append(.createLengthConstraint(try .init(constraintID:.init(rawValue:1),
+                    reference:.init(bodyID:a.bodyID,kind:.body,localAnchor:anchor),
+                    attached:.init(bodyID:b.bodyID,kind:.body,localAnchor:anchor),
+                    minimumLength:pass == 2 ? 12 : 24,maximumLength:pass == 2 ? 30 : 24,
+                    forceLimitKilogramInchesPerSecond:pass == 14 ? 50 : limits[pass])))
+            }
+            if pass == 14 {
+                commands.append(.createFixedConstraint(try .init(constraintID:.init(rawValue:2),
+                    referenceBodyID:b.bodyID,attachedBodyID:objects[2].bodyID)))
+            } else if pass == 15 {
+                commands.append(.createLengthConstraint(try .init(constraintID:.init(rawValue:2),
+                    reference:.init(bodyID:b.bodyID,kind:.body,localAnchor:.zero),
+                    attached:.init(bodyID:objects[2].bodyID,kind:.body,localAnchor:.zero),
+                    minimumLength:24,maximumLength:24)))
+            }
+            _ = try env.execute(.init(commands:commands.enumerated().map {
+                .init(sequence:UInt64($0.offset+1),payload:$0.element)
+            }))
+            var broken = 0
+            for tick: UInt64 in 1...60 {
+                let frame = try env.execute(.init(commands:[
+                    .init(sequence:UInt64(commands.count)+tick,payload:.simulate(.init(simulationTick:tick)))
+                ]))
+                broken += env.latestBrokenConstraintIDs.count
+                XCTAssertEqual(broken,breaks[pass] > 0 && tick >= breaks[pass] ? 1 : 0,"\(pass) at \(tick)")
+                if bars {
+                    // Number of native contacts, including the second impact.
+                    let counts: [[UInt64:Int]] = [
+                        [1:1,2:1,18:1,19:1,20:1], [1:2,2:1,3:1],
+                        [1:2,2:2,3:1,15:1,16:1], [1:1,2:1,18:1,19:1]
+                    ]
+                    XCTAssertEqual(env.latestContacts.count,counts[pass-6][tick,default:0])
+                    let sum = frame.bodies.reduce(V.zero) { $0 + $1.linearVelocity }
+                    XCTAssertLessThan((sum-V(0,0,tilted ? -130 : 0)).length,0.002)
+                }
+                for (k,object) in objects.enumerated() {
+                    let body = try XCTUnwrap(frame.bodies.first { $0.bodyID == object.bodyID })
+                    let p = body.transform.origin, v = body.linearVelocity, w = body.angularVelocity
+                    let q = SourcePhysicsConstraintQuaternion(body.transform.angles)
+                    let values = [p.x,p.y,p.z,v.x,v.y,v.z,w.x,w.y,w.z,q.x,q.y,q.z,q.w]
+                    XCTAssertTrue(values.allSatisfy(\.isFinite))
+                    if pass < 6 && breaks[pass] == 1 {
+                        XCTAssertLessThan((v - (k == 0 ? .zero : speeds[pass])).length,0.001)
+                        XCTAssertLessThan(w.length,0.001)
+                    }
+                    if tick == 60 && k == 0 && bars {
+                        let end = [V(-17.301012,-4.165317,-14.992248),V(5.99842,5.487555,19.871218),
+                                   V(2.690829,2.638801,35.623074),V(-16.21874,-7.061472,-16.68092)]
+                        XCTAssertLessThan((p-end[pass-6]).length,0.002)
+                    }
+                    if tick == 1 {
+                        // Native checkpoints straddle the force and torque thresholds.
+                        switch (pass,k) {
+                        case (1,0): XCTAssertEqual(v.x,29.94141,accuracy:0.001)
+                        case (6...9,0):
+                            let vz: [Float] = [-77.76385,-31.68581,-7.881866,-80.44475]
+                            let wy: [Float] = [389.45486,168.45914,194.00107,412.37402]
+                            XCTAssertEqual(v.z,vz[pass-6],accuracy:0.002)
+                            XCTAssertEqual(w.y,wy[pass-6],accuracy:0.01)
+                        case (10,1): XCTAssertEqual(v.x,60,accuracy:0.001)
+                        case (11,_): XCTAssertEqual(v.x,30,accuracy:0.001)
+                        case (12,1): XCTAssertEqual(w.x,180,accuracy:0.001)
+                        case (13,_): XCTAssertEqual(w.x,90,accuracy:0.001)
+                        case (14,1): XCTAssertEqual(w.z,33.15709,accuracy:0.001)
+                        case (15,1): XCTAssertEqual(v.x,15.087891,accuracy:0.001)
+                        default: break
+                        }
+                    }
+                    csv += "\(2*pass+k+(pass == 15 ? 1 : 0)),\(tick)," + values.map { String($0) }.joined(separator:",")
+                    csv += ",\(body.isSleeping ? 1 : 0),\(env.latestContacts.count),\(broken)\n"
+                }
+            }
+        }
+        if let path = ProcessInfo.processInfo.environment["IVP_LIMITS_CSV"] {
+            try writeTrace(csv,to:path)
+        }
+    }
+
+    func testFiniteEdgeAndVertexWitnesses() throws {
+        typealias V = SourceVector3
+        typealias Edge = SourceSwiftDynamics.EdgeWitness
+        let z = V(0,0,1)
+        let edges = Edge(a:V(-2,0,0),u:V(4,0,0),b:V(0,-2,0),v:V(0,4,0))
+        let p = try XCTUnwrap(edges.contact(.zero,V(1,0,0.25),.identity,.identity,axis:z))
+        XCTAssertEqual(p.position,V(1,0,0))
+        XCTAssertEqual(p.normal,z)
+        XCTAssertEqual(p.distance,0.25)
+        XCTAssertNil(edges.contact(.zero,V(2.01,0,0.25),.identity,.identity,axis:z))
+        let parallel = Edge(a:edges.a,u:edges.u,b:edges.b,v:edges.u)
+        XCTAssertNil(parallel.contact(.zero,V(1,0,0.25),.identity,.identity,axis:z))
+        let vertex = Edge(a:.zero,u:.zero,b:edges.b,v:edges.v)
+        let point = try XCTUnwrap(vertex.contact(.zero,V(0.3,1,0.4),.identity,.identity,axis:z))
+        XCTAssertEqual(point.distance,0.5,accuracy:1e-6)
+        XCTAssertLessThan((point.normal-V(0.6,0,0.8)).length,1e-6)
+        let reverse = Edge(a:edges.b,u:edges.v,b:.zero,v:.zero)
+        let other = try XCTUnwrap(reverse.contact(V(0.3,1,0.4),.zero,.identity,.identity,axis:-z))
+        XCTAssertEqual(other.position,point.position)
+        XCTAssertEqual(other.normal,-point.normal)
+        XCTAssertNil(vertex.contact(.zero,V(0,2.1,0.4),.identity,.identity,axis:z))
+        XCTAssertNil(vertex.basis(.identity,.identity,V(0,1,0)))
     }
 
     func testFastBodiesCannotSwapSidesInOneTick() throws {

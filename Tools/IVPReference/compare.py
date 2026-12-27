@@ -37,7 +37,7 @@ def compare(native, swift, cases, ticks, extra):
     mismatches = []
     sleep_steps = []
     for case in cases:
-        counts = {k: 0 for k in extra if k in ("contacts", "sleep", "gear")}
+        counts = {k: 0 for k in extra if k in ("contacts", "sleep", "gear", "broken")}
         maxima = [0.0] * (3 + len(extra))
         for n in range(1,ticks + 1):
             first, second = a[case,n], b[case,n]
@@ -52,6 +52,8 @@ def compare(native, swift, cases, ticks, extra):
             start_a, start_b = first_sleep(a), first_sleep(b)
             if start_a is not None or start_b is not None:
                 sleep_steps.append(f"  case {case}: {start_a} / {start_b}")
+        if counts.get("broken"):
+            raise ValueError(f"{swift.name} case {case} differs in break timing or count")
         if any(counts.values()):
             fields = ", ".join(f"{k} {v}/{ticks}" for k,v in counts.items() if v)
             mismatches.append(f"  case {case}: {fields}")
@@ -73,3 +75,4 @@ if __name__ == "__main__":
     compare(path/"pairs.csv",path/"contact-swift.csv",range(6),24,["degrees","sleep","contacts"])
     systems = [10*i+k for i in range(14) for k in range(2 if i < 3 else (4 if i in (11,13) else 3))]
     compare(path/"systems.csv",path/"systems-swift.csv",systems,120,["degrees","sleep","contacts"])
+    compare(path/"limits.csv",path/"limits-swift.csv",range(34),60,["degrees","sleep","contacts","broken"])

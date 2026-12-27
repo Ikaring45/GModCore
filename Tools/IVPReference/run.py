@@ -27,16 +27,27 @@ def main():
     units = sorted((source / "Generated").glob("*.cpp"))
     files = [objects / (unit.stem + ".obj") for unit in units]
     files += [objects / "World.obj", objects / "SourceRuntime.obj"]
-    for name in ("reference","vehicle","joint","pairs","systems"):
+    for name in ("reference","vehicle","joint","pairs","systems","limits"):
         exe = results / (name + ".exe")
-        sp.run(["clang++.exe","-O2","-std=c++14","-fuse-ld=lld","-I"+str(source/"include"),
-                tools / (name+".cpp"), *files, "-o", exe], check=True)
+        inputs = files
+        includes = [source/"include"]
+        if name == "limits":
+            # This driver includes World.cpp to register a native constraint
+            # listener without changing the public C API of the reference.
+            inputs = [f for f in files if f.name != "World.obj"]
+            includes += [source, native/"Sources/PADSourceRuntime/include"]
+            includes += [source/"Private"/d for d in (
+                "ivp_physics","ivp_collision","ivp_compact_builder","ivp_intern","ivp_surface_manager",
+                "ivp_controller","ivp_utility","havana","havana/havok","havana/havok/hk_base","havana/havok/hk_math")]
+        sp.run(["clang++.exe","-O2","-std=c++14","-fuse-ld=lld","-fno-strict-aliasing",
+                *("-I"+str(d) for d in includes), tools / (name+".cpp"), *inputs, "-o", exe], check=True)
         with (results / (name+".csv")).open("wb") as output:
             sp.run([exe], stdout=output, check=True)
     env = dict(os.environ)
     for variable, name in (("IVP_SWIFT_CSV","swift"),("IVP_VEHICLE_CSV","car-swift"),
                            ("IVP_JOINT_CSV","joint-swift"),("IVP_WORLD_CSV","world-swift"),
-                           ("IVP_CONTACT_CSV","contact-swift"),("IVP_SYSTEMS_CSV","systems-swift")):
+                           ("IVP_CONTACT_CSV","contact-swift"),("IVP_SYSTEMS_CSV","systems-swift"),
+                           ("IVP_LIMITS_CSV","limits-swift")):
         env[variable] = str(results / (name+".csv"))
     swift_test = shutil.which("swift-test")
     if not swift_test:

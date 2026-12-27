@@ -334,6 +334,9 @@ extension SourceSwiftDynamics {
             let p = positions[k]+bodies[k].frame.rotate(f.local)
             let r = p-positions[other]
             let n = bodies[other].frame.rotate(f.normal)
+            if let edge = f.edge {
+                return edge.contact(positions[i],positions[j],bodies[i].frame,bodies[j].frame,axis:n)
+            }
             if let v = f.oppositeVertex {
                 let separation = r-bodies[other].frame.rotate(v)
                 let d = separation.length
@@ -358,7 +361,11 @@ extension SourceSwiftDynamics {
             var offset = spring
             var x: V?, y: V?, face: Q?
             if let anchor = pair {
-                if anchor.oppositeVertex != nil {
+                if let edge = anchor.edge, let (u,v) = edge.basis(cores[i].frame,cores[j].frame,r.n) {
+                    x = u
+                    y = v
+                    offset = u * offset.x + v * offset.y
+                } else if anchor.oppositeVertex != nil {
                     let n = r.n
                     let axis = n.x*n.x < 0.9 ? V(1,0,0) : V(0,1,0)
                     let u = r.unitVector(SourceSwiftDynamics.cross(n,axis))
@@ -426,16 +433,7 @@ extension SourceSwiftDynamics {
     private static func pairSupport(_ i:Int, _ j:Int, _ p: PairFeature, _ ca: V, _ cb: V,
                                     _ qa: Q, _ qb: Q, _ a: [Ledge], _ b: [Ledge],
                                     _ material: SourcePhysicsContactMaterialCoefficients) -> Support {
-        let onB = p.owner == 1
-        let r = (onB ? qb : qa).inverse.rotate(p.point-(onB ? cb : ca))
-        let inverse = (onB ? qa : qb).inverse
-        let normal = inverse.rotate(p.n)
-        let opposite = inverse.rotate(p.point-(onB ? ca : cb)) + normal*(onB ? -p.gap : p.gap)
-        let vertex = (onB ? a : b).lazy.compactMap { hull in
-            hull.points.first(where: { ($0-opposite).lengthSquared < 1e-10 })
-        }.first
-        let anchor = PairAnchor(local:r,plane:opposite.dot(normal),normal:normal,
-                                owner:p.owner,oppositeVertex:vertex,gap:p.gap)
+        let anchor = pairAnchor(p,ca,cb,qa,qb,a,b,vertexEpsilon2:1e-10)
         return .init(i:i,j:j,pair:anchor,material:material)
     }
 
@@ -794,7 +792,8 @@ extension SourceSwiftDynamics {
             if let k = contacts.firstIndex(where:{
                 $0.i == hit.i && $0.j == hit.j && $0.floor?.arm == hit.floor?.arm &&
                 $0.pair?.owner == hit.pair?.owner &&
-                (($0.pair?.local ?? .zero)-(hit.pair?.local ?? .zero)).lengthSquared < 1e-6 &&
+                $0.pair?.edge == hit.pair?.edge &&
+                (hit.pair?.edge != nil || (($0.pair?.local ?? .zero)-(hit.pair?.local ?? .zero)).lengthSquared < 1e-6) &&
                 $0.pair?.oppositeVertex == hit.pair?.oppositeVertex
             }) {
                 hit = contacts.remove(at:k)

@@ -258,6 +258,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         )
         case nonFiniteConstraintResult(SourcePhysicsConstraintID)
         case breakableLengthConstraintUnavailable(SourcePhysicsConstraintID)
+        case breakableFixedConstraintUnavailable(SourcePhysicsConstraintID)
         case staticWorldConstraintEndpointUnavailable(
             constraintID: SourcePhysicsConstraintID,
             bodyID: SourcePhysicsBodyID
@@ -572,6 +573,22 @@ public final class SourceDeterministicPhysicsEnvironment:
     #endif
     public var supportsStudioPhysics: Bool { ivp != nil }
 
+    /// Break events are available on the Swift IVP controller path.
+    /// Native PADIVP and the versioned replay solver retain their old contract.
+    public var supportsBreakableLengthConstraints: Bool {
+        #if canImport(PADIVP)
+        return false
+        #else
+        return enableStudioPhysics
+        #endif
+    }
+
+    public var supportsBreakableFixedConstraints: Bool { supportsBreakableLengthConstraints }
+
+    /// Rope and weld breaks in simulation order for the last successfully committed
+    /// batch. Each ID is retired and absent from the returned snapshot.
+    public private(set) var latestBrokenConstraintIDs: [SourcePhysicsConstraintID] = []
+
     public func updateBrushes(_ frame: SourceBrushFrame) {
         ivp?.brushFrame = frame
     }
@@ -880,6 +897,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         var candidateTick = simulationTick
         var candidateHasSimulated = hasSimulated
         var candidateContacts = latestContacts
+        var candidateBreaks = [SourcePhysicsConstraintID]()
         var queryResults: [SourcePhysicsQueryResultSnapshot] = []
 
         for command in batch.commands {
@@ -956,6 +974,11 @@ public final class SourceDeterministicPhysicsEnvironment:
                 ) else {
                     throw Error.retiredConstraint(creation.constraintID)
                 }
+                guard supportsBreakableFixedConstraints ||
+                      (creation.forceLimitKilogramInchesPerSecond == 0 &&
+                       creation.torqueLimitKilogramMetersSquaredDegreesPerSecond == 0) else {
+                    throw Error.breakableFixedConstraintUnavailable(creation.constraintID)
+                }
                 guard let reference = candidateBodies[
                     creation.referenceBodyID
                 ] else {
@@ -994,7 +1017,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                 ) else {
                     throw Error.retiredConstraint(creation.constraintID)
                 }
-                guard creation.forceLimitKilogramInchesPerSecond == 0 else {
+                guard creation.forceLimitKilogramInchesPerSecond == 0 || supportsBreakableLengthConstraints else {
                     throw Error.breakableLengthConstraintUnavailable(
                         creation.constraintID
                     )
@@ -1088,13 +1111,16 @@ public final class SourceDeterministicPhysicsEnvironment:
                         current: simulate.simulationTick
                     )
                 }
+                let firstBreak = candidateBreaks.count
                 candidateContacts = try simulateOneFixedStep(
                     bodies: &candidateBodies,
                     fixedConstraints: &candidateFixedConstraints,
                     lengthConstraints: &candidateLengthConstraints,
                     noCollideConstraints: &candidateNoCollideConstraints,
+                    broken: &candidateBreaks,
                     simulationTick: simulate.simulationTick
                 )
+                candidateRetiredConstraintIDs.formUnion(candidateBreaks.dropFirst(firstBreak))
                 candidateTick = simulate.simulationTick
                 candidateHasSimulated = true
 
@@ -1128,6 +1154,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         simulationTick = candidateTick
         hasSimulated = candidateHasSimulated
         latestContacts = candidateContacts
+        latestBrokenConstraintIDs = candidateBreaks
         lastProcessedCommandSequence = finalSequence
         committed = true
         return snapshot
@@ -1348,6 +1375,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         noCollideConstraints: inout [
             SourcePhysicsConstraintID: NoCollideConstraintState
         ],
+        broken: inout [SourcePhysicsConstraintID],
         simulationTick: UInt64
     ) throws -> [ContactSnapshot] {
         #if !canImport(PADIVP)
@@ -1359,7 +1387,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         for part in 0..<count {
             contacts = try simulateSubstep(bodies: &bodies, fixedConstraints: &fixedConstraints,
                 lengthConstraints: &lengthConstraints, noCollideConstraints: &noCollideConstraints,
-                simulationTick: simulationTick, part: part, count: count)
+                broken: &broken, simulationTick: simulationTick, part: part, count: count)
         }
         return contacts
     }
@@ -1375,6 +1403,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         noCollideConstraints: inout [
             SourcePhysicsConstraintID: NoCollideConstraintState
         ],
+        broken: inout [SourcePhysicsConstraintID],
         simulationTick: UInt64, part: Int, count: Int
     ) throws -> [ContactSnapshot] {
         let delta = SourcePhysicsContract.fixedTimeStepSeconds / Float(count)
@@ -1472,7 +1501,23 @@ public final class SourceDeterministicPhysicsEnvironment:
                                      pose:saved?.orientation ?? .init(b.transform.angles),dt:delta)
                 bodies[id] = b
             }
-            try ivp.solveHavana(&bodies,fixed:fixedConstraints,length:lengthConstraints,dt:delta)
+            let snapped = try ivp.solveHavana(&bodies,fixed:fixedConstraints,length:lengthConstraints,dt:delta)
+            for id in snapped {
+                let endpoints: [SourcePhysicsBodyID]
+                if let link = lengthConstraints.removeValue(forKey:id)?.creation {
+                    endpoints = [link.reference.bodyID, link.attached.bodyID]
+                } else if let weld = fixedConstraints.removeValue(forKey:id)?.creation {
+                    endpoints = [weld.referenceBodyID, weld.attachedBodyID]
+                } else { continue }
+                broken.append(id)
+                // A disconnected support may no longer keep its partner asleep.
+                for endpoint in endpoints {
+                    guard var b = bodies[endpoint], b.isDynamic else { continue }
+                    wake(&b)
+                    b.ivpCalm = nil
+                    bodies[endpoint] = b
+                }
+            }
         }
         let before = ivp != nil && bodies.count > 1 ? bodies : [:]
         var resolvedFaces = [SourcePhysicsBodyID: [Contact]]()
@@ -4279,7 +4324,10 @@ public final class SourceDeterministicPhysicsEnvironment:
                     attachedBodyID: constraint.creation.attachedBodyID,
                     attachedPoseInReference: constraint.relativePose
                         .snapshotTransform,
-                    simulationTick: constraint.simulationTick
+                    simulationTick: constraint.simulationTick,
+                    forceLimitKilogramInchesPerSecond: constraint.creation.forceLimitKilogramInchesPerSecond,
+                    torqueLimitKilogramMetersSquaredDegreesPerSecond:
+                        constraint.creation.torqueLimitKilogramMetersSquaredDegreesPerSecond
                 )
             }
         let lengthConstraintSnapshots = lengthConstraints.values

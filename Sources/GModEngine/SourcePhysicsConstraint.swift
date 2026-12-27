@@ -101,12 +101,17 @@ public struct SourcePhysicsLengthConstraintEndpoint: Equatable, Sendable {
     }
 }
 
+/// IsBreakableConstraint tests the authored values before unit conversion.
+private func isBreakableLimit(_ value: Float) -> Bool {
+    value > 0 && value < 1e12
+}
+
 /// Backend-neutral form of VPhysics `constraint_lengthparams_t`.
 ///
 /// Source's flexible rope uses `minimumLength == 0`; spawnflag 2 makes the
 /// constraint rigid by setting minimum and maximum to the same authored
-/// length. A positive break force is preserved in the contract, although the
-/// deterministic backend rejects it until its break event is source-attested.
+/// length. A zero limit disables breaking. The Swift IVP backend evaluates
+/// positive limits after the game layer has applied Source's lbs2kg conversion.
 public struct SourcePhysicsLengthConstraintCreationCommand:
     Equatable, Sendable
 {
@@ -116,6 +121,8 @@ public struct SourcePhysicsLengthConstraintCreationCommand:
     public let minimumLength: Float
     public let maximumLength: Float
     public let forceLimitKilogramInchesPerSecond: Float
+
+    var hasBreakLimit: Bool { isBreakableLimit(forceLimitKilogramInchesPerSecond) }
 
     public init(
         constraintID: SourcePhysicsConstraintID,
@@ -182,29 +189,50 @@ public struct SourcePhysicsLengthConstraintSnapshot: Equatable, Sendable {
 /// Creates a two-body fixed constraint at the bodies' current relative pose.
 ///
 /// Both endpoints retain the complete Source body identity, including the
-/// entity EHANDLE generation and the model solid index. Anchor/break-force and
-/// collision-disable policy are intentionally absent until authenticated data
-/// crosses the public contract.
+/// entity EHANDLE generation and the model solid index. VPhysics force and
+/// torque limits are independent. Defaults preserve an unbreakable weld.
 public struct SourcePhysicsFixedConstraintCreationCommand:
     Equatable, Sendable
 {
     public let constraintID: SourcePhysicsConstraintID
     public let referenceBodyID: SourcePhysicsBodyID
     public let attachedBodyID: SourcePhysicsBodyID
+    public let forceLimitKilogramInchesPerSecond: Float
+    /// Source torqueLimit before VPhysics converts degrees to radians.
+    public let torqueLimitKilogramMetersSquaredDegreesPerSecond: Float
+
+    var hasBreakLimit: Bool {
+        isBreakableLimit(forceLimitKilogramInchesPerSecond) ||
+        isBreakableLimit(torqueLimitKilogramMetersSquaredDegreesPerSecond)
+    }
 
     public init(
         constraintID: SourcePhysicsConstraintID,
         referenceBodyID: SourcePhysicsBodyID,
-        attachedBodyID: SourcePhysicsBodyID
+        attachedBodyID: SourcePhysicsBodyID,
+        forceLimitKilogramInchesPerSecond: Float = 0,
+        torqueLimitKilogramMetersSquaredDegreesPerSecond: Float = 0
     ) throws {
         guard referenceBodyID != attachedBodyID else {
             throw SourcePhysicsContractError.constraintReferencesSameBody(
                 referenceBodyID
             )
         }
+        guard forceLimitKilogramInchesPerSecond.isFinite,
+              torqueLimitKilogramMetersSquaredDegreesPerSecond.isFinite else {
+            throw SourcePhysicsContractError.nonFinite(field: "fixedConstraint")
+        }
+        guard forceLimitKilogramInchesPerSecond >= 0 else {
+            throw SourcePhysicsContractError.negative(field: "fixedConstraint.forceLimit")
+        }
+        guard torqueLimitKilogramMetersSquaredDegreesPerSecond >= 0 else {
+            throw SourcePhysicsContractError.negative(field: "fixedConstraint.torqueLimit")
+        }
         self.constraintID = constraintID
         self.referenceBodyID = referenceBodyID
         self.attachedBodyID = attachedBodyID
+        self.forceLimitKilogramInchesPerSecond = forceLimitKilogramInchesPerSecond
+        self.torqueLimitKilogramMetersSquaredDegreesPerSecond = torqueLimitKilogramMetersSquaredDegreesPerSecond
     }
 }
 
@@ -225,19 +253,28 @@ public struct SourcePhysicsFixedConstraintSnapshot: Equatable, Sendable {
     /// the exact FIFO position where the constraint was created.
     public let attachedPoseInReference: SourceEntityTransform
     public let simulationTick: UInt64
+    public let forceLimitKilogramInchesPerSecond: Float
+    public let torqueLimitKilogramMetersSquaredDegreesPerSecond: Float
+
+    var hasBreakLimit: Bool {
+        isBreakableLimit(forceLimitKilogramInchesPerSecond) ||
+        isBreakableLimit(torqueLimitKilogramMetersSquaredDegreesPerSecond)
+    }
 
     public init(
         constraintID: SourcePhysicsConstraintID,
         referenceBodyID: SourcePhysicsBodyID,
         attachedBodyID: SourcePhysicsBodyID,
         attachedPoseInReference: SourceEntityTransform,
-        simulationTick: UInt64
+        simulationTick: UInt64,
+        forceLimitKilogramInchesPerSecond: Float = 0,
+        torqueLimitKilogramMetersSquaredDegreesPerSecond: Float = 0
     ) throws {
-        guard referenceBodyID != attachedBodyID else {
-            throw SourcePhysicsContractError.constraintReferencesSameBody(
-                referenceBodyID
-            )
-        }
+        _ = try SourcePhysicsFixedConstraintCreationCommand(
+            constraintID: constraintID, referenceBodyID: referenceBodyID, attachedBodyID: attachedBodyID,
+            forceLimitKilogramInchesPerSecond: forceLimitKilogramInchesPerSecond,
+            torqueLimitKilogramMetersSquaredDegreesPerSecond: torqueLimitKilogramMetersSquaredDegreesPerSecond
+        )
         guard attachedPoseInReference.origin.sourceConstraintIsFinite,
               attachedPoseInReference.angles.sourceConstraintIsFinite else {
             throw SourcePhysicsContractError.nonFinite(
@@ -247,6 +284,8 @@ public struct SourcePhysicsFixedConstraintSnapshot: Equatable, Sendable {
         self.constraintID = constraintID
         self.referenceBodyID = referenceBodyID
         self.attachedBodyID = attachedBodyID
+        self.forceLimitKilogramInchesPerSecond = forceLimitKilogramInchesPerSecond
+        self.torqueLimitKilogramMetersSquaredDegreesPerSecond = torqueLimitKilogramMetersSquaredDegreesPerSecond
         self.attachedPoseInReference = attachedPoseInReference
         self.simulationTick = simulationTick
     }

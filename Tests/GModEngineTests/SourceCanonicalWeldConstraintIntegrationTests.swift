@@ -64,7 +64,7 @@ final class SourceCanonicalWeldConstraintIntegrationTests: XCTestCase {
             """
             local first = Entity(\(fixture.first.identity.entryIndex))
             local second = Entity(\(fixture.second.identity.entryIndex))
-            assert(constraint.Weld(first, second, 0, 0, 1, false, false) == false)
+            assert(constraint.Weld(first, second, 0, 0, -1, false, false) == false)
             assert(constraint.Weld(first, second, 0, 0, 0, true, false) == false)
             assert(constraint.Weld(first, second, 0, 0, 0, false, true) == false)
             """,

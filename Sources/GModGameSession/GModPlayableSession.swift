@@ -1432,11 +1432,15 @@ public final class GModPlayableSession {
                     entityHost: sourceAdapter,
                     physicsHost: sourceAdapter,
                     commandQueue: session.netTransport,
-                    constraintGraph: toolConstraintGraph
+                    constraintGraph: toolConstraintGraph,
+                    supportsBreakableFixedConstraints:
+                        loadedPhysicsEnvironment.supportsBreakableFixedConstraints
                 )
             let loadedServerRopeConstraintCommandQueue =
                 SourceCanonicalRopePhysicsCommandQueue(
-                    transport: session.netTransport
+                    transport: session.netTransport,
+                    supportsBreakableLengthConstraints:
+                        loadedPhysicsEnvironment.supportsBreakableLengthConstraints
                 )
             let loadedServerRopeConstraintBridge = try
                 SourceCanonicalRopeConstraintGLuaBridge.install(
@@ -2062,6 +2066,11 @@ public final class GModPlayableSession {
             simulationTick: UInt64(sourceAdapter.serverGlobals.tickCount)
         )
         try sourceAdapter.commitCanonicalPropPhysicsStep(propPhysics)
+        try sourceAdapter.retireBrokenConstraints(
+            propPhysics.brokenConstraintIDs,
+            welds: serverWeldConstraintBridge,
+            ropes: serverRopeConstraintBridge
+        )
         let delivery = try Self.drainReportingForwardedConsoleFailures(
             sharedSession,
             sourceAdapter: sourceAdapter,
