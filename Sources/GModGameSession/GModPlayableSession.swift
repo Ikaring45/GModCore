@@ -2450,6 +2450,7 @@ public final class GModPlayableSession {
             manipulationInput: movementInput.physgunManipulation
         )
         let serverReport = try sourceAdapter.runServerFixedTick()
+        try serverRuntime.advanceSandboxActors()
         try advanceCanonicalWeaponAnimations()
         if configuration.enableSandboxTools {
             construction.update(self, walk: movement.state, world: projectorWorld, piloting: piloting)

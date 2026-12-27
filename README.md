@@ -27,15 +27,21 @@ Garry's Mod の Lua とゲーム素材を、iPad の Swift / Metal 上で動か�
 
 </details>
 
-## 0.1.85　コンテンツZIPからPropを生成する
+## 0.1.86　Q から NPC・車両・ラグドールを生成する
 
 これまで使っていた **`GarrysPAD_Content_Playable.zip` をそのまま使えます**。物理 JSON の追加は不要です。
 
-1. Swift Playgrounds の既存の App では、`https://github.com/Ikaring45/GModCore.git` を **0.1.85** に更新し、製品 `GModApp` を使います。[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.1.85/Apps/GarrysPADPlayground/ContentView.swift) が `GModMainView()` を表示していれば、コードの変更は不要です。
+1. Swift Playgrounds の既存の App では、`https://github.com/Ikaring45/GModCore.git` を **0.1.86** に更新し、製品 `GModApp` を使います。[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.1.86/Apps/GarrysPADPlayground/ContentView.swift) が `GModMainView()` を表示していれば、コードの変更は不要です。
 2. ▶ を押して、初回は「ファイル」で **`GarrysPAD_Content_Playable.zip` を展開せずに選びます**。保存済みのアクセス権が有効なら自動で開きます。
 3. Home から新規ゲームを開き、`gm_construct` または `gm_flatgrass` を選んで開始します。ロード画面を経て、ゲーム内で Q と C を使えます。
 
-新しい App を開く場合は [Swift ソース同梱版](https://github.com/Ikaring45/GModCore/releases/download/0.1.85/GarrysPAD-0.1.85-Sources.swiftpm.zip) か [小容量の GitHub 依存版](https://github.com/Ikaring45/GModCore/releases/download/0.1.85/GarrysPAD-0.1.85-Playgrounds.swiftpm.zip) をダウンロードします。**アプリの .swiftpm.zip だけを展開**し、出てきた .swiftpm を開いて手順 2 に進みます。ソース同梱版なら Git の取得は不要です。
+新しい App を開く場合は [Swift ソース同梱版](https://github.com/Ikaring45/GModCore/releases/download/0.1.86/GarrysPAD-0.1.86-Sources.swiftpm.zip) か [小容量の GitHub 依存版](https://github.com/Ikaring45/GModCore/releases/download/0.1.86/GarrysPAD-0.1.86-Playgrounds.swiftpm.zip) をダウンロードします。**アプリの .swiftpm.zip だけを展開**し、出てきた .swiftpm を開いて手順 2 に進みます。ソース同梱版なら Git の取得は不要です。
+
+### Sandbox
+
+Q で **NPCs** や **Vehicles** を選ぶと、その種類のアイコンから生成できます。既定リストのない ZIP では Props 内に **Ragdolls** も表示されます。車体に近づいて USE で乗り降りします。Toolgun の装置は左上のテンキーから操作できます。Q の Saves にローカルのセーブとロードを追加しました。
+
+[0.1.86 の操作と対応範囲](RELEASE_NOTES_0.1.86.md) ・ [複製と保存](Docs/SandboxSaves.md)
 
 ### Prop と Physgun
 
@@ -44,7 +50,7 @@ Garry's Mod の Lua とゲーム素材を、iPad の Swift / Metal 上で動か�
 3. 左上の丸いボタンから Physgun を装備します。物体に照準を合わせ、FIRE を押したまま視点を動かすと物体が追従します。保持中は「近く」「遠く」、回転パッド、左右のロールを使えます。
 4. FIRE を離すと放します。保持中に ALT を押すと固定し、固定した物体に照準を合わせて RELOAD を押すと解除できます。直前の生成は UNDO で取り消せます。
 
-付属のスポーンリストがない場合は、ZIP 内のファイル名から先頭の Props とフォルダ別の候補を作ります。画像には同じモデル、スキン、ボディグループの PNG を使います。画像がないモデルではプレビューが空欄になります。候補ごとの物理形状は生成時に検証するため、一覧にあっても複数剛体や破損したモデルは生成されません。
+付属のスポーンリストがない場合は、ZIP 内のファイル名から先頭の Props とフォルダ別の候補を作ります。画像には同じモデル、スキン、ボディグループの PNG を使います。画像がないモデルではプレビューが空欄になります。候補ごとの物理形状は生成時に検証するため、破損したモデルは生成できません。複数剛体の人形は Ragdolls から選べます。
 
 ### Toolgun
 
@@ -89,7 +95,7 @@ CLIENT / MENU の `steamworks.ShouldMountAddon` と `steamworks.FileInfo` は選
 
 モデルの取り付け位置には静止姿勢を使います。アニメーション中のボーン追従、すべてのマテリアル表現、すべての GLua API、ネイティブ拡張やマルチプレイの完全互換は未達です。アドオンの取得成功だけでは Lua の動作は保証できません。
 
-[0.1.85 の変更](RELEASE_NOTES_0.1.85.md) ・ [0.1.84 の変更](RELEASE_NOTES_0.1.84.md) ・ [0.1.83 の変更](RELEASE_NOTES_0.1.83.md) ・ [0.1.82 の Lua とプレイ操作](RELEASE_NOTES_0.1.82.md) ・ [Source との比較](Docs/SourceParity.md)
+[0.1.86 の変更](RELEASE_NOTES_0.1.86.md) ・ [0.1.85 の変更](RELEASE_NOTES_0.1.85.md) ・ [0.1.84 の変更](RELEASE_NOTES_0.1.84.md) ・ [0.1.83 の変更](RELEASE_NOTES_0.1.83.md) ・ [0.1.82 の Lua とプレイ操作](RELEASE_NOTES_0.1.82.md) ・ [Source との比較](Docs/SourceParity.md)
 
 ### カメラの操作
 

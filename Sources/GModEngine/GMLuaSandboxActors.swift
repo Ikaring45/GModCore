@@ -85,6 +85,16 @@ extension GMLuaRuntime {
         _ = try state.call(first,arguments:[.nativeFunction(make),.nativeFunction(sequence)])
     }
 
+    /// Lua coroutine.resume runs on the interpreter's worker thread. Dispatch
+    /// only after the server tick releases the adapter and transport locks so
+    /// the worker can trace, read entities and enqueue motion on this tick.
+    public func advanceSandboxActors() throws {
+        guard realm == .server else { return }
+        let step = state.getGlobal("__padAdvanceSandboxActors")
+        guard case .luaFunction = step else { return }
+        _ = try state.call(step)
+    }
+
     private static let sandboxActorSource = #"""
 return function(create,sequence)
     local classes = {
@@ -151,6 +161,11 @@ return function(create,sequence)
         if self:IsNPC() or self.SandboxBot then actor[self]=true end
         if self:IsNPC() and not self.SandboxFlying then drop(self) end
         instance[self]=true
+    end
+    local setPlaybackRate=meta.SetPlaybackRate
+    meta.SetPlaybackRate=function(ent,n)
+        if ent.SandboxBot then ent.SandboxPlaybackRate=n return end
+        return setPlaybackRate(ent,n)
     end
     meta.Spawn=spawn
     meta.SetKeyValue=keys
@@ -334,6 +349,7 @@ return function(create,sequence)
                 if tr.Hit then heading=Vector(-heading.y,heading.x,0) end
                 bot.loco:Approach(pos+heading*72,1)
             end
+            return path
         end
     end
 
@@ -359,7 +375,6 @@ return function(create,sequence)
         e.GetSequence=e.GetSequence or function(s) return s.SandboxSequence or -1 end
         e.ResetSequenceInfo=e.ResetSequenceInfo or function(s) s.SandboxSequenceStart=CurTime() end
         e.SetCycle=e.SetCycle or function(s,n) s.SandboxCycle=math.Clamp(n,0,1) end
-        e.SetPlaybackRate=e.SetPlaybackRate or function(s,n) s.SandboxPlaybackRate=n end
         e.PlayScene=e.PlayScene or function(s,path)
             hook.Run("SandboxSceneRequested",s,path)
             return 0
@@ -476,7 +491,7 @@ return function(create,sequence)
             end
         end
     end
-    hook.Add("Think","SandboxActors.Think",think)
+    __padAdvanceSandboxActors=think
 end
 """#
 }
