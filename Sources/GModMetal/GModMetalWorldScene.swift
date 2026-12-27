@@ -694,6 +694,9 @@ enum GModMetalWorldTextureCacheContract {
             if let bitmap = range.bitmap {
                 keys.insert(key(for: bitmap, isSRGB: true))
             }
+            range.terrainMaterial?.forEachLinearAuxiliaryBitmap { bitmap in
+                keys.insert(key(for: bitmap, isSRGB: false))
+            }
             if let bitmap = range.terrainMaterial?.detail?.bitmap {
                 keys.insert(key(
                     for: bitmap,
@@ -1027,8 +1030,9 @@ enum GModMetalWaterClipPlaneContract {
 }
 
 /// Preserves why a Source material did or did not become a retained CPU
-/// bitmap. Problems reports the original outcome even if a range supplies a
-/// separate display bitmap to the renderer.
+/// bitmap. Renderer upload readiness waits only for `.resolved`; every other
+/// outcome is permanent for this immutable scene and remains available to the
+/// Problems model instead of being collapsed into a nil bitmap.
 public enum GModMetalWorldMaterialResolution: Sendable, Equatable {
     case notApplicable
     case resolved(GModMetalSurfaceBitmap)
@@ -1160,6 +1164,14 @@ public struct GModMetalWorldTerrainMaterial: Sendable, Equatable {
     public let detail: GModMetalWorldDetailMaterial?
     public let vertexTransition: GModMetalWorldVertexTransitionMaterial?
 
+    // Upload and cache retention must agree when only the camera changes.
+    func forEachLinearAuxiliaryBitmap(_ visit: (GModMetalSurfaceBitmap) -> Void) {
+        if let bitmap = bump?.bitmap { visit(bitmap) }
+        if let bitmap = bump2?.bitmap { visit(bitmap) }
+        if let bitmap = mask?.bitmap { visit(bitmap) }
+        if let bitmap = bumpMaskOrWarp?.bitmap { visit(bitmap) }
+    }
+
     public init(
         lighting: GMLuaSourceSurfaceLighting? = nil,
         bump: GModMetalWorldMaterialResolution? = nil,
@@ -1193,14 +1205,11 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
     public let firstIndex: Int
     public let indexCount: Int
     public let materialResolution: GModMetalWorldMaterialResolution
-    /// Optional display substitute. Diagnostics still report the Source material's result.
-    public let fallbackBitmap: GModMetalSurfaceBitmap?
-    public var bitmap: GModMetalSurfaceBitmap? { materialResolution.bitmap ?? fallbackBitmap }
+    public var bitmap: GModMetalSurfaceBitmap? { materialResolution.bitmap }
     public let skyboxName: String?
     public let skyboxFace: GModMetalSkyboxFace?
     public let waterSurface: GModMetalWorldWaterSurface?
     public let waterMaterial: GModMetalWorldWaterMaterial?
-    fileprivate let hasSourceWaterMaterial: Bool
     public let terrainMaterial: GModMetalWorldTerrainMaterial?
     public let renderLayer: GModMetalWorldRenderLayer
     public let isDisplacement: Bool
@@ -1242,13 +1251,11 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
         self.indexCount = indexCount
         self.waterSurface = waterSurface
         self.waterMaterial = waterMaterial
-        self.hasSourceWaterMaterial = waterMaterial != nil
         self.terrainMaterial = terrainMaterial
         self.renderLayer = renderLayer
         self.isDisplacement = isDisplacement
         self.glass = glass
         self.movingModel = movingModel
-        self.fallbackBitmap = nil
         if let bitmap {
             materialResolution = .resolved(bitmap)
         } else if waterSurface != nil || glass != nil || materialName == nil {
@@ -1274,18 +1281,14 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
         renderLayer: GModMetalWorldRenderLayer = .world,
         isDisplacement: Bool = false,
         glass: GModMetalReflectiveGlass? = nil,
-        movingModel: Int? = nil,
-        fallbackBitmap: GModMetalSurfaceBitmap? = nil,
-        fallbackWaterMaterial: GModMetalWorldWaterMaterial? = nil
+        movingModel: Int? = nil
     ) {
         self.materialName = materialName
         self.firstIndex = firstIndex
         self.indexCount = indexCount
         self.materialResolution = materialResolution
-        self.fallbackBitmap = fallbackBitmap
         self.waterSurface = waterSurface
-        self.waterMaterial = waterMaterial ?? fallbackWaterMaterial
-        self.hasSourceWaterMaterial = waterMaterial != nil
+        self.waterMaterial = waterMaterial
         self.terrainMaterial = terrainMaterial
         self.renderLayer = renderLayer
         self.isDisplacement = isDisplacement
@@ -2310,37 +2313,37 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         let worldRanges = ranges.filter { $0.skyboxFace == nil }
         let waterRanges = worldRanges.filter { $0.waterSurface != nil }
         let unresolvedWorldNames = Set(worldRanges.compactMap { range -> String? in
-            guard range.materialResolution.bitmap == nil, !range.hasSourceWaterMaterial,
+            guard range.bitmap == nil, range.waterMaterial == nil,
                   range.materialResolution != .notApplicable else { return nil }
             return range.materialName
         }).sorted()
         let skyboxNames = Set(skyboxRanges.compactMap(\.skyboxName))
         let missingSkyboxNames = skyboxRanges.compactMap { range -> String? in
-            guard range.materialResolution.bitmap == nil else { return nil }
+            guard range.bitmap == nil else { return nil }
             return range.materialName
         }.sorted()
         return GModMetalWorldMaterialDiagnostics(
             worldMaterialRangeCount: worldRanges.count,
             resolvedWorldMaterialRangeCount: worldRanges.filter {
-                $0.materialResolution.bitmap != nil || $0.hasSourceWaterMaterial
+                $0.bitmap != nil || $0.waterMaterial != nil
             }.count,
             missingWorldMaterialRangeCount: worldRanges.filter {
-                $0.materialResolution.bitmap == nil && !$0.hasSourceWaterMaterial &&
+                $0.bitmap == nil && $0.waterMaterial == nil &&
                     $0.materialResolution != .notApplicable && $0.materialName != nil
             }.count,
             unnamedWorldFallbackRangeCount: worldRanges.filter {
-                $0.materialResolution.bitmap == nil && $0.materialName == nil
+                $0.bitmap == nil && $0.materialName == nil
             }.count,
             unresolvedWorldMaterialNames: unresolvedWorldNames,
             skyboxName: skyboxNames.count == 1 ? skyboxNames.first : nil,
             skyboxFaceRangeCount: skyboxRanges.count,
             resolvedSkyboxFaceCount: skyboxRanges.filter {
-                $0.materialResolution.bitmap != nil
+                $0.bitmap != nil
             }.count,
             missingSkyboxMaterialNames: missingSkyboxNames,
             waterMaterialRangeCount: waterRanges.count,
             resolvedWaterMaterialRangeCount: waterRanges.filter {
-                $0.hasSourceWaterMaterial
+                $0.waterMaterial != nil
             }.count,
             unsupportedWaterBumpTextureNames: waterRanges.compactMap {
                 $0.waterMaterial?.unsupportedBumpTextureFormat == nil

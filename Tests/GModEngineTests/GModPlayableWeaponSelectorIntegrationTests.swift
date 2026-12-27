@@ -1,9 +1,52 @@
 @testable import GModEngine
 @testable import GModGameSession
+import Foundation
 import GModLua
 import XCTest
 
 final class GModPlayableWeaponSelectorIntegrationTests: XCTestCase {
+    func testConfiguredRealPackCyclesBetweenNativeWeaponsAndToolgun() throws {
+        guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"],
+              !path.isEmpty else {
+            throw XCTSkip("GMOD_CONTENT_PACK_DIAGNOSTIC_PATH is not configured")
+        }
+        let session = try GModPlayableSession(
+            configuration: .init(map: .flatgrass, contentPackURL: URL(fileURLWithPath: path)),
+            logger: { _, _ in }
+        )
+        defer { _ = try? session.close() }
+        let first = try session.runFixedTick()
+        XCTAssertFalse(first.weaponGameplay.failures.contains { $0.className == "weapon_357" })
+        let catalog = try session.clientOwnedWeaponSelectorCatalog()
+        let revolver = try XCTUnwrap(catalog.entries.first { $0.className == "weapon_357" })
+        XCTAssertEqual(revolver.metadata, .init(
+            className: "weapon_357", slot: 1, slotPosition: 1, printName: "#HL2_357Handgun"
+        ))
+        XCTAssertTrue(catalog.entries.contains { $0.className == "gmod_tool" })
+        XCTAssertTrue(catalog.entries.contains { $0.className == "weapon_physgun" })
+
+        func verifySelection(_ requested: String?, expected: String) throws {
+            XCTAssertEqual(requested, expected)
+            let tick = try session.runFixedTick()
+            XCTAssertEqual(tick.actionFailures, [])
+            XCTAssertEqual(try session.clientOwnedWeaponSelectorCatalog().activeEntry?.className, expected)
+            let scene = try XCTUnwrap(session.clientFirstPersonViewModelScene(ifChangedFrom: nil))
+            XCTAssertEqual(scene.status, .available, expected)
+            let projection = try XCTUnwrap(scene.projection)
+            XCTAssertEqual(projection.weaponClassName, expected)
+            XCTAssertFalse(projection.resource.model.indices.isEmpty, expected)
+            try session.serverRuntime.execute(
+                "assert(Player(\(session.configuration.playerUserID)):GetActiveWeapon():GetClass() == '\(expected)')",
+                sourceName: "=(mounted weapon selector)"
+            )
+        }
+        try verifySelection(session.requestWeaponSelection(className: "weapon_357"), expected: "weapon_357")
+        try verifySelection(session.requestPreviousWeapon(), expected: "weapon_pistol")
+        try verifySelection(session.requestNextWeapon(), expected: "weapon_357")
+        try verifySelection(session.requestWeaponSelection(className: "weapon_physgun"), expected: "weapon_physgun")
+        try verifySelection(session.requestWeaponSelection(className: "gmod_tool"), expected: "gmod_tool")
+    }
+
     func testLaneCatalogQueuesNextAndOrderedDrainUpdatesBothRealms() async throws {
         let lane = GModPlayableSessionLane()
         let configuration = GModPlayableSessionConfiguration(map: .construct)

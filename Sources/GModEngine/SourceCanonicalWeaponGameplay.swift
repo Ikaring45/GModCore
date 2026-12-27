@@ -614,6 +614,7 @@ public final class SourceCanonicalWeaponGameplayController {
     private let runtime: GMLuaRuntime
     private weak var host: (any SourceCanonicalEntityLuaHost)?
     private var initialized: Set<SourceCanonicalEntityIdentity> = []
+    private var nativeWeapons: Set<SourceCanonicalEntityIdentity> = []
     private var permanentlyFailed: Set<SourceCanonicalEntityIdentity> = []
     private var activeWeaponByPlayer:
         [SourceCanonicalEntityIdentity: SourceCanonicalEntityIdentity] = [:]
@@ -743,6 +744,7 @@ public final class SourceCanonicalWeaponGameplayController {
             playerValue: LuaValue
         ) {
             guard !initialized.contains(weapon.identity),
+                  !nativeWeapons.contains(weapon.identity),
                   !permanentlyFailed.contains(weapon.identity) else { return }
             guard let value = weaponValue(weapon) else {
                 permanentlyFailed.insert(weapon.identity)
@@ -765,6 +767,13 @@ public final class SourceCanonicalWeaponGameplayController {
                     get,
                     arguments: [.string(LuaString(weapon.className))]
                 ).first ?? .nilValue
+                // A mounted WeaponData class can be selected through the same
+                // inventory but has no SWEP hooks to initialize or dispatch.
+                if case .nilValue = resolved,
+                   try runtime.nativeWeaponSelectionMetadata(className: weapon.className) != nil {
+                    nativeWeapons.insert(weapon.identity)
+                    return
+                }
                 guard case let .table(table) = resolved else {
                     throw LuaError.runtime(
                         "weapons.Get('\(weapon.className)') returned \(resolved.typeName)"

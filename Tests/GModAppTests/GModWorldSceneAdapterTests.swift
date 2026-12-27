@@ -364,17 +364,13 @@ final class GModWorldSceneAdapterTests: XCTestCase {
             ["water/bounded"]
         )
         XCTAssertEqual(scene.materialDiagnostics.resolvedWaterMaterialRangeCount, 1)
-        let missing = GModMetalSurfaceSourceMaterialResolver { _ in nil }
-        let bundled = try GModGameSessionModel.makeWorldScene(
+
+        let noSource = try GModGameSessionModel.makeWorldScene(
             map: .construct, sessionGeneration: 19, mesh: mesh, playerOrigin: .zero,
-            viewAngles: .zero, textureResolver: missing, usesBundledMaterialFallbacks: true
+            viewAngles: .zero, textureResolver: GModMetalSurfaceSourceMaterialResolver { _ in nil }
         )
-        let substitute = try XCTUnwrap(bundled.materialRanges.first?.waterMaterial)
-        XCTAssertTrue(substitute.isAboveWater)
-        XCTAssertNil(substitute.normalBitmap)
-        XCTAssertNotNil(substitute.refractionAmount)
-        XCTAssertEqual(bundled.materialDiagnostics.resolvedWaterMaterialRangeCount, 0)
-        XCTAssertFalse(GModSandboxMaterials.water(named: "gm_construct/water_13_beneath").isAboveWater)
+        XCTAssertNil(try XCTUnwrap(noSource.materialRanges.first).waterMaterial)
+        XCTAssertEqual(noSource.materialDiagnostics.resolvedWaterMaterialRangeCount, 0)
     }
 
     func testMakeWorldSceneMapsEnvironmentAndSunMaterialOutcomes() throws {
@@ -561,45 +557,6 @@ final class GModWorldSceneAdapterTests: XCTestCase {
         assertDecodeFailure(scene.sunSprites[1].core.materialResolution)
         XCTAssertNil(scene.materialRanges[1].bitmap)
         XCTAssertNil(scene.materialRanges[2].bitmap)
-
-        // Bundled play only substitutes missing world images. It never replaces a
-        // resolved material or masks the original failure from Problems.
-        let bundled = try GModGameSessionModel.makeWorldScene(
-            map: .construct, sessionGeneration: 18, mesh: mesh,
-            playerOrigin: .zero, viewAngles: .zero, textureResolver: resolver,
-            usesBundledMaterialFallbacks: true
-        )
-        XCTAssertEqual(bundled.materialDiagnostics, scene.materialDiagnostics)
-        XCTAssertEqual(bundled.materialRanges[0].bitmap, worldBitmap)
-        XCTAssertNil(bundled.materialRanges[0].fallbackBitmap)
-        XCTAssertNotNil(bundled.materialRanges[1].bitmap)
-        XCTAssertNotNil(bundled.materialRanges[2].bitmap)
-        XCTAssertNil(bundled.materialRanges[3].bitmap)
-        XCTAssertEqual(bundled.sunSprites, scene.sunSprites)
-
-        let constrained = try GModGameSessionModel.makeWorldScene(
-            map: .construct, sessionGeneration: 19, mesh: mesh,
-            playerOrigin: .zero, viewAngles: .zero, textureResolver: resolver,
-            maximumRetainedBitmapByteCount: 0, usesBundledMaterialFallbacks: true
-        )
-        XCTAssertTrue(constrained.materialRanges.allSatisfy { $0.bitmap == nil })
-    }
-
-    func testSandboxTilesShareMipChainsAndSkyGradientMatchesAtCubeEdges() throws {
-        var materials = GModSandboxMaterials()
-        let grass = try XCTUnwrap(materials.bitmap(named: "gm/flatgrass", layer: .world))
-        let other = try XCTUnwrap(materials.bitmap(named: "gm/grass_13", layer: .sky3D))
-        let brick = try XCTUnwrap(materials.bitmap(named: "brick/brickwall003a", layer: .world))
-        XCTAssertEqual(grass.cacheIdentifier, other.cacheIdentifier)
-        XCTAssertNotEqual(grass.cacheIdentifier, brick.cacheIdentifier)
-        XCTAssertEqual(grass.mipLevels.map { $0.width }, [128, 64, 32, 16, 8, 4, 2, 1])
-        let side = try XCTUnwrap(materials.bitmap(named: "skybox/dayrt", layer: .sky2D))
-        let top = try XCTUnwrap(materials.bitmap(named: "skybox/dayup", layer: .sky2D))
-        XCTAssertEqual(
-            side.premultipliedRGBA8.prefix(side.width * 4),
-            top.premultipliedRGBA8.prefix(top.width * 4)
-        )
-        XCTAssertNotEqual(side.premultipliedRGBA8, top.premultipliedRGBA8)
     }
 
     private func assertDecodeFailure(

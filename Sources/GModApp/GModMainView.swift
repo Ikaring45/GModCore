@@ -140,7 +140,6 @@ public struct GModMainView: View {
     @StateObject private var diagnostics: GModAppDiagnosticsStore
     @StateObject private var permissions: GModPermissionStore
     @State private var stats = "Starting ARM engine..."
-    @State private var buildMenu = GModSandboxMenu.closed
     @State private var isRunning = false
     @State private var resultLabel = "READY"
     @State private var showConsole = false
@@ -148,9 +147,7 @@ public struct GModMainView: View {
     @State private var activeHomeUtility: GMLuaMenuUtility?
     @State private var showingQuitUnavailable = false
     @State private var isChoosingContentPack = false
-    @State private var isChoosingStudioDirectory = false
     @State private var loadLocalAddons = false
-    @State private var studioMap: GModBundledMap = .flatgrass
     @State private var menuVolumeBeforeMute: Double
     @State private var pendingContentManagementAction:
         GModPendingContentManagementAction?
@@ -314,153 +311,6 @@ public struct GModMainView: View {
         )
     }
 
-    private func openBuildMenu() {
-        // The regular action buttons can disappear during a second touch.
-        // Release their held inputs without interrupting the movement stick.
-        game.setJumpPressed(false)
-        for action in [GModGameWorldActionButton.attack, .attack2, .use, .reload, .duck, .speed] {
-            game.setWorldActionButton(action, pressed: false)
-        }
-        buildMenu = .props
-    }
-
-    @ViewBuilder
-    private func standardPlayActions(_ layout: GModInGameOverlayLayout) -> some View {
-        HStack(spacing: 8) {
-            GModTouchActionButton(
-                label: localizedFireButton,
-                diameter: layout.heldActionDiameter,
-                accessibilityIdentifier:
-                    "garryspad.control.attack"
-            ) { pressed in
-                game.setWorldActionButton(
-                    .attack,
-                    pressed: pressed
-                )
-            }
-            GModTouchActionButton(
-                label: localizedAlternateFireButton,
-                diameter: layout.heldActionDiameter,
-                accessibilityIdentifier:
-                    "garryspad.control.attack2"
-            ) { pressed in
-                game.setWorldActionButton(
-                    .attack2,
-                    pressed: pressed
-                )
-            }
-            GModTouchActionButton(
-                label: localizedUseButton,
-                diameter: layout.heldActionDiameter,
-                accessibilityIdentifier:
-                    "garryspad.control.use"
-            ) { pressed in
-                game.setWorldActionButton(
-                    .use,
-                    pressed: pressed
-                )
-            }
-        }
-
-        HStack(spacing: 8) {
-            GModTouchActionButton(
-                label: localizedReloadButton,
-                diameter: layout.heldActionDiameter,
-                accessibilityIdentifier:
-                    "garryspad.control.reload"
-            ) { pressed in
-                game.setWorldActionButton(
-                    .reload,
-                    pressed: pressed
-                )
-            }
-            GModTouchActionButton(
-                label: localizedDuckButton,
-                diameter: layout.heldActionDiameter,
-                accessibilityIdentifier:
-                    "garryspad.control.duck"
-            ) { pressed in
-                game.setWorldActionButton(
-                    .duck,
-                    pressed: pressed
-                )
-            }
-            GModTouchActionButton(
-                label: localizedSpeedButton,
-                diameter: layout.heldActionDiameter,
-                accessibilityIdentifier:
-                    "garryspad.control.speed"
-            ) { pressed in
-                game.setWorldActionButton(
-                    .speed,
-                    pressed: pressed
-                )
-            }
-            GModTouchActionButton(
-                label: localizedJumpButton,
-                diameter: layout.jumpDiameter,
-                accessibilityIdentifier:
-                    "garryspad.control.jump"
-            ) { pressed in
-                game.setJumpPressed(pressed)
-            }
-        }
-
-        HStack(spacing: 8) {
-            GModTouchActionButton(
-                label:
-                    localizedPreviousWeaponButton,
-                diameter: layout.heldActionDiameter,
-                accessibilityIdentifier:
-                    "garryspad.control.previous-weapon"
-            ) { pressed in
-                if pressed {
-                    game.selectPreviousWeapon()
-                }
-            }
-            GModTouchActionButton(
-                label: localizedDropWeaponButton,
-                diameter: layout.heldActionDiameter,
-                accessibilityIdentifier:
-                    "garryspad.control.drop-weapon"
-            ) { pressed in
-                if pressed {
-                    game.dropActiveWeapon()
-                }
-            }
-            GModTouchActionButton(
-                label: localizedNextWeaponButton,
-                diameter: layout.heldActionDiameter,
-                accessibilityIdentifier:
-                    "garryspad.control.next-weapon"
-            ) { pressed in
-                if pressed {
-                    game.selectNextWeapon()
-                }
-            }
-            GModTouchActionButton(
-                label: localizedUndoButton,
-                diameter: layout.heldActionDiameter,
-                accessibilityIdentifier:
-                    "garryspad.control.undo"
-            ) { pressed in
-                if pressed {
-                    game.undoLastAction()
-                }
-            }
-            GModTouchActionButton(
-                label: localizedNoClipButton,
-                diameter: layout.heldActionDiameter,
-                accessibilityIdentifier:
-                    "garryspad.control.noclip"
-            ) { pressed in
-                if pressed {
-                    game.toggleNoClip()
-                }
-            }
-        }
-    }
-
     public var body: some View {
         // Read the MainActor-isolated StateObject once while constructing the
         // view. The Metal callback is Sendable and calls the model's explicitly
@@ -553,9 +403,6 @@ public struct GModMainView: View {
                             safeBottom: Double(safeArea.bottom),
                             safeTrailing: Double(safeArea.trailing)
                         )
-                        let building = buildMenu != .closed && game.dynamics.sandbox.enabled &&
-                            game.vehicleCamera == nil
-                        let buildLayout = GModSandboxLayout(size: geometry.size, overlay: layout)
 
                         ZStack {
                             if game.acceptsWorldInput {
@@ -572,10 +419,143 @@ public struct GModMainView: View {
                                             )
                                         }
 
-                                        Spacer(minLength: building ? 4 : 44)
+                                        Spacer(minLength: 44)
 
                                         VStack(spacing: CGFloat(layout.actionSpacing)) {
-                                            if !building { standardPlayActions(layout) }
+                                            HStack(spacing: 8) {
+                                                GModTouchActionButton(
+                                                    label: localizedFireButton,
+                                                    diameter: layout.heldActionDiameter,
+                                                    accessibilityIdentifier:
+                                                        "garryspad.control.attack"
+                                                ) { pressed in
+                                                    game.setWorldActionButton(
+                                                        .attack,
+                                                        pressed: pressed
+                                                    )
+                                                }
+                                                GModTouchActionButton(
+                                                    label: localizedAlternateFireButton,
+                                                    diameter: layout.heldActionDiameter,
+                                                    accessibilityIdentifier:
+                                                        "garryspad.control.attack2"
+                                                ) { pressed in
+                                                    game.setWorldActionButton(
+                                                        .attack2,
+                                                        pressed: pressed
+                                                    )
+                                                }
+                                                GModTouchActionButton(
+                                                    label: localizedUseButton,
+                                                    diameter: layout.heldActionDiameter,
+                                                    accessibilityIdentifier:
+                                                        "garryspad.control.use"
+                                                ) { pressed in
+                                                    game.setWorldActionButton(
+                                                        .use,
+                                                        pressed: pressed
+                                                    )
+                                                }
+                                            }
+
+                                            HStack(spacing: 8) {
+                                                GModTouchActionButton(
+                                                    label: localizedReloadButton,
+                                                    diameter: layout.heldActionDiameter,
+                                                    accessibilityIdentifier:
+                                                        "garryspad.control.reload"
+                                                ) { pressed in
+                                                    game.setWorldActionButton(
+                                                        .reload,
+                                                        pressed: pressed
+                                                    )
+                                                }
+                                                GModTouchActionButton(
+                                                    label: localizedDuckButton,
+                                                    diameter: layout.heldActionDiameter,
+                                                    accessibilityIdentifier:
+                                                        "garryspad.control.duck"
+                                                ) { pressed in
+                                                    game.setWorldActionButton(
+                                                        .duck,
+                                                        pressed: pressed
+                                                    )
+                                                }
+                                                GModTouchActionButton(
+                                                    label: localizedSpeedButton,
+                                                    diameter: layout.heldActionDiameter,
+                                                    accessibilityIdentifier:
+                                                        "garryspad.control.speed"
+                                                ) { pressed in
+                                                    game.setWorldActionButton(
+                                                        .speed,
+                                                        pressed: pressed
+                                                    )
+                                                }
+                                                GModTouchActionButton(
+                                                    label: localizedJumpButton,
+                                                    diameter: layout.jumpDiameter,
+                                                    accessibilityIdentifier:
+                                                        "garryspad.control.jump"
+                                                ) { pressed in
+                                                    game.setJumpPressed(pressed)
+                                                }
+                                            }
+
+                                            HStack(spacing: 8) {
+                                                GModTouchActionButton(
+                                                    label:
+                                                        localizedPreviousWeaponButton,
+                                                    diameter: layout.heldActionDiameter,
+                                                    accessibilityIdentifier:
+                                                        "garryspad.control.previous-weapon"
+                                                ) { pressed in
+                                                    if pressed {
+                                                        game.selectPreviousWeapon()
+                                                    }
+                                                }
+                                                GModTouchActionButton(
+                                                    label: localizedDropWeaponButton,
+                                                    diameter: layout.heldActionDiameter,
+                                                    accessibilityIdentifier:
+                                                        "garryspad.control.drop-weapon"
+                                                ) { pressed in
+                                                    if pressed {
+                                                        game.dropActiveWeapon()
+                                                    }
+                                                }
+                                                GModTouchActionButton(
+                                                    label: localizedNextWeaponButton,
+                                                    diameter: layout.heldActionDiameter,
+                                                    accessibilityIdentifier:
+                                                        "garryspad.control.next-weapon"
+                                                ) { pressed in
+                                                    if pressed {
+                                                        game.selectNextWeapon()
+                                                    }
+                                                }
+                                                GModTouchActionButton(
+                                                    label: localizedUndoButton,
+                                                    diameter: layout.heldActionDiameter,
+                                                    accessibilityIdentifier:
+                                                        "garryspad.control.undo"
+                                                ) { pressed in
+                                                    if pressed {
+                                                        game.undoLastAction()
+                                                    }
+                                                }
+                                                GModTouchActionButton(
+                                                    label: localizedNoClipButton,
+                                                    diameter: layout.heldActionDiameter,
+                                                    accessibilityIdentifier:
+                                                        "garryspad.control.noclip"
+                                                ) { pressed in
+                                                    if pressed {
+                                                        game.toggleNoClip()
+                                                    }
+                                                }
+                                            }
+
                                             GModTouchLookPad(
                                                 width: layout.lookPadWidth,
                                                 height: layout.lookPadHeight
@@ -593,31 +573,10 @@ public struct GModMainView: View {
                                 }
                                 .opacity(game.isReady ? 1 : 0)
                                 .allowsHitTesting(game.acceptsWorldInput)
-                                if building {
-                                    GModSandboxBuildHUD(
-                                        frame: game.dynamics.sandbox,
-                                        layout: buildLayout,
-                                        japanese: localizationSelection.snapshot.code == "ja",
-                                        menu: $buildMenu,
-                                        execute: game.executeActiveConsoleCommandLine
-                                    )
-                                }
                             }
 
                             VStack {
                                 HStack(spacing: CGFloat(layout.utilitySpacing)) {
-                                    if game.acceptsWorldInput && !building {
-                                        GModSourceDynamicsControls(
-                                            frame: game.dynamics,
-                                            driving: game.vehicleCamera != nil,
-                                            japanese: localizationSelection.snapshot.code == "ja",
-                                            open: activeContentPackURL == nil,
-                                            availableWidth: buildLayout.headerWidth,
-                                            onBuild: openBuildMenu,
-                                            execute: game.executeActiveConsoleCommandLine
-                                        )
-                                        .padding(.leading, CGFloat(layout.leadingInset))
-                                    }
                                     Spacer(minLength: 0)
 
                                     Button("Q") {
@@ -691,12 +650,6 @@ public struct GModMainView: View {
                             .allowsHitTesting(
                                 game.isReady && !game.isInputSuspended
                             )
-                        }
-                        .onChange(of: game.isReady) { ready in
-                            if !ready { buildMenu = .closed }
-                        }
-                        .onChange(of: game.vehicleCamera != nil) { driving in
-                            if driving { buildMenu = .closed }
                         }
                     }
 
@@ -1023,11 +976,40 @@ public struct GModMainView: View {
     private var contentOverlay: some View {
         switch content.state {
         case .loading:
-            contentVerificationNotice
+            contentPackNotice(
+                title: localizationSelection.snapshot.phrase(
+                    "garryspad.content.opening-title"
+                ),
+                detail: localizationSelection.snapshot.phrase(
+                    "garryspad.content.opening-detail"
+                ),
+                primaryActionTitle: nil,
+                showsForgetAction: false
+            )
         case .missing:
-            if presentation.showsHomeMenu { bundledHome() }
+            contentPackNotice(
+                title: localizationSelection.snapshot.phrase(
+                    "garryspad.content.choose-title"
+                ),
+                detail: localizationSelection.snapshot.phrase(
+                    "garryspad.content.choose-detail"
+                ),
+                primaryActionTitle: localizationSelection.snapshot.phrase(
+                    "garryspad.content.choose-action"
+                ),
+                showsForgetAction: false
+            )
         case let .failed(message):
-            if presentation.showsHomeMenu { bundledHome(packFailure: message) }
+            contentPackNotice(
+                title: localizationSelection.snapshot.phrase(
+                    "garryspad.content.failed-title"
+                ),
+                detail: message,
+                primaryActionTitle: localizationSelection.snapshot.phrase(
+                    "garryspad.content.choose-another"
+                ),
+                showsForgetAction: true
+            )
         case let .ready(pack, backgroundJPEG, logoPNG):
             if presentation.showsHomeMenu {
                 ZStack {
@@ -1057,6 +1039,7 @@ public struct GModMainView: View {
                         },
                         audioController: game.audioController
                     )
+                    .id(content.activeMountGeneration)
                     .allowsHitTesting(activeHomeUtility == nil)
                     .accessibilityHidden(activeHomeUtility != nil)
 
@@ -1134,162 +1117,20 @@ public struct GModMainView: View {
         }
     }
 
-    private func bundledHome(packFailure: String? = nil) -> some View {
-        let ja = localizationSelection.snapshot.code == "ja"
-        let busy = game.isStarting || game.isDisconnecting || isChoosingStudioDirectory || isChoosingContentPack
-        return ZStack {
-            LinearGradient(
-                colors: [Color(red: 0.09, green: 0.20, blue: 0.31), Color(red: 0.04, green: 0.07, blue: 0.11)],
-                startPoint: .topLeading, endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
-            GeometryReader { viewport in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 22) {
-                        HStack {
-                            Text("Garry's PAD")
-                                .font(.system(size: 36, weight: .black, design: .rounded))
-                                .minimumScaleFactor(0.65)
-                                .lineLimit(1)
-                            Spacer()
-                            if !game.hasActiveSession {
-                                Button(ja ? "English" : "日本語") {
-                                    let catalog = GModMenuLocalizationCatalog(
-                                        phrasesByLanguage: GModBundledAppLocalization.load()
-                                    )
-                                    localizationSelection.publishHomeSelection(
-                                        catalog.snapshot(languageCode: ja ? "en" : "ja"),
-                                        catalog: catalog, preferenceStore: GModMenuLanguagePreferenceStore()
-                                    )
-                                }
-                                .buttonStyle(.bordered)
-                                .accessibilityIdentifier("garryspad.sandbox.language")
-                            }
-                        }
-                        if game.hasActiveSession {
-                            Text(game.activeMap?.rawValue ?? "")
-                                .font(.headline.monospaced())
-                            Button {
-                                handlePresentationEvent(.homeMenuAction(.hideGameUI))
-                            } label: {
-                                Label(ja ? "ゲームに戻る" : "Resume", systemImage: "play.fill")
-                                    .frame(maxWidth: .infinity, minHeight: 34)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .accessibilityIdentifier("garryspad.sandbox.resume")
-                            Button(ja ? "終了してマップ選択へ" : "Disconnect and choose a map") {
-                                handlePresentationEvent(.homeMenuAction(.disconnect))
-                            }
-                            .buttonStyle(.bordered)
-                            .accessibilityIdentifier("garryspad.sandbox.disconnect")
-                        } else {
-                            VStack(alignment: .leading, spacing: 14) {
-                                Text(ja ? "サンドボックス" : "Sandbox").font(.title2.bold())
-                                Text(ja ? "同梱マップでオフラインプレイ。追加ファイルは不要です。"
-                                        : "Play offline on a bundled map. No extra files required.")
-                                    .foregroundStyle(.secondary)
-                                    .accessibilityIdentifier("garryspad.content.status")
-                                Picker(ja ? "マップ" : "Map", selection: $studioMap) {
-                                    Text("gm_flatgrass").tag(GModBundledMap.flatgrass)
-                                    Text("gm_construct").tag(GModBundledMap.construct)
-                                }
-                                .pickerStyle(.segmented)
-                                .accessibilityIdentifier("garryspad.ivp.map")
-                                Button {
-                                    handlePresentationEvent(.validatedMapSelected(studioMap))
-                                } label: {
-                                    Label(ja ? "ゲームを開始" : "Start game", systemImage: "play.fill")
-                                        .font(.headline)
-                                        .frame(maxWidth: .infinity, minHeight: 34)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .accessibilityValue(studioMap.rawValue)
-                                .accessibilityIdentifier("garryspad.sandbox.start")
-                            }
-                            .padding(20)
-                            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 16))
-                            optionalContentControls(ja: ja, packFailure: packFailure)
-                        }
-                    }
-                    .controlSize(.large)
-                    .disabled(busy)
-                    .frame(maxWidth: 560)
-                    .frame(maxWidth: .infinity, minHeight: max(0, viewport.size.height - 48))
-                    .padding(24)
-                }
-            }
-        }
-    }
-
-    private func optionalContentControls(ja: Bool, packFailure: String?) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(ja ? "追加コンテンツ（任意）" : "Optional content")
-                .font(.headline)
-            if let packFailure {
-                Text(localizationSelection.snapshot.phrase("garryspad.content.failed-title"))
-                    .foregroundStyle(.orange)
-                Text(verbatim: packFailure)
-                    .font(.footnote)
-                    .textSelection(.enabled)
-                    .accessibilityIdentifier("garryspad.content.failure")
-            }
-            Text(ja ? "手持ちの素材を使う場合は、ZIP（対応する物理設定 JSON も選択可）またはフォルダを開きます。"
-                    : "Open your own ZIP with its optional physics JSON, or select your GarrysMod folder.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            Toggle(ja ? "addons の Lua を実行（信頼できるファイルのみ）"
-                      : "Run Lua from addons (trusted files only)", isOn: $loadLocalAddons)
-                .font(.subheadline)
-                .accessibilityIdentifier("garryspad.addons.enabled")
-            ViewThatFits(in: .horizontal) {
-                HStack { contentSourceButtons(ja: ja) }
-                VStack(alignment: .leading) { contentSourceButtons(ja: ja) }
-            }
-            .buttonStyle(.bordered)
-            .fileImporter(isPresented: $isChoosingStudioDirectory,
-                          allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
-                switch result {
-                case let .success(urls):
-                    guard let root = urls.first else { return }
-                    handlePresentationEvent(.validatedMapSelected(studioMap), studioDirectory: root)
-                case let .failure(error):
-                    game.studioError = error.localizedDescription
-                }
-            }
-            if packFailure != nil {
-                Button(localizationSelection.snapshot.phrase("garryspad.content.forget")) {
-                    content.forgetSelection()
-                }
-                .accessibilityIdentifier("garryspad.content.forget")
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func contentSourceButtons(ja: Bool) -> some View {
-        Button {
-            isChoosingContentPack = true
-        } label: {
-            Label(ja ? "ZIPを開く" : "Open ZIP", systemImage: "doc.zipper")
-        }
-        .accessibilityIdentifier("garryspad.content.choose")
-        Button {
-            isChoosingStudioDirectory = true
-        } label: {
-            Label(ja ? "GarrysMod フォルダ" : "GarrysMod folder", systemImage: "folder")
-        }
-        .accessibilityIdentifier(studioMap == .construct ? "garryspad.ivp.construct" : "garryspad.ivp.flatgrass")
-    }
-
-    private var contentVerificationNotice: some View {
+    private func contentPackNotice(
+        title: String,
+        detail: String,
+        primaryActionTitle: String?,
+        showsForgetAction: Bool
+    ) -> some View {
         ZStack {
             Color(red: 0.07, green: 0.08, blue: 0.09).ignoresSafeArea()
             VStack(spacing: 16) {
                 Text("Garry's PAD")
                     .font(.system(size: 46, weight: .black, design: .rounded))
-                Text(localizationSelection.snapshot.phrase("garryspad.content.opening-title"))
+                Text(title)
                     .font(.title2.weight(.semibold))
-                Text(localizationSelection.snapshot.phrase("garryspad.content.opening-detail"))
+                Text(detail)
                     .font(.system(size: 14, design: .monospaced))
                     .foregroundColor(.white.opacity(0.72))
                     .multilineTextAlignment(.center)
@@ -1297,12 +1138,23 @@ public struct GModMainView: View {
                     .accessibilityIdentifier("garryspad.content.status")
                 if let warning = content.persistenceWarning {
                     Text(warning)
-                        .font(.footnote)
-                        .foregroundStyle(.orange)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundColor(Color(red: 1.0, green: 0.76, blue: 0.30))
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 620)
                 }
-                if let verification = content.verificationState {
+                if let primaryActionTitle {
+                    Button(primaryActionTitle) {
+                        isChoosingContentPack = true
+                    }
+                    .buttonStyle(GModButtonStyle())
+                    .accessibilityIdentifier("garryspad.content.choose")
+                    Toggle(localizationSelection.snapshot.code == "ja"
+                        ? "addons の Lua を実行（信頼できるファイルのみ）"
+                        : "Run Lua from addons (trusted files only)",isOn:$loadLocalAddons)
+                        .frame(maxWidth:420)
+                        .accessibilityIdentifier("garryspad.addons.enabled")
+                } else if let verification = content.verificationState {
                     VStack(alignment: .leading, spacing: 9) {
                         Text(localizationSelection.snapshot.phrase(
                             verification.stage.localizationKey
@@ -1362,6 +1214,15 @@ public struct GModMainView: View {
                             "garryspad.content.cancel-validation"
                         )
                     }
+                }
+                if showsForgetAction {
+                    Button(localizationSelection.snapshot.phrase(
+                        "garryspad.content.forget"
+                    )) {
+                        content.forgetSelection()
+                    }
+                    .buttonStyle(GModButtonStyle())
+                    .accessibilityIdentifier("garryspad.content.forget")
                 }
             }
             .padding(30)
@@ -1556,9 +1417,14 @@ public struct GModMainView: View {
 
     private func handlePresentationEvent(
         _ event: GModGamePresentationEvent,
-        contentPackURL: URL? = nil,
-        studioDirectory: URL? = nil
+        contentPackURL: URL? = nil
     ) {
+        // Only callbacks from the active mounted menu may launch a map.
+        // Ignore a late WKWebView callback after changing or ejecting its ZIP.
+        if case .validatedMapSelected = event {
+            guard let contentPackURL, contentPackURL == activeContentPackURL,
+                  !content.isValidatingCandidate else { return }
+        }
         var replacement = presentation
         let effects = replacement.reduce(event)
         presentation = replacement
@@ -1572,17 +1438,16 @@ public struct GModMainView: View {
                 game.resumeInput()
 
             case let .startMap(map):
+                guard let packURL = activeContentPackURL else { return }
                 if game.hasActiveSession {
                     permissions.clearTemporaryPermissions()
                 }
                 game.resumeInput()
                 game.start(
                     map: map,
-                    contentPackURL: contentPackURL ?? activeContentPackURL,
-                    studioDirectory: studioDirectory,
-                    loadAddons: loadLocalAddons && (contentPackURL != nil || activeContentPackURL != nil || studioDirectory != nil),
-                    attestedPropPhysicsManifestURL: contentPackURL == nil && activeContentPackURL == nil
-                        ? nil : activePropManifestURL,
+                    contentPackURL: packURL,
+                    loadAddons: loadLocalAddons,
+                    attestedPropPhysicsManifestURL: activePropManifestURL,
                     languageCode: localizationSelection.snapshot.code,
                     languagePhrases: localizationSelection.snapshot.phrases
                 )
@@ -1903,28 +1768,16 @@ public struct GModMainView: View {
     private var gameControls: some View {
         HStack(spacing: 8) {
             Button("gm_construct") {
-                game.start(
-                    map: .construct,
-                    contentPackURL: activeContentPackURL,
-                    attestedPropPhysicsManifestURL: activePropManifestURL,
-                    languageCode: localizationSelection.snapshot.code,
-                    languagePhrases: localizationSelection.snapshot.phrases
-                )
+                handlePresentationEvent(.validatedMapSelected(.construct), contentPackURL: activeContentPackURL)
             }
             .buttonStyle(GModButtonStyle())
-            .disabled(game.isStarting)
+            .disabled(game.isStarting || activeContentPackURL == nil)
 
             Button("gm_flatgrass") {
-                game.start(
-                    map: .flatgrass,
-                    contentPackURL: activeContentPackURL,
-                    attestedPropPhysicsManifestURL: activePropManifestURL,
-                    languageCode: localizationSelection.snapshot.code,
-                    languagePhrases: localizationSelection.snapshot.phrases
-                )
+                handlePresentationEvent(.validatedMapSelected(.flatgrass), contentPackURL: activeContentPackURL)
             }
             .buttonStyle(GModButtonStyle())
-            .disabled(game.isStarting)
+            .disabled(game.isStarting || activeContentPackURL == nil)
 
             Text(game.status)
                 .font(.system(size: 9.5, design: .monospaced))

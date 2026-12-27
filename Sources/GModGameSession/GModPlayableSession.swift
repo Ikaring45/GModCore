@@ -1103,6 +1103,13 @@ public final class GModPlayableSession {
             GMLuaEngineConVarDescriptor(name: "sv_footsteps", defaultValue: "1"),
             // The base client's death-notice code captures this at load time.
             GMLuaEngineConVarDescriptor(name: "cl_drawhud", defaultValue: "1"),
+            // The Sandbox loadout calls Player:SwitchToDefaultWeapon(). Let
+            // Lua check ownership and perform the selection on the server.
+            GMLuaEngineConVarDescriptor(
+                name: "cl_defaultweapon",
+                defaultValue: "gmod_tool",
+                flags: 640 // FCVAR_ARCHIVE | FCVAR_USERINFO
+            ),
             GMLuaEngineConVarDescriptor(
                 name: "gmod_language",
                 defaultValue: configuration.languageCode

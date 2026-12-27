@@ -3038,11 +3038,8 @@ public struct GModMetalView:
                         isSRGB: true
                     )] = bitmap
                 }
-                for normal in [range.terrainMaterial?.bump,range.terrainMaterial?.bump2,range.terrainMaterial?.mask,
-                               range.terrainMaterial?.bumpMaskOrWarp] {
-                    if let bitmap = normal?.bitmap {
-                        required[Self.worldTextureKey(for:bitmap,isSRGB:false)] = bitmap
-                    }
+                range.terrainMaterial?.forEachLinearAuxiliaryBitmap { bitmap in
+                    required[Self.worldTextureKey(for: bitmap, isSRGB: false)] = bitmap
                 }
                 if let bitmap = range.terrainMaterial?.detail?.bitmap {
                     required[Self.worldTextureKey(

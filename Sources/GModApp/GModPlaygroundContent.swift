@@ -302,6 +302,21 @@ final class GModPlaygroundContentModel: ObservableObject {
         }
     }
 
+    /// The two WKWebViews use random-access URLs in this same ZIP. Never
+    /// replace a working mount with an archive missing either document.
+    nonisolated private static func verifyMenuDocuments(in pack: GarrysPADContentPack) throws {
+        for path in ["garrysmod/html/menu.html", "garrysmod/html/loading.html"] {
+            guard let entry = try pack.entry(for: path), entry.uncompressedByteCount > 0 else {
+                throw GModContentPackRuntimeValidationError.missingRuntimeEntry(path)
+            }
+            guard entry.compressionMethod == 0 else {
+                throw GModContentPackRuntimeValidationError.invalidManifest(
+                    "\(path) must use ZIP storage method 0"
+                )
+            }
+        }
+    }
+
     /// Mounts a document-picker URL in place. The lease stays alive for as
     /// long as the content model can issue ZIP/VPK range reads.
     func selectContentPack(url: URL) {
@@ -422,6 +437,7 @@ final class GModPlaygroundContentModel: ObservableObject {
                     let pack = try GarrysPADContentPack(url: url)
                     let manifest = try GarrysPADContentManifestValidator
                         .loadAndValidateIndex(from: pack)
+                    try Self.verifyMenuDocuments(in: pack)
                     try GarrysPADContentManifestValidator.verifyPayloads(
                         in: pack,
                         manifest: manifest,
@@ -430,6 +446,7 @@ final class GModPlaygroundContentModel: ObservableObject {
                             "garrysmod/maps/gm_flatgrass.bsp",
                             "garrysmod/html/img/bg.jpg",
                             "garrysmod/html/menu.html",
+                            "garrysmod/html/loading.html",
                         ]),
                         shouldCancel: { cancellation.isCancelled },
                         progress: progressSink
@@ -443,10 +460,6 @@ final class GModPlaygroundContentModel: ObservableObject {
                         for: "garrysmod/html/img/gmod_logo_brave.png",
                         maximumByteCount: 4 * 1_024 * 1_024
                     )
-                    guard pack.contains("garrysmod/html/menu.html") else {
-                        throw GModContentPackRuntimeValidationError
-                            .missingRuntimeEntry("garrysmod/html/menu.html")
-                    }
                     for mapPath in [
                         "garrysmod/maps/gm_construct.bsp",
                         "garrysmod/maps/gm_flatgrass.bsp",
@@ -567,6 +580,7 @@ final class GModPlaygroundContentModel: ObservableObject {
                     let pack = try GarrysPADContentPack(url: activePack.archiveURL)
                     let manifest = try GarrysPADContentManifestValidator
                         .loadAndValidateIndex(from: pack)
+                    try Self.verifyMenuDocuments(in: pack)
                     try GarrysPADContentManifestValidator.verifyPayloads(
                         in: pack,
                         manifest: manifest,

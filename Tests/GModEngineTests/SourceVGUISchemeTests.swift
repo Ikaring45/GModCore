@@ -201,10 +201,10 @@ final class SourceVGUISchemeTests: XCTestCase {
         let schemeData = try pack.data(for: "garrysmod/resource/SourceScheme.res", maximumByteCount: 1_024 * 1_024)
         let scheme = try SourceVGUIScheme(source: String(decoding: schemeData, as: UTF8.self),
             activeSymbols: ["WIN32", "WINDOWS"])
-        XCTAssertEqual(try scheme.color("Frame.BgColor"), .init(red: 108, green: 111, blue: 114, alpha: 250))
-        XCTAssertEqual(try scheme.color("Button.ArmedBgColor"), .init(red: 240, green: 240, blue: 240, alpha: 255))
+        XCTAssertEqual(try scheme.color("Frame.BgColor"), .init(red: 64, green: 68, blue: 77, alpha: 255))
+        XCTAssertEqual(try scheme.color("Button.ArmedBgColor"), .init(red: 122, green: 131, blue: 143, alpha: 255))
         XCTAssertEqual(try scheme.color("Slider.TrackColor"), .init(red: 184, green: 184, blue: 184, alpha: 229))
-        XCTAssertEqual(try scheme.flatBorderColor("FrameBorder"), .init(red: 40, green: 40, blue: 40, alpha: 255))
+        XCTAssertEqual(try scheme.flatBorderColor("FrameBorder"), .init(red: 40, green: 40, blue: 40, alpha: 0))
         let files = try GMLuaHostDirectoryFileSystem(rootURL: GModGameAssets.clientContentRootURL(), writable: false)
         let catalog = try GMLuaEngineConVarCatalog(descriptors: [.init(name: "fps_max", defaultValue: "60")])
         let session = GMLuaMenuSession(fileSystem: files, engineConVarCatalog: catalog, logger: { _ in })

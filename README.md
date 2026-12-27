@@ -27,49 +27,23 @@ Garry's Mod の Lua とゲーム素材を、iPad の Swift / Metal 上で動か�
 
 </details>
 
-## 0.1.79　iPad の Swift Playgrounds でのビルド修正
+## 0.1.80　メニュー、ロード画面、マップ素材と手持ち武器の復帰
 
-`0.1.78` で表示された `The package access level ... requires a package name` の原因となる宣言10か所を修正しました。コンパイラに `-package-name` を渡せない環境でも、エンジンからゲームセッションへ必要な情報を渡せます。アプリ側でのフラグ設定は不要です。
+これまで使っていた **`GarrysPAD_Content_Playable.zip` をそのまま使えます**。ゲーム本体の素材はリリースに含まれません。
 
-### 既存の App を更新する場合
+1. Swift Playgrounds の既存の App では、`https://github.com/Ikaring45/GModCore.git` を **0.1.80** に更新し、製品 `GModApp` を使います。[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.1.80/Apps/GarrysPADPlayground/ContentView.swift) が `GModMainView()` を表示していれば、コードの変更は不要です。
+2. ▶ を押して、初回は「ファイル」で **`GarrysPAD_Content_Playable.zip` を展開せずに選びます**。保存済みのアクセス権が有効なら自動で開きます。
+3. Home から新規ゲームを開き、`gm_construct` または `gm_flatgrass` を選んで開始します。ロード画面を経て、ゲーム内で Q と C を使えます。
 
-1. 追加済みの `GModCore` を **0.1.79** に更新します。古い版に固定されている場合は依存関係の `GModCore` だけを外し、`https://github.com/Ikaring45/GModCore.git` をバージョン `0.1.79` で追加します。
-2. 製品は `GModApp` です。[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.1.79/Apps/GarrysPADPlayground/ContentView.swift) が `GModMainView()` を表示する構成ならコードの変更は不要です。
+新しい App を開く場合は [Swift ソース同梱版](https://github.com/Ikaring45/GModCore/releases/download/0.1.80/GarrysPAD-0.1.80-Sources.swiftpm.zip) か [小容量の GitHub 依存版](https://github.com/Ikaring45/GModCore/releases/download/0.1.80/GarrysPAD-0.1.80-Playgrounds.swiftpm.zip) をダウンロードします。**アプリの .swiftpm.zip だけを展開**し、出てきた .swiftpm を開いて手順 2 に進みます。ソース同梱版なら Git の取得は不要です。
 
-### 新しく開く場合
+### 修正内容
 
-- [同梱版 ZIP](https://github.com/Ikaring45/GModCore/releases/download/0.1.79/GarrysPAD-0.1.79-Offline.swiftpm.zip) は Git の取得もパッケージの追加も不要です。iPad の「ファイル」で展開し、`GarrysPAD-0.1.79-Offline.swiftpm` を Swift Playgrounds で開きます。
-- [小容量版 ZIP](https://github.com/Ikaring45/GModCore/releases/download/0.1.79/GarrysPAD-0.1.79-Playgrounds.swiftpm.zip) は初回ビルド時に GitHub から `GModCore` の `0.1.79` を取得します。
-- ▶ → **gm_flatgrass → ゲームを開始 → 組み立て → ドミノ** で試せます。[工作の操作ガイド](https://github.com/Ikaring45/GModCore/blob/0.1.79/Docs/SwiftSandbox.md)も参照できます。
+- ZIP 未選択時の簡易マップ起動と Build / Physics / Grab の独自ツールバーを撤去しました。ZIP 内の `menu.html` と `loading.html` を検証し、以前の Home とロード画面を使います。
+- 自動生成していた草、レンガ、水面などの代替素材を外しました。BSP の素材名から、マップ内のファイルと ZIP 内の VPK にある VMT / VTF を読みます。
+- プレイヤー生成時のモデル情報の読み取りと武器選択を修正しました。初期装備は以前の画面に合わせて Toolgun に設定しています。武器リストには取り付けたコンテンツの定義を使います。
 
-物理演算、描画、同梱マップは 0.1.78 と同じです。Windows の Swift コンパイラでパッケージ名を指定せず、修正前のエラー10件を再現し、修正後のエンジンが型検査を通ることを確認しました。iPad 実機の Swift Playgrounds での動作は未確認です。
-
-## 0.1.78　工作サンドボックス（旧版）
-
-Swift Playgrounds では上の 0.1.79 を使用してください。
-
-[**iPad 用の同梱版をダウンロード**](https://github.com/Ikaring45/GModCore/releases/download/0.1.78/GarrysPAD-0.1.78-Offline.swiftpm.zip)
-
-1. iPad の「ファイル」で上の ZIP をタップして展開し、`GarrysPAD-0.1.78-Offline.swiftpm` を Swift Playgrounds で開きます。アプリに必要な Swift ソースと同梱マップが入っています。パッケージ URL の追加は不要です。
-2. ▶ を押して **gm_flatgrass → ゲームを開始 → 左上の「組み立て」→ ドミノ**。英語なら右上の「日本語」で切り替えられます。
-3. 戻る矢印で撤去し、次は「3段積み」にブロックを投げてみてください。フォルダボタンからマップごとに1作品を保存できます。
-
-### 今回の変更
-
-- 木箱、板、鉄骨、パネル、ブロック、ドラム缶を生成し、移動、回転、固定、投擲、複製、削除できます。
-- 溶接、ロープ、回転軸、球関節、スライド、角度制限、滑車で組み立てられます。上限は32パーツ、64接続です。
-- 物体をつかんだときの回転と追従、同時衝突、転がり、接触の安定性、浮力や拘束の処理をSwiftで更新しました。追加コンテンツなしで `gm_flatgrass` と `gm_construct` を開始できます。
-- [操作ガイド](https://github.com/Ikaring45/GModCore/blob/0.1.78/Docs/SwiftSandbox.md)に、振り子の作り方、保存と復元、設置条件をまとめました。
-
-### GitHub からパッケージを取得する場合
-
-[小容量の App Playground](https://github.com/Ikaring45/GModCore/releases/download/0.1.78/GarrysPAD-0.1.78-Playgrounds.swiftpm.zip) は初回ビルド時に `GModCore` の `0.1.78` を取得します。既存の App の場合は旧 `GarrysPAD-Source` を外し、`https://github.com/Ikaring45/GModCore.git` を追加してバージョンを `0.1.78` に固定し、製品 `GModApp` を選択します。[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.1.78/Apps/GarrysPADPlayground/ContentView.swift) を使用できます。Git の取得エラーが出た場合は上の同梱版で試せます。
-
-### 検証と制限
-
-Windows で2マップのゲームセッションを起動し、選択した274件のテストが通りました。Apple 向けの構成から C/C++ ターゲットを除いています。iPad 実機での Swift Playgrounds の起動、描画、操作、性能は未確認です。
-
-建材と不足時の代替素材は独自作成です。車両やラグドールの実モデルには手元の正規ゲームデータが必要です。Steam の VPK やモデルは含みません。物理挙動には元の IVP との差が残ります。
+Windows で実際の Playable ZIP を使い、両マップでプレイヤー生成、13 種類の武器切り替え、Q / C の開閉を確認しました。カメラは選択できますが、手元モデルの頂点データがありません。12 種類で手元のモデルデータを確認しています。今回の iPad 実機での表示と操作は未確認です。
 
 ### コンテンツ ZIP の作成（Windows）
 

@@ -1,4 +1,5 @@
 import Foundation
+import GModGameSession
 import Testing
 @testable import GModEngine
 
@@ -210,6 +211,54 @@ struct SourceStudioModelMeshTests {
         }
     }
 
+    @Test("Body groups preserve a player's eye and face layout without compiling a render mesh")
+    func bodyGroupMetadataForFacialModel() throws {
+        let files = faceFixture()
+        let reader = MeshMemoryAssetReader(files: files)
+        let repository = GModStudioModelRepository(reader: reader, budget: assetBudget())
+        let model = SourceEntityModelReference(Paths.mdl)
+        let layout = try repository.bodyGroupLayout(for: model)
+        #expect(layout.bodyGroupCount == 1)
+        #expect(layout.bodyParts.first?.modelSelectionBase == 1)
+        #expect(layout.appearance?.bodyGroups.first?.submodelNames == ["mesh_test"])
+        let asset = try #require(repository.renderAsset(for: model).asset)
+        let metadata = try SourceStudioModelMeshDecoder.decodeBodyGroupMetadata(
+            asset.renderPayload, budget: decodeBudget()
+        )
+        #expect(metadata.bodyParts[0].models[0].meshes.isEmpty)
+        // The exact same cached asset must still follow the strict render path.
+        #expect(throws: SourceStudioModelMeshDecodeError.unsupported(
+            .eyeballs(bodyPart: 0, model: 0, count: 2)
+        )) {
+            try SourceStudioModelMeshDecoder.decodeRootLOD(asset.renderPayload, budget: decodeBudget())
+        }
+    }
+
+    @Test("Facial layout rejects broken eye, flex, wrinkle, mesh and strip spans")
+    func malformedFacialMetadata() throws {
+        let cases: [(String, Int, Int32)] = [
+            (Paths.mdl, Offsets.mdlModel + 104, Int32.max),
+            (Paths.mdl, Offsets.mdlModel + 104, -4),
+            (Paths.mdl, Offsets.mdlMesh + 28, 2),
+            (Paths.mdl, Offsets.mdlMesh + 20, Int32.max),
+            (Paths.mdl, Offsets.flex + 24, 61),
+            (Paths.mdl, Offsets.flex + 32, 2),
+            (Paths.mdl, Offsets.flex + 60, 3),
+            (Paths.vtx, Offsets.vtxMesh + 4, Int32.max),
+            (Paths.vtx, Offsets.vtxStripGroup + 12, Int32.max)
+        ]
+        for (path, offset, value) in cases {
+            var files = faceFixture()
+            var bytes = [UInt8](try #require(files[path]))
+            putInt32(value, at: offset, into: &bytes)
+            files[path] = Data(bytes)
+            let payload = try loadPayload(files: files)
+            #expect(throws: SourceStudioModelMeshDecodeError.self) {
+                try SourceStudioModelMeshDecoder.decodeBodyGroupMetadata(payload, budget: decodeBudget())
+            }
+        }
+    }
+
     @Test("decoded vertex expansion obeys the caller's output budget")
     func enforcesDecodeBudget() throws {
         let payload = try loadPayload(files: fixture())
@@ -273,6 +322,7 @@ private extension SourceStudioModelMeshTests {
         static let mdlBodyPart = 640
         static let mdlModel = 664
         static let mdlMesh = 812
+        static let flex = 928 + 2 * 172
         static let vtxBodyPart = 44
         static let vtxModel = 52
         static let vtxLOD = 60
@@ -333,6 +383,30 @@ private extension SourceStudioModelMeshTests {
             Paths.vvd: makeVVD(fixups: fixups),
             Paths.vtx: makeVTX(optimizedVertexOrder: optimizedVertexOrder)
         ]
+    }
+
+    func faceFixture() -> [String: Data] {
+        var files = fixture()
+        var mdl = [UInt8](makeMDL())
+        let eyes = mdl.count
+        mdl += [UInt8](repeating: 0, count: 2 * 172 + 60 + 18)
+        putInt32(Int32(mdl.count), at: 76, into: &mdl)
+        putInt32(2, at: Offsets.mdlModel + 100, into: &mdl)
+        putInt32(Int32(eyes - Offsets.mdlModel), at: Offsets.mdlModel + 104, into: &mdl)
+        putInt32(1, at: Offsets.mdlMesh + 16, into: &mdl)
+        putInt32(Int32(Offsets.flex - Offsets.mdlMesh), at: Offsets.mdlMesh + 20, into: &mdl)
+        putInt32(1, at: Offsets.mdlMesh + 24, into: &mdl)
+        putInt32(1, at: Offsets.mdlMesh + 28, into: &mdl)
+        putInt32(1, at: Offsets.flex + 20, into: &mdl)
+        putInt32(60, at: Offsets.flex + 24, into: &mdl)
+        mdl[Offsets.flex + 32] = 1  // wrinkle, 18 bytes
+        putUInt16(2, at: Offsets.flex + 60, into: &mdl)
+        var vtx = [UInt8](makeVTX(optimizedVertexOrder: [2, 0, 1]))
+        vtx[Offsets.vtxMesh + 8] = 0x02
+        vtx[Offsets.vtxStripGroup + 24] = 0x07
+        files[Paths.mdl] = Data(mdl)
+        files[Paths.vtx] = Data(vtx)
+        return files
     }
 
     func multiLODFixture() -> [String: Data] {

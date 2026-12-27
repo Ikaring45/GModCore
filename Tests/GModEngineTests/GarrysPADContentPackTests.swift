@@ -537,62 +537,61 @@ final class GarrysPADContentPackTests: XCTestCase {
         }
         let pack = try GarrysPADContentPack(url: URL(fileURLWithPath: path))
         let source = try GModContentPackAssetSource(pack: pack)
-        let resolver = GMLuaSourceMaterialResolver { logicalPath in
-            try source.data(for: logicalPath)
-        }
 
         for map in GModBundledMap.allCases {
-            let bsp = try SourceBSP(data: GModGameAssets.data(for: map, kind: .bsp))
+            let limit: UInt64 = 64 * 1_024 * 1_024
+            let bsp = try SourceBSP(data: pack.data(
+                for: "garrysmod/maps/\(map.rawValue).bsp", maximumByteCount: limit
+            ))
             let mesh = try GModWorldRenderMesh.build(from: bsp)
-            var resolvedCount = 0
+            let pak = try SourceBSPPakFileSystem(bsp: bsp)
+            let resolver = GMLuaSourceMaterialResolver { key in
+                if let embedded = try pak.data(
+                    for: key, maximumByteCount: limit, maximumCompressedByteCount: limit
+                ) { return embedded }
+                return try source.data(for: key)
+            }
+
+            // Multiple brush ranges and VMTs share the same retained VTF mip chain.
+            let names = Set(mesh.materialRanges.compactMap(\.materialName))
+            XCTAssertEqual(names.count, map == .construct ? 59 : 14)
+            var textures = Set<String>()
+            var paths = [String: String]()
             var decodedByteCount = 0
-            var allocationFailures: [String] = []
-            var unresolvedMaterials: [String] = []
-            for name in mesh.materialRanges.compactMap(\.materialName) {
-                do {
-                    let material = try resolver.resolve(named: name)
-                    if let pixels = material.rgbaBytes {
-                        resolvedCount += 1
-                        decodedByteCount += pixels.count
-                    } else {
-                        unresolvedMaterials.append(
-                            "\(name) [\(material.metadata.status.rawValue)]"
-                        )
-                    }
-                } catch let error as SourceVTFError {
-                    if case .allocationLimitExceeded = error {
-                        allocationFailures.append("\(name): \(error)")
-                    }
+            var withoutBase = Set<String>()
+            for name in names.sorted() {
+                let material = try resolver.resolve(named: name, mipPolicy: .authoredChain)
+                guard let pixels = material.rgbaBytes else {
+                    XCTAssertEqual(material.metadata.status.rawValue, "materialWithoutBaseTexture", name)
+                    withoutBase.insert(name)
+                    continue
+                }
+                let path = try XCTUnwrap(material.metadata.baseTextureName?.utf8String).lowercased()
+                paths[name] = path
+                if name == "gm_construct/flatgrass" || name == "gm_construct/construct_concrete_ground" {
+                    XCTAssertEqual(pixels.count, 2_048 * 2_048 * 4, name)
+                    XCTAssertEqual(material.mipImages.count, 12, name)
+                }
+                if textures.insert(path).inserted {
+                    decodedByteCount += material.mipImages.isEmpty ? pixels.count :
+                        material.mipImages.reduce(0) { $0 + $1.rgbaBytes.count }
                 }
             }
-            XCTAssertTrue(
-                allocationFailures.isEmpty,
-                "\(map.rawValue) exceeded bounded texture limits: " +
-                    allocationFailures.joined(separator: "; ")
-            )
-            XCTAssertGreaterThan(
-                resolvedCount,
-                map == .construct ? 10 : 2
-            )
-            XCTAssertEqual(resolvedCount, map == .construct ? 55 : 14)
-            XCTAssertEqual(
-                Set(unresolvedMaterials),
-                map == .construct
-                    ? Set([
-                        "gm_construct/water_13 [materialWithoutBaseTexture]",
-                        "gm_construct/water_13_beneath [materialWithoutBaseTexture]",
-                    ])
-                    : Set<String>()
-            )
+            XCTAssertEqual(paths["gm_construct/flatgrass"], "materials/gm_construct/grass1.vtf")
+            if map == .construct {
+                XCTAssertEqual(paths["gm_construct/construct_concrete_ground"],
+                               "materials/gm_construct/construct_concrete_ground.vtf")
+                XCTAssertEqual(withoutBase, [
+                    "glass/reflectiveglass001", "gm_construct/water_13", "gm_construct/water_13_beneath"
+                ])
+            } else {
+                XCTAssertEqual(paths["brick/brickwall053d"], "materials/brick/brickwall053d.vtf")
+                XCTAssertEqual(paths["brick/brickwall003a_construct"], "materials/brick/brickwall003a.vtf")
+                XCTAssertTrue(withoutBase.isEmpty)
+            }
+            XCTAssertEqual(textures.count, map == .construct ? 53 : 14)
             XCTAssertLessThanOrEqual(decodedByteCount, 128 * 1_024 * 1_024)
-            print(
-                "\(map.rawValue): resolved \(resolvedCount)/" +
-                    "\(mesh.materialRanges.count) world materials, " +
-                    "\(decodedByteCount) decoded bytes; unresolved " +
-                    (unresolvedMaterials.isEmpty
-                        ? "none"
-                        : unresolvedMaterials.joined(separator: ", "))
-            )
+            print("\(map.rawValue) retained \(textures.count) base textures, \(decodedByteCount) bytes including mips")
         }
     }
 

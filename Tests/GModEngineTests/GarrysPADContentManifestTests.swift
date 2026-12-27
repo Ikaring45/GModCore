@@ -194,6 +194,7 @@ final class GarrysPADContentManifestTests: XCTestCase {
             "garrysmod/maps/gm_flatgrass.bsp",
             "garrysmod/html/img/bg.jpg",
             "garrysmod/html/menu.html",
+            "garrysmod/html/loading.html",
         ])
         var finalProgress: GarrysPADContentVerificationProgress?
         try GarrysPADContentManifestValidator.verifyPayloads(

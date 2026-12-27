@@ -406,6 +406,23 @@ public enum SourceStudioModelMeshDecoder {
         lodIndex: Int,
         budget: SourceStudioMeshDecodeBudget
     ) throws -> SourceStudioModelMeshSnapshot {
+        try decode(payload, lodIndex: lodIndex, budget: budget, metadataOnly: false)
+    }
+
+    /// The server needs the authored names, bases and counts even when a
+    /// player's eyes and flexes require a renderer we do not implement.
+    /// Validate the companion streams, but never expose this as drawable geometry.
+    public static func decodeBodyGroupMetadata(
+        _ payload: SourceStudioImmutableRenderPayload,
+        budget: SourceStudioMeshDecodeBudget
+    ) throws -> SourceStudioModelMeshSnapshot {
+        try decode(payload, lodIndex: 0, budget: budget, metadataOnly: true)
+    }
+
+    private static func decode(
+        _ payload: SourceStudioImmutableRenderPayload,
+        lodIndex: Int, budget: SourceStudioMeshDecodeBudget, metadataOnly: Bool
+    ) throws -> SourceStudioModelMeshSnapshot {
         try validate(budget: budget)
         guard lodIndex >= 0, lodIndex < payload.vtxHeader.lodCount else {
             throw SourceStudioModelMeshDecodeError.invalidLODIndex(
@@ -417,7 +434,7 @@ public enum SourceStudioModelMeshDecoder {
         let mdl = MeshReader(payload.mdlData)
         let vvd = MeshReader(payload.vvdData)
         let vtx = MeshReader(payload.vtxData)
-        var accounting = DecodeAccounting()
+        var accounting = DecodeAccounting(metadataOnly: metadataOnly)
 
         let rootVertexCount = try requireBudget(
             payload.vvdHeader.lodVertexCounts[0],
@@ -739,6 +756,12 @@ private extension SourceStudioModelMeshDecoder {
         static let mdlBodyPart = 16
         static let mdlModel = 148
         static let mdlMesh = 116
+        // studio.h on disk: mstudioeyeball_t, mstudioflex_t and the
+        // packed normal/wrinkle mstudiovertanim_t records.
+        static let eyeball = 172
+        static let flex = 60
+        static let vertAnim = 16
+        static let wrinkle = 18
         static let vtxBodyPart = 8
         static let vtxMaterialReplacementList = 8
         static let vtxMaterialReplacement = 6
@@ -752,6 +775,9 @@ private extension SourceStudioModelMeshDecoder {
     }
 
     struct DecodeAccounting {
+        let metadataOnly: Bool
+        var flexes = 0
+        var flexVertices = 0
         var bodyParts = 0
         var models = 0
         var meshes = 0
@@ -881,7 +907,12 @@ private extension SourceStudioModelMeshDecoder {
         let modelVertexByteOffset = try mdl.int32(at: mdlBase + 84, field: "\(prefix).vertexindex")
         let modelTangentByteOffset = try mdl.int32(at: mdlBase + 88, field: "\(prefix).tangentsindex")
         let eyeballCount = try mdl.count(at: mdlBase + 100, field: "\(prefix).numeyeballs")
-        if eyeballCount > 0 {
+        if eyeballCount > 0 && accounting.metadataOnly {
+            _ = try mdl.auxiliaryTable(
+                base: mdlBase, offsetField: 104, count: eyeballCount,
+                stride: Layout.eyeball, field: "\(prefix).eyeballs"
+            )
+        } else if eyeballCount > 0 {
             throw SourceStudioModelMeshDecodeError.unsupported(.eyeballs(
                 bodyPart: bodyPartIndex,
                 model: modelIndex,
@@ -1015,7 +1046,7 @@ private extension SourceStudioModelMeshDecoder {
             type: try mdl.int32(at: mdlBase + 64, field: "\(prefix).type"),
             boundingRadius: try mdl.float(at: mdlBase + 68, field: "\(prefix).boundingradius"),
             rootLODVertexCount: modelVertexCount,
-            meshes: meshes
+            meshes: accounting.metadataOnly ? [] : meshes
         )
     }
 
@@ -1064,7 +1095,44 @@ private extension SourceStudioModelMeshDecoder {
             )
         }
         let flexCount = try mdl.count(at: mdlBase + 16, field: "\(prefix).numflexes")
-        if flexCount > 0 {
+        if flexCount > 0 && accounting.metadataOnly {
+            accounting.flexes = try requireBudget(
+                flexCount, current: accounting.flexes, cap: budget.maximumDecodedVertices,
+                field: "mesh flexes"
+            )
+            let flexBase = try mdl.auxiliaryTable(
+                base: mdlBase, offsetField: 20, count: flexCount,
+                stride: Layout.flex, field: "\(prefix).flexes"
+            )
+            for index in 0..<flexCount {
+                let flex = flexBase + index * Layout.flex
+                let field = "\(prefix).flex[\(index)]"
+                let count = try mdl.count(at: flex + 20, field: "\(field).numverts")
+                accounting.flexVertices = try requireBudget(
+                    count, current: accounting.flexVertices, cap: budget.maximumDecodedVertices,
+                    field: "flex vertices"
+                )
+                let type = try mdl.uint8(at: flex + 32, field: "\(field).vertanimtype")
+                guard type <= 1 else {
+                    throw SourceStudioModelMeshDecodeError.invalidReference(
+                        field: "\(field).vertanimtype", value: Int(type), upperBound: 2
+                    )
+                }
+                let stride = type == 0 ? Layout.vertAnim : Layout.wrinkle
+                let start = try mdl.auxiliaryTable(
+                    base: flex, offsetField: 24, count: count, stride: stride,
+                    field: "\(field).vertices"
+                )
+                for vertex in 0..<count {
+                    let id = Int(try mdl.uint16(at: start + vertex * stride, field: field))
+                    guard id < meshVertexCount else {
+                        throw SourceStudioModelMeshDecodeError.invalidReference(
+                            field: "\(field).vertex", value: id, upperBound: meshVertexCount
+                        )
+                    }
+                }
+            }
+        } else if flexCount > 0 {
             throw SourceStudioModelMeshDecodeError.unsupported(.vertexFlexes(
                 bodyPart: bodyPartIndex,
                 model: modelIndex,
@@ -1074,7 +1142,14 @@ private extension SourceStudioModelMeshDecoder {
         }
         let materialType = try mdl.int32(at: mdlBase + 24, field: "\(prefix).materialtype")
         let materialParameter = try mdl.int32(at: mdlBase + 28, field: "\(prefix).materialparam")
-        if materialType != 0 || materialParameter != 0 {
+        if accounting.metadataOnly && materialType == 1 {
+            let eyes = try mdl.count(at: mdlModelBase + 100, field: "\(prefix).numeyeballs")
+            guard materialParameter >= 0 && Int(materialParameter) < eyes else {
+                throw SourceStudioModelMeshDecodeError.invalidReference(
+                    field: "\(prefix).materialparam", value: Int(materialParameter), upperBound: eyes
+                )
+            }
+        } else if materialType != 0 || materialParameter != 0 {
             throw SourceStudioModelMeshDecodeError.unsupported(.materialOperation(
                 bodyPart: bodyPartIndex,
                 model: modelIndex,
@@ -1086,7 +1161,9 @@ private extension SourceStudioModelMeshDecoder {
 
         let stripGroupCount = try vtx.count(at: vtxBase, field: "\(prefix).vtx.numStripGroups")
         let meshFlags = try vtx.uint8(at: vtxBase + 8, field: "\(prefix).vtx.flags")
-        if meshFlags != 0 {
+        // optimize.h marks teeth and eyes without changing the packed
+        // hierarchy. Reject other flags, including alternate record layouts.
+        if meshFlags != 0 && (!accounting.metadataOnly || meshFlags & ~UInt8(0x03) != 0) {
             throw SourceStudioModelMeshDecodeError.unsupported(.optimizedMeshFlags(
                 bodyPart: bodyPartIndex,
                 model: modelIndex,
@@ -1160,7 +1237,7 @@ private extension SourceStudioModelMeshDecoder {
         let indexCount = try vtx.count(at: vtxBase + 8, field: "\(prefix).numIndices")
         let stripCount = try vtx.count(at: vtxBase + 16, field: "\(prefix).numStrips")
         let flags = try vtx.uint8(at: vtxBase + 24, field: "\(prefix).flags")
-        if flags & 0x05 != 0 {
+        if !accounting.metadataOnly && flags & 0x05 != 0 {
             throw SourceStudioModelMeshDecodeError.unsupported(.flexedStripGroup(
                 bodyPart: bodyPartIndex,
                 model: modelIndex,
@@ -1634,6 +1711,16 @@ private struct MeshReader {
         }
         let end = try firstNUL(in: start..<length, field: field)
         return String(decoding: data[start..<end], as: UTF8.self)
+    }
+
+    func auxiliaryTable(
+        base: Int, offsetField: Int, count: Int, stride: Int, field: String
+    ) throws -> Int {
+        let offset = try int32(at: base + offsetField, field: field)
+        guard count == 0 || offset > 0 else {
+            throw SourceStudioModelMeshDecodeError.invalidOffset(field: field, value: offset)
+        }
+        return try table(base: base, relativeOffset: offset, count: count, stride: stride, field: field)
     }
 
     func table(

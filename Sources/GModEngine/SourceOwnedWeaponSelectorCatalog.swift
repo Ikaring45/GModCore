@@ -1,7 +1,8 @@
 import Foundation
+import GModLua
 
-/// One CLIENT-owned Weapon after canonical EHANDLE validation and original
-/// SWEP metadata resolution. This value is renderer and UI independent.
+/// One CLIENT-owned Weapon after canonical EHANDLE validation and SWEP or
+/// WeaponData metadata resolution. This value is renderer and UI independent.
 public struct SourceOwnedWeaponSelectorEntry: Equatable, Sendable {
     public let weaponIdentity: SourceCanonicalEntityIdentity
     public let metadata: GMLuaScriptedWeaponSelectionMetadata
@@ -141,8 +142,8 @@ public extension GMLuaRuntime {
     ///
     /// `weaponSnapshots` may contain unowned Weapons, but every owned record
     /// must resolve to exactly one live Weapon snapshot with the same class.
-    /// Metadata is read from the inherited table returned by the original
-    /// `weapons.Get`; no ordering or display fallback is manufactured here.
+    /// SWEPs use the inherited table returned by the original `weapons.Get`.
+    /// Engine weapons use the same GAME scripts as Source's weapon parser.
     func ownedWeaponSelectorCatalog(
         playerSnapshot player: SourceCanonicalEntitySnapshot,
         weaponSnapshots: [SourceCanonicalEntitySnapshot]
@@ -236,7 +237,7 @@ public extension GMLuaRuntime {
 
             let metadata: GMLuaScriptedWeaponSelectionMetadata
             do {
-                metadata = try scriptedWeaponSelectionMetadata(
+                metadata = try ownedWeaponSelectionMetadata(
                     className: weapon.className
                 )
             } catch let error as GMLuaScriptedWeaponSelectionMetadataError {
@@ -277,10 +278,79 @@ public extension GMLuaRuntime {
         )
     }
 
+    private func ownedWeaponSelectionMetadata(
+        className: String
+    ) throws -> GMLuaScriptedWeaponSelectionMetadata {
+        do {
+            return try scriptedWeaponSelectionMetadata(className: className)
+        } catch let error as GMLuaScriptedWeaponSelectionMetadataError {
+            // A registered SWEP (including an override of an engine class)
+            // always wins. Do not mask malformed Lua fields or callback errors.
+            guard case .classUnavailable(_, actualType: "nil") = error,
+                  let native = try nativeWeaponSelectionMetadata(className: className)
+            else { throw error }
+            return native
+        }
+    }
+
     private static func weaponSelectorClassPrecedes(
         _ lhs: String,
         _ rhs: String
     ) -> Bool {
         lhs.utf8.lexicographicallyPrecedes(rhs.utf8)
+    }
+}
+
+extension GMLuaRuntime {
+    /// Read Source's mounted weapon script without creating a synthetic SWEP.
+    func nativeWeaponData(
+        className: String
+    ) throws -> [SourceKeyValuesParser.Entry]? {
+        guard SourceCanonicalEntityKind.isStructurallyValidWeaponClassName(className),
+              let files = state.virtualFileSystem else { return nil }
+        let path = "scripts/\(className).txt"
+        guard files.fileExists(at: path) else { return nil }
+        let bytes = try files.readFile(at: path)
+        // KeyValues expands the input into Characters before parsing. Apply
+        // a script-sized limit even on mounts that also hold large model files.
+        guard bytes.count <= 1_048_576 else {
+            throw LuaError.runtime("\(path) exceeds the weapon script byte limit")
+        }
+        guard let source = String(data: bytes, encoding: .utf8) else {
+            throw LuaError.runtime("\(path) is not valid UTF-8")
+        }
+        var parser = SourceKeyValuesParser(source: source.first == "\u{FEFF}" ? String(source.dropFirst()) : source)
+        let roots = try parser.parse()
+        guard roots.count == 1, roots[0].key == "weapondata",
+              case let .object(fields) = roots[0].value else { return nil }
+        return fields
+    }
+
+    /// Source FileWeaponInfo_t::Parse uses the PC bucket fields for non-X360
+    /// clients. Preserve the authored localization token and zero-based order.
+    func nativeWeaponSelectionMetadata(
+        className: String
+    ) throws -> GMLuaScriptedWeaponSelectionMetadata? {
+        guard let fields = try nativeWeaponData(className: className) else { return nil }
+        func field(_ name: String) throws -> String {
+            guard let entry = fields.first(where: { $0.key == name }),
+                  case let .string(value) = entry.value else {
+                throw GMLuaScriptedWeaponSelectionMetadataError.missingField(className: className, field: name)
+            }
+            return value
+        }
+        func integer(_ name: String) throws -> Int {
+            let value = try field(name)
+            guard let number = Int32(value.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                throw LuaError.runtime("scripts/\(className).txt contains an invalid \(name)")
+            }
+            return Int(number)
+        }
+        return try GMLuaScriptedWeaponSelectionMetadata(
+            className: className,
+            slot: integer("bucket"),
+            slotPosition: integer("bucket_position"),
+            printName: field("printname")
+        )
     }
 }

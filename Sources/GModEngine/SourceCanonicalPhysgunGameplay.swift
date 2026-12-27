@@ -46,6 +46,18 @@ public enum SourceCanonicalPhysgunWeaponDefinition {
         let secondary = LuaTable()
         try set(.string("weapon_base"), named: "Base", in: definition, runtime: runtime)
         try set(.string("#GMOD_Physgun"), named: "PrintName", in: definition, runtime: runtime)
+        // The inherited weapon_base advertises a pistol. Publish the mounted
+        // physgun models on the engine-owned definition before inheritance.
+        let models = try runtime.nativeWeaponRenderDefinition(className: className)
+        try set(.string(LuaString(models?.viewModel?.path ?? "")),
+                named: "ViewModel", in: definition, runtime: runtime)
+        try set(.string(LuaString(models?.worldModel?.path ?? "")),
+                named: "WorldModel", in: definition, runtime: runtime)
+        try set(.boolean(models?.useHands == true), named: "UseHands", in: definition, runtime: runtime)
+        if let models {
+            try set(.number(Double(models.viewModelFieldOfViewDegrees)),
+                    named: "ViewModelFOV", in: definition, runtime: runtime)
+        }
         try set(
             .string("weapons/weapon_physgun"),
             named: "Folder",

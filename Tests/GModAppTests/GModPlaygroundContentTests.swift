@@ -89,6 +89,7 @@ final class GModPlaygroundContentTests: XCTestCase {
             "garrysmod/maps/gm_flatgrass.bsp": Data("VBSPflatgrass".utf8),
             "garrysmod/html/img/bg.jpg": Data([0xFF, 0xD8, 0xFF, 0xD9]),
             "garrysmod/html/menu.html": Data("<html></html>".utf8),
+            "garrysmod/html/loading.html": Data("<html>loading</html>".utf8),
         ]
         let manifestFiles: [[String: Any]] = payloads.keys.sorted().map { path in
             [
@@ -114,6 +115,10 @@ final class GModPlaygroundContentTests: XCTestCase {
             options: [.sortedKeys]
         )
         try Self.writeStoredZIP(to: validURL, entries: payloads)
+        let badLoadingURL = root.appendingPathComponent("TamperedLoading.zip")
+        var badLoading = payloads
+        badLoading["garrysmod/html/loading.html"] = Data("<html>changed</html>".utf8)
+        try Self.writeStoredZIP(to: badLoadingURL, entries: badLoading)
         let replacementURL = root.appendingPathComponent(
             "GarrysPAD_Content_Replacement.zip"
         )
@@ -217,6 +222,12 @@ final class GModPlaygroundContentTests: XCTestCase {
             readyFactory.mountedContentPackURLForTesting(),
             validURL.standardizedFileURL
         )
+
+        readyModel.selectContentPack(url: badLoadingURL)
+        try await waitForContentOperation(readyModel)
+        XCTAssertTrue(readyModel.lastError?.contains("SHA-256 mismatch") == true)
+        XCTAssertTrue(readyModel.assetSource === originalSource)
+        XCTAssertEqual(readyModel.activeMountGeneration, originalMountGeneration)
 
         readyModel.selectContentPack(url: tamperedURL)
         try await waitForContentOperation(readyModel)

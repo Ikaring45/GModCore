@@ -26,5 +26,8 @@ final class GarrysPADLaunchTests: XCTestCase {
             "A resource-free app launch did not offer the external ZIP picker"
         )
         XCTAssertTrue(chooseContent.isHittable)
+        XCTAssertFalse(app.buttons["garryspad.sandbox.start"].exists)
+        XCTAssertFalse(app.buttons["garryspad.sandbox.language"].exists)
+        XCTAssertFalse(app.segmentedControls["garryspad.ivp.map"].exists)
     }
 }

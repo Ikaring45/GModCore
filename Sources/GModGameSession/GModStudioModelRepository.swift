@@ -139,7 +139,7 @@ public final class GModStudioModelRepository: @unchecked Sendable {
             loader.load(paths: paths, requirement: requirement)
         }
         decodeRootMesh = { payload, meshBudget in
-            try SourceStudioModelMeshDecoder.decodeRootLOD(
+            try SourceStudioModelMeshDecoder.decodeBodyGroupMetadata(
                 payload,
                 budget: meshBudget
             )
@@ -153,7 +153,7 @@ public final class GModStudioModelRepository: @unchecked Sendable {
             SourceStudioImmutableRenderPayload,
             SourceStudioMeshDecodeBudget
         ) throws -> SourceStudioModelMeshSnapshot = { payload, meshBudget in
-            try SourceStudioModelMeshDecoder.decodeRootLOD(
+            try SourceStudioModelMeshDecoder.decodeBodyGroupMetadata(
                 payload,
                 budget: meshBudget
             )

@@ -1,7 +1,60 @@
+import Foundation
 import GModEngine
+import GModLua
 import XCTest
 
 final class SourceOwnedWeaponSelectorCatalogTests: XCTestCase {
+    func testMixedInventoryUsesPCWeaponDataAndHonorsScriptedOverrides() throws {
+        let script = Data("""
+        // Source's PC field names and the corresponding console alternatives.
+        WeaponData {
+            "printname" "#HL2_357Handgun"
+            "bucket" "1" "bucket_position" "1"
+            "bucket_360" "0" "bucket_position_360" "1"
+            SoundData { "single_shot" "Weapon_357.Single" }
+        }
+        """.utf8)
+        let files = try LuaMemoryFileSystem(initialFiles: ["scripts/weapon_357.txt": script])
+        let runtime = GMLuaRuntime(realm: .client, logger: { _ in }, virtualFileSystem: files)
+        defer { _ = runtime.close() }
+        try runtime.execute("""
+            weapons = { gmod_tool = { Slot = 5, SlotPos = 6, PrintName = "#gmod_tool" } }
+            function weapons.Get(name) return weapons[name] end
+            """)
+        let revolver = identity(12, serial: 4)
+        let tool = identity(13, serial: 1)
+        let owner = snapshot(
+            identity: identity(1, serial: 1), kind: .player, className: "player",
+            inventory: .init(weapons: [
+                .init(identity: tool, className: "gmod_tool"),
+                .init(identity: revolver, className: "weapon_357"),
+            ], activeWeapon: revolver)
+        )
+        func catalog() throws -> SourceOwnedWeaponSelectorCatalog {
+            try runtime.ownedWeaponSelectorCatalog(playerSnapshot: owner, weaponSnapshots: [
+                snapshot(identity: tool, kind: .weapon, className: "gmod_tool"),
+                snapshot(identity: revolver, kind: .weapon, className: "weapon_357"),
+            ])
+        }
+        let initial = try catalog()
+        XCTAssertEqual(initial.activeEntry?.metadata, .init(
+            className: "weapon_357", slot: 1, slotPosition: 1, printName: "#HL2_357Handgun"
+        ))
+        XCTAssertEqual(initial.nextWeaponClassName(), "gmod_tool")
+        XCTAssertEqual(initial.previousWeaponClassName(), "gmod_tool")
+        try runtime.execute("weapons.weapon_357 = { Slot = 7, SlotPos = 2, PrintName = 'Override' }")
+        let overridden = try catalog()
+        XCTAssertEqual(overridden.entries.map(\.className), ["gmod_tool", "weapon_357"])
+        XCTAssertEqual(overridden.activeEntry?.metadata.printName, "Override")
+        try runtime.execute("weapons.weapon_357.Slot = false")
+        XCTAssertThrowsError(try catalog()) { error in
+            XCTAssertEqual(error as? SourceOwnedWeaponSelectorCatalogError, .invalidMetadata(
+                className: "weapon_357",
+                error: .invalidFieldType(className: "weapon_357", field: "Slot", actualType: "boolean")
+            ))
+        }
+    }
+
     func testJoinsFullHandlesSortsMetadataAndCyclesFromExactActiveWeapon() throws {
         let runtime = try makeRuntime(
             definitions: """

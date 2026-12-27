@@ -155,6 +155,28 @@ final class GModMetalWorldDisplacementLODTests: XCTestCase {
         XCTAssertEqual(range.textureUsage, .displacementTerrain)
     }
 
+    func testTerrainAuxiliaryTexturesSurviveSceneReplacementAsLinearData() throws {
+        let bitmap = try makeMippedBitmap(flags: [])
+        let maps: [GModMetalWorldTerrainMaterial] = [
+            .init(bump: .resolved(bitmap)),
+            .init(bump2: .resolved(bitmap)),
+            .init(mask: .resolved(bitmap)),
+            .init(bumpMaskOrWarp: .resolved(bitmap))
+        ]
+        for terrain in maps {
+            let range = GModMetalWorldMaterialRange(
+                materialName: "gm_construct/flatgrass", firstIndex: 0, indexCount: 3,
+                bitmap: nil, terrainMaterial: terrain, isDisplacement: true
+            )
+            let scene = GModMetalWorldScene(
+                meshIdentifier: "terrain-aux", sourcePositions: [], sourceNormals: [],
+                indices: [], materialRanges: [range], cameraEye: .zero, cameraForward: SIMD3<Float>(1, 0, 0)
+            )
+            XCTAssertEqual(GModMetalWorldTextureCacheContract.retainedKeys(for: scene),
+                           ["linear:\(bitmap.cacheIdentifier)"])
+        }
+    }
+
     func testDetailBlendModeSelectsSourceLinearOrSRGBRead() throws {
         let bitmap = try makeMippedBitmap(flags: [])
         func detail(mode: Int) -> GModMetalWorldDetailMaterial {
