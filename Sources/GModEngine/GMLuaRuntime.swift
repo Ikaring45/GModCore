@@ -89,6 +89,39 @@ public final class GMLuaRuntime {
         realTimeSnapshot = value
     }
     private let logger: (String) -> Void
+    private var clientToolgunIdentity: SourceCanonicalEntityIdentity?
+
+    /// Replication owns the handle and hold type, while the CLIENT owns the
+    /// SWEP's tools, per-instance preview state and user-selected mode.
+    public func synchronizeClientToolgun(for player: SourceCanonicalEntityIdentity) {
+        guard realm == .client, !isClosed, let registry = entityRegistry,
+              let snapshot = registry.canonicalSnapshot(at:player.entryIndex),
+              snapshot.identity == player,
+              let record = snapshot.weaponInventory.weapons.first(where: { $0.className == "gmod_tool" }),
+              let mode = conVarRegistry?.stringValue(for:"gmod_toolmode") else { return }
+        let weapon = registry.entity(at:record.identity.entryIndex)
+        guard registry.canonicalIdentity(for:weapon) == record.identity,
+              let instance = registry.luaTable(for:weapon) else { return }
+        do {
+            if clientToolgunIdentity != record.identity {
+                guard case let .table(weapons) = state.getGlobal("weapons") else { return }
+                let get = try state.rawTableValue(for:.string("Get"),in:weapons)
+                // weapons.Get fills the existing sidecar and inherits weapon_base.
+                guard case .table? = try state.call(get,arguments:[
+                    .string(LuaString(record.className)),.table(instance)
+                ]).first else { return }
+                clientToolgunIdentity = record.identity
+                for name: LuaString in ["SetupDataTables","InitializeTools"] {
+                    let initMethod = try state.rawTableValue(for:.string(name),in:instance)
+                    if case .nilValue = initMethod { continue }
+                    _ = try state.call(initMethod,arguments:[weapon])
+                }
+            }
+            try state.setRawTableValue(.string(LuaString(mode)),for:.string("Mode"),in:instance)
+        } catch {
+            logger("[CLIENT][Lua][ERROR] Initializing gmod_tool preview failed: \(Self.describe(error))")
+        }
+    }
     private var reportedVGUIFrameFailures: [String] = []
     private let fileLoader: ((String) throws -> String)?
     private let virtualFileSystem: LuaVirtualFileSystem?

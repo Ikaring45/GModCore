@@ -70,6 +70,8 @@ final class SourceWorkshopTests: XCTestCase {
         for realm in [GMLuaRealm.client, .menu] {
             let runtime = GMLuaRuntime(realm:realm,logger:{ _ in },engineConfiguration:config)
             try runtime.execute("""
+                local files = engine.GetUserContent()
+                assert(#files == 1 and files[1].wsid == '1234' and files[1].downloaded and files[1].mounted)
                 assert(steamworks.ShouldMountAddon('1234'))
                 assert(not steamworks.ShouldMountAddon(1235))
                 assert(not pcall(steamworks.FileInfo, '1234', true))
@@ -96,6 +98,23 @@ final class SourceWorkshopTests: XCTestCase {
             let timers = try XCTUnwrap(runtime.timerScheduler)
             XCTAssertEqual(try timers.advance(by:0.02),[])
             try runtime.execute("assert(readCounter() == 3)")
+            let controller = try XCTUnwrap(runtime.vguiRegistry?.guiController)
+            let actions = RecordedGUIActions()
+            controller.connect { actions.append($0) }
+            try runtime.execute("""
+                steamworks.ViewFile("1234")
+                assert(not pcall(steamworks.ViewFile, "not_an_id"))
+                steamworks.Download("999999", false, function(path)
+                    assert(path == nil)
+                    previewUnavailable = true
+                end)
+                assert(not previewUnavailable)
+                """)
+            XCTAssertEqual(actions.actions, [.openURL(try XCTUnwrap(URL(
+                string:"https://steamcommunity.com/sharedfiles/filedetails/?id=1234")))])
+            XCTAssertEqual(try timers.advance(by:0.1),[])
+            try runtime.execute("assert(previewUnavailable)")
+            controller.disconnect()
         }
         let server = GMLuaRuntime(realm:.server,logger:{ _ in },engineConfiguration:config)
         try server.execute("assert(steamworks == nil)")

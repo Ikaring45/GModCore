@@ -25,6 +25,16 @@ final class GModMountedToolEffectsTests: XCTestCase {
         func equip(_ mode: String) throws {
             try session.executeClientConsoleCommandLine("gmod_tool \(mode)")
             for _ in 0..<3 { try step() }
+            _ = try session.runClientFrame()
+            try session.clientRuntime.execute("""
+                local p = LocalPlayer()
+                local w = p:GetWeapon("gmod_tool")
+                assert(w:GetMode() == "\(mode)" and p:GetInfo("gmod_toolmode") == w:GetMode())
+                local tool = assert(p:GetTool("\(mode)"))
+                assert(tool:GetWeapon() == w and tool:GetOwner() == p)
+                if preview then assert(preview == p:GetTool("duplicator")) end
+                preview = assert(p:GetTool("duplicator"))
+                """, sourceName: "=(client tool preview)")
             try session.serverRuntime.execute("""
                 local wep = Player(\(session.configuration.playerUserID)):GetActiveWeapon()
                 assert(wep:GetClass() == "gmod_tool" and wep:GetMode() == "\(mode)")

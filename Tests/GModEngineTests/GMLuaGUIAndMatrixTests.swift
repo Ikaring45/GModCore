@@ -3,7 +3,7 @@ import XCTest
 import GModLua
 @testable import GModEngine
 
-private final class RecordedGUIActions: @unchecked Sendable {
+final class RecordedGUIActions: @unchecked Sendable {
     private let lock = NSLock()
     private var storage: [GMLuaGUIAction] = []
 

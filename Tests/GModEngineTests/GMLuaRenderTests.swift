@@ -109,6 +109,30 @@ final class GMLuaRenderTests: XCTestCase {
         try client.execute("assert(render.Capture(capture)=='pixel bytes' and render.Capture(capture)==nil)")
     }
 
+    func testBeamLineAndScreenQuadOnExplicitTarget() throws {
+        let client = GMLuaRuntime(realm:.client,logger:{ _ in })
+        let r = try renderer(client)
+        try client.execute("""
+            assert(render.SupportsHDR() and render.SupportsPixelShaders_1_4())
+            assert(render.SupportsPixelShaders_2_0() and render.SupportsVertexShaders_2_0())
+            local rt = GetRenderTarget("client-probe",128,128)
+            render.SetRenderTarget(rt)
+            assert(render.GetRenderTarget()==rt)
+            local p, q = Vector(0,0,64), Vector(10,0,64)
+            render.SetColorMaterial()
+            render.DrawLine(p,q,{r=255},true)
+            render.DrawBeam(p,q,4,0,1,{b=255})
+            render.SetRenderTarget(nil)
+            assert(render.GetRenderTarget()==nil)
+            render.DrawScreenQuad()
+            """)
+        let commands = r.finishFrame().commands
+        XCTAssertEqual(commands.count,3)
+        XCTAssertNotNil(commands[0].style.destination)
+        XCTAssertNotNil(commands[1].style.destination)
+        XCTAssertNil(commands[2].style.destination)
+    }
+
     func testStudioMaterialLightingStateAndFrameBoundary() throws {
         let client = GMLuaRuntime(realm:.client,logger:{ _ in })
         let r = try renderer(client)
@@ -136,6 +160,10 @@ final class GMLuaRenderTests: XCTestCase {
             render.SetStencilEnable(true)
             render.SetStencilReferenceValue(31)
             render.SetStencilWriteMask(1)
+            render.SetStencilTestMask(255)
+            render.SetStencilFailOperation(1)
+            render.SetStencilZFailOperation(1)
+            render.CullMode(0)
             render.SetStencilPassOperation(STENCIL_REPLACE)
             render.SetStencilCompareFunction(STENCIL_ALWAYS)
             assert(render.EnableClipping(true)==false)
@@ -145,6 +173,7 @@ final class GMLuaRenderTests: XCTestCase {
             render.FogColor(255,0,0)
             render.FogStart(10)
             render.FogEnd(128)
+            render.FogMaxDensity(0.5)
             render.Model({model="models/probe.mdl",skin=2,pos=Vector(1,2,3),angle=Angle(0,90,0)})
             render.Spin()
             render.MaterialOverride()

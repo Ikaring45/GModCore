@@ -1399,7 +1399,12 @@ public final class GModPlayableSession {
                 [weak registry = client.entityRegistry] in
                 registry?.canonicalEntitySnapshots ?? []
             }
-            try SourceCanonicalWeaponGameplayBridge.install(into: client)
+            try SourceCanonicalWeaponGameplayBridge.install(
+                into: client,
+                playerInfoResolver: { [index = configuration.playerEntityIndex] player, name in
+                    player.entryIndex == index ? clientConVars.currentValue(for: name) : nil
+                }
+            )
             let loadedClientToolActionBridge = try
                 SourceCanonicalToolActionBridge.install(
                     into: client,
@@ -2258,6 +2263,7 @@ public final class GModPlayableSession {
         )
         clientRuntime.engineRegistry?.setSessionTick(Int(sourceAdapter.serverGlobals.tickCount))
         serverRuntime.engineRegistry?.setSessionTick(Int(sourceAdapter.serverGlobals.tickCount))
+        clientRuntime.synchronizeClientToolgun(for: playerIdentity)
         let clientReport = try sourceAdapter.runClientFixedTick()
         if case let .advanced(tick) = movement {
             updatePlayerFootsteps(state: tick.state, surface: tick.groundSurface)
@@ -2316,6 +2322,7 @@ public final class GModPlayableSession {
     @discardableResult
     public func runClientFrame() throws -> GMLuaSourceRuntimeRunReport {
         try ensureOpen()
+        clientRuntime.synchronizeClientToolgun(for: playerIdentity)
         let report = try sourceAdapter.runClientFrame()
         let eye = playerWalkState.movement.origin + playerWalkState.viewOffset
         let cube = bsp.studioAmbient(at: eye, hdr: true) ?? bsp.studioAmbient(at: eye)
