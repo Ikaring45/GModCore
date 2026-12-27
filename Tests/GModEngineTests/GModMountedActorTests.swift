@@ -16,6 +16,14 @@ final class GModMountedActorTests: XCTestCase {
     }
 
     func testQPointerSelectsRagdollUnarmedNPCAndVehicle() throws {
+        try selectQContent(weapons: false)
+    }
+
+    func testQWeaponButtonsEquipStockWeaponsAndInitializeAttackMethods() throws {
+        try selectQContent(weapons: true)
+    }
+
+    private func selectQContent(weapons: Bool) throws {
         let session = try open()
         defer { _ = try? session.close() }
         var yaw: Float = 0
@@ -23,6 +31,7 @@ final class GModMountedActorTests: XCTestCase {
             for _ in 0..<count {
                 let r = try session.runFixedTick(movementInput:.init(viewAngles:.init(pitch:24,yaw:yaw)))
                 XCTAssertTrue(r.actionFailures.isEmpty, String(describing:r.actionFailures))
+                XCTAssertEqual(r.weaponGameplay.failures, [])
                 if draw { _ = try session.renderClientVGUIFrame() }
             }
         }
@@ -34,6 +43,7 @@ final class GModMountedActorTests: XCTestCase {
         try tick(4,draw:true)
         let registry = try XCTUnwrap(session.clientRuntime.vguiRegistry)
         var time:Double = 1
+        var hoveredWeapon = ""
         func click(_ kind:String, _ label:String = "", index:Int = 0) throws {
             let tree = registry.renderTree(viewportWidth:1280,viewportHeight:920)
             let panels = tree.filter {
@@ -44,10 +54,40 @@ final class GModMountedActorTests: XCTestCase {
             let x = item.clipRect.x + item.clipRect.width/2, y = item.clipRect.y + item.clipRect.height/2
             let hover = try session.dispatchClientVGUIPointerEvent(x:x,y:y,phase:.moved,timestamp:time)
             XCTAssertEqual(hover.hitPanelIdentifier,item.identifier)
+            if weapons && kind == "ContentIcon" {
+                let values = try session.clientRuntime.executeReturningValues("return vgui.GetHoveredPanel():GetSpawnName()")
+                hoveredWeapon = try XCTUnwrap(values.first?.printable)
+            }
             _ = try session.dispatchClientVGUIPointerEvent(x:x,y:y,phase:.began,timestamp:time+0.05)
             _ = try session.dispatchClientVGUIPointerEvent(x:x,y:y,phase:.ended,timestamp:time+0.10)
             time += 1
             try tick(3,draw:true)
+        }
+        if weapons {
+            try click("DTab", "#spawnmenu.category.weapons")
+            var expected: Set<String> = [
+                "weapon_357","weapon_pistol","weapon_bugbait","weapon_crossbow","weapon_crowbar",
+                "weapon_frag","weapon_physcannon","weapon_ar2","weapon_rpg","weapon_slam",
+                "weapon_shotgun","weapon_smg1","weapon_stunstick","gmod_camera","weapon_fists",
+                "weapon_flechettegun","manhack_welder","weapon_medkit","weapon_physgun","gmod_tool"
+            ]
+            for category in ["Half-Life 2","Other"] {
+                try click("DTree_Node_Button", category)
+                let icons = registry.renderTree(viewportWidth:1280, viewportHeight:920).filter {
+                    $0.requestedClassName == "ContentIcon" && $0.clipRect.height > 4 && $0.clipRect.width > 4
+                }
+                for index in icons.indices {
+                    try click("ContentIcon", index:index)
+                    let equipped = try session.serverRuntime.executeReturningValues("""
+                        local w=player.GetAll()[1]:GetActiveWeapon()
+                        return w:GetClass(),type(w.PrimaryAttack),type(w.SecondaryAttack)
+                        """)
+                    XCTAssertEqual(equipped.map { $0.printable }, [hoveredWeapon,"function","function"])
+                    expected.remove(hoveredWeapon)
+                }
+            }
+            XCTAssertTrue(expected.isEmpty, "Q icons not exercised: \(expected.sorted())")
+            return
         }
         try click("DTree_Node_Button","Ragdolls")
         try click("SpawnIcon")

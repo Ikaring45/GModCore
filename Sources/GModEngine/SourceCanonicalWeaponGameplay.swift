@@ -639,6 +639,7 @@ public final class SourceCanonicalWeaponGameplayController {
     private var initialized: Set<SourceCanonicalEntityIdentity> = []
     private let native: SourceNativeWeaponGameplay
     public var nativeWeaponLines: [SourceSandboxLine] { native.renderLines }
+    public func presentNativeProjectiles(in client: GMLuaRuntime) { native.present(in: client) }
     public var nativeZoomed: Bool { native.zoomed }
     public var nativeProjectileCount: Int { native.projectileCount }
     public var gravityGunHeldEntity: SourceCanonicalEntityIdentity? { native.heldIdentity }

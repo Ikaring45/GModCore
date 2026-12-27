@@ -6336,6 +6336,8 @@ public struct GModMetalView:
                 case .tracer: color = .init(1,0.85,0.45,1)
                 case .projectile: color = .init(0.94,0.67,0.22,1)
                 case .explosion: color = .init(1,0.37,0.04,1)
+                case .tripwire: color = .init(1,0.08,0.05,1)
+                case .spore: color = .init(0.73,1,0.22,1)
                 }
                 let radius: Float
                 switch line.kind {

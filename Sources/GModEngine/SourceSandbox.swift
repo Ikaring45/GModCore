@@ -112,7 +112,7 @@ public struct SourceSandboxProp: Equatable, Sendable {
 }
 
 public struct SourceSandboxLine: Equatable, Sendable {
-    public enum Kind: Equatable, Sendable { case rope, beam, weld, axis, slider, socket, tracer, projectile, explosion }
+    public enum Kind: Equatable, Sendable { case rope, beam, weld, axis, slider, socket, tracer, projectile, explosion, tripwire, spore }
     public struct Rope: Equatable, Sendable {
         /// The interior display samples only. Start and end are the exact
         /// committed attachments and always live on the enclosing line.

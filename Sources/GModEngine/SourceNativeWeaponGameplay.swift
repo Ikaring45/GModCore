@@ -14,6 +14,7 @@ final class SourceNativeWeaponGameplay {
         case smg = "weapon_smg1", ar2 = "weapon_ar2", shotgun = "weapon_shotgun"
         case frag = "weapon_frag", crossbow = "weapon_crossbow", rpg = "weapon_rpg"
         case gravity = "weapon_physcannon"
+        case stun = "weapon_stunstick", bugbait = "weapon_bugbait", slam = "weapon_slam"
 
         var hold: String {
             switch self {
@@ -26,7 +27,9 @@ final class SourceNativeWeaponGameplay {
             case .gravity: return "physgun"
             case .frag: return "grenade"
             case .rpg: return "rpg"
-            case .crowbar: return "melee"
+            case .crowbar, .stun: return "melee"
+            case .bugbait: return "grenade"
+            case .slam: return "slam"
             }
         }
 
@@ -43,6 +46,9 @@ final class SourceNativeWeaponGameplay {
             case .rpg: return 1
             case .gravity: return 0.5
             case .crowbar: return 0.4
+            case .stun: return 0.8
+            case .bugbait: return 0.65
+            case .slam: return 0.75
             }
         }
 
@@ -57,18 +63,20 @@ final class SourceNativeWeaponGameplay {
             case .crossbow: return 100
             case .frag: return 150
             case .rpg: return 150
-            case .gravity: return 0
+            case .stun: return 40
+            case .slam: return 150
+            case .gravity, .bugbait: return 0
             }
         }
 
         var automatic: Bool {
-            self == .smg || self == .ar2 || self == .shotgun || self == .crowbar
+            self == .smg || self == .ar2 || self == .shotgun || self == .crowbar || self == .stun
         }
     }
 
     struct Script {
         let weapon: Weapon
-        let capacity, initial: Int32
+        let capacity, initial, reserve: Int32
         let ammo, secondary: SourceCanonicalDefaultAmmoType?
         let sounds: [String:String]
 
@@ -81,6 +89,7 @@ final class SourceNativeWeaponGameplay {
             let size = Int32(value("clip_size") ?? "") ?? -1
             capacity = size > 0 && size <= 1024 ? size : -1
             initial = capacity > 0 ? min(capacity,max(0,Int32(value("default_clip") ?? "") ?? capacity)) : -1
+            reserve = max(0, min(1024, Int32(value("default_clip") ?? "") ?? 0))
             ammo = value("primary_ammo").flatMap { SourceCanonicalDefaultAmmoCatalog.type(name:$0) }
             secondary = value("secondary_ammo").flatMap { SourceCanonicalDefaultAmmoCatalog.type(name:$0) }
             var audio = [String:String]()
@@ -101,13 +110,19 @@ final class SourceNativeWeaponGameplay {
     }
 
     private struct Projectile {
-        enum Kind { case bolt, frag, smg, rocket, energy }
+        enum Kind { case bolt, frag, smg, rocket, energy, bugbait, satchel, tripmine }
         let kind: Kind
         let owner, weapon: ID
         var position, velocity: V
         var remaining: Float
         var bounces = 0
         var resting = false
+        var model: ID?
+        var fuse: Float?
+        var armTime: Float = 2
+        var beamLength: Float?
+        var normal = V(0,0,1)
+        var attachment: (parent: ID, origin: V, tip: V)?
     }
 
     private struct Reload {
@@ -122,6 +137,8 @@ final class SourceNativeWeaponGameplay {
     private var reload: Reload?
     private var charging: (weapon:ID, deadline:Float)?
     private var shots = [Projectile]()
+    private var retiredModels = [ID]()
+    private var baitWindup: (weapon: ID, ready: Float)?
     private var effects = [(line:SourceSandboxLine,remaining:Float)]()
     private var guided = true
     private var scoped: (weapon: ID, player: ID)?
@@ -177,10 +194,11 @@ final class SourceNativeWeaponGameplay {
                     _ = try host.updateCanonicalEntity(id) { $0.weaponHoldType = kind.hold }
                     // Sandbox grants primary reserves in Player:Loadout.
                     // Clipless RPG rounds and SMG grenades otherwise start empty.
-                    let extra = kind == .rpg ? script.ammo : (kind == .smg ? script.secondary : nil)
+                    let extra = (kind == .rpg || kind == .slam) ? script.ammo : (kind == .smg ? script.secondary : nil)
+                    let amount: Int32 = kind == .slam ? script.reserve : 1
                     if let extra, owner.playerAmmoState?.count(for:extra) == 0 {
                         _ = try host.updateCanonicalEntity(player) {
-                            _ = $0.playerAmmoState?.give(1,of:extra,maximumCount:1)
+                            _ = $0.playerAmmoState?.give(amount,of:extra,maximumCount:amount)
                         }
                     }
                     return []
@@ -285,6 +303,22 @@ final class SourceNativeWeaponGameplay {
         let eye = p.transform.origin + p.viewOffset
         let basis = p.transform.angles.sourceBasis
         let dir = basis.forward
+        if kind == .slam {
+            try slam(w, p, script, alternate: alternate)
+            return
+        }
+        if kind == .bugbait {
+            guard baitWindup == nil else { return }
+            if alternate {
+                try signalBait(at: eye + dir*16 - V(0,0,5), player: player, weapon: weapon, recall: true)
+                try cooldown(weapon, kind.interval)
+                try animate(weapon, player, "ACT_VM_SECONDARYATTACK")
+            } else {
+                baitWindup = (weapon, now + 0.18)
+                try animate(weapon, player, "ACT_VM_HAULBACK")
+            }
+            return
+        }
         if kind == .gravity {
             try gravity(w,p,alternate:alternate)
             return
@@ -302,16 +336,25 @@ final class SourceNativeWeaponGameplay {
             default: return
             }
         }
-        if kind == .crowbar {
+        if kind == .crowbar || kind == .stun {
             let result = try sweep(eye,eye + dir*75,player:player,weapon:weapon,radius:0)
             let impact = result.didHit ? result : try sweep(eye,eye+dir*60,player:player,weapon:weapon,radius:12)
             if impact.didHit {
                 try damage(impact,amount:kind.damage,force:dir*7_500,attacker:player,weapon:weapon)
-                sparks(impact.endPosition,scale:3)
+                if kind == .stun {
+                    presentSparks(at: impact.endPosition, kind: .beam, scale: 8)
+                    if let handle = impact.entityHandle,
+                       let hit = host?.canonicalSnapshot(for: ID(handle:handle)), hit.className.hasPrefix("npc_") {
+                        try setActor(hit.identity, "SandboxStaggerUntil", .number(Double(now + 0.55)))
+                    }
+                } else {
+                    sparks(impact.endPosition,scale:3)
+                }
             }
             try cooldown(weapon,kind.interval)
             try animate(weapon,player,impact.didHit ? "ACT_VM_HITCENTER" : "ACT_VM_MISSCENTER")
-            try sound(player,script.sounds[impact.didHit ? "melee_hit_world" : "melee_miss"])
+            let soundKey = impact.didHitNonWorldEntity ? "melee_hit" : (impact.didHit ? "melee_hit_world" : "melee_miss")
+            try sound(player,script.sounds[soundKey])
             return
         }
         let useAltAmmo = alternate && (kind == .ar2 || kind == .smg)
@@ -396,7 +439,8 @@ final class SourceNativeWeaponGameplay {
         let activity = kind == .frag ? "ACT_VM_THROW" :
             ((doubleBarrel || useAltAmmo) ? "ACT_VM_SECONDARYATTACK" : "ACT_VM_PRIMARYATTACK")
         try animate(weapon,player,activity)
-        try sound(player,script.sounds[doubleBarrel ? "double" : (useAltAmmo ? "special1" : "single")])
+        let key = doubleBarrel ? "double_shot" : (useAltAmmo ? "special1" : "single_shot")
+        try sound(player, script.sounds[key] ?? script.sounds[doubleBarrel ? "double" : "single"])
     }
 
     private func dryFire(_ w:Entity, _ p:Entity, _ script:Script) throws {
@@ -404,14 +448,14 @@ final class SourceNativeWeaponGameplay {
         try sound(p.identity,script.sounds["empty"] ?? "weapons/pistol/pistol_empty.wav")
     }
 
-    private func sweep(_ start:V,_ end:V,player:ID,weapon:ID,radius:Float,skip:ID? = nil) throws -> SourceGameTrace {
+    private func sweep(_ start:V,_ end:V,player:ID,weapon:ID,radius:Float,skip:ID? = nil,includeOwner:Bool = false) throws -> SourceGameTrace {
         guard let world = runtime.entityRegistry?.canonicalIdentity(at:0), let bridge = runtime.traceBridge else {
             throw LuaError.runtime("Native weapon requires a world trace")
         }
         let extents = V(radius,radius,radius)
         let ray = radius > 0 ? SourceRay(start:start,end:end,mins:-extents,maxs:extents)
                              : SourceRay(start:start,end:end)
-        var excluded = [player.handle,weapon.handle]
+        var excluded = includeOwner ? [weapon.handle] : [player.handle,weapon.handle]
         if let skip { excluded.append(skip.handle) }
         let request = GMLuaTraceRequest(kind:radius > 0 ? .hull : .line,ray:ray,
                                         mask:SourceMasks.shot,worldIdentity:world,
@@ -432,7 +476,8 @@ final class SourceNativeWeaponGameplay {
         }
         let info = SourceCanonicalDamageInfoValue()
         info.damage = amount
-        info.damageType = host?.canonicalSnapshot(for: weapon)?.className == "weapon_crowbar" ? 128 : 2
+        let attackerClass = host?.canonicalSnapshot(for: weapon)?.className
+        info.damageType = attackerClass == "weapon_crowbar" || attackerClass == "weapon_stunstick" ? 128 : 2
         info.force = force
         info.position = hit.endPosition
         info.attacker = attacker
@@ -451,7 +496,13 @@ final class SourceNativeWeaponGameplay {
         guard host?.canonicalSnapshot(for:shot.owner) != nil else { return }
         let attacker = try value(shot.owner)
         let inflictor = (try? value(shot.weapon)) ?? attacker
-        let radius: Double = shot.kind == .rocket ? 200 : (shot.kind == .frag ? 250 : 180)
+        let radius: Double
+        switch shot.kind {
+        case .rocket, .tripmine: radius = 200
+        case .satchel: radius = 150
+        case .frag: radius = 250
+        default: radius = 180
+        }
         let power: Double = shot.kind == .smg ? 100 : 150
         try runtime.utilities.blastDamage(
             [inflictor, attacker, try vector(shot.position), .number(radius), .number(power)],
@@ -479,13 +530,18 @@ final class SourceNativeWeaponGameplay {
     }
 
     private func advance(_ shot: inout Projectile, owner:Entity, dt:Float) throws -> Bool {
+        if let fuse = shot.fuse {
+            shot.fuse = fuse - dt
+            if fuse <= dt { try detonate(shot); return false }
+        }
+        if shot.kind == .tripmine { return try monitorTripmine(&shot, dt: dt) }
         shot.remaining -= dt
         if shot.remaining <= 0 {
             if shot.kind == .frag || shot.kind == .smg || shot.kind == .rocket { try detonate(shot) }
             return false
         }
         if shot.resting {
-            line(shot.position-V(0,0,1),shot.position+V(0,0,1),.projectile,dt)
+            if shot.kind == .frag { line(shot.position-V(0,0,1),shot.position+V(0,0,1),.projectile,dt) }
             return true
         }
         if shot.kind == .rocket, guided, owner.weaponInventory.activeWeapon == shot.weapon {
@@ -501,7 +557,7 @@ final class SourceNativeWeaponGameplay {
         let gravity:Float
         switch shot.kind {
         case .bolt: gravity = 30
-        case .frag,.smg: gravity = 600
+        case .frag,.smg,.satchel,.bugbait: gravity = 600
         default: gravity = 0
         }
         let start = shot.position
@@ -527,14 +583,209 @@ final class SourceNativeWeaponGameplay {
             }
             sparks(hit.endPosition,scale:9)
             guard shot.bounces < 6 else { return false }
-        case .frag: break
+        case .bugbait:
+            try signalBait(at: hit.endPosition + normal*2, player: shot.owner, weapon: shot.weapon, recall: false)
+            return false
+        case .tripmine: return false
+        case .frag, .satchel: break
         }
         let reflected = shot.velocity - normal*(2*shot.velocity.dot(normal))
-        shot.velocity = reflected * (shot.kind == .frag ? 0.45 : 1)
+        let damping: Float = shot.kind == .frag ? 0.45 : (shot.kind == .satchel ? 0.3 : 1)
+        shot.velocity = reflected * damping
         shot.position += normal*0.25
         shot.bounces += 1
-        shot.resting = shot.kind == .frag && (shot.velocity.length < 24 || hit.allSolid)
+        shot.resting = (shot.kind == .frag || shot.kind == .satchel) && (shot.velocity.length < 24 || hit.allSolid)
         return true
+    }
+
+    private func presentSparks(at point: V, kind: SourceSandboxLine.Kind, scale: Float) {
+        for i in 0..<10 {
+            let a = Float(i) * (.pi / 5)
+            let ray = V(cos(a), sin(a), i % 2 == 0 ? 0.65 : -0.55)
+            line(point + ray * 0.5, point + ray * scale, kind, 0.16)
+        }
+    }
+
+    private func setActor(_ id: ID, _ field: LuaString, _ val: LuaValue) throws {
+        guard let table = try runtime.entityRegistry?.luaTable(for: value(id)) else { return }
+        try runtime.state.setRawTableValue(val, for: .string(field), in: table)
+    }
+
+    private func releaseBait(_ owner: Entity) throws {
+        guard let pending = baitWindup else { return }
+        guard owner.motion.isAlive, owner.weaponInventory.activeWeapon == pending.weapon else {
+            baitWindup = nil
+            return
+        }
+        let controls = try runtime.entityRegistry?.playerInputButtonState(for: value(owner.identity))
+        guard now >= pending.ready, controls?.current.contains(.attack) != true else { return }
+        baitWindup = nil
+        guard shots.count < 64 else { return }
+        let eye = owner.transform.origin + owner.viewOffset
+        let basis = owner.transform.angles.sourceBasis
+        let target = eye + basis.forward * 18 + basis.right * 12
+        let start = try sweep(eye, target, player: owner.identity, weapon: pending.weapon, radius: 2)
+        shots.append(Projectile(kind: .bugbait, owner: owner.identity, weapon: pending.weapon,
+                                position: start.didHit ? eye : target,
+                                velocity: owner.motion.linearVelocity + basis.forward * 1000, remaining: 10))
+        try cooldown(pending.weapon, Weapon.bugbait.interval)
+        try animate(pending.weapon, owner.identity, "ACT_VM_THROW")
+    }
+
+    private func signalBait(at point: V, player: ID, weapon: ID, recall: Bool) throws {
+        presentSparks(at: point, kind: .spore, scale: recall ? 5 : 19)
+        let alias: LuaString = recall ? "Weapon_Bugbait.Splat" : "GrenadeBugBait.Splat"
+        if let endpoint = runtime.netEndpoint {
+            try endpoint.broadcastGameplayEvent(.entitySound(.init(
+                entityIdentity: player, sound: alias, origin: point, level: 85,
+                pitch: 100, volume: 1, channel: 0, flags: 0, dsp: 0)))
+        }
+        for actor in runtime.entityRegistry?.canonicalEntitySnapshots ?? [] {
+            guard actor.kind == .propPhysics, actor.combat.health > 0 else { continue }
+            let center = actor.transform.origin + V(0,0,28)
+            let distance = (center - point).length
+            switch actor.className {
+            case "npc_antlion", "npc_antlion_worker":
+                guard distance <= 2500 else { continue }
+                try setActor(actor.identity, "SandboxBaitGoal", recall ? value(player) : vector(point))
+                try setActor(actor.identity, "SandboxBaitUntil", .number(Double(now + 5)))
+                try setActor(actor.identity, "SandboxRecall", .boolean(recall))
+            case "npc_combine_s" where !recall && distance < 150:
+                let sight = try sweep(point, center, player: player, weapon: weapon, radius: 0)
+                if !sight.didHit || sight.entityHandle == actor.identity.handle {
+                    try setActor(actor.identity, "SandboxStaggerUntil", .number(Double(now + 5)))
+                }
+            default: break
+            }
+        }
+    }
+
+    private func slam(_ w: Entity, _ owner: Entity, _ script: Script, alternate: Bool) throws {
+        let player = owner.identity, weapon = w.identity
+        if alternate {
+            var fired = false
+            for index in shots.indices where shots[index].owner == player && shots[index].kind == .satchel {
+                if shots[index].fuse == nil {
+                    shots[index].fuse = 0.2
+                    fired = true
+                }
+            }
+            if fired {
+                try cooldown(weapon, 0.5)
+                try animate(weapon, player, "ACT_SLAM_DETONATOR_DETONATE")
+                try sound(player, "Weapon_SLAM.SatchelDetonate")
+            }
+            return
+        }
+        guard shots.count < 64, let ammo = script.ammo ?? script.secondary,
+              (owner.playerAmmoState?.count(for: ammo) ?? 0) > 0 else {
+            try dryFire(w, owner, script)
+            return
+        }
+        let eye = owner.transform.origin + owner.viewOffset
+        let facing = owner.transform.angles.sourceBasis.forward
+        let hit = try sweep(eye, eye + facing * 42, player: player, weapon: weapon, radius: 0)
+        let support = hit.entityHandle.flatMap { host?.canonicalSnapshot(for: ID(handle: $0)) }
+        let living = support?.kind == .player || (support?.combat.health ?? 0) > 0
+        let mount = hit.didHit && !living && !hit.startSolid && hit.plane.normal.length > 0.5
+        var charge = Projectile(kind: mount ? .tripmine : .satchel, owner: player, weapon: weapon,
+                                position: eye, velocity: owner.motion.linearVelocity + facing * 500,
+                                remaining: .infinity)
+        if mount {
+            let normal = hit.plane.normal
+            charge.position = hit.endPosition + normal * 2
+            charge.velocity = .zero
+            charge.normal = normal
+            if let support, support.kind == .propPhysics {
+                let local = support.transform.inverseTransformPointToLocal(charge.position)
+                let tip = support.transform.inverseTransformPointToLocal(charge.position + normal * 16)
+                charge.attachment = (support.identity, local, tip)
+            }
+        }
+        try consume(1, from: player, type: ammo)
+        shots.append(charge)
+        try cooldown(weapon, Weapon.slam.interval)
+        try animate(weapon, player, mount ? "ACT_SLAM_TRIPMINE_ATTACH" : "ACT_SLAM_THROW_THROW")
+        try sound(player, mount ? "TripmineGrenade.Place" : "Weapon_SLAM.SatchelThrow")
+    }
+
+    // The local walking hull exists even if no Studio Player hitbox is
+    // mounted. Clip the finite, already world-occluded beam against it.
+    private func crossesOwner(_ charge: Projectile, start: V, end: V) -> Bool {
+        guard let player = host?.canonicalSnapshot(for: charge.owner), player.motion.isAlive,
+              player.moveType != .noClip else { return false }
+        let ducked = player.motion.isDucked
+        let lo = ducked ? SourceWorldWalkSolver.duckHullMins : SourceWorldWalkSolver.standingHullMins
+        let hi = ducked ? SourceWorldWalkSolver.duckHullMaxs : SourceWorldWalkSolver.standingHullMaxs
+        let from = start - player.transform.origin, delta = end - start
+        var enter: Float = 0, leave: Float = 1
+        func clip(_ origin: Float, _ d: Float, _ lower: Float, _ upper: Float) -> Bool {
+            if abs(d) < 0.00001 { return lower <= origin && origin <= upper }
+            let a = (lower - origin) / d, b = (upper - origin) / d
+            enter = max(enter, min(a,b))
+            leave = min(leave, max(a,b))
+            return enter <= leave
+        }
+        return clip(from.x, delta.x, lo.x, hi.x) && clip(from.y, delta.y, lo.y, hi.y)
+            && clip(from.z, delta.z, lo.z, hi.z)
+    }
+
+    private func monitorTripmine(_ charge: inout Projectile, dt: Float) throws -> Bool {
+        if let local = charge.attachment {
+            guard let surface = host?.canonicalSnapshot(for: local.parent) else {
+                try detonate(charge)
+                return false
+            }
+            charge.position = surface.transform.transformPointFromLocal(local.origin)
+            let delta = surface.transform.transformPointFromLocal(local.tip) - charge.position
+            charge.normal = delta / max(0.001, delta.length)
+        }
+        charge.armTime -= dt
+        guard charge.armTime <= 0 else { return true }
+        let origin = charge.position + charge.normal * 2
+        let trace = try sweep(origin, origin + charge.normal * 2048, player: charge.owner,
+                              weapon: charge.weapon, radius: 0, includeOwner: true)
+        let length = (trace.endPosition - origin).length
+        if let baseline = charge.beamLength {
+            // MakeBeam allows a second before the first BeamBreakThink.
+            let target = trace.entityHandle.flatMap { host?.canonicalSnapshot(for: ID(handle: $0)) }
+            let occupied = target?.kind == .player || (target?.combat.health ?? 0) > 0
+            if charge.armTime <= -1 && (occupied || abs(baseline - length) > 1 ||
+                    crossesOwner(charge, start: origin, end: trace.endPosition)) {
+                try detonate(charge)
+                return false
+            }
+        } else {
+            charge.beamLength = length
+            try sound(charge.owner, "TripmineGrenade.Activate")
+        }
+        line(origin, trace.endPosition, .tripwire, dt)
+        return true
+    }
+
+    private func retire(_ index: Int) {
+        if let model = shots[index].model { retiredModels.append(model) }
+        shots.remove(at: index)
+    }
+
+    func present(in client: GMLuaRuntime) {
+        let props = client.utilities.props
+        for id in retiredModels { props.removeWeaponModel(id) }
+        retiredModels.removeAll(keepingCapacity: true)
+        for i in shots.indices {
+            let shot = shots[i]
+            let path: String
+            switch shot.kind {
+            case .bugbait: path = "models/weapons/w_bugbait.mdl"
+            case .tripmine, .satchel: path = "models/weapons/w_slam.mdl"
+            default: continue
+            }
+            let n = shot.normal
+            let yaw = atan2(n.y, n.x) * 180 / .pi
+            let pitch = -atan2(n.z, sqrt(n.x*n.x + n.y*n.y)) * 180 / .pi
+            let pose = SourceEntityTransform(origin: shot.position, angles: SourceQAngle(pitch: pitch + 90, yaw: yaw))
+            shots[i].model = try? props.placeWeaponModel(shot.model, path: path, pose: pose, runtime: client)
+        }
     }
 
     private func gravity(_ w: Entity,_ p: Entity,alternate:Bool) throws {
@@ -644,14 +895,15 @@ final class SourceNativeWeaponGameplay {
             }
         }
         if let held { try carry(held,owner) }
+        try releaseBait(owner)
         for index in shots.indices.reversed() {
             var shot = shots[index]
-            guard shot.owner == owner.identity else { shots.remove(at:index); continue }
+            guard shot.owner == owner.identity else { retire(index); continue }
             do {
                 if try advance(&shot,owner:owner,dt:dt) { shots[index] = shot }
-                else { shots.remove(at:index) }
+                else { retire(index) }
             } catch {
-                shots.remove(at:index)
+                retire(index)
                 throw error
             }
         }

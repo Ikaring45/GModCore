@@ -41,6 +41,26 @@ final class GMLuaClientProps {
         revision &+= 1
     }
 
+    func placeWeaponModel(_ current: SourceCanonicalEntityIdentity?, path: String,
+                          pose: SourceEntityTransform, runtime: GMLuaRuntime) throws -> SourceCanonicalEntityIdentity? {
+        let prop: Prop
+        if let current, let existing = active[current] {
+            prop = existing
+        } else {
+            let value = try create([.string(LuaString(path))], runtime: runtime)
+            guard let id = registry?.sourceMirrorIdentity(for: value), let created = active[id] else { return nil }
+            prop = created
+        }
+        if prop.pose != pose {
+            prop.pose = pose
+            revision &+= 1
+            prop.revision = revision
+        }
+        return prop.identity
+    }
+
+    func removeWeaponModel(_ id: SourceCanonicalEntityIdentity) { remove(id) }
+
     func clear() {
         for id in Array(active.keys) { remove(id) }
     }

@@ -336,6 +336,7 @@ public struct SourcePhysicsFixedConstraintCreationCommand:
     public let constraintID: SourcePhysicsConstraintID
     public let referenceBodyID: SourcePhysicsBodyID
     public let attachedBodyID: SourcePhysicsBodyID
+    public let disableCollisions: Bool
     public let forceLimitKilogramInchesPerSecond: Float
     /// Source torqueLimit before VPhysics converts degrees to radians.
     public let torqueLimitKilogramMetersSquaredDegreesPerSecond: Float
@@ -350,7 +351,8 @@ public struct SourcePhysicsFixedConstraintCreationCommand:
         referenceBodyID: SourcePhysicsBodyID,
         attachedBodyID: SourcePhysicsBodyID,
         forceLimitKilogramInchesPerSecond: Float = 0,
-        torqueLimitKilogramMetersSquaredDegreesPerSecond: Float = 0
+        torqueLimitKilogramMetersSquaredDegreesPerSecond: Float = 0,
+        disableCollisions: Bool = false
     ) throws {
         guard referenceBodyID != attachedBodyID else {
             throw SourcePhysicsContractError.constraintReferencesSameBody(
@@ -370,6 +372,7 @@ public struct SourcePhysicsFixedConstraintCreationCommand:
         self.constraintID = constraintID
         self.referenceBodyID = referenceBodyID
         self.attachedBodyID = attachedBodyID
+        self.disableCollisions = disableCollisions
         self.forceLimitKilogramInchesPerSecond = forceLimitKilogramInchesPerSecond
         self.torqueLimitKilogramMetersSquaredDegreesPerSecond = torqueLimitKilogramMetersSquaredDegreesPerSecond
     }
@@ -388,6 +391,7 @@ public struct SourcePhysicsFixedConstraintSnapshot: Equatable, Sendable {
     public let constraintID: SourcePhysicsConstraintID
     public let referenceBodyID: SourcePhysicsBodyID
     public let attachedBodyID: SourcePhysicsBodyID
+    public let disableCollisions: Bool
     /// Attached-body pose expressed in the reference body's local frame at
     /// the exact FIFO position where the constraint was created.
     public let attachedPoseInReference: SourceEntityTransform
@@ -407,12 +411,14 @@ public struct SourcePhysicsFixedConstraintSnapshot: Equatable, Sendable {
         attachedPoseInReference: SourceEntityTransform,
         simulationTick: UInt64,
         forceLimitKilogramInchesPerSecond: Float = 0,
-        torqueLimitKilogramMetersSquaredDegreesPerSecond: Float = 0
+        torqueLimitKilogramMetersSquaredDegreesPerSecond: Float = 0,
+        disableCollisions: Bool = false
     ) throws {
         _ = try SourcePhysicsFixedConstraintCreationCommand(
             constraintID: constraintID, referenceBodyID: referenceBodyID, attachedBodyID: attachedBodyID,
             forceLimitKilogramInchesPerSecond: forceLimitKilogramInchesPerSecond,
-            torqueLimitKilogramMetersSquaredDegreesPerSecond: torqueLimitKilogramMetersSquaredDegreesPerSecond
+            torqueLimitKilogramMetersSquaredDegreesPerSecond: torqueLimitKilogramMetersSquaredDegreesPerSecond,
+            disableCollisions: disableCollisions
         )
         guard attachedPoseInReference.origin.sourceConstraintIsFinite,
               attachedPoseInReference.angles.sourceConstraintIsFinite else {
@@ -423,6 +429,7 @@ public struct SourcePhysicsFixedConstraintSnapshot: Equatable, Sendable {
         self.constraintID = constraintID
         self.referenceBodyID = referenceBodyID
         self.attachedBodyID = attachedBodyID
+        self.disableCollisions = disableCollisions
         self.forceLimitKilogramInchesPerSecond = forceLimitKilogramInchesPerSecond
         self.torqueLimitKilogramMetersSquaredDegreesPerSecond = torqueLimitKilogramMetersSquaredDegreesPerSecond
         self.attachedPoseInReference = attachedPoseInReference
