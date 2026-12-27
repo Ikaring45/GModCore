@@ -1454,6 +1454,46 @@ final class GMLuaVGUIRegistryTests: XCTestCase {
         XCTAssertFalse(registry.hasPlatformViewBacking)
     }
 
+    func testLayoutMeasurementRestoringRowSizeDoesNotRequeueNativeResize() throws {
+        let state = LuaState(output: { _ in })
+        let typeSystem = try GMLuaTypeSystem.install(into: state, utilityLayer: .bundledFallback)
+        let registry = try GMLuaVGUI.install(into: state, typeSystem: typeSystem)
+        try state.execute(
+            """
+            local native = FindMetaTable("Panel")
+            local ROW = {}
+            function ROW:OnSizeChanged(w, h)
+                self.changes = (self.changes or 0) + 1
+                native.OnSizeChanged(self, w, h)
+            end
+            function ROW:PerformLayout(w, h)
+                self:SetSize(43, 15)
+                self:SetWide(self:GetWide() + 30)
+                self:SetSize(160, 22)
+                if self.repeatOnce then
+                    self.repeatOnce = false
+                    self:InvalidateLayout()
+                end
+            end
+            vgui.Register("MeasureRow", ROW, "Panel")
+            ROW_PANEL = assert(vgui.Create("MeasureRow"))
+            ROW_PANEL:SetSize(120, 22)
+            """,
+            sourceName: "@MeasureRow.lua"
+        )
+        XCTAssertEqual(try registry.performPendingLayouts(), 1)
+        // A new final width gets one more pass, transient resizes do not.
+        XCTAssertEqual(try registry.performPendingLayouts(), 1)
+        XCTAssertEqual(try registry.performPendingLayouts(), 0)
+        try state.execute(
+            "assert(ROW_PANEL.changes == 7) ROW_PANEL.repeatOnce = true ROW_PANEL:InvalidateLayout()",
+            sourceName: "@RepeatRow.lua"
+        )
+        XCTAssertEqual(try registry.performPendingLayouts(), 1)
+        XCTAssertEqual(try registry.performPendingLayouts(), 1)
+        XCTAssertEqual(try registry.performPendingLayouts(), 0)
+    }
+
     func testSetSizeDispatchesOnSizeChangedOnlyForActualIntegerDimensionChanges() throws {
         let state = LuaState(output: { _ in })
         let typeSystem = try GMLuaTypeSystem.install(

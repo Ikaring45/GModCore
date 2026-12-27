@@ -2988,7 +2988,7 @@ public struct GModMetalView:
                 if byteCount > remainingByteCount {
                     // A retained Source bitmap larger than the ordinary
                     // per-frame budget must still make forward progress. Admit
-                    // it alone; the App-side 128 MiB retention policy remains
+                    // it alone; the App-side bitmap retention policy remains
                     // the hard allocation boundary.
                     guard remainingTextureCount == Self.maximumTextureCount,
                           remainingByteCount == Self.maximumByteCount else {

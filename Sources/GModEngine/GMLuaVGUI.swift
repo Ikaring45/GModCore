@@ -368,6 +368,7 @@ private final class GMLuaPanelValue: @unchecked Sendable {
     var siblingOrder: Int
     var isLayoutInvalidated = false
     var isPerformingLayout = false
+    var receivedLayoutResize = false
     var text = LuaString(bytes: [])
     var fontName = LuaString("Default")
     var textInsetX = 0
@@ -3656,8 +3657,10 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         }
         value = storedValue
         descriptor = storedDescriptor
+        let initialSize = (descriptor.width, descriptor.height)
         descriptor.isLayoutInvalidated = false
         descriptor.isPerformingLayout = true
+        descriptor.receivedLayoutResize = false
         lock.unlock()
 
         var succeeded = false
@@ -3665,6 +3668,13 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             lock.lock()
             descriptor.isPerformingLayout = false
             if succeeded {
+                // Menu options briefly measure their contents, add padding,
+                // then restore the row size. A net resize needs another pass.
+                // Explicit Lua invalidation stays pending even at the same size.
+                if descriptor.receivedLayoutResize &&
+                    initialSize != (descriptor.width, descriptor.height) {
+                    descriptor.isLayoutInvalidated = true
+                }
                 completedLayoutPasses &+= 1
             } else if panels[identifier] != nil,
                       GMLuaTypeSystem.typedObject(from: value)?.isValid == true {
@@ -4396,7 +4406,11 @@ public enum GMLuaVGUI {
             }),
             ("OnSizeChanged", { arguments in
                 let panel = try requiredPanel(arguments, "OnSizeChanged")
-                try registry.invalidateLayout(identifier: panel.identifier, layoutNow: false)
+                if panel.isPerformingLayout && panel.sizeChangeDispatchDepth > 0 {
+                    panel.receivedLayoutResize = true
+                } else {
+                    try registry.invalidateLayout(identifier: panel.identifier, layoutNow: false)
+                }
                 return []
             }),
             ("PerformLayout", { arguments in

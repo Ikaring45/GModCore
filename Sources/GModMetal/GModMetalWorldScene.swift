@@ -354,7 +354,9 @@ public struct GModMetalWorldSamplerConfiguration: Sendable, Equatable, Hashable 
 /// can reference the same decoded bitmap in multiple Source render layers; the
 /// bytes are charged once by cache identity while every range keeps the value.
 public struct GModMetalWorldBitmapRetentionBudget: Sendable, Equatable {
-    public static let defaultMaximumByteCount = 128 * 1_024 * 1_024
+    // The two stock terrains together with the rest of gm_construct's
+    // base, blend, normal and detail mip chains need about 148 MiB.
+    public static let defaultMaximumByteCount = 160 * 1_024 * 1_024
 
     public let maximumByteCount: Int
     public private(set) var retainedByteCount = 0
@@ -710,6 +712,11 @@ enum GModMetalWorldTextureCacheContract {
             if let bitmap = range.terrainMaterial?.vertexTransition?
                 .blendModulateBitmap {
                 keys.insert(key(for: bitmap, isSRGB: false))
+            }
+            if let glass = range.glass {
+                if let base = glass.base { keys.insert(key(for: base, isSRGB: true)) }
+                if let bump = glass.bump { keys.insert(key(for: bump, isSRGB: false)) }
+                if let mask = glass.mask { keys.insert(key(for: mask, isSRGB: false)) }
             }
             if let normalBitmap = range.waterMaterial?.normalBitmap {
                 keys.insert(key(for: normalBitmap, isSRGB: false))

@@ -7,6 +7,45 @@ import GModMetal
 @testable import GModGameSession
 
 final class GModWorldSceneAdapterTests: XCTestCase {
+    func testConfiguredPackKeepsBothGroundLayersAndSkyInTheWorldScene() throws {
+        guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"],
+              !path.isEmpty else { throw XCTSkip("No local Playable ZIP supplied") }
+        let pack = try GarrysPADContentPack(url: URL(fileURLWithPath: path))
+        let content = try GModContentPackAssetSource(pack: pack)
+        for map in GModBundledMap.allCases {
+            let bsp = try SourceBSP(data: pack.data(
+                for: "garrysmod/maps/\(map.rawValue).bsp", maximumByteCount: 64 * 1_024 * 1_024
+            ))
+            let pak = try SourceBSPPakFileSystem(bsp: bsp)
+            let resolver = GModMetalSurfaceSourceMaterialResolver { key in
+                if let bytes = try pak.data(for: key, maximumByteCount: 64 * 1_024 * 1_024) {
+                    return bytes
+                }
+                return try content.data(for: key)
+            }
+            let scene = try GModGameSessionModel.makeWorldScene(
+                map: map, sessionGeneration: 1, mesh: try GModWorldRenderMesh.build(from: bsp),
+                playerOrigin: .zero, viewAngles: .zero, textureResolver: resolver
+            )
+            XCTAssertEqual(scene.materialDiagnostics.missingWorldMaterialRangeCount, 0)
+            XCTAssertEqual(scene.materialDiagnostics.resolvedSkyboxFaceCount, 6)
+            XCTAssertTrue(scene.materialDiagnostics.retentionCapacityExceededMaterialNames.isEmpty)
+            let grass = try XCTUnwrap(scene.materialRanges.first { $0.materialName == "gm_construct/flatgrass" })
+            XCTAssertEqual(grass.bitmap?.resourceIdentifier, "materials/gm_construct/grass1.vtf")
+            XCTAssertEqual(grass.bitmap?.mipLevels.count, 12)
+            let transitions = scene.materialRanges.compactMap { $0.terrainMaterial?.vertexTransition }
+            XCTAssertEqual(transitions.count, map == .construct ? 2 : 0)
+            for transition in transitions {
+                XCTAssertNotNil(transition.baseTexture2Bitmap, transition.baseTexture2Name)
+            }
+            for range in scene.materialRanges {
+                if let detail = range.terrainMaterial?.detail {
+                    XCTAssertNotNil(detail.bitmap, detail.textureName)
+                }
+            }
+        }
+    }
+
     func testMakeWorldSceneCarriesAuthoredTerrainBlendInputs() throws {
         let files: [String: Data] = [
             "materials/terrain/blended.vmt": Data(
