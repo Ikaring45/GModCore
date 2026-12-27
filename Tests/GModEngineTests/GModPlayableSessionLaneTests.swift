@@ -911,7 +911,7 @@ final class GModPlayableSessionLaneTests: XCTestCase {
         XCTAssertEqual(snapshot.startup.spawnPoint.angles.yaw, 180)
         // This is the complete construct world mesh, including expanded
         // displacement geometry (not the old coarse-face-only count).
-        XCTAssertEqual(snapshot.worldMesh.triangleCount, 41_344)
+        XCTAssertEqual(snapshot.worldMesh.triangleCount, 41_474)
         XCTAssertEqual(
             snapshot.playerWalkState.origin,
             snapshot.startup.spawnPoint.origin

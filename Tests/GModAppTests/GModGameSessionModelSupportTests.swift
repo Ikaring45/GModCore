@@ -323,8 +323,10 @@ final class GModGameSessionModelSupportTests: XCTestCase {
             ]
         )
         XCTAssertTrue(accepts)
-        XCTAssertEqual(admitted.forwardMove, 250)
-        XCTAssertEqual(admitted.sideMove, -125)
+        // The session applies the current Sandbox speed at the fixed tick.
+        XCTAssertTrue(admitted.normalizedAxes)
+        XCTAssertEqual(admitted.forwardMove, positive.forward)
+        XCTAssertEqual(admitted.sideMove, positive.side)
         XCTAssertTrue(admitted.buttons.contains(.forward))
         XCTAssertTrue(admitted.buttons.contains(.moveLeft))
         XCTAssertTrue(admitted.buttons.contains(.jump))

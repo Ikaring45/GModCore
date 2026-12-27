@@ -283,7 +283,7 @@ final class GModPlayableSessionTests: XCTestCase {
         // The rendered world now replaces coarse displacement base faces with
         // their real recursive displacement triangles. The displacement-only
         // contribution is asserted separately by GModWorldRenderMeshTests.
-        XCTAssertEqual(session.worldMesh.triangleCount, 41_344)
+        XCTAssertEqual(session.worldMesh.triangleCount, 41_474)
         XCTAssertEqual(session.worldIdentity.index, 0)
         XCTAssertTrue(session.startupReport.clientStartup.playerConnectionModeled)
         XCTAssertEqual(session.sharedSession.connectedClientCount, 1)

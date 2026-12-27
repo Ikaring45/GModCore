@@ -37,7 +37,10 @@ final class SourceNoClipMovementTests: XCTestCase {
         )
 
         // At pitch 90, forward is -Z and Source right at yaw 0 is -Y.
-        let expectedVelocity = SourceVector3(0, -100, -450)
+        // Source VectorNormalize uses length + FLT_EPSILON even for unit axes.
+        // The up command is added in world space after basis normalization.
+        let unit: Float = 1 / (1 + Float.ulpOfOne)
+        let expectedVelocity = SourceVector3(0, -100 * unit, -500 * unit + 50)
         XCTAssertEqual(move.velocity.x, expectedVelocity.x, accuracy: 0.000_1)
         XCTAssertEqual(move.velocity.y, expectedVelocity.y, accuracy: 0.000_01)
         XCTAssertEqual(move.velocity.z, expectedVelocity.z, accuracy: 0.000_01)
@@ -95,8 +98,9 @@ final class SourceNoClipMovementTests: XCTestCase {
             parameters: parameters
         )
 
-        XCTAssertEqual(move.velocity, SourceVector3(250, 0, 0))
-        XCTAssertEqual(move.origin, SourceVector3(250, 0, 0))
+        let halfSpeed: Float = 250 * (1 / (1 + Float.ulpOfOne))
+        XCTAssertEqual(move.velocity, SourceVector3(halfSpeed, 0, 0))
+        XCTAssertEqual(move.origin, SourceVector3(halfSpeed, 0, 0))
     }
 
     func testNegativeAccelerationMovesOnceThenClearsVelocity() {
@@ -116,7 +120,8 @@ final class SourceNoClipMovementTests: XCTestCase {
             parameters: parameters
         )
 
-        XCTAssertEqual(move.origin, SourceVector3(6, 2, 3))
+        let travel: Float = 10 * (1 / (1 + Float.ulpOfOne)) * 0.5
+        XCTAssertEqual(move.origin, SourceVector3(1 + travel, 2, 3))
         XCTAssertEqual(move.velocity, .zero)
     }
 }

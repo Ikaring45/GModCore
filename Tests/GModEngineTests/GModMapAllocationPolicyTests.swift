@@ -60,13 +60,14 @@ final class GModMapAllocationPolicyTests: XCTestCase {
             switch map {
             case .construct:
                 expectedEstimate = GModWorldRenderMeshAllocationEstimate(
-                    worldVertexCount: 56_680,
-                    worldIndexCount: 139_548,
+                    worldVertexCount: 56_924,
+                    worldIndexCount: 139_938,
                     displacementVertexCount: 12_638,
                     displacementIndexCount: 62_976,
-                    // Vertex working storage includes authored displacement alpha.
-                    worldVertexWorkingByteCount: 8_161_920,
-                    worldIndexWorkingByteCount: 1_116_384,
+                    // Two vertex buffers plus the pending lightmap UVs use
+                    // 160 bytes per vertex. Grouped and final indices are UInt32.
+                    worldVertexWorkingByteCount: 56_924 * 160,
+                    worldIndexWorkingByteCount: 139_938 * 8,
                     displacementVertexWorkingByteCount: 1_263_800,
                     displacementIndexWorkingByteCount: 503_808
                 )
@@ -76,7 +77,7 @@ final class GModMapAllocationPolicyTests: XCTestCase {
                     worldIndexCount: 44_427,
                     displacementVertexCount: 4_624,
                     displacementIndexCount: 24_576,
-                    worldVertexWorkingByteCount: 2_457_360,
+                    worldVertexWorkingByteCount: 17_065 * 160,
                     worldIndexWorkingByteCount: 355_416,
                     displacementVertexWorkingByteCount: 462_400,
                     displacementIndexWorkingByteCount: 196_608

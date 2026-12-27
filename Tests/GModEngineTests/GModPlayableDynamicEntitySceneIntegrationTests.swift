@@ -124,9 +124,13 @@ final class GModPlayableDynamicEntitySceneIntegrationTests: XCTestCase {
         XCTAssertTrue(created.issues.isEmpty)
         XCTAssertEqual(created.instances[0].transform.origin.x, 10)
         XCTAssertEqual(created.instances[0].transform.origin.y, 20)
+        // IVP samples at 99% of a 15 ms integration step. SetPos restarts
+        // that sample from the new position and keeps the previous velocity.
+        let dt: Float = 0.015
+        let sampledDrop: Float = 800 * dt * dt * 0.99
         XCTAssertEqual(
             created.instances[0].transform.origin.z,
-            29.82,
+            30 - sampledDrop,
             accuracy: 0.000_1,
             "the rendered CLIENT transform must include the authoritative gravity step"
         )
@@ -165,7 +169,7 @@ final class GModPlayableDynamicEntitySceneIntegrationTests: XCTestCase {
         XCTAssertEqual(moved.instances[0].transform.origin.y, 50)
         XCTAssertEqual(
             moved.instances[0].transform.origin.z,
-            59.64,
+            60 - 2 * sampledDrop,
             accuracy: 0.000_1,
             "SetPos preserves velocity, so the next fixed physics tick must still advance the body"
         )
