@@ -539,23 +539,8 @@ public enum SourceCanonicalWeaponCombatBridge {
 
         // The stock files capture these ConVars while being loaded. Install
         // the engine defaults before `lua/includes/init.lua` reaches them.
-        func ensureConVar(_ name: String, defaultValue: String) throws {
-            let get = state.getGlobal("GetConVar")
-            let current = try state.call(
-                get,
-                arguments: [.string(LuaString(name))]
-            ).first ?? .nilValue
-            guard case .nilValue = current else { return }
-            let create = state.getGlobal("CreateConVar")
-            _ = try state.call(create, arguments: [
-                .string(LuaString(name)),
-                .string(LuaString(defaultValue)),
-                .number(0),
-                .string(LuaString("Source scripted weapon runtime")),
-            ])
-        }
-        try ensureConVar("phys_pushscale", defaultValue: "1")
-        try ensureConVar("sv_defaultdeployspeed", defaultValue: "4")
+        try ensureSandboxWeaponConVar(in: state, name: "phys_pushscale", defaultValue: "1")
+        try ensureSandboxWeaponConVar(in: state, name: "sv_defaultdeployspeed", defaultValue: "4")
 
         if realm == .client {
             guard let dispatcher = runtime.consoleCommandDispatcher else {
@@ -1368,4 +1353,15 @@ private final class SourceCanonicalHostEventSuppressionValue:
     @unchecked Sendable
 {
     var identity: SourceCanonicalEntityIdentity?
+}
+
+/// Keep the two throwing Lua calls outside the large registration closure
+/// so Swift can type-check them independently during module emission.
+private func ensureSandboxWeaponConVar(in state: LuaState, name: String, defaultValue: String) throws {
+    let key = LuaValue.string(LuaString(name))
+    let values: [LuaValue] = try state.call(state.getGlobal("GetConVar"), arguments: [key])
+    guard case .nilValue = values.first ?? .nilValue else { return }
+    let arguments: [LuaValue] = [key, .string(LuaString(defaultValue)), .number(0),
+                                 .string(LuaString("Source scripted weapon runtime"))]
+    _ = try state.call(state.getGlobal("CreateConVar"), arguments: arguments)
 }
