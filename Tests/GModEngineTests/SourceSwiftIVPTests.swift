@@ -116,15 +116,19 @@ final class SourceSwiftIVPTests: XCTestCase {
 
     func testNativeRaycastCar() throws {
         var csv = "case,step,px,py,pz,vx,vy,vz,wx,wy,wz,Fz,omega,angle,compression,rpm,gear\n"
-        for pass in 0..<3 {
+        for pass in 0..<6 {
             let env = World(staticCollisionScene: try floor(), useNativeIVP: true)
             let sim = try XCTUnwrap(env.ivp)
-            let car = try crate(at: .init(0,0,32), drag: false, extent: .init(28,58,6),
+            if pass == 4 {
+                sim.worldProperties[0] = .init(density:1000,friction:0.15,elasticity:0.5,dampening:0,thickness:nil)
+            }
+            let car = try crate(at: .init(0,0,pass == 5 ? 96 : 32), drag: false, extent: .init(28,58,6),
                                 inertia: .init(500,210,625), mass: 900)
             sim.rig.car = .init(part: .chassis, half: .init(28,58,6), body: .fresh(car, tick: 0))
             sim.rig.carSetup = SourceSwiftDynamics.fixtureVehicle(extraGravity: pass == 1 ? 0.5 : 0)
             for j in 0..<290 {
-                sim.rig.controls = (j >= 100 && j < 160 ? 1 : 0, pass == 2 && j >= 120 && j < 160 ? 0.3 : 0,
+                let throttle: Float = j >= 100 && j < 160 ? (pass == 3 ? -1 : 1) : 0
+                sim.rig.controls = (throttle, pass == 2 && j >= 120 && j < 160 ? 0.3 : 0,
                                     j >= 160 ? 1 : 0, j >= 160)
                 let tick = UInt64(j + 1)
                 _ = try env.execute(.init(commands: [
@@ -142,10 +146,12 @@ final class SourceSwiftIVPTests: XCTestCase {
                     XCTAssertEqual(load, pass == 1 ? 27432.1523 : 18280.4824, accuracy: 15)
                 }
                 if j == 159 {
-                    let target: [Float] = [355.1718,430.1744,312.9604]
+                    let target: [Float] = [355.1718,430.1744,312.9604,-355.1718,107.87068,355.1718]
                     XCTAssertEqual(v.y, target[pass], accuracy: 1)
                     XCTAssertEqual(sim.rig.gear, pass == 1 ? 2 : 1)
-                    XCTAssertLessThan(wheel.rotation, -600)
+                    if pass == 3 { XCTAssertGreaterThan(wheel.rotation,600) }
+                    else if pass == 4 { XCTAssertEqual(wheel.rotation,-210.39883,accuracy:1) }
+                    else { XCTAssertLessThan(wheel.rotation,-600) }
                     if pass == 2 {
                         XCTAssertEqual(p.x, 28.17105, accuracy: 0.2)
                         XCTAssertEqual(w.z, -37.45038, accuracy: 0.5)
@@ -213,9 +219,10 @@ final class SourceSwiftIVPTests: XCTestCase {
 
     func testNativeFloorAndWaterTrajectories() throws {
         var csv = "case,step,px,py,pz,vx,vy,vz,wx,wy,wz,qx,qy,qz,qw,sleep,contacts\n"
-        for kind in 2...4 {
-            let env = World(staticCollisionScene: kind == 2 ? try floor(halfWidth: 2000) : nil, useNativeIVP: true)
-            if kind != 2 {
+        for kind in [2,3,4,12,13,14,15] {
+            let wet = kind == 3 || kind == 4
+            let env = World(staticCollisionScene: wet ? nil : try floor(halfWidth: 2000), useNativeIVP: true)
+            if wet {
                 let tank = try crate(at: .zero, extent: .init(2000,2000,500))
                 let mesh = tank.shape.parts[0]
                 let part = try SourcePhysicsMeshPartSnapshot(
@@ -225,7 +232,21 @@ final class SourceSwiftIVPTests: XCTestCase {
                                   surface:-160, density:1000, damping:0.01,
                                   shape:try .init(topology:.convexParts, parts:[part]))
             }
-            let b = try crate(at:.init(0,0,kind == 2 ? 96 : -240),
+            let height: Float
+            let linear,spin: SourceVector3
+            switch kind {
+            case 12,13:
+                let sim = try XCTUnwrap(env.ivp)
+                sim.worldProperties[0] = .init(density:1000,friction:kind == 12 ? 0 : 0.9,
+                                                elasticity:0.5,dampening:0,thickness:nil)
+                height = 48
+                linear = .init(120,45,0)
+                spin = .zero
+            case 14: height = 40; linear = .zero; spin = .init(0,135,0)
+            case 15: height = 9; linear = .init(180,0,0); spin = .zero
+            default: height = wet ? -240 : 96; linear = .zero; spin = .zero
+            }
+            let b = try crate(at:.init(0,0,height),velocity:linear,angular:spin,drag:kind <= 4,
                               buoyancy: kind == 4 ? .init(explicit:0) : .automatic)
             _ = try env.execute(.init(commands:[.init(sequence:1,payload:.createBody(b))]))
             for tick: UInt64 in 1...160 {
@@ -243,14 +264,117 @@ final class SourceSwiftIVPTests: XCTestCase {
                     if kind == 3 { XCTAssertEqual(p.z,-174.467,accuracy:0.3) }
                     if kind == 4 { XCTAssertEqual(p.z,-264.37314,accuracy:0.001) }
                 }
-                if tick == 160 && kind == 2 {
-                    XCTAssertTrue(a.isSleeping)
-                    XCTAssertTrue(p.z >= 8 && p.z <= 8 * sqrt(Float(3)) + 0.5)
+                if kind == 2 && tick == 31 {
+                    XCTAssertEqual(env.latestContacts.count,2)
+                    XCTAssertEqual(v.z,117.32406,accuracy:0.1)
+                    XCTAssertEqual(w.x,304.3924,accuracy:0.2)
+                    XCTAssertEqual(w.y,-304.3924,accuracy:0.2)
+                }
+                // The initial bounce can be close in height yet have the
+                // wrong tangential impulse or a missing second corner.
+                if tick == 21 && (kind == 12 || kind == 13) {
+                    XCTAssertEqual(env.latestContacts.count,2)
+                    XCTAssertEqual(v.x,kind == 12 ? 120 : 28.45635,accuracy:0.005)
+                    XCTAssertEqual(v.z,kind == 12 ? 95.40031 : 60.11618,accuracy:0.005)
+                    XCTAssertEqual(w.y,kind == 12 ? -177.53331 : 190.04678,accuracy:0.02)
+                }
+                if kind == 14 && tick == 18 {
+                    XCTAssertEqual(env.latestContacts.count,2)
+                    XCTAssertEqual(w.z,-321.28839,accuracy:0.05)
+                }
+                if kind == 15 && tick == 3 {
+                    XCTAssertEqual(env.latestContacts.count,3)
+                    XCTAssertEqual(v.x,165.55533,accuracy:0.005)
+                    XCTAssertEqual(w.x,74.42142,accuracy:0.02)
+                }
+                if kind == 3 && tick == 71 { XCTAssertEqual(v.z,-300.84882,accuracy:0.01) }
+                if kind == 3 && tick == 72 { XCTAssertEqual(v.z,-251.7059,accuracy:0.01) }
+                if tick == 160 {
+                    switch kind {
+                    case 2:
+                        XCTAssertTrue(a.isSleeping)
+                        XCTAssertEqual(p.z,11.813508,accuracy:0.01)
+                        XCTAssertEqual(p.x,-2.52616,accuracy:0.05)
+                        XCTAssertEqual(env.latestContacts.count,2)
+                    case 3:
+                        XCTAssertEqual(p.z,-156.412018,accuracy:0.001)
+                        XCTAssertEqual(w.x,0.7953956,accuracy:0.001)
+                        XCTAssertEqual(v.z,93.602875,accuracy:0.001)
+                        XCTAssertEqual(w.y,-53.014236,accuracy:0.001)
+                    case 12:
+                        XCTAssertEqual(v.x,120,accuracy:0.001)
+                        XCTAssertEqual(v.y,45,accuracy:0.001)
+                    case 13,14,15:
+                        XCTAssertTrue(a.isSleeping)
+                        XCTAssertEqual(env.latestContacts.count,4)
+                        XCTAssertLessThan(v.length,2)
+                        XCTAssertGreaterThan(p.z,7.99)
+                    default: break
+                    }
                 }
             }
         }
         if let path = ProcessInfo.processInfo.environment["IVP_WORLD_CSV"] {
             try csv.write(toFile: path, atomically: true, encoding: .utf8)
+        }
+    }
+
+
+    func testNativeMovingPairs() throws {
+        var csv = "case,step,px,py,pz,vx,vy,vz,wx,wy,wz,qx,qy,qz,qw,sleep,contacts\n"
+        for kind in 0...2 {
+            let env = World(useNativeIVP:true)
+            let bar = kind == 2
+            let a = try crate(at:bar ? .zero : .init(-32,0,0),
+                velocity:bar ? .zero : .init(kind == 0 ? 4000 : 220,0,0),
+                angular:bar ? .init(0,0,4500) : .zero,gravity:false,drag:false,number:10,
+                extent:bar ? .init(32,2,2) : .init(8,8,8))
+            let b = try crate(at:bar ? .init(20,20,0) : .init(32,0,0),
+                velocity:bar ? .zero : .init(kind == 0 ? -4000 : -100,0,0),
+                gravity:false,drag:false,number:11)
+            _ = try env.execute(.init(commands:[
+                .init(sequence:1,payload:.createBody(a)), .init(sequence:2,payload:.createBody(b))
+            ]))
+            for tick: UInt64 in 1...24 {
+                let frame = try env.execute(.init(commands:[
+                    .init(sequence:tick+2,payload:.simulate(.init(simulationTick:tick)))
+                ]))
+                for (index,command) in [a,b].enumerated() {
+                    let item = try XCTUnwrap(frame.bodies.first { $0.bodyID == command.bodyID })
+                    let p = item.transform.origin, v = item.linearVelocity, w = item.angularVelocity
+                    let q = SourcePhysicsConstraintQuaternion(item.transform.angles)
+                    let values = [p.x,p.y,p.z,v.x,v.y,v.z,w.x,w.y,w.z,q.x,q.y,q.z,q.w]
+                    csv += "\(2*kind+index),\(tick)," + values.map { String($0) }.joined(separator:",")
+                    csv += ",\(item.isSleeping ? 1 : 0),\(env.latestContacts.count)\n"
+                }
+                let sum = frame.bodies.reduce(SourceVector3.zero) { $0 + $1.linearVelocity }
+                XCTAssertLessThan((sum - .init(kind == 1 ? 120 : 0,0,0)).length,0.005)
+                if bar && tick == 1 {
+                    XCTAssertFalse(env.latestContacts.isEmpty)
+                    let struck = try XCTUnwrap(frame.bodies.first { $0.bodyID == b.bodyID })
+                    XCTAssertEqual(struck.linearVelocity.y,132.84894,accuracy:0.01)
+                    XCTAssertEqual(struck.angularVelocity.z,733.69403,accuracy:0.01)
+                    XCTAssertEqual(struck.transform.origin,.init(20,20,0))
+                }
+                if kind == 0 && tick == 1 {
+                    let left = try XCTUnwrap(frame.bodies.first { $0.bodyID == a.bodyID })
+                    XCTAssertEqual(left.linearVelocity.x,-457.79349,accuracy:0.01)
+                    XCTAssertEqual(left.angularVelocity.z,1310.44397,accuracy:0.1)
+                    XCTAssertEqual(env.latestContacts.count,2)
+                }
+                if kind == 1 && (10...13).contains(tick) {
+                    let counts = [2,2,1,0]
+                    XCTAssertEqual(env.latestContacts.count,counts[Int(tick)-10])
+                }
+                if kind == 1 && tick == 10 {
+                    let left = try XCTUnwrap(frame.bodies.first { $0.bodyID == a.bodyID })
+                    XCTAssertEqual(left.linearVelocity.x,-0.50621,accuracy:0.01)
+                    XCTAssertEqual(left.angularVelocity.z,115.06305,accuracy:0.5)
+                }
+            }
+        }
+        if let path = ProcessInfo.processInfo.environment["IVP_CONTACT_CSV"] {
+            try csv.write(toFile:path,atomically:true,encoding:.utf8)
         }
     }
 

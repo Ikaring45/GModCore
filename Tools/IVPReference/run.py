@@ -27,7 +27,7 @@ def main():
     units = sorted((source / "Generated").glob("*.cpp"))
     files = [objects / (unit.stem + ".obj") for unit in units]
     files += [objects / "World.obj", objects / "SourceRuntime.obj"]
-    for name in ("reference","vehicle","joint"):
+    for name in ("reference","vehicle","joint","pairs"):
         exe = results / (name + ".exe")
         sp.run(["clang++.exe","-O2","-std=c++14","-fuse-ld=lld","-I"+str(source/"include"),
                 tools / (name+".cpp"), *files, "-o", exe], check=True)
@@ -35,7 +35,8 @@ def main():
             sp.run([exe], stdout=output, check=True)
     env = dict(os.environ)
     for variable, name in (("IVP_SWIFT_CSV","swift"),("IVP_VEHICLE_CSV","car-swift"),
-                           ("IVP_JOINT_CSV","joint-swift"),("IVP_WORLD_CSV","world-swift")):
+                           ("IVP_JOINT_CSV","joint-swift"),("IVP_WORLD_CSV","world-swift"),
+                           ("IVP_CONTACT_CSV","contact-swift")):
         env[variable] = str(results / (name+".csv"))
     swift_test = shutil.which("swift-test")
     if not swift_test:

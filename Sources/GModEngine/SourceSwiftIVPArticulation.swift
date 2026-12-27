@@ -240,6 +240,23 @@ extension SourceSwiftDynamics {
         }
     }
 
+    // Revisit the full connected chain after the last contact correction.
+    // A displacement can reach an already processed joint via a neighbour.
+    // Preserve the mass centre of each pair and leave velocities untouched.
+    func stabilizeArticulation(_ bodies: inout [ID:Body]) {
+        guard rig.figureModel != nil, !rig.links.isEmpty else { return }
+        for _ in 0..<6 {
+            guard rig.links.contains(where:{ l in
+                guard let a = bodies[l.parent], let b = bodies[l.child] else { return false }
+                let r = a.transform.transformPointFromLocal(V(l.spec.parentAnchor))
+                let s = b.transform.transformPointFromLocal(V(l.spec.childAnchor))
+                return (r-s).lengthSquared > Self.frictionDistance * Self.frictionDistance
+            }) else { break }
+            reconcileContacts(&bodies,reversed:true)
+            reconcileContacts(&bodies,reversed:false)
+        }
+    }
+
     // ragdoll_shared.cpp RagdollSolveSeparation. In Studio constraints the
     // reference body is the anatomical child. The attached body is its parent.
     func repairSeparation(_ bodies: inout [ID:Body], dt: Float,

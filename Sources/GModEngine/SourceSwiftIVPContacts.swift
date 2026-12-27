@@ -1,0 +1,388 @@
+#if !canImport(PADIVP)
+import Foundation
+
+extension SourceSwiftDynamics {
+    // The narrow phase retains the two features, not the centre of a set
+    // of equal support points. Arms are relative to the core's mass centre.
+    struct Facet {
+        let a, b, c: V
+        func contains(_ p: V, normal: V) -> Bool {
+            let ab = cross(b-a,p-a).dot(normal)
+            let bc = cross(c-b,p-b).dot(normal)
+            let ca = cross(a-c,p-c).dot(normal)
+            let epsilon: Float = 0.0001
+            return min(ab,bc,ca) >= -epsilon || max(ab,bc,ca) <= epsilon
+        }
+    }
+
+    struct Patch {
+        let normal: V
+        let distance: Float
+        let material: Int?
+        let diameter: Float
+        var facets: [Facet]
+        func gap(_ p: V) -> Float { normal.dot(p) - distance }
+        func contains(_ p: V) -> Bool { facets.contains { $0.contains(p,normal:normal) } }
+    }
+
+    struct Anchor: Equatable {
+        let arm: V
+        let normal: V
+        let distance: Float
+        let surface: Int?
+        var spring = V.zero
+        var lastPressure: Float = 0
+        var elapsed: Float?
+        var previousGap: Float?
+        var storedEnergy: Float = 0
+        var excess: Float = 0
+
+        func matches(_ patch: Patch) -> Bool {
+            patch.normal.dot(normal) > 0.99999 && abs(distance-patch.distance) < 0.002 &&
+                surface == patch.material
+        }
+    }
+
+    struct Row {
+        let impact: Impact
+        let separation: Float
+        var pressure: Float = 0
+        var tangent = V.zero
+    }
+
+    static func solvePressure(_ a: inout ImpactCore, _ b: inout ImpactCore, rows: inout [Row]) {
+        guard !rows.isEmpty else { return }
+        for _ in 0..<16 {
+            var change: Float = 0
+            for i in rows.indices {
+                let contact = rows[i].impact
+                let n = contact.n
+                let response = contact.response(a,b,n).dot(n)
+                guard response > 0 else { continue }
+                let gap = (frictionDistance - rows[i].separation) * inch
+                let desired = gap * (gap < 0 ? 20 : 1)
+                let speed = contact.velocity(a,b).dot(n)
+                let old = rows[i].pressure
+                let new = max(0,old + (desired - speed) / response)
+                rows[i].pressure = new
+                contact.push(&a,&b,n * (new - old))
+                change += abs(new - old)
+            }
+            if change < 1e-6 { break }
+        }
+    }
+
+    // Maintain nonnegative contact pressure and retain the displacement of
+    // a stuck friction point across PSIs. A separating point cannot pull.
+    static func maintain(_ motion: inout ImpactCore, _ contacts: inout [Anchor],
+                         rows: inout [Row], incoming: ImpactCore, dt: Float) {
+        guard !rows.isEmpty else { return }
+        var floor = ImpactCore()
+        // IVP_Friction_System::fs_recalc_all_contact_points and the
+        // static half of IVP_Mutual_Energizer. Work done as a compressed
+        // contact closes is accumulated in joules, then removed gradually.
+        var excess: Float = 0
+        // IVP_OBJECT_MOVING_FAST is 1 m/s. A fast moving friction
+        // system skips the shared energy correction until it slows down.
+        if rows.count > 1 && motion.velocity.lengthSquared <= 1 {
+            var work: Float = 0
+            for i in rows.indices {
+                if let old = contacts[i].previousGap {
+                    work += contacts[i].lastPressure * ((old-rows[i].separation) * inch)
+                }
+                excess += contacts[i].excess
+                contacts[i].excess = 0
+            }
+            excess = (excess + max(0,work)) * exp(log(0.9) * dt)
+            let w = motion.spin
+            let i = motion.invI
+            let spinEnergy = w.x*w.x/i.x + w.y*w.y/i.y + w.z*w.z/i.z
+            let total = 0.5 * (motion.velocity.lengthSquared / motion.invMass + spinEnergy)
+            if excess > 0, total > 1e-12 {
+                let dissipated = min(0.1 * total,excess)
+                let factor = (1 - dissipated / total).squareRoot()
+                motion.velocity *= factor
+                motion.spin *= factor
+                excess -= dissipated
+            }
+        }
+        // IVP_Contact_Point::recalc_friction_s_vals samples the incoming
+        // surface velocity before the new pressure impulse is applied.
+        var slide: Float = 0
+        for i in rows.indices {
+            slide += rows[i].impact.slideDistance(floor,motion,contacts[i].lastPressure,dt)
+        }
+        var change: Float = 0
+        for i in rows.indices {
+            let impact = rows[i].impact
+            let spring = impact.pretension(contacts[i].spring,floor,incoming,contacts[i].elapsed ?? dt,
+                                           limit:slide)
+            contacts[i].spring = spring
+            contacts[i].elapsed = nil
+            let stored = impact.friction(&floor,&motion,pressure:contacts[i].lastPressure * dt,
+                                         spring:spring,previous:&rows[i].tangent,dt:dt)
+            change += stored - contacts[i].storedEnergy
+            contacts[i].storedEnergy = stored
+        }
+        excess += max(0,change)
+        solvePressure(&floor,&motion,rows:&rows)
+        for i in rows.indices {
+            contacts[i].previousGap = rows[i].separation
+            contacts[i].excess = 0
+            contacts[i].lastPressure = rows[i].pressure / dt
+        }
+        if contacts.count > 1 { contacts[0].excess = excess }
+    }
+
+    struct Trajectory {
+        let center: V
+        let pose, endPose: Q
+        let delta: V
+        let duration: Float
+
+        init(_ center: V, _ motion: ImpactCore, duration: Float, inertia: V) throws {
+            self.center = center
+            self.pose = motion.frame
+            self.duration = duration
+            delta = motion.velocity * (duration / inch)
+            if motion.spin == .zero {
+                endPose = pose
+            } else {
+                var w = motion.spin * (180 / Float.pi)
+                endPose = try pose * gyroscopicRotation(spin:&w,inertia:inertia,dt:duration)
+            }
+        }
+        var angle: Float {
+            let x = pose, y = endPose
+            return 2 * acos(min(1,abs(x.x*y.x+x.y*y.y+x.z*y.z+x.w*y.w)))
+        }
+        func orientation(_ t: Float) -> Q { interpolate(pose,endPose,t) }
+        func point(_ r: V, _ t: Float) -> V { center + delta * t + orientation(t).rotate(r) }
+    }
+
+    struct Hit {
+        let time: Float
+        let anchor: Anchor
+    }
+
+    // IVP_Mindist_Event_Solver::calc_next_event_PF. After an impact the
+    // supporting vertex may change while the face is already inside the
+    // safety distance. Resolve that change before another vertex arrives
+    // at real_coll_dist. Event-queue delays use the full PSI duration.
+    private static func nextSupport(_ path: Trajectory, _ current: Anchor,
+                                    _ patch: Patch, _ hull: Ledge, _ motion: ImpactCore,
+                                    _ dt: Float, active: [Anchor]) -> Hit? {
+        let n = patch.normal
+        let gap = patch.gap(path.center) + path.pose.rotate(current.arm).dot(n)
+        guard gap > 0, gap <= tolerance+0.001, patch.diameter > 0,
+              let vertex = hull.points.firstIndex(of:current.arm) else { return nil }
+        let threshold = -0.1 * min(gap,tolerance) / patch.diameter
+        let speed = motion.velocity.length/inch + hull.deviation * motion.spin.length
+        guard speed > 0 else { return nil }
+        var time: Float = 1
+        for edge in hull.adjacency[vertex] {
+            guard edge.lengthSquared > 1e-10 else { continue }
+            let u = edge / edge.length
+            guard path.orientation(time).rotate(u).dot(n) <= threshold else { continue }
+            var lo: Float = 0
+            for _ in 0..<22 {
+                let m = (time+lo)*0.5
+                if path.orientation(m).rotate(u).dot(n) > threshold { lo = m } else { time = m }
+            }
+        }
+        guard time < 1 else { return nil }
+        let limit = tolerance * 0.1
+        if time * path.duration < 1e-6 {
+            time = (gap > limit ? (gap-limit)/speed + 1e-4*dt : 1e-3*dt) / path.duration
+        }
+        guard time < 1 else { return nil }
+        let local = path.orientation(time).inverse.rotate(n)
+        guard let r = hull.points.min(by:{ $0.dot(local) < $1.dot(local) }),
+              !active.contains(where: { $0.arm == r && $0.matches(patch) }) else { return nil }
+        let d = patch.gap(path.center) + path.delta.dot(n)*time + r.dot(local)
+        guard d < tolerance, d > 0 else { return nil }
+        time += (d > limit ? 0.1*(d-limit)/speed + 1e-7*dt : 1e-5*dt) / path.duration
+        guard time < 1, patch.contains(path.point(r,time)),
+              patch.gap(path.point(r,time)) < d else { return nil }
+        return Hit(time:time,anchor:.init(arm:r,normal:n,distance:patch.distance,surface:patch.material))
+    }
+
+    // Sweep each vertex along the interpolated translation and rotation.
+    // The arc sag bounds the interior minimum of each interval. This catches
+    // rotations whose first and final poses are both clear of the face.
+    static func nextEvent(_ flight: Trajectory, vertices: [V], patches: [Patch],
+                          active: [Anchor], afterImpact: Bool) -> Hit? {
+        var best: Hit?
+        let q = flight.pose, end = flight.endPose
+        let cosine = abs(q.x*end.x + q.y*end.y + q.z*end.z + q.w*end.w)
+        let angle = 2 * acos(min(1,cosine))
+        let slices = min(32, max(1,Int(ceil(angle * 8))))
+        for patch in patches {
+            let n = patch.normal
+            let step = flight.delta.dot(n)
+            let d = patch.gap(flight.center)
+            for r in vertices {
+                let initial = d + q.rotate(r).dot(n)
+                let last = d + step + end.rotate(r).dot(n)
+                let sag = r.length * (1 - min(1,cosine))
+                if min(initial,last) > tolerance + sag || initial < -tolerance { continue }
+                let known = active.contains { $0.arm == r && $0.matches(patch) }
+                // IVP starts a second search inside the collision band at
+                // real_coll_dist to avoid cycling between tied features.
+                let target = initial <= tolerance + 0.0001 && (afterImpact || known)
+                    ? tolerance * 0.1 : tolerance
+                var low: Float = 0, a = initial
+                for slice in 1...slices {
+                    if low >= (best?.time ?? 1) { break }
+                    var high = Float(slice) / Float(slices)
+                    let b = slice == slices ? last : patch.gap(flight.point(r,high))
+                    if b <= target && a > b + 1e-6 {
+                        if a <= target {
+                            high = low
+                        } else if angle < 0.0001 {
+                            high = low + (high-low) * ((a-target) / (a-b))
+                        } else {
+                            for _ in 0..<16 {
+                                let mid = (low+high)*0.5
+                                if patch.gap(flight.point(r,mid)) > target { low = mid }
+                                else { high = mid }
+                            }
+                        }
+                        let point = flight.point(r,high)
+                        if high < (best?.time ?? 1), patch.contains(point) {
+                            let anchor = Anchor(arm:r,normal:n,distance:patch.distance,surface:patch.material)
+                            best = Hit(time:high,anchor:anchor)
+                            break
+                        }
+                    }
+                    low = high
+                    a = b
+                }
+            }
+        }
+        return best
+    }
+
+    // Called with post-controller velocities and the unmodified start pose.
+    // Return false for edge/edge candidates, so the host can run its SAT
+    // sweep when no vertex intersects a finite face.
+    static func stepContacts(_ body: inout Body, start: Body, patches: [Patch],
+                             dt: Float, coefficients: (Int?) throws -> SourcePhysicsContactMaterialCoefficients) throws -> Bool {
+        let saved = start.ivpPhase.flatMap { $0.sampled == start.transform ? $0 : nil }
+        let q = saved?.orientation ?? Q(start.transform.angles)
+        var center = saved?.center ?? start.worldMassCenter
+        let local = body.massProperties.massCenterLocal
+        let inertia = body.massProperties.principalInertia
+        let vertices = body.creation.shape.parts.flatMap { $0.vertices }.map { $0 - local }.sorted {
+            if $0.z != $1.z { return $0.z > $1.z }
+            if $0.y != $1.y { return $0.y > $1.y }
+            return $0.x > $1.x
+        }
+        var motion = ImpactCore(body, orientation:q)
+        var ground = ImpactCore()
+        var contacts = [Anchor]()
+        var rows = [Row]()
+        func impact(_ anchor: Anchor) throws -> Impact {
+            try Impact(ra:.zero,rb:anchor.arm * inch,n:anchor.normal,material:coefficients(anchor.surface))
+        }
+        if start.isCollisionEnabled {
+            for anchor in start.ivpAnchors {
+                let point = center + q.rotate(anchor.arm)
+                let gap = point.dot(anchor.normal) - anchor.distance
+                guard gap <= releaseDistance, gap >= -tolerance,
+                      patches.contains(where: { anchor.matches($0) && $0.contains(point) }) else { continue }
+                contacts.append(anchor)
+                rows.append(try Row(impact:impact(anchor),separation:gap))
+            }
+        }
+        // When a slow body gains another support point, include that
+        // feature in the pressure solve before moving the core. Repeated
+        // separation impulses otherwise inject energy into resting stacks.
+        let keeperSpeed = (2 * (2.3 - 1) * tolerance * inch * 9.81).squareRoot()
+        if !contacts.isEmpty && motion.velocity.length < keeperSpeed {
+            for patch in patches {
+                for r in vertices where contacts.count < 16 {
+                    let point = center + q.rotate(r)
+                    let gap = patch.gap(point)
+                    guard gap < tolerance, gap > -tolerance, patch.contains(point),
+                          !contacts.contains(where: { $0.arm == r && $0.matches(patch) }) else { continue }
+                    let approach = motion.at(r * inch).dot(patch.normal)
+                    guard approach < 0, approach > -keeperSpeed else { continue }
+                    let anchor = Anchor(arm:r,normal:patch.normal,distance:patch.distance,surface:patch.material)
+                    contacts.append(anchor)
+                    rows.append(try Row(impact:impact(anchor),separation:gap))
+                }
+            }
+        }
+        maintain(&motion,&contacts,rows:&rows,incoming:ImpactCore(start,orientation:q),dt:dt)
+        var duration = dt
+        var flight = try Trajectory(center,motion,duration:duration,inertia:inertia)
+        var count = 0
+        let radius = vertices.reduce(Float(0)) { max($0,$1.length) }
+        while duration > dt * 1e-6 && count < 12 {
+            var event = nextEvent(flight,vertices:vertices,patches:patches,active:contacts,afterImpact:count>0)
+            if count > 0, let last = contacts.first, let patch = patches.first(where:last.matches),
+               let part = body.creation.shape.parts.first(where:{ p in p.vertices.contains { $0-local == last.arm } }) {
+                let hull = Ledge(part,pivot:local)
+                if let next = nextSupport(flight,last,patch,hull,motion,dt,active:contacts),
+                   next.time < (event?.time ?? 1) { event = next }
+            }
+            guard let hit = event, hit.time * duration <= duration - dt * (1 - sample) else { break }
+            center += flight.delta * hit.time
+            let frame = flight.orientation(hit.time)
+            duration *= 1 - hit.time
+            try motion.store(&body)
+            motion = ImpactCore(body,orientation:frame)
+            var anchor = hit.anchor
+            if let index = contacts.firstIndex(where: { $0.arm == anchor.arm && $0.normal.dot(anchor.normal) > 0.99999 }) {
+                anchor = contacts.remove(at:index)
+            }
+            if anchor.previousGap == nil && !contacts.isEmpty {
+                let average = contacts.reduce(V.zero) { $0 + $1.spring } / Float(contacts.count)
+                anchor.spring = average - anchor.normal * anchor.normal.dot(average)
+            }
+            anchor.elapsed = duration
+            contacts.insert(anchor,at:0)
+            let primary = try impact(anchor)
+            let beforeSpin = motion.spin.lengthSquared
+            let u = min(0.25,beforeSpin * 0.005 * 0.005)
+            let rotationGap = (1 - cos(u.squareRoot())) * radius
+            let gap = (center + frame.rotate(anchor.arm)).dot(anchor.normal) - anchor.distance
+            let rescue = 2 * (max(0,tolerance-gap) + rotationGap) * inch / dt
+            if !primary.collide(&ground,&motion,rescue:rescue) { break }
+            // A newly struck corner can drive a different member of the same
+            // friction system back into the support during the same event.
+            for pass in 1...12 {
+                var selected: Impact?
+                var distance = tolerance
+                for other in contacts {
+                    let gap = (center + frame.rotate(other.arm)).dot(other.normal) - other.distance
+                    guard gap < 22 * tolerance else { continue }
+                    let candidate = try impact(other)
+                    let rate = candidate.velocity(ground,motion).dot(other.normal)
+                    let projected = gap + rate * dt / inch
+                    if rate < -1e-5 && projected < distance {
+                        selected = candidate
+                        distance = projected
+                    }
+                }
+                guard let selected, selected.collide(&ground,&motion,system:pass) else { break }
+            }
+            count += 1
+            flight = try Trajectory(center,motion,duration:duration,inertia:inertia)
+        }
+        body.ivpAnchors = contacts
+        guard !contacts.isEmpty else { return false }
+        try motion.store(&body)
+        let f = max(0, 1 - (1-sample) * dt / max(duration,1e-10))
+        let visible = flight.orientation(f)
+        body.transform.angles = visible.sourceAngles
+        body.transform.origin = flight.center + flight.delta * f - visible.rotate(local)
+        let end = flight.center + flight.delta
+        body.ivpPhase = .init(sampled:body.transform,
+                              exactCenter:SIMD3(Double(end.x),Double(end.y),Double(end.z)),
+                              orientation:flight.endPose)
+        return true
+    }
+}
+#endif

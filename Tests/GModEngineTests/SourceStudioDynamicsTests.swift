@@ -127,6 +127,37 @@ final class SourceStudioDynamicsTests: XCTestCase {
         }
     }
 
+
+    func testInvertedStudioVehicleOnFlatGround() throws {
+        guard let root = ProcessInfo.processInfo.environment["PAD_STUDIO_ROOT"] else {
+            throw XCTSkip("Set PAD_STUDIO_ROOT to the installed GarrysMod directory")
+        }
+        let session = try GModPlayableSession(configuration:.init(map:.flatgrass,studioDirectory:URL(fileURLWithPath:root)))
+        defer { _ = try? session.close() }
+        let world = session.physicsEnvironment
+        _ = try session.executeClientConsoleCommandLine("pad_vehicle")
+        let sim = try XCTUnwrap(world.ivp)
+        var car = try XCTUnwrap(sim.rig.car)
+        let pose = car.body.transform
+        let p = pose.origin + pose.transformDirectionFromLocal(V(0,1,0)) * 2600
+        let ground = try session.bsp.traceWorld(SourceRay(start:p+V(0,0,128),end:p-V(0,0,2048)),
+                                               mask:SourceMasks.playerSolidBrushOnly)
+        XCTAssertTrue(ground.didHit)
+        car.body.transform.origin = ground.endPosition + V(0,0,100)
+        car.body.transform.angles = .init(pitch:8,yaw:31,roll:176)
+        car.body.linearVelocity = V(150,-80,-160)
+        sim.rig.car = car
+        _ = try session.executeClientConsoleCommandLine("pad_drive 0 0.4 1 1")
+        var high: Float = 0
+        for i in 1...330 {
+            _ = try session.runFixedTick()
+            let b = try XCTUnwrap(sim.rig.car?.body)
+            if i >= 300 { high = max(high,b.linearVelocity.length) }
+        }
+        print("Inverted chassis peak speed over final 31 ticks \(high)")
+        XCTAssertLessThan(high,5)
+    }
+
     func testRagdollOnVehicleDoesNotPushItBackwards() throws {
         try runLoadedCar(onUpperPlatform:false)
     }

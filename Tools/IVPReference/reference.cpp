@@ -11,17 +11,18 @@ static PADIVPSurface *box(float a,float b,float c){
 static void check(int r){if(!r) std::abort();}
 int main(){
     puts("case,step,px,py,pz,vx,vy,vz,wx,wy,wz,qx,qy,qz,qw,sleep,contacts");
-    for(int kind=0;kind<=11;++kind){
+    for(int kind=0;kind<=15;++kind){
         auto *s=PADIVPCreate({0,0,-800},.015f);
         PADIVPBody b{};b.mass=12;b.inertia={.33f,.33f,.33f};b.pose.rotation.w=1;
         b.gravity=b.collision=1;
         auto *shape=box(8,8,8);
         auto *world=box(2000,2000,kind==3||kind==4?500.f:8.f);
-        if(kind>=2 && kind<=4){
+        if((kind>=2 && kind<=4) || kind>=12){
+            if (kind>=12) check(PADIVPSetSurface(s,1,0,kind==12?0.f:kind==13?.9f:.5f,.5f));
             auto ground=b;ground.immovable=1;
-            ground.pose.origin.z=(kind==2)?-8:-660;
+            ground.pose.origin.z=(kind==3||kind==4)?-660:-8;
             check(PADIVPAdd(s,0,world,&ground));
-            if(kind>2)check(PADIVPWater(s,-160,1000,.01f));
+            if(kind==3 || kind==4)check(PADIVPWater(s,-160,1000,.01f));
         }
         switch(kind){
           case 0: b.gravity=0;b.pose.origin={1,2,3};b.pose.velocity.x=100;b.pose.spin.z=90;break;
@@ -35,6 +36,9 @@ int main(){
           case 9: b.drag=1;b.pose.velocity={60,40,0};break;
           case 10: b.gravity=0;b.drag=1;b.pose.spin={20,40,-30};b.pose.velocity={200,75,30};PADIVPFreeSurface(shape);shape=box(12,4,20);break;
           case 11: b.gravity=0;b.pose.velocity={0,0,0};b.pose.spin={0,0,0};break;
+          case 12: case 13: b.pose.origin.z=48;b.pose.velocity={120,45,0};break;
+          case 14: b.pose.origin.z=40;b.pose.spin={0,135,0};break;
+          case 15: b.pose.origin.z=9;b.pose.velocity={180,0,0};break;
         }
         check(PADIVPAdd(s,1,shape,&b));
         if(kind==4) check(PADIVPSetBuoyancy(s,1,0));

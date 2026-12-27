@@ -34,18 +34,30 @@ def compare(native, swift, cases, ticks, extra):
         raise ValueError(f"CSV coverage expected {len(expected)}, got {len(b)}")
     print(f"{swift.name} {len(expected)} comparisons, maximum absolute errors")
     print(f"case   |position|   |velocity|   |spin|   {'   '.join(extra)}")
+    mismatches = []
     for case in cases:
+        counts = {k: 0 for k in extra if k in ("contacts", "sleep", "gear")}
         maxima = [0.0] * (3 + len(extra))
         for n in range(1,ticks + 1):
             first, second = a[case,n], b[case,n]
             diff = [math.hypot(*(first[k+i] - second[k+i] for i in "xyz")) for k in "pvw"]
             diff += [rotation(first,second) if k == "degrees" else abs(first[k] - second[k]) for k in extra]
             maxima = [max(m,v) for m,v in zip(maxima,diff)]
+            for k in counts:
+                counts[k] += int(first[k] != second[k])
+        if any(counts.values()):
+            fields = ", ".join(f"{k} {v}/{ticks}" for k,v in counts.items() if v)
+            mismatches.append(f"  case {case}: {fields}")
         print(f"{case:4d}", " ".join(f"{v:11.6g}" for v in maxima))
+
+    if mismatches:
+        print("Discrete differences, number of steps")
+        print(*mismatches, sep="\n")
 
 if __name__ == "__main__":
     path = Path(sys.argv[1])
     compare(path/"reference.csv",path/"swift.csv",[0,1,5,6,7,8,9,10,11],160,["degrees","sleep","contacts"])
-    compare(path/"vehicle.csv",path/"car-swift.csv",range(3),290,["Fz","omega","angle","compression","rpm","gear"])
+    compare(path/"vehicle.csv",path/"car-swift.csv",range(6),290,["Fz","omega","angle","compression","rpm","gear"])
     compare(path/"joint.csv",path/"joint-swift.csv",range(3),40,["degrees"])
-    compare(path/"reference.csv",path/"world-swift.csv",range(2,5),160,["degrees","sleep","contacts"])
+    compare(path/"reference.csv",path/"world-swift.csv",[2,3,4,12,13,14,15],160,["degrees","sleep","contacts"])
+    compare(path/"pairs.csv",path/"contact-swift.csv",range(6),24,["degrees","sleep","contacts"])
