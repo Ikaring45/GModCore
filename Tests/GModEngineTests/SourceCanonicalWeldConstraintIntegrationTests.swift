@@ -83,8 +83,8 @@ final class SourceCanonicalWeldConstraintIntegrationTests: XCTestCase {
             local first = Entity(\(fixture.first.identity.entryIndex))
             local second = Entity(\(fixture.second.identity.entryIndex))
             assert(constraint.Weld(first, second, 0, 0, -1, false, false) == false)
-            assert(constraint.Weld(first, second, 0, 0, 0, true, false) == false)
-            assert(constraint.Weld(first, second, 0, 0, 0, false, true) == false)
+            assert(constraint.Weld(first, second, 0, 0, 0, "bad", false) == false)
+            assert(constraint.Weld(first, second, 0, 0, 0, false, {}) == false)
             """,
             sourceName: "=(unsupported weld semantics fail closed)"
         )
@@ -154,6 +154,31 @@ final class SourceCanonicalWeldConstraintIntegrationTests: XCTestCase {
         })
     }
 
+    func testDeviceWeldInSpawnTickSuppressesContactsAndFollowsParentRemoval() throws {
+        let fixture = try makeSessionAndProps()
+        let session = fixture.session
+        defer { _ = try? session.close() }
+        let child = try activeProp(in: session, model: XCTUnwrap(fixture.first.model),
+                                   origin: fixture.first.transform.origin)
+        try session.serverRuntime.execute("""
+            local child, parent = Entity(\(child.identity.entryIndex)), Entity(\(fixture.first.identity.entryIndex))
+            local weld = constraint.Weld(child, parent, 0, 0, 0, 0, true)
+            assert(IsValid(weld) and weld.nocollide and weld.deleteonbreak)
+            """)
+        let frame = try session.runFixedTick()
+        let weld = try XCTUnwrap(frame.propPhysics.fixedConstraints.only)
+        XCTAssertTrue(weld.disableCollisions)
+        XCTAssertEqual(weld.attachedBodyID.entityIdentity, child.identity)
+        XCTAssertEqual(weld.referenceBodyID.entityIdentity, fixture.first.identity)
+        try session.serverRuntime.execute("Entity(\(fixture.first.identity.entryIndex)):Remove()")
+        let removed = try session.runFixedTick()
+        XCTAssertTrue(removed.propPhysics.fixedConstraints.isEmpty)
+        XCTAssertFalse(session.clientCanonicalEntitySnapshots.contains {
+            $0.identity == child.identity || $0.identity == fixture.first.identity
+        })
+        XCTAssertTrue(session.clientCanonicalEntitySnapshots.contains { $0.identity == fixture.second.identity })
+    }
+
     func testBundledStockWeldToolCreatesFixedConstraintOnSecondPrimaryClick()
         throws
     {
@@ -172,7 +197,7 @@ final class SourceCanonicalWeldConstraintIntegrationTests: XCTestCase {
             """
             RunConsoleCommand("gmod_toolmode", "weld")
             RunConsoleCommand("weld_forcelimit", "0")
-            RunConsoleCommand("weld_nocollide", "0")
+            RunConsoleCommand("weld_nocollide", "1")
             """,
             sourceName: "=(select original weld stool)"
         )
@@ -228,6 +253,7 @@ final class SourceCanonicalWeldConstraintIntegrationTests: XCTestCase {
             1
         )
         XCTAssertEqual(secondClick.propPhysics.fixedConstraints.count, 1)
+        XCTAssertEqual(secondClick.propPhysics.fixedConstraints.first?.disableCollisions, true)
 
         try session.serverRuntime.execute(
             """

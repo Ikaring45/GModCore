@@ -32,6 +32,13 @@ struct StudioFace {
         return ""
     }
     var controllers: Range<Int> { range(i(272),i(268),20,1024) }
+    // mstudioflexcontroller_t starts with a relative type string offset,
+    // distinct from the controller's name at byte four.
+    func controllerType(_ n: Int) -> String {
+        guard controllers.contains(n) else { return "" }
+        let p = i(272)+20*n, offset = i(p)
+        return offset == 0 ? "" : name(p+offset)
+    }
     func controller(_ n: Int) -> (String,Float,Float) {
         let p = i(272)+20*n
         return (name(p+i(p+4)),f(p+12),f(p+16))

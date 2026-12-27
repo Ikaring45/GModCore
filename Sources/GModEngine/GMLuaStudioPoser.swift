@@ -12,8 +12,14 @@ public final class GMLuaStudioPoser {
     private struct Pose {
         let path: String
         var face = StudioFace.State()
+        // A manipulator persists even when the user resets every slider.
+        var hasFlexManipulator = false
         var overrides = [Int:Bone]()
         var revision: UInt64 = 0
+
+        var isEmpty: Bool {
+            overrides.isEmpty && face == .init() && !hasFlexManipulator
+        }
     }
 
     private let model: (SourceEntityModelReference) -> SourceStudioImmutableRenderPayload?
@@ -60,11 +66,13 @@ public final class GMLuaStudioPoser {
             guard args.indices.contains(index),case let .number(n) = args[index],n.isFinite,abs(n)<=100000 else {return nil}
             return Float(n)
         }
-        let old = pose.face
+        let old = pose.face, wasManipulated = pose.hasFlexManipulator
         switch action {
         case "faceCount": return [.number(Double(face.controllers.count))]
+        case "faceHas": return [.boolean(pose.hasFlexManipulator)]
         case "faceScale": return [.number(Double(old.scale))]
-        case "faceSetScale": pose.face.scale = min(10,max(0,value(2) ?? 1))
+        // The stock Faceposer slider spans -5...5, including inverted poses.
+        case "faceSetScale": pose.face.scale = min(10,max(-10,value(2) ?? 1))
         case "faceAttachment":
             guard let eye = face.eyes(payload.model) else { return [] }
             let p = actor.transform.transformPointFromLocal(eye)
@@ -81,19 +89,24 @@ public final class GMLuaStudioPoser {
             let (name,lo,hi) = face.controller(index)
             switch action {
             case "faceName": return [.string(LuaString(name))]
+            case "faceType": return [.string(LuaString(face.controllerType(index)))]
             case "faceBounds": return [.number(Double(lo)),.number(Double(hi))]
             case "faceWeight": return [.number(Double(old.weights[index] ?? (hi>lo ? -lo/(hi-lo) : 0)))]
             case "faceSet":
                 guard let x=value(3),hi>lo else {return []}
+                pose.hasFlexManipulator = true
                 let w=min(1,max(0,x))
                 pose.face.weights[index] = abs(lo+(hi-lo)*w)<0.000001 ? nil : w
             default: return []
             }
         }
-        if server,actor.kind == .propPhysics,pose.face != old {
+        guard server, actor.kind == .propPhysics else { return [] }
+        if pose.face != old {
             revision &+= 1
-            pose.revision=revision
-            poses[id] = pose.overrides.isEmpty && pose.face == .init() ? nil : pose
+            pose.revision = revision
+        }
+        if pose.face != old || pose.hasFlexManipulator != wasManipulated {
+            poses[id] = pose.isEmpty ? nil : pose
         }
         return []
     }
@@ -147,7 +160,7 @@ public final class GMLuaStudioPoser {
                 revision &+= 1
                 pose.revision = revision
                 pose.overrides[index] = new == Bone() ? nil : new
-                poses[id] = pose.overrides.isEmpty && pose.face == .init() ? nil : pose
+                poses[id] = pose.isEmpty ? nil : pose
             }
             return []
         default: return []
@@ -219,6 +232,9 @@ public final class GMLuaStudioPoser {
             end
         end
         function mt:GetFlexNum() return bone(self,"faceCount") or 0 end
+        -- Stock faceposer.lua uses this exact spelling.
+        function mt:HasFlexManipulatior() return bone(self,"faceHas") or false end
+        function mt:GetFlexType(i) return bone(self,"faceType",i) end
         function mt:GetFlexName(i) return bone(self,"faceName",i) end
         function mt:GetFlexBounds(i) return bone(self,"faceBounds",i) end
         function mt:GetFlexWeight(i) return bone(self,"faceWeight",i) or 0 end

@@ -2507,6 +2507,7 @@ public final class GModPlayableSession {
         }
         frame.sandbox.lines += serverRopeConstraintBridge.renderLines(in: propPhysics, world: projectorWorld)
         if let toolDevices { frame.sandbox.lines += toolDevices.lines }
+        weaponGameplayController.presentNativeProjectiles(in: clientRuntime)
         frame.sandbox.lines += weaponGameplayController.nativeWeaponLines
         frame.sandbox.decals = paint.snapshots(entities: sourceAdapter.canonicalEntitySnapshots)
         let seconds = Double(propPhysics.simulationTick) * Double(SourceGlobalVars.intervalPerTick)

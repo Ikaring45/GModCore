@@ -47,7 +47,7 @@ enum SandboxActorClass {
         // motion over to the articulated body.
         let inertia = SourceVector3(y+z,x+z,x+y) * (m/3) * (isWalkingBody(name) ? 1000 : 1)
         let mesh = try SourcePhysicsMeshPartSnapshot(vertices:points,triangles:triangles)
-        let effect = name == "prop_effect"
+        let effect = name == "prop_effect" || name == "hunter_flechette"
         return try .init(solidIndex:0,shape:.init(topology:.convexParts,parts:[mesh]),
                          massProperties:.init(massKilograms:m,principalInertia:inertia,massCenterLocal:center),
                          damping:.init(linear:0.1,angular:isWalkingBody(name) ? 10 : 0.25),motionType:.dynamicBody,
@@ -124,7 +124,7 @@ return function(create,sequence)
         npc_grenade_frag="weapons/w_grenade",grenade_helicopter="combine_helicopter/helicopter_bomb01",
         prop_vehicle_jeep="vehicle",prop_vehicle_jeep_old="buggy",prop_vehicle_airboat="airboat",
         prop_vehicle_apc="combine_apc",prop_vehicle_prisoner_pod="vehicles/prisoner_pod_inner",
-        weapon_striderbuster="magnusson_device",prop_ragdoll=true,prop_effect=true
+        hunter_flechette="weapons/hunter_flechette",weapon_striderbuster="magnusson_device",prop_ragdoll=true,prop_effect=true
     }
     local tools={gmod_button=true,gmod_balloon=true,gmod_cameraprop=true,gmod_hoverball=true,gmod_emitter=true,
         gmod_light=true,gmod_lamp=true,gmod_thruster=true,gmod_wheel=true,gmod_dynamite=true}
@@ -148,6 +148,76 @@ return function(create,sequence)
         if tr.Hit then self:SetPos(tr.HitPos+Vector(0,0,0.5)) end
         return tr.Hit
     end
+    -- The mounted SWEP supplies the angle, owner, launch point and velocity.
+    -- Use segment traces so a 2000 unit/s dart cannot cross a thin brush in one tick.
+    -- Native getters on the Entity metatable take priority over instance fields.
+    -- Keep projectile ownership separate from the player's weapon inventory.
+    local shooters=setmetatable({}, {__mode="k"})
+    local originalOwner,originalVelocity=meta.GetOwner,meta.GetVelocity
+    meta.GetOwner=function(s)
+        local p=shooters[s]
+        if p then return IsValid(p) and p or NULL end
+        return originalOwner(s)
+    end
+    meta.GetVelocity=function(s)
+        if shooters[s] then return s.Flight or Vector(0,0,0) end
+        return originalVelocity(s)
+    end
+    local function setupDart(ent)
+        ent.SetOwner=function(s,p) shooters[s]=p end
+        ent.SetVelocity=function(s,v) s.Flight=v s.LastMove=CurTime() end
+    end
+    local function advanceDart(e,now)
+        local owner=e:GetOwner()
+        local body=e:GetPhysicsObject()
+        if not IsValid(owner) or not IsValid(body) or now-e.SpawnTime>12 then e:Remove() return end
+        local pos=e:GetPos()
+        if e.FuseTime then
+            if IsValid(e.Attached) then
+                pos=e.Attached:LocalToWorld(e.LocalHit)
+                body:SetPos(pos)
+            end
+            if now>=e.FuseTime then
+                util.BlastDamage(e,owner,pos,128,12)
+                e:EmitSound("NPC_Hunter.FlechetteExplode")
+                e:Remove()
+            elseif not e.Warned and now>=e.FuseTime-1 then
+                e.Warned=true
+                e:EmitSound("NPC_Hunter.FlechettePreExplode")
+            end
+            return
+        end
+        if not e.Flight or now<=e.LastMove then return end
+        local finish=pos+e.Flight*(now-e.LastMove)
+        e.LastMove=now
+        local tr=util.TraceLine({start=pos,endpos=finish,mask=MASK_SHOT,filter={e,owner}})
+        if not tr.Hit then body:SetPos(finish) return end
+        if tr.HitSky then e:Remove() return end
+        local point=tr.HitPos+tr.HitNormal*0.5
+        body:SetPos(point)
+        local hit=tr.Entity
+        if tr.HitWorld or not IsValid(hit) then
+            e:EmitSound("NPC_Hunter.FlechetteHitWorld")
+        else
+            if hit:Health()>0 then
+                local info=DamageInfo()
+                info:SetDamage(4)
+                info:SetDamageType(67112960) -- DMG_DISSOLVE | DMG_NEVERGIB
+                info:SetAttacker(owner)
+                info:SetInflictor(e)
+                info:SetDamagePosition(tr.HitPos)
+                info:SetDamageForce(e.Flight*0.7)
+                hit:TakeDamageInfo(info)
+            end
+            if IsValid(hit) then
+                e.Attached=hit
+                e.LocalHit=hit:WorldToLocal(point)
+            end
+            e:EmitSound("NPC_Hunter.FlechetteHitBody")
+        end
+        e.Flight=nil
+        e.FuseTime=now+2.5
+    end
     local attachLoco
     local function spawn(self)
         if not self.SandboxKeys or self.SandboxSpawned then return originalSpawn(self) end
@@ -158,14 +228,30 @@ return function(create,sequence)
         end
         originalSpawn(self)
         self.SandboxSpawned=true
+        if self:GetClass()=="hunter_flechette" then self.SpawnTime=CurTime() end
         if self:IsNPC() or self.SandboxBot then actor[self]=true end
-        if self:IsNPC() and not self.SandboxFlying then drop(self) end
+        if self:IsNPC() then
+            local class=self:GetClass()
+            if class=="npc_rollermine" or class=="npc_manhack" then
+                -- The welder uses the traced position and creates its joint
+                -- immediately. Queue this body before the constraint.
+                local phys=self:GetPhysicsObject()
+                if IsValid(phys) then phys:Wake() end
+            elseif not self.SandboxFlying then drop(self) end
+        end
         instance[self]=true
     end
-    local setPlaybackRate=meta.SetPlaybackRate
+    -- First-person viewmodels share the Entity metatable but have no
+    -- canonical entity table. Only look up bot fields for registered bots.
+    local bots=setmetatable({},{__mode="k"})
+    local setPlaybackRate,getPlaybackRate=meta.SetPlaybackRate,meta.GetPlaybackRate
     meta.SetPlaybackRate=function(ent,n)
-        if ent.SandboxBot then ent.SandboxPlaybackRate=n return end
+        if bots[ent] then ent.SandboxPlaybackRate=n return end
         return setPlaybackRate(ent,n)
+    end
+    meta.GetPlaybackRate=function(ent)
+        if bots[ent] then return ent.SandboxPlaybackRate or 1 end
+        return getPlaybackRate(ent)
     end
     meta.Spawn=spawn
     meta.SetKeyValue=keys
@@ -182,9 +268,10 @@ return function(create,sequence)
             local inherited=scripted_ents.Get(name)
             for k,v in pairs(inherited or definition.t) do data[k]=v end
             ent.SandboxBot=data.Type=="nextbot"
-            if ent.SandboxBot then attachLoco(ent) ent:SetHealth(100) end
+            if ent.SandboxBot then bots[ent]=true attachLoco(ent) ent:SetHealth(100) end
         end
         ent.SandboxKeys={}
+        if name=="hunter_flechette" then setupDart(ent) end
         ent.SandboxFlying=name=="npc_barnacle" or name=="npc_turret_ceiling" or name=="npc_combine_camera" or
             name=="npc_manhack" or name=="npc_cscanner" or name=="npc_clawscanner" or
             name=="npc_combinegunship" or name=="npc_combinedropship" or name=="npc_helicopter"
@@ -222,6 +309,7 @@ return function(create,sequence)
     local function clear(e)
         if instance[e] then
             actor[e]=nil
+            shooters[e]=nil
             instance[e]=nil
             if e.OnRemove then e:OnRemove() end
         end
@@ -408,6 +496,24 @@ return function(create,sequence)
             e:Remove()
             return
         end
+        if (e.SandboxStaggerUntil or 0) > now then
+            e.SandboxSpeed = nil
+            e.SandboxEnemy = nil
+            return
+        end
+        if e.SandboxBaitGoal then
+            if (e.SandboxBaitUntil or 0) > now and (not e.SandboxRecall or IsValid(e.SandboxBaitGoal)) then
+                local goal = e.SandboxRecall and e.SandboxBaitGoal:GetPos() or e.SandboxBaitGoal
+                local delta = goal - e:GetPos()
+                local stop = e.SandboxRecall and 72 or 28
+                e.SandboxEnemy = nil
+                e.SandboxSpeed = nil
+                moveToward(e, goal, delta:Length() > stop and 215 or 0)
+                return
+            end
+            e.SandboxBaitGoal = nil
+            e.SandboxRecall = nil
+        end
         if e.SandboxBot then
             if e.RunBehaviour then
                 if not e.SandboxThread or coroutine.status(e.SandboxThread)=="dead" then
@@ -469,6 +575,7 @@ return function(create,sequence)
         if actor[e] then e.SandboxLastAttacker=d:GetAttacker() e.SandboxLastInflictor=d:GetInflictor() end
     end)
     local function tickInstance(e,ply,now)
+        if e:GetClass()=="hunter_flechette" then advanceDart(e,now) return end
         if actor[e] then behave(e,ply,now)
         elseif string.sub(e:GetClass(),1,5)=="item_" then pickup(e,ply) end
         if IsValid(e) and e.Think and (e.SandboxNextThink or 0)<=now then

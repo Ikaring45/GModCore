@@ -159,6 +159,11 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
     private let supportsBreakableFixedConstraints: Bool
     private let supportsJointConstraints: Bool
     private let worldPhysicsBodyID: SourcePhysicsBodyID?
+    // Stock Weld installs Ent2:DeleteOnRemove(Ent1) independently of the
+    // weld helper. Retain full handles so reused entity slots are safe.
+    private var dependents = [SourceCanonicalEntityIdentity: [SourceCanonicalEntityIdentity]]()
+    private var pendingDependents = [SourceCanonicalEntityIdentity]()
+    private var drainingDependents = false
 
     private init(
         runtime: GMLuaRuntime,
@@ -326,11 +331,33 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
                     try remove(binding: binding)
                 }
                 _ = try host.markCanonicalEntityForRemoval(entity.identity)
+                try removeDependents(of: entity.identity)
                 return []
             },
             for: .string("Remove"),
             in: entityMetatable
         )
+    }
+
+    private func removeDependents(of parent: SourceCanonicalEntityIdentity) throws {
+        if let children = dependents.removeValue(forKey: parent) {
+            pendingDependents.append(contentsOf: children.reversed())
+        }
+        guard !drainingDependents, !pendingDependents.isEmpty,
+              let mt = runtime.typeSystem?.metatable(named: "Entity") else { return }
+        drainingDependents = true
+        defer {
+            pendingDependents.removeAll()
+            drainingDependents = false
+        }
+        // Re-enter the outermost Entity:Remove to also detach ropes and
+        // nocollides. Queue nested removals iteratively for chains or cycles.
+        let remove = try state.rawTableValue(for: .string("Remove"), in: mt)
+        while let child = pendingDependents.popLast() {
+            guard let current = registry.canonicalSnapshot(at: child.entryIndex),
+                  current.identity == child, current.lifecycle != .pendingRemoval else { continue }
+            _ = try state.call(remove, arguments: [registry.entity(at: child.entryIndex)])
+        }
     }
 
     private func jointFlag(_ args: [LuaValue], _ index: Int) -> Bool? {
@@ -460,11 +487,15 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
         let scale = SourcePhysicsContract.kilogramsPerPound
         let build: (SourcePhysicsConstraintID) throws -> SourceCanonicalQueuedPhysicsConstraintCommand
         var fields = [(String, LuaValue)]()
+        let deleteOnBreak = function == .weld && arguments.indices.contains(6) && arguments[6].isTruthy
         if function == .weld {
-            guard acceptsDisabledFlag(arguments, index: 5),
-                  acceptsDisabledFlag(arguments, index: 6),
+            guard jointFlag(arguments, 5) != nil, jointFlag(arguments, 6) != nil,
                   !store.contains(firstBodyID: firstBodyID, secondBodyID: secondBodyID)
             else { return [.boolean(false)] }
+            // These are Lua conditionals in constraint.lua. In particular,
+            // button.lua passes numeric zero, which is truthy in Lua.
+            let suppress = arguments.indices.contains(5) && arguments[5].isTruthy
+            fields = [("nocollide", .boolean(suppress)), ("deleteonbreak", .boolean(deleteOnBreak))]
             // Keep the BSP as the immovable reference for either click order.
             // Ent1/Ent2 in the Lua constraint table still follow the tool.
             let worldFirst = firstEntity.kind == .world
@@ -472,7 +503,8 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
                 .createFixed(try .init(constraintID: id,
                     referenceBodyID: worldFirst ? firstBodyID : secondBodyID,
                     attachedBodyID: worldFirst ? secondBodyID : firstBodyID,
-                    forceLimitKilogramInchesPerSecond: forceLimit * scale))
+                    forceLimitKilogramInchesPerSecond: forceLimit * scale,
+                    disableCollisions: suppress))
             }
         } else if function == .slider || function == .pulley || function == .advanced {
             guard let joint = mechanism(function, arguments, a, b) else { return [.boolean(false)] }
@@ -576,13 +608,13 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
                 )
             }
 
-            queuedCommands = try commandQueue.enqueueCanonicalPhysicsConstraintCommands([
-                try build(physicsConstraintID)
-            ])
             let wake: [SourcePhysicsBodyID] = [firstBodyID, secondBodyID].filter { body in
                 guard let worldPhysicsBodyID else { return true }
                 return body != worldPhysicsBodyID
             }
+            let command = try build(physicsConstraintID)
+            try (physicsHost as? GMLuaSourceRuntimeAdapter)?.prepareConstraintEndpoints(wake)
+            queuedCommands = try commandQueue.enqueueCanonicalPhysicsConstraintCommands([command])
             queuedCommands += try commandQueue.enqueueCanonicalPhysicsBodyCommands(
                 wake.map { .mutate(try SourcePhysicsBodyMutationCommand(bodyID: $0, mutation: .wake)) }
             )
@@ -610,6 +642,12 @@ public final class SourceCanonicalWeldConstraintGLuaBridge:
                 secondBone: secondSolid
             )
             store.insert(binding)
+            if deleteOnBreak, firstEntity.kind != .world, secondEntity.kind != .world {
+                var children = dependents[secondEntity.identity, default: []]
+                children.removeAll { $0.entryIndex == firstEntity.identity.entryIndex }
+                children.append(firstEntity.identity)
+                dependents[secondEntity.identity] = children
+            }
             // Preserve Lua result counts even without a keyframe_rope renderer.
             switch function {
             case .pulley: return [luaConstraint, .nilValue, .nilValue, .nilValue]

@@ -1292,6 +1292,15 @@ public final class SourceDeterministicPhysicsEnvironment:
             return value
         }
 
+        // Mounted SWEPs (including fists) apply impulses even to frozen
+        // targets. Resolve motion here, after earlier EnableMotion calls in
+        // this batch. The hit still deals damage but cannot move the target.
+        if body.motionType == .dynamicBody && !body.isMotionEnabled {
+            switch mutation {
+            case .applyCenterImpulse, .applyForceOffset, .applyTorqueCenter: return
+            default: break
+            }
+        }
         switch mutation {
         case .wake:
             // Wake is not EnableMotion. Constraint creation may request it
@@ -1516,9 +1525,13 @@ public final class SourceDeterministicPhysicsEnvironment:
 
     private func collisionExclusions(
         _ explicit: [SourcePhysicsConstraintID: NoCollideConstraintState],
-        _ joints: [SourcePhysicsConstraintID: JointConstraintState]
+        _ joints: [SourcePhysicsConstraintID: JointConstraintState],
+        _ fixed: [SourcePhysicsConstraintID: FixedConstraintState]
     ) -> Set<BodyPair> {
         var pairs = Set(explicit.values.map { BodyPair($0.creation.firstBodyID,$0.creation.secondBodyID) })
+        for weld in fixed.values where weld.creation.disableCollisions {
+            pairs.insert(BodyPair(weld.creation.referenceBodyID, weld.creation.attachedBodyID))
+        }
         for joint in joints.values where joint.creation.disableCollisions {
             pairs.insert(BodyPair(joint.creation.reference.bodyID, joint.creation.attached.bodyID))
         }
@@ -1574,7 +1587,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         }
         #endif
         #if !canImport(PADIVP)
-        let excluded = collisionExclusions(noCollideConstraints, jointConstraints)
+        let excluded = collisionExclusions(noCollideConstraints, jointConstraints, fixedConstraints)
         if ivp != nil {
             for id in orderedIDs {
                 guard var b = bodies[id], let phase = b.ivpPhase, let pending = phase.pending else { continue }
@@ -1663,7 +1676,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         var resolvedFaces = [SourcePhysicsBodyID: [Contact]]()
         #endif
         // A broken link may have restored collisions during this PSI.
-        let excludedPairs = collisionExclusions(noCollideConstraints, jointConstraints)
+        let excludedPairs = collisionExclusions(noCollideConstraints, jointConstraints, fixedConstraints)
         var continuousContacts: [Contact] = []
 
         for bodyID in orderedIDs {
@@ -4499,7 +4512,8 @@ public final class SourceDeterministicPhysicsEnvironment:
                     simulationTick: constraint.simulationTick,
                     forceLimitKilogramInchesPerSecond: constraint.creation.forceLimitKilogramInchesPerSecond,
                     torqueLimitKilogramMetersSquaredDegreesPerSecond:
-                        constraint.creation.torqueLimitKilogramMetersSquaredDegreesPerSecond
+                        constraint.creation.torqueLimitKilogramMetersSquaredDegreesPerSecond,
+                    disableCollisions: constraint.creation.disableCollisions
                 )
             }
         let jointConstraintSnapshots = jointConstraints.values

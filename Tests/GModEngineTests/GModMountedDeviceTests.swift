@@ -72,6 +72,11 @@ final class GModMountedDeviceTests: XCTestCase {
         try tool("hoverball")
         try tool("emitter")
         try tool("button")
+        try check("""
+            local weld = constraint.Find(devices.button,game.GetWorld(),"Weld",0,0)
+            assert(IsValid(weld) and weld.nocollide and weld.deleteonbreak)
+            """)
+        XCTAssertFalse(try step().propPhysics.fixedConstraints.isEmpty)
         try tool("dynamite")
         try tool("camera", "cameraprop")
         try session.executeClientConsoleCommandLine("pad_key 37 1")
@@ -158,10 +163,17 @@ final class GModMountedDeviceTests: XCTestCase {
             w:GetToolObject("leafblower"):LeftClick(tr)
             assert(actor:GetFlexNum()>39 and actor:GetFlexName(39)=="jaw_drop")
             local tool=w:GetToolObject("faceposer")
+            assert(not actor:HasFlexManipulatior() and tool:RightClick(tr))
+            assert(actor:GetFlexType(39)=="phoneme")
+            assert(actor:GetFlexType(actor:GetFlexNum())==nil)
             assert(tool:LeftClick(tr))
             tool:Think()
+            actor:SetFlexScale(-0.5)
+            assert(actor:GetFlexScale()==-0.5)
+            actor:SetFlexScale(1)
             actor:SetFlexWeight(39,1)
             assert(actor:GetFlexWeight(39)==1)
+            assert(actor:HasFlexManipulatior() and tool:RightClick(tr))
             """)
         let mouth = try vertices()
         XCTAssertTrue(zip(neutral,mouth).contains { ($0.position-$1.position).length > 0.001 })
@@ -173,5 +185,20 @@ final class GModMountedDeviceTests: XCTestCase {
             """)
         let eyes = try vertices()
         XCTAssertTrue(zip(mouth,eyes).contains { ($0.position-$1.position).length > 0.001 })
+
+        try session.executeClientConsoleCommandLine("gmod_tool faceposer")
+        for _ in 0..<4 { try step() }
+        try session.clientRuntime.execute("""
+            local tool=LocalPlayer():GetWeapon("gmod_tool"):GetToolObject("faceposer")
+            local entity=tool:FacePoserEntity()
+            assert(IsValid(entity) and entity:GetFlexType(39)=="phoneme")
+            assert(GetConVar("faceposer_flex39"):GetFloat()==1)
+            local panel=vgui.Create("ControlPanel")
+            tool.BuildCPanel(panel,entity)
+            assert(#panel:GetChildren()>1)
+            panel:Remove()
+            """)
+        try session.serverRuntime.execute("assert(tonumber(p:GetInfo('faceposer_flex39'))==1)")
+
     }
 }

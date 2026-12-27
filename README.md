@@ -43,7 +43,7 @@ Garry's Mod の Lua とゲーム素材を、iPad の Swift / Metal 上で動か�
 
 ### Sandbox
 
-Q で **NPCs** や **Vehicles** を選ぶと、その種類のアイコンから生成できます。既定リストのない ZIP では Props 内に **Ragdolls** も表示されます。車体に近づいて USE で乗り降りします。Toolgun の装置は左上のテンキーから操作できます。Q の Saves にローカルのセーブとロードを追加しました。
+Q の **Weapons** から武器を装備できます。**NPCs** や **Vehicles** を選ぶと、その種類のアイコンから生成できます。既定リストのない ZIP では Props 内に **Ragdolls** も表示されます。車体に近づいて USE で乗り降りします。Toolgun の装置は左上のテンキーから操作できます。Q の Saves にローカルのセーブとロードを追加しました。
 
 [0.1.86 の操作と対応範囲](RELEASE_NOTES_0.1.86.md) ・ [複製と保存](Docs/SandboxSaves.md)
 

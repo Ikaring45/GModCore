@@ -498,44 +498,58 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
         _ command: SourcePhysicsBodyMutationCommand
     ) throws {
         try withMutationBoundary {
-            let bodyID = command.bodyID
-            guard let definition = canonicalPhysicsBodyDefinitions[bodyID],
-                  let entity = canonicalEntities.snapshot(
-                      for: bodyID.entityIdentity
-                  ),
-                  entity.kind == .propPhysics,
-                  !(entity.moveType == .none && entity.isNotSolid),
-                  entity.lifecycle == .spawned || entity.lifecycle == .active
-            else {
-                throw GMLuaSourceRuntimeAdapterError
-                    .canonicalPhysicsBodyMissing(bodyID)
-            }
-
+            let creation = try pendingPhysicsCreationLocked(command.bodyID)
             var queued: [SourceCanonicalQueuedPhysicsBodyCommand] = []
-            let needsCreation = canonicalPhysicsBodySnapshots[bodyID] == nil &&
-                !canonicalPhysicsQueuedCreationBodyIDs.contains(bodyID)
-            if needsCreation {
-                queued.append(.create(try SourcePhysicsBodyCreationCommand(
-                    bodyID: bodyID,
-                    shape: definition.shape,
-                    massProperties: definition.massProperties,
-                    transform: entity.transform,
-                    linearVelocity: entity.motion.linearVelocity,
-                    angularVelocity: entity.motion.angularVelocity,
-                    damping: definition.damping,
-                    motionType: definition.motionType,
-                    materialIndex: definition.materialIndex,
-                    isGravityEnabled: definition.isGravityEnabled,
-                    isCollisionEnabled: definition.isCollisionEnabled,
-                    startsAwake: definition.startsAwake
-                )))
-            }
+            if let creation { queued.append(.create(creation)) }
             queued.append(.mutate(command))
             _ = try netTransport.enqueueCanonicalPhysicsBodyCommands(queued)
-            if needsCreation {
-                canonicalPhysicsQueuedCreationBodyIDs.insert(bodyID)
+            if creation != nil {
+                canonicalPhysicsQueuedCreationBodyIDs.insert(command.bodyID)
             }
         }
+    }
+
+    /// A tool may spawn and immediately constrain a device within one tick.
+    /// Publish its body ahead of the constraint in the same physics FIFO.
+    func prepareConstraintEndpoints(_ ids: [SourcePhysicsBodyID]) throws {
+        try withMutationBoundary {
+            let creations = try ids.compactMap { try pendingPhysicsCreationLocked($0) }
+            guard !creations.isEmpty else { return }
+            _ = try netTransport.enqueueCanonicalPhysicsBodyCommands(creations.map { .create($0) })
+            canonicalPhysicsQueuedCreationBodyIDs.formUnion(creations.map(\.bodyID))
+        }
+    }
+
+    private func pendingPhysicsCreationLocked(_ bodyID: SourcePhysicsBodyID) throws
+        -> SourcePhysicsBodyCreationCommand?
+    {
+        guard let definition = canonicalPhysicsBodyDefinitions[bodyID],
+              let entity = canonicalEntities.snapshot(
+                  for: bodyID.entityIdentity
+              ),
+              entity.kind == .propPhysics,
+              !(entity.moveType == .none && entity.isNotSolid),
+              entity.lifecycle == .spawned || entity.lifecycle == .active
+        else {
+            throw GMLuaSourceRuntimeAdapterError
+                .canonicalPhysicsBodyMissing(bodyID)
+        }
+        guard canonicalPhysicsBodySnapshots[bodyID] == nil,
+              !canonicalPhysicsQueuedCreationBodyIDs.contains(bodyID) else { return nil }
+        return try SourcePhysicsBodyCreationCommand(
+            bodyID: bodyID,
+            shape: definition.shape,
+            massProperties: definition.massProperties,
+            transform: entity.transform,
+            linearVelocity: entity.motion.linearVelocity,
+            angularVelocity: entity.motion.angularVelocity,
+            damping: definition.damping,
+            motionType: definition.motionType,
+            materialIndex: definition.materialIndex,
+            isGravityEnabled: definition.isGravityEnabled,
+            isCollisionEnabled: definition.isCollisionEnabled,
+            startsAwake: definition.startsAwake
+        )
     }
 
     /// Captures the exact authoritative prop set for one solver step.
@@ -1587,6 +1601,7 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
                 // path for arbitrary props lacking their matching PHY.
                 if !SandboxActorClass.isWalkingBody(current.className),
                    current.className != "prop_ragdoll", current.className != "prop_effect",
+                   current.className != "hunter_flechette",
                    case let .valid(asset) = canonicalPropPhysicsAssetResolver(model) {
                     definition = asset.bodyDefinition
                     bounds = asset.collisionProperty

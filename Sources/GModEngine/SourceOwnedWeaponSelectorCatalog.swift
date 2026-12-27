@@ -308,7 +308,10 @@ extension GMLuaRuntime {
     ) throws -> [SourceKeyValuesParser.Entry]? {
         guard SourceCanonicalEntityKind.isStructurallyValidWeaponClassName(className),
               let files = state.virtualFileSystem else { return nil }
-        let path = "scripts/\(className).txt"
+        // The mounted HL2 scripts use both layouts. GMod's SLAM lives
+        // exclusively under scripts/weapons in the packed GAME search path.
+        let direct = "scripts/\(className).txt"
+        let path = files.fileExists(at: direct) ? direct : "scripts/weapons/\(className).txt"
         guard files.fileExists(at: path) else { return nil }
         let bytes = try files.readFile(at: path)
         // KeyValues expands the input into Characters before parsing. Apply

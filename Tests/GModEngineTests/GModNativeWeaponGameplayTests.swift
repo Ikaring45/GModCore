@@ -44,6 +44,108 @@ final class GModNativeWeaponGameplayTests: XCTestCase {
         }
     }
 
+    func testMountedQWeaponStunstickBugbaitAndSLAMWithActorsAndAmmo() throws {
+        let game = try session()
+        defer { _ = try? game.close() }
+        try step(game)
+        try game.serverRuntime.execute("""
+            local p = Player(1)
+            for _,name in ipairs({"weapon_stunstick","weapon_bugbait","weapon_slam"}) do
+                assert(IsValid(p:Give(name)), "missing native weapon " .. name)
+            end
+            """)
+        try step(game)
+        func ammo() throws -> String? {
+            try game.serverRuntime.executeReturningValues("return Player(1):GetAmmoCount('slam')").first?.printable
+        }
+        func models(_ name: String) -> Int {
+            game.clientRuntime.utilities.clientProps.filter { $0.model?.path == "models/weapons/w_\(name).mdl" }.count
+        }
+        XCTAssertEqual(try ammo(), "3")
+        try equip("weapon_stunstick", in: game, pitch: 24)
+        _ = try game.executeClientConsoleCommandLine("gmod_spawnnpc npc_zombie")
+        for _ in 0..<135 { try step(game, pitch: 24) }
+        let zombie = try find("npc_zombie", in: game)
+        let player = try find("player", in: game)
+        let offset = zombie.transform.origin + SourceVector3(0,0,25) - (player.transform.origin + player.viewOffset)
+        let pitch = -atan2(offset.z, sqrt(offset.x*offset.x + offset.y*offset.y)) * 180 / Float.pi
+        let stun = try step(game, .attack, pitch: pitch)
+        XCTAssertEqual(try find("npc_zombie", in: game).combat.health, zombie.combat.health - 40)
+        XCTAssertTrue(stun.dynamics.sandbox.lines.contains { $0.kind == .beam })
+        try game.serverRuntime.execute("""
+            local e = ents.FindByClass("npc_zombie")[1]
+            assert(e.SandboxStaggerUntil > CurTime())
+            e:Remove()
+            """)
+
+        try equip("weapon_bugbait", in: game, pitch: 24)
+        _ = try game.executeClientConsoleCommandLine("gmod_spawnnpc npc_antlion")
+        for _ in 0..<4 { try step(game, pitch: 24) }
+        let recall = try step(game, .attack2, pitch: 24)
+        XCTAssertTrue(recall.dynamics.sandbox.lines.contains { $0.kind == .spore })
+        try game.serverRuntime.execute("assert(ents.FindByClass('npc_antlion')[1].SandboxRecall)")
+        for _ in 0..<48 { try step(game, pitch: 10) }
+        for _ in 0..<15 { try step(game, .attack, pitch: 10) }
+        XCTAssertEqual(game.nativeProjectileCount, 0)
+        try step(game, pitch: 10)
+        XCTAssertEqual(models("bugbait"), 1)
+        var impact = false
+        for _ in 0..<44 {
+            let frame = try step(game, pitch: 10)
+            impact = impact || frame.dynamics.sandbox.lines.contains { $0.kind == .spore }
+        }
+        XCTAssertTrue(impact)
+        XCTAssertEqual(models("bugbait"), 0)
+        try game.serverRuntime.execute("""
+            local e = ents.FindByClass("npc_antlion")[1]
+            assert(e.SandboxBaitGoal and not e.SandboxRecall)
+            e:Remove()
+            """)
+
+        try equip("weapon_slam", in: game)
+        for expected in [2,1] {
+            try step(game, .attack, pitch: -8)
+            XCTAssertEqual(try ammo(), String(expected))
+            for _ in 0..<53 { try step(game) }
+        }
+        XCTAssertEqual(models("slam"), 2)
+        try step(game, .attack2)
+        XCTAssertEqual(models("slam"), 2)
+        var blasted = false
+        for _ in 0..<37 {
+            let frame = try step(game)
+            blasted = blasted || frame.dynamics.sandbox.lines.contains { $0.kind == .explosion }
+        }
+        XCTAssertTrue(blasted)
+        XCTAssertEqual(models("slam"), 0)
+        for _ in 0..<32 { try step(game, .duck, pitch: 89) }
+        try step(game, [.duck, .attack], pitch: 89)
+        XCTAssertEqual(try ammo(), "0")
+        XCTAssertEqual(models("slam"), 1)
+        var armed = false
+        for _ in 0..<145 {
+            let frame = try step(game, .duck, pitch: 89)
+            armed = armed || frame.dynamics.sandbox.lines.contains { $0.kind == .tripwire }
+        }
+        XCTAssertTrue(armed)
+        try step(game, .attack)
+        XCTAssertEqual(try ammo(), "0")
+        XCTAssertEqual(game.nativeProjectileCount, 1)
+        // The player remains on the armed floor beam. Source grants a
+        // one-second grace period after the laser becomes visible.
+        var tripped = false
+        for _ in 0..<68 {
+            let tick = try step(game)
+            if tick.dynamics.sandbox.lines.contains(where: { $0.kind == .explosion }) {
+                tripped = true
+                break
+            }
+        }
+        XCTAssertTrue(tripped)
+        XCTAssertEqual(models("slam"), 0)
+        XCTAssertEqual(game.nativeProjectileCount, 0)
+    }
+
     private func session() throws -> GModPlayableSession {
         guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
             throw XCTSkip("Requires the mounted playable ZIP")

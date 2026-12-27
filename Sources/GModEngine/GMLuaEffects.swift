@@ -23,6 +23,8 @@ public struct GMLuaEffectDataSnapshot: Sendable, Equatable {
     public let normal: GMLuaEffectVector
     public let entityIdentity: SourceCanonicalEntityIdentity?
     public let scale: Double
+    public let magnitude: Double
+    public let radius: Double
     public let attachment: Int32
 
     public init(
@@ -31,6 +33,8 @@ public struct GMLuaEffectDataSnapshot: Sendable, Equatable {
         start: GMLuaEffectVector = GMLuaEffectVector(x: 0, y: 0, z: 0),
         normal: GMLuaEffectVector = GMLuaEffectVector(x: 0, y: 0, z: 0),
         scale: Double = 0,
+        magnitude: Double = 0,
+        radius: Double = 0,
         attachment: Int32 = 0
     ) {
         self.origin = origin
@@ -38,6 +42,8 @@ public struct GMLuaEffectDataSnapshot: Sendable, Equatable {
         self.normal = normal
         self.entityIdentity = entityIdentity
         self.scale = scale
+        self.magnitude = magnitude
+        self.radius = radius
         self.attachment = attachment
     }
 }
@@ -77,6 +83,8 @@ private final class GMLuaEffectDataPayload: @unchecked Sendable {
     private var normalStorage = GMLuaEffectVector(x: 0, y: 0, z: 0)
     private var entityIdentityStorage: SourceCanonicalEntityIdentity?
     private var scaleStorage: Double = 0
+    private var magnitudeStorage: Double = 0
+    private var radiusStorage: Double = 0
     private var attachmentStorage: Int32 = 0
 
     var snapshot: GMLuaEffectDataSnapshot {
@@ -88,6 +96,8 @@ private final class GMLuaEffectDataPayload: @unchecked Sendable {
             start: startStorage,
             normal: normalStorage,
             scale: scaleStorage,
+            magnitude: magnitudeStorage,
+            radius: radiusStorage,
             attachment: attachmentStorage
         )
     }
@@ -119,6 +129,18 @@ private final class GMLuaEffectDataPayload: @unchecked Sendable {
     func setScale(_ value: Double) {
         lock.lock()
         scaleStorage = value
+        lock.unlock()
+    }
+
+    func setMagnitude(_ value: Double) {
+        lock.lock()
+        magnitudeStorage = value
+        lock.unlock()
+    }
+
+    func setRadius(_ value: Double) {
+        lock.lock()
+        radiusStorage = value
         lock.unlock()
     }
 
@@ -387,18 +409,26 @@ public final class GMLuaEffects: @unchecked Sendable {
             }
             return [value]
         }
-        try setMethod("SetScale") { arguments in
-            let receiver = try requiredPayload(arguments.first, function: "CEffectData:SetScale")
-            guard arguments.count > 1, case let .number(value) = arguments[1], value.isFinite else {
-                throw LuaError.runtime("CEffectData:SetScale requires a finite number")
+        func scalar(_ name: String,
+                    read: @escaping @Sendable (GMLuaEffectDataSnapshot) -> Double,
+                    write: @escaping @Sendable (GMLuaEffectDataPayload, Double) -> Void) throws {
+            try setMethod("Set" + name) { arguments in
+                let function = "CEffectData:Set" + name
+                let receiver = try requiredPayload(arguments.first, function: function)
+                guard arguments.count > 1, case let .number(value) = arguments[1], value.isFinite else {
+                    throw LuaError.runtime(function + " requires a finite number")
+                }
+                write(receiver, value)
+                return []
             }
-            receiver.setScale(value)
-            return []
+            try setMethod("Get" + name) { arguments in
+                let receiver = try requiredPayload(arguments.first, function: "CEffectData:Get" + name)
+                return [.number(read(receiver.snapshot))]
+            }
         }
-        try setMethod("GetScale") { arguments in
-            let receiver = try requiredPayload(arguments.first, function: "CEffectData:GetScale")
-            return [.number(receiver.snapshot.scale)]
-        }
+        try scalar("Scale", read: { $0.scale }, write: { $0.setScale($1) })
+        try scalar("Magnitude", read: { $0.magnitude }, write: { $0.setMagnitude($1) })
+        try scalar("Radius", read: { $0.radius }, write: { $0.setRadius($1) })
         try setMethod("SetAttachment") { arguments in
             let receiver = try requiredPayload(
                 arguments.first,
