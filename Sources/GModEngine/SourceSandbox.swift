@@ -113,13 +113,25 @@ public struct SourceSandboxProp: Equatable, Sendable {
 
 public struct SourceSandboxLine: Equatable, Sendable {
     public enum Kind: Equatable, Sendable { case rope, beam, weld, axis, slider, socket }
+    public struct Rope: Equatable, Sendable {
+        /// The interior display samples only. Start and end are the exact
+        /// committed attachments and always live on the enclosing line.
+        public let interior: [SourceVector3]
+        public let width: Float
+        public let material: String
+        public let color: SourceCanonicalRopeColor?
+        public let maximumLength: Float
+        public let isRigid: Bool
+    }
     public let start, end: SourceVector3
     public let kind: Kind
+    public let rope: Rope?
 
-    public init(start: SourceVector3, end: SourceVector3, kind: Kind) {
+    public init(start: SourceVector3, end: SourceVector3, kind: Kind, rope: Rope? = nil) {
         self.start = start
         self.end = end
         self.kind = kind
+        self.rope = rope
     }
 }
 
@@ -129,6 +141,9 @@ public struct SourceSandboxFrame: Equatable, Sendable {
     public var enabled = false
     public var props = [SourceSandboxProp]()
     public var lines = [SourceSandboxLine]()
+    public var decals = [SourcePaintDecalSnapshot]()
+    public var trails = [SourceSpriteTrailSnapshot]()
+    public var effectTextures = [String:SourceToolTexture]()
     public var aimedID, heldID, anchorID: Int?
     public var tool: SourceSandboxTool = .grab
     public var hasBlueprint = false

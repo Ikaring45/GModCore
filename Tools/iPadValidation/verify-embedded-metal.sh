@@ -87,6 +87,8 @@ expected_functions = {
     "padStudioVertexMain",
     "padStudioFragmentMain",
     "padSandboxVertex",
+    "padToolVertex",
+    "padToolFragment",
     "padSandboxFragment",
     "padShadowCutout",
     "padShadowReceiver",

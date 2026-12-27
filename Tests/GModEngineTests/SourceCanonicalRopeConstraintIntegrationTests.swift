@@ -180,11 +180,26 @@ final class SourceCanonicalRopeConstraintIntegrationTests: XCTestCase {
         let removed = try session.runFixedTick()
         XCTAssertEqual(removed.actionFailures, [])
         XCTAssertTrue(removed.propPhysics.lengthConstraints.isEmpty)
+        XCTAssertFalse(removed.dynamics.sandbox.lines.contains { $0.kind == .rope })
         XCTAssertFalse(session.serverToolActionBridge.constraintGraph.hasConstraints(involving: first.identity))
         try executeReportingLuaErrors(session.serverRuntime,
             "assert(not IsValid(ANGULAR_ROPE_CONSTRAINT), 'removed rope Entity still valid after fixed tick')",
             sourceName: "=(finalized rope removal)"
         )
+        try executeReportingLuaErrors(session.serverRuntime, """
+            local a, b = Entity(\(first.identity.entryIndex)), Entity(\(second.identity.entryIndex))
+            local rope = constraint.Rope(a, b, 0, 0, Vector(0, 0, 0), Vector(0, 0, 0),
+                12, 8, 0, 0.05, "Materials/Cable/Cable2.vmt", false, Color(32, 128, 224))
+            assert(IsValid(rope))
+            """, sourceName: "=(slack rope appearance)")
+        let slack = try session.runFixedTick()
+        let appearance = try XCTUnwrap(slack.dynamics.sandbox.lines.first { $0.kind == .rope }?.rope)
+        XCTAssertEqual(appearance.interior.count, 11)
+        XCTAssertEqual(appearance.width, 0.2)
+        XCTAssertEqual(appearance.color, .init(red: 32, green: 128, blue: 224, alpha: 255))
+        XCTAssertEqual(appearance.material, "cable/cable2")
+        XCTAssertEqual(appearance.maximumLength, 20)
+        XCTAssertEqual(slack.propPhysics.lengthConstraints.first?.creation.maximumLength, 20)
     }
 
     private func executeReportingLuaErrors(_ runtime: GMLuaRuntime, _ source: String, sourceName: String) throws {

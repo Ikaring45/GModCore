@@ -707,6 +707,7 @@ public struct GModMetalView:
 
         private struct DynamicEntityRenderPipelines {
             let sandbox, sandboxBeam: MTLRenderPipelineState
+            let toolAlpha, toolModulate, toolAdd: MTLRenderPipelineState
             let studioOpaque, studioAlpha, studioAdditive: MTLRenderPipelineState
             let opaque: DynamicEntityPipelinePair
             let sourceAlpha: DynamicEntityPipelinePair
@@ -1313,6 +1314,8 @@ public struct GModMetalView:
                     let shadowCutout = library.makeFunction(name: "padShadowCutout"),
                     let sandboxVertex = library.makeFunction(name:"padSandboxVertex"),
                     let sandboxFragment = library.makeFunction(name:"padSandboxFragment"),
+                    let toolVertex = library.makeFunction(name:"padToolVertex"),
+                    let toolFragment = library.makeFunction(name:"padToolFragment"),
                     let studioVertex = library.makeFunction(name: "padStudioVertexMain"),
                     let studioFragment = library.makeFunction(name: "padStudioFragmentMain"),
                     let dynamicEntityVertexFunction =
@@ -1638,9 +1641,26 @@ public struct GModMetalView:
                         colorPixelFormat:sceneFormat,depthPixelFormat:depthPixelFormat))
                 }
 
+                func toolPipeline(_ blend: GModMetalDynamicEntityBlendMode, modulate: Bool = false) throws -> MTLRenderPipelineState {
+                    let descriptor = Self.makeDynamicEntityPipelineDescriptor(
+                        vertexFunction: toolVertex, fragmentFunction: toolFragment, blendMode: blend,
+                        colorPixelFormat: sceneFormat, depthPixelFormat: depthPixelFormat)
+                    if modulate {
+                        let color = descriptor.colorAttachments[0]!
+                        color.sourceRGBBlendFactor = .destinationColor
+                        color.destinationRGBBlendFactor = .sourceColor
+                        color.sourceAlphaBlendFactor = .zero
+                        color.destinationAlphaBlendFactor = .one
+                    }
+                    return try device.makeRenderPipelineState(descriptor: descriptor)
+                }
+
                 dynamicEntityPipelines = try DynamicEntityRenderPipelines(
                     sandbox: sandboxPipeline(.opaque),
                     sandboxBeam: sandboxPipeline(.additive),
+                    toolAlpha: toolPipeline(.sourceAlpha),
+                    toolModulate: toolPipeline(.sourceAlpha, modulate: true),
+                    toolAdd: toolPipeline(.additive),
                     studioOpaque: studioPipeline(.opaque),
                     studioAlpha: studioPipeline(.sourceAlpha),
                     studioAdditive: studioPipeline(.additive),
@@ -4889,6 +4909,14 @@ public struct GModMetalView:
                 lastDynamicEntityCheckerRangeCount = 0
             }
 
+            if drawsDynamicEntities {
+                setUniforms(eye: metalCameraEye)
+                drawToolEffects(scene, encoder: encoder, eye: metalCameraEye, device: device,
+                                pipelines: dynamicEntityPipelines, depth: waterDepthState)
+                encoder.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
+                encoder.setDepthStencilState(worldDepthState)
+            }
+
             if drawsDynamicEntities && activeDynamics.sandbox.lines.contains(where: { $0.kind == .beam }) {
                 drawSandboxLines(encoder,eye:metalCameraEye,beam:true,
                                  pipeline:dynamicEntityPipelines.sandboxBeam,depth:waterDepthState)
@@ -5996,6 +6024,112 @@ public struct GModMetalView:
 
         // All procedural stock shares one immutable mesh per catalogue kind.
         // Endpoints, tool state and body poses travel as small inline uniforms.
+        private struct ToolDecalMesh {
+            let texture: SourceToolTexture
+            let buffer: MTLBuffer?
+            let count: Int
+        }
+        private var decalMeshes = [UInt64: ToolDecalMesh]()
+        private var toolImages = [String: (source: SourceToolTexture, texture: MTLTexture, linear: Bool)]()
+
+        private func drawToolEffects(_ world: GModMetalWorldScene, encoder: MTLRenderCommandEncoder,
+                                     eye: SIMD3<Float>, device: MTLDevice,
+                                     pipelines: DynamicEntityRenderPipelines, depth: MTLDepthStencilState) {
+            typealias V = SIMD3<Float>
+            let frame = activeDynamics.sandbox
+            if frame.effectTextures.isEmpty {
+                if !decalMeshes.isEmpty { decalMeshes.removeAll() }
+                if !toolImages.isEmpty { toolImages.removeAll() }
+                return
+            }
+            let live = Set(frame.decals.map(\.id))
+            decalMeshes = decalMeshes.filter { live.contains($0.key) }
+            toolImages = toolImages.filter { frame.effectTextures[$0.key] === $0.value.source }
+            func metal(_ v: SourceVector3) -> V { V(-v.y, v.z, -v.x) }
+            func texture(_ key: String, _ source: SourceToolTexture, linear: Bool) -> MTLTexture? {
+                if let cached = toolImages[key], cached.source === source, cached.linear == linear { return cached.texture }
+                guard let image = RigResource.texture(source.image, srgb: !linear, device: device) else { return nil }
+                toolImages[key] = (source, image, linear)
+                return image
+            }
+            func buffer(_ vertices: [SourceToolVertex]) -> MTLBuffer? {
+                vertices.withUnsafeBytes { bytes in
+                    guard !bytes.isEmpty, let base = bytes.baseAddress else { return nil }
+                    return device.makeBuffer(bytes: base, length: bytes.count, options: .storageModeShared)
+                }
+            }
+            func bind(_ pose: GModMetalDynamicEntityTransform?, _ mode: UInt32) {
+                var transform = DynamicEntityTransformUniforms(
+                    metalXAxis: SIMD4<Float>(pose?.metalXAxis ?? V(1,0,0), 0),
+                    metalYAxis: SIMD4<Float>(pose?.metalYAxis ?? V(0,1,0), 0),
+                    metalZAxis: SIMD4<Float>(pose?.metalZAxis ?? V(0,0,1), 0),
+                    metalTranslation: SIMD4<Float>(pose?.metalTranslation ?? V.zero, 1))
+                encoder.setVertexBytes(&transform, length: MemoryLayout<DynamicEntityTransformUniforms>.stride, index: 2)
+                var flags = mode
+                encoder.setFragmentBytes(&flags, length: MemoryLayout<UInt32>.stride, index: 3)
+            }
+            encoder.setCullMode(.none)
+            encoder.setDepthStencilState(depth)
+            encoder.setDepthBias(-1, slopeScale: -0.8, clamp: 0)
+            var builds = 0
+            for mark in frame.decals {
+                guard let source = frame.effectTextures[mark.material],
+                      let image = texture(mark.material, source, linear: mark.modulate) else { continue }
+                let item = mark.entity.flatMap { id in activeDynamicEntityScene?.instances.first { $0.identity == id } }
+                if mark.entity != nil && item == nil { continue }
+                let pose = item?.metalTransform
+                if decalMeshes[mark.id]?.texture !== source {
+                    guard builds < 4 else { continue }
+                    builds += 1
+                    let center = metal(mark.localPosition)
+                    let normal = metal(mark.localNormal)
+                    let tangent = metal(mark.localTangent)
+                    let mesh: [SourceToolVertex]
+                    if let item {
+                        guard let resource = activeDynamicEntityScene?.resources.first(where: { $0.id == item.resourceID }) else { continue }
+                        mesh = SourceToolGeometry.decal(center:center,normal:normal,tangent:tangent,
+                            size:mark.size,uvMin:mark.uvMin,uvMax:mark.uvMax,depth:4,
+                            indices:resource.indices,vertexCount:resource.vertices.count,
+                            point:{ resource.vertices[$0].metalLocalPosition })
+                    } else {
+                        mesh = SourceToolGeometry.decal(center:center,normal:normal,tangent:tangent,
+                            size:mark.size,uvMin:mark.uvMin,uvMax:mark.uvMax,depth:1.5,
+                            indices:world.indices,vertexCount:world.metalPositions.count,
+                            point:{ world.metalPositions[$0] })
+                    }
+                    let uploaded = buffer(mesh)
+                    if !mesh.isEmpty && uploaded == nil { continue }
+                    decalMeshes[mark.id] = ToolDecalMesh(texture:source,buffer:uploaded,count:mesh.count)
+                }
+                guard let mesh = decalMeshes[mark.id], let vertices = mesh.buffer else { continue }
+                bind(pose, mark.modulate ? 1 : 0)
+                encoder.setRenderPipelineState(mark.modulate ? pipelines.toolModulate : pipelines.toolAlpha)
+                encoder.setVertexBuffer(vertices,offset:0,index:0)
+                encoder.setFragmentTexture(image,index:0)
+                encoder.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:mesh.count)
+            }
+            encoder.setDepthBias(0,slopeScale:0,clamp:0)
+            bind(nil,2)
+            func strip(_ points: [SourceToolVertex], material: String, source: SourceToolTexture, additive: Bool) {
+                guard points.count >= 4, let vertices = buffer(points),
+                      let image = texture(material, source, linear:false) else { return }
+                encoder.setRenderPipelineState(additive || source.additive ? pipelines.toolAdd : pipelines.toolAlpha)
+                encoder.setVertexBuffer(vertices,offset:0,index:0)
+                encoder.setFragmentTexture(image,index:0)
+                encoder.drawPrimitives(type:.triangleStrip,vertexStart:0,vertexCount:points.count)
+            }
+            for line in frame.lines {
+                guard let rope = line.rope, let source = frame.effectTextures[rope.material] else { continue }
+                strip(SourceToolGeometry.cable(line,eye:eye,textureHeight:source.image.height),
+                      material:rope.material,source:source,additive:false)
+            }
+            for trail in frame.trails {
+                guard let source = frame.effectTextures[trail.material] else { continue }
+                strip(SourceToolGeometry.ribbon(trail,eye:eye), material:trail.material,source:source,additive:trail.additive)
+            }
+            encoder.setFragmentTexture(nil,index:0)
+        }
+
         private struct SandboxGeometry {
             let buffer: MTLBuffer
             let count: Int
@@ -6097,29 +6231,60 @@ public struct GModMetalView:
             encoder.setDepthStencilState(depth)
             encoder.setRenderPipelineState(pipeline)
             for line in activeDynamics.sandbox.lines where (line.kind == .beam) == beam {
+                // Textured ropes use the camera-facing strip pass.
+                if let rope = line.rope, activeDynamics.sandbox.effectTextures[rope.material] != nil {
+                    continue
+                }
                 let a = metal(line.start), b = metal(line.end), axis = b-a
                 let length = simd_length(axis)
                 guard length.isFinite else { continue }
-                let color: SIMD4<Float>
+                var color: SIMD4<Float>
                 switch line.kind {
-                case .rope: color = .init(0.93,0.67,0.36,1)
+                case .rope:
+                    color = line.rope?.material.hasPrefix("cable/cable") == true
+                        ? .init(0.25,0.26,0.27,1) : .init(0.93,0.67,0.36,1)
+                    if let tint = line.rope?.color {
+                        color *= SIMD4<Float>(Float(tint.red),Float(tint.green),Float(tint.blue),Float(tint.alpha)) / 255
+                    }
                 case .beam: color = .init(0.13,0.83,1,1)
                 case .weld: color = .init(1,0.56,0.17,1)
                 case .axis: color = .init(0.38,0.95,0.66,1)
                 case .slider: color = .init(0.25,0.76,1,1)
                 case .socket: color = .init(0.81,0.46,1,1)
                 }
-                bindSandbox(encoder,eye:eye,color:color,length:line.kind == .rope ? length : 0)
-                if length > 0.001 {
-                    let dir = axis/length
+                let radius: Float = beam ? 1.2 : (line.kind == .rope ? (line.rope?.width ?? 0.88) * 0.5 : 0.22)
+                var transported: V?
+                func span(_ from: V, _ to: V) {
+                    let delta = to-from
+                    let distance = simd_length(delta)
+                    guard distance.isFinite, distance > 0.001 else { return }
+                    bindSandbox(encoder,eye:eye,color:color,length:line.kind == .rope ? distance : 0)
+                    let dir = delta/distance
                     let reference = abs(dir.y) > 0.95 ? V(0,0,1) : V(0,1,0)
-                    var side = simd_cross(dir,beam ? eye-a : reference)
+                    var side = simd_cross(dir,beam ? eye-from : reference)
+                    if let previous = transported { side = previous - dir * simd_dot(dir, previous) }
                     if simd_length_squared(side) < 1e-8 { side = simd_cross(dir,reference) }
                     side = simd_normalize(side)
-                    let radius: Float = beam ? 1.2 : (line.kind == .rope ? 0.44 : 0.22)
-                    let model = transform(a,side*radius,axis,simd_cross(side,dir)*radius)
+                    let normal = simd_cross(side,dir)
+                    let model = transform(from,side*radius,delta,normal*radius)
                     sandboxMeshes[beam ? .ribbon : .cable]?.draw(model,encoder:encoder)
+                    // Carry the three-strand braid's terminal phase across
+                    // bends instead of restarting the pattern at every node.
+                    if line.kind == .rope {
+                        let turn = -distance * 4.9 / 3
+                        transported = side * cos(turn) + normal * sin(turn)
+                    }
                 }
+                var start = a
+                if let rope = line.rope {
+                    for p in rope.interior {
+                        let end = metal(p)
+                        span(start, end)
+                        start = end
+                    }
+                }
+                span(start, b)
+                bindSandbox(encoder,eye:eye,color:color)
                 // Keep coincident joint anchors visible even for a zero-length link.
                 let r: Float = beam ? 0.7 : 0.95
                 func pin(_ p: V) {
@@ -8996,6 +9161,43 @@ public struct GModMetalView:
             float3 worldPosition, normal, modelPosition;
             float4 surface;
         };
+
+        struct PADToolPoint { float4 position; float4 uv; float4 color; };
+        struct PADToolVarying {
+            float4 position [[position]];
+            float3 worldPosition;
+            float2 uv;
+            float4 color;
+        };
+        vertex PADToolVarying padToolVertex(
+            const device PADToolPoint *src [[buffer(0)]],
+            constant WorldUniforms &uniforms [[buffer(1)]],
+            constant DynamicEntityTransform &model [[buffer(2)]], uint index [[vertex_id]])
+        {
+            PADToolPoint v = src[index];
+            PADToolVarying o;
+            o.worldPosition = model.metalTranslation.xyz + model.metalXAxis.xyz * v.position.x
+                + model.metalYAxis.xyz * v.position.y + model.metalZAxis.xyz * v.position.z;
+            o.position = uniforms.viewProjection * float4(o.worldPosition,1.0f);
+            o.uv = v.uv.xy;
+            o.color = v.color;
+            return o;
+        }
+        fragment float4 padToolFragment(PADToolVarying v [[stage_in]],
+            constant WorldUniforms &uniforms [[buffer(1)]], constant uint &mode [[buffer(3)]],
+            texture2d<float> image [[texture(0)]])
+        {
+            WorldVertexOutput input = {};
+            input.position = v.position;
+            input.worldPosition = v.worldPosition;
+            gmodApplyWorldClip(input, uniforms);
+            constexpr sampler repeatV(coord::normalized, s_address::clamp_to_edge, t_address::repeat, filter::linear);
+            constexpr sampler clamped(coord::normalized, address::clamp_to_edge, filter::linear);
+            float4 texel = mode == 2 ? image.sample(repeatV, v.uv) : image.sample(clamped, v.uv);
+            float fade = 1.0f - gmodWorldFogFactor(input, uniforms);
+            if (mode == 1) return float4(mix(float3(0.5f), texel.rgb, fade), 1.0f);
+            return float4(texel.rgb * gmodDecodeDisplaySRGB(v.color.rgb), texel.a * v.color.a * fade);
+        }
 
         vertex PADSandboxVarying padSandboxVertex(
             const device PADSandboxVertex *src [[buffer(0)]],

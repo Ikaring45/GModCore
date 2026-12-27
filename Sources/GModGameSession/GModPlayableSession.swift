@@ -516,6 +516,11 @@ public final class GModPlayableSession {
         SourceCanonicalNoCollideConstraintGLuaBridge
     public let serverDuplicatorBridge: SourceCanonicalDuplicatorGLuaBridge
 
+    private let paint = SourcePaintDecalStore()
+    private let trailRegistry: SourceSpriteTrailRegistry
+    private var toolTextures = [String:SourceToolTexture]()
+    private var missingToolTextures = Set<String>()
+
     let serverFileSystem: GMLuaMountedFileSystem
     let clientFileSystem: GMLuaMountedFileSystem
     private let worldWalkSolver: SourceWorldWalkSolver
@@ -1532,6 +1537,8 @@ public final class GModPlayableSession {
                     host: sourceAdapter,
                     constraintSource: toolConstraintGraph
                 )
+            let loadedTrails = try SourceSpriteTrailRegistry.install(in: server)
+            try paint.install(in: server)
             try SourceCanonicalPhysgunWeaponDefinition.install(
                 into: server,
                 host: sourceAdapter
@@ -1627,6 +1634,7 @@ public final class GModPlayableSession {
             reportProgress(.init(stage: .startingClientLua))
 
             try client.loadFile("lua/includes/init.lua")
+            try paint.install(in: client)
             try SourceCanonicalPhysgunWeaponDefinition.install(into: client)
             try SourceCanonicalWeaponCombatBridge
                 .installPlayerFlashlightMethods(into: client)
@@ -1692,6 +1700,7 @@ public final class GModPlayableSession {
             self.initialSpawnFailure = spawnFailure
             self.configuration = configuration
             construction = GModSandboxTools(configuration)
+            trailRegistry = loadedTrails
             serverRuntime = server
             clientRuntime = client
             sharedSession = session
@@ -2235,7 +2244,11 @@ public final class GModPlayableSession {
             frame.sandbox = construction.snapshot(self, walk: movement.state, world: projectorWorld,
                                                   physics: propPhysics, piloting: piloting)
         }
-        frame.sandbox.lines += serverRopeConstraintBridge.renderLines(in: propPhysics)
+        frame.sandbox.lines += serverRopeConstraintBridge.renderLines(in: propPhysics, world: projectorWorld)
+        frame.sandbox.decals = paint.snapshots(entities: sourceAdapter.canonicalEntitySnapshots)
+        let seconds = Double(propPhysics.simulationTick) * Double(SourceGlobalVars.intervalPerTick)
+        frame.sandbox.trails = trailRegistry.sample(time: seconds)
+        collectToolTextures(into: &frame.sandbox)
         frame.brushes = brushController.frame
         frame.projectors = projectors.active
         let camera = try chaseCamera(frame)
@@ -2503,6 +2516,9 @@ public final class GModPlayableSession {
         flashlightCookie = nil
         studioReflections = nil
         studioModelRepository?.removeAllCachedAssets()
+        paint.clear()
+        toolTextures.removeAll()
+        missingToolTextures.removeAll()
         try sourceAdapter.close()
         let clientReport = clientRuntime.close()
         let serverReport = serverRuntime.close()
@@ -2949,5 +2965,43 @@ private struct SourceEntityLumpParser {
         while index < source.endIndex, source[index].isWhitespace {
             source.formIndex(after: &index)
         }
+    }
+}
+
+
+extension GModPlayableSession {
+    /// Resolve on the fixed-tick lane, never from the Metal encoder. Retain
+    /// shared decoded images only while their effect is alive.
+    private func collectToolTextures(into frame: inout SourceSandboxFrame) {
+        let paths = frame.decals.map(\.material) + frame.trails.map(\.material) +
+            frame.lines.compactMap { $0.rope?.material }
+        let wanted = Set(paths)
+        toolTextures = toolTextures.filter { wanted.contains($0.key) }
+        missingToolTextures.formIntersection(wanted)
+        var remaining = 32 * 1024 * 1024
+        for texture in toolTextures.values { remaining -= texture.image.rgbaBytes.count }
+        var newMaterials = 0
+        for path in paths where toolTextures[path] == nil && !missingToolTextures.contains(path) {
+            guard toolTextures.count < 64, newMaterials < 4 else { break }
+            newMaterials += 1
+            guard let result = try? clientMaterialResolver.resolve(named: path),
+                  let image = result.mipImages.first, image.rgbaBytes.count <= remaining else {
+                missingToolTextures.insert(path)
+                continue
+            }
+            var additive = false
+            if let data = try? clientFileSystem.readFile(at: "materials/" + path + ".vmt", maximumBytes: 256 * 1024),
+               data.count <= 256 * 1024, let text = String(data: data, encoding: .utf8) {
+                var parser = SourceKeyValuesParser(source:text)
+                if let root = try? parser.parse().first, case let .object(entries) = root.value {
+                    for entry in entries where entry.key.lowercased() == "$additive" {
+                        if case let .string(flag) = entry.value { additive = flag == "1" }
+                    }
+                }
+            }
+            remaining -= image.rgbaBytes.count
+            toolTextures[path] = SourceToolTexture(image:image, additive:additive)
+        }
+        frame.effectTextures = toolTextures
     }
 }

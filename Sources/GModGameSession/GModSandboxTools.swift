@@ -581,7 +581,9 @@ final class GModSandboxTools {
                 line(v,pb,.rope)
             } else {
                 switch link.tool {
-                case .rope: line(pa,pb,.rope)
+                // Both construction and the toolgun create constraint.Rope.
+                // The rope bridge projects that live controller once per tick.
+                case .rope: continue
                 case .axis: line(pa-V(0,0,6),pa+V(0,0,6),.axis)
                 case .slider: line(pa,pb,.slider)
                 case .weld: line(pa,pb,.weld)

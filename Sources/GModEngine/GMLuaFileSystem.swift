@@ -611,7 +611,7 @@ public final class GMLuaMountedFileSystem: LuaVirtualFileSystem, @unchecked Send
         try readFile(at: path, maximumBytes: maximumReadBytes)
     }
 
-    func readFile(at path: String, maximumBytes: Int) throws -> Data {
+    public func readFile(at path: String, maximumBytes: Int) throws -> Data {
         if let (source, relative) = addonMounts?.readRoute(path) {
             return try source.readFile(at: relative, maximumBytes: min(maximumBytes, maximumReadBytes))
         }

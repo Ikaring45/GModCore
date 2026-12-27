@@ -303,6 +303,9 @@ public final class SourceCanonicalRopeConstraintGLuaBridge:
 {
     public let store: SourceCanonicalRopeConstraintStore
 
+    private let renderLock = NSLock()
+    private var cables: [SourcePhysicsConstraintID: SourceRopeVisual] = [:]
+
     private let state: LuaState
     private let registry: GMLuaEntityRegistry
     private let entityHost: SourceCanonicalRopeWeakEntityHost
@@ -995,10 +998,21 @@ extension SourceCanonicalRopeConstraintGLuaBridge {
     /// Project the committed physical span for the Metal cable pass. Resolve
     /// the original click order, even when the solver exchanged endpoints to
     /// make the BSP the reference. No synthetic keyframe_rope is registered.
-    public func renderLines(in physics: SourceCanonicalPropPhysicsStepSnapshot) -> [SourceSandboxLine] {
-        guard !physics.lengthConstraints.isEmpty else { return [] }
+    public func renderLines(
+        in physics: SourceCanonicalPropPhysicsStepSnapshot,
+        world: (any SourceWorldWalkCollisionProvider)? = nil
+    ) -> [SourceSandboxLine] {
+        renderLock.lock()
+        defer { renderLock.unlock() }
+        guard !physics.lengthConstraints.isEmpty else {
+            cables.removeAll()
+            return []
+        }
         let bindings = store.bindings
-        guard !bindings.isEmpty else { return [] }
+        guard !bindings.isEmpty else {
+            cables.removeAll()
+            return []
+        }
         let active = Set(physics.lengthConstraints.map(\.constraintID))
         let poses = Dictionary(uniqueKeysWithValues: physics.bodies.map { ($0.bodyID, $0.transform) })
         func position(_ endpoint: SourceCanonicalRopePhysicsEndpoint) -> SourceVector3? {
@@ -1007,13 +1021,36 @@ extension SourceCanonicalRopeConstraintGLuaBridge {
             case .dynamicBody: return poses[endpoint.bodyID]?.transformPointFromLocal(endpoint.localAnchor)
             }
         }
-        return bindings.compactMap { binding in
+        // C_RopeKeyframe bounds its draw cache to 128. Bound the total BSP
+        // hull queries too, including when many ropes hit a wall together.
+        var remainingTraces = 192
+        var lines = [SourceSandboxLine]()
+        var next = [SourcePhysicsConstraintID: SourceRopeVisual]()
+        for binding in bindings {
+            if lines.count == 128 { break }
             let request = binding.request
-            guard request.width > 0, active.contains(request.constraintID),
+            guard request.width > 0, request.color?.alpha != 0, active.contains(request.constraintID),
                   let start = position(request.first), let end = position(request.second),
-                  (end - start).lengthSquared.isFinite else { return nil }
-            return SourceSandboxLine(start: start, end: end, kind: .rope)
+                  (end - start).lengthSquared.isFinite else { continue }
+            var cable = cables.removeValue(forKey: request.constraintID) ?? SourceRopeVisual()
+            let samples = cable.interior(
+                start: start, end: end, length: request.maximumLength, rigid: request.isRigid,
+                tick: physics.simulationTick, world: world, remainingTraces: &remainingTraces
+            )
+            if !samples.isEmpty { next[request.constraintID] = cable }
+            let raw = request.material.bytes.count <= 260 ? request.material.utf8String : nil
+            var material = (try? SourceLogicalPath.normalize(raw ?? "", allowEmpty: false))?.lowercased() ?? ""
+            if material.hasPrefix("materials/") { material.removeFirst("materials/".count) }
+            if material.hasSuffix(".vmt") { material.removeLast(4) }
+            let appearance = SourceSandboxLine.Rope(
+                interior: samples, width: min(100, max(0.2, request.width)),
+                material: material.isEmpty ? "cable/rope" : material, color: request.color,
+                maximumLength: request.maximumLength, isRigid: request.isRigid
+            )
+            lines.append(.init(start: start, end: end, kind: .rope, rope: appearance))
         }
+        cables = next
+        return lines
     }
 }
 

@@ -2200,7 +2200,9 @@ private struct GModConstructionControls: View {
                         tool("slider", japanese ? "スライダー" : "Slider")
                         tool("axis", japanese ? "回転軸 · \(alt) を2回" : "Axis · \(alt) twice")
                         tool("remover", japanese ? "削除" : "Remover")
-                        Menu(japanese ? "色と材質" : "Colour & Materials") {
+                        Menu(japanese ? "色・材質・エフェクト" : "Colour, Materials & Effects") {
+                            tool("paint", japanese ? "ペイント" : "Paint")
+                            tool("trails", japanese ? "トレイル" : "Trails")
                             tool("colour", japanese ? "色" : "Colour")
                             tool("material", japanese ? "材質" : "Material")
                             tool("physprop", japanese ? "物理特性" : "Physical Properties")
