@@ -435,6 +435,9 @@ public final class GMLuaRuntime {
                 realm: realm,
                 initialConfiguration: engineConfiguration
             )
+            if realm != .server, let engineRegistry, let timerScheduler {
+                try GMLuaWorkshop.install(into: state, engine: engineRegistry, timers: timerScheduler)
+            }
             resourceRegistry = try GMLuaResources.install(
                 into: state,
                 typeSystem: installedTypeSystem,
@@ -698,6 +701,8 @@ public final class GMLuaRuntime {
         do {
             try GMLuaBitLibrary.install(into: state)
             try GMLuaCompression.install(into: state)
+            try GMLuaBinaryUtilities.install(into: state)
+            try GMLuaJSONUtilities.install(into: state, typeSystem: typeSystem)
             try state.execute(
                 #"""
             package.path = "lua/includes/modules/?.lua;lua/?.lua;lua/?/init.lua;" .. package.path

@@ -7,7 +7,9 @@ final class SourceWorkshopTests: XCTestCase {
                           visible: Int = 0, id: String = "1234") throws -> SourceWorkshopItem {
         let item: [String:Any] = [
             "publishedfileid":id,"result":1,"file_size":String(size),"file_url":url,
-            "consumer_app_id":app,"title":"Fixture","visibility":visible,"time_updated":4567
+            "consumer_app_id":app,"title":"Fixture","visibility":visible,"time_updated":4567,
+            "description":String(repeating:"A",count:311),"tags":[["tag":"Build"],["tag":"Fun"]],
+            "creator":"421","time_created":901
         ]
         let data = try JSONSerialization.data(withJSONObject:["response":["publishedfiledetails":[item]]])
         return try SourceWorkshop.decodeDetails(data,id:1234)
@@ -57,11 +59,46 @@ final class SourceWorkshopTests: XCTestCase {
         var bytes = try Data(contentsOf:file)
         let plain = try response(url,bytes.count)
         XCTAssertNoThrow(try SourceWorkshop.save(bytes,item:plain,in:root))
+        let beforeDamage = try FileManager.default.contentsOfDirectory(atPath:root.path).sorted()
         bytes[bytes.count-10] ^= 1
         XCTAssertThrowsError(try SourceWorkshop.save(bytes,item:plain,in:root))
         XCTAssertThrowsError(try SourceWorkshop.save(encoded.dropLast(),item:item,in:root))
         XCTAssertThrowsError(try SourceWorkshop.save(encoded,item:response("",encoded.count),in:root))
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath:root.path).count,3)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath:root.path).sorted(),beforeDamage)
+        let config = GMLuaEngineConfiguration(games:[],addons:addon.addons,
+                                                isPlayingDemo:false,isRecordingDemo:false)
+        for realm in [GMLuaRealm.client, .menu] {
+            let runtime = GMLuaRuntime(realm:realm,logger:{ _ in },engineConfiguration:config)
+            try runtime.execute("""
+                assert(steamworks.ShouldMountAddon('1234'))
+                assert(not steamworks.ShouldMountAddon(1235))
+                assert(not pcall(steamworks.FileInfo, '1234', true))
+                local counter = 0
+                steamworks.FileInfo(1234, function(t)
+                    assert(t.id == 1234 and t.title == 'Fixture' and t.installed and not t.disabled)
+                    assert(t.owner == 421 and t.created == 901 and t.updated == 4567 and t.size == \(encoded.count))
+                    assert(#t.description == 255 and t.tags == 'Build,Fun')
+                    t.title = 'changed'
+                    counter = counter + 1
+                end)
+                steamworks.FileInfo("1234", function(t)
+                    assert(#t.description == 311 and t.title == 'Fixture')
+                    counter = counter + 1
+                end, true)
+                steamworks.FileInfo("9999", function(t)
+                    assert(t == nil)
+                    counter = counter + 1
+                end)
+                function readCounter() return counter end
+                assert(readCounter() == 0)
+                collectgarbage('collect')
+                """)
+            let timers = try XCTUnwrap(runtime.timerScheduler)
+            XCTAssertEqual(try timers.advance(by:0.02),[])
+            try runtime.execute("assert(readCounter() == 3)")
+        }
+        let server = GMLuaRuntime(realm:.server,logger:{ _ in },engineConfiguration:config)
+        try server.execute("assert(steamworks == nil)")
     }
 }
 

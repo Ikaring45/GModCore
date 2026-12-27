@@ -270,7 +270,7 @@ public final class GMLuaAddonMounts: SourceFileProvider, Sendable {
                                workshopID: "", size: 0, updated: 0))
             return true
         }
-        func mountArchive(_ encoded: Data, name: String) throws {
+        func mountArchive(_ encoded: Data, name: String, item: SourceWorkshopItem? = nil) throws {
             let data = try SourceWorkshop.unpack(encoded,limit:remaining)
             guard data.count <= remaining else { throw GMLuaGMAArchive.Failure.limit }
             remaining -= data.count
@@ -284,7 +284,7 @@ public final class GMLuaAddonMounts: SourceFileProvider, Sendable {
             mounts.append(try .init(name: path, writable: false, fileSystem: archive))
             found.append(.init(downloaded: true, models: archive.modelCount, title: archive.title,
                                file: path, mounted: true, workshopID: UInt64(stem) == nil ? "" : String(stem),
-                               size: data.count, updated: archive.updated))
+                               size: data.count, updated: archive.updated, workshopItem: item))
         }
         func scan(_ source: any LuaVirtualFileSystem, root: String) throws {
             let list = try source.listDirectory(at: root)
@@ -324,7 +324,7 @@ public final class GMLuaAddonMounts: SourceFileProvider, Sendable {
                 try file.seek(toOffset: 0)
                 let data = try file.read(upToCount: Int(length)) ?? Data()
                 guard data.count == length else { throw GMLuaGMAArchive.Failure.truncated }
-                try mountArchive(data, name: name)
+                try mountArchive(data, name: name, item: SourceWorkshop.selectedItem(for:url))
             }
             guard !found.isEmpty else { throw GMLuaAddonError.invalidSelection(name) }
         }

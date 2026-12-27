@@ -77,6 +77,7 @@ public struct GMLuaMountedAddon: Sendable, Equatable {
     public let workshopID: String
     public let size: Int
     public let updated: Int
+    let workshopItem: SourceWorkshopItem?
 
     public init(
         downloaded: Bool,
@@ -86,7 +87,8 @@ public struct GMLuaMountedAddon: Sendable, Equatable {
         mounted: Bool,
         workshopID: String,
         size: Int,
-        updated: Int
+        updated: Int,
+        workshopItem: SourceWorkshopItem? = nil
     ) {
         self.downloaded = downloaded
         self.models = models
@@ -96,6 +98,7 @@ public struct GMLuaMountedAddon: Sendable, Equatable {
         self.workshopID = workshopID
         self.size = size
         self.updated = updated
+        self.workshopItem = workshopItem
     }
 }
 

@@ -71,7 +71,13 @@ Home → アドオン → Steam Workshop に公開アイテムの URL または 
 Home 右上の「アドオン」から展開済みのアドオン、複数のアドオンを入れたフォルダ、または単独の `.gma` を選択します。選択後に「アドオンを有効にする」をオンにし、マップを開始します。次の起動では信頼できるものだけを有効にしてください。アドオンの Lua が実行されます。選択したフォルダの中身はアプリが読み取り専用でマウントします。
 
 - 物理形状から `PhysObj:GetMesh()`、`GetMeshConvexes()`、`GetVolume()`、`GetSurfaceArea()` を使えます。アドオン名を指定したファイル検索にも対応しました。
-- `util.Decal`、`util.DecalMaterial`、`Entity:RemoveAllDecals`、`util.SpriteTrail`、`util.Compress` と `util.Decompress` を実装しました。モデルの取り付け位置には静止姿勢を使います。アニメーション中のボーン追従、すべてのマテリアル表現、すべての GLua API、ネイティブ拡張やマルチプレイの完全互換は未達です。アドオンの取得成功だけでは Lua の動作は保証できません。
+### GLua と描画の範囲
+
+`util.Decal`、`util.DecalMaterial`、`Entity:RemoveAllDecals`、`util.SpriteTrail`、`util.Compress` と `util.Decompress` を実装しました。JSON と Lua テーブルの相互変換、Base64、CRC にも対応しました。JSON の入出力は 8 MiB までです。
+
+CLIENT / MENU の `steamworks.ShouldMountAddon` と `steamworks.FileInfo` は選択してマウントしたアドオンの情報を使います。アプリが直接取得したファイルでは Steam の公開メタデータも参照します。未登録の ID はコールバックに `nil` を返します。Lua からの任意 ID のネットワーク照会や購読処理は行いません。
+
+モデルの取り付け位置には静止姿勢を使います。アニメーション中のボーン追従、すべてのマテリアル表現、すべての GLua API、ネイティブ拡張やマルチプレイの完全互換は未達です。アドオンの取得成功だけでは Lua の動作は保証できません。
 
 [0.1.84 の変更](RELEASE_NOTES_0.1.84.md) ・ [0.1.83 の変更](RELEASE_NOTES_0.1.83.md) ・ [0.1.82 の Lua とプレイ操作](RELEASE_NOTES_0.1.82.md) ・ [Source との比較](Docs/SourceParity.md)
 

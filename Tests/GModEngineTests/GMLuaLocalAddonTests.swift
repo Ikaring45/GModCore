@@ -146,6 +146,12 @@ final class GMLuaLocalAddonTests: XCTestCase {
             try runtime.execute("""
                 assert(PAD_ADDON_RUNS == 1, 'runs '..tostring(PAD_ADDON_RUNS))
                 local addon = engine.GetAddons()[1]
+                local json = util.TableToJSON({ title = addon.title, point = Vector(4, 2, 1) })
+                local wire = util.Base64Encode(util.Compress(json), true)
+                local restored = util.Decompress(util.Base64Decode(wire), 4096)
+                assert(restored == json and util.CRC(restored) == util.CRC(json))
+                local decoded = util.JSONToTable(restored)
+                assert(decoded.title == addon.title and isvector(decoded.point) and decoded.point.x == 4)
                 assert(addon.mounted and addon.title == "Local probe" and addon.models == \(pack == nil ? 1 : 2))
                 assert(file.Read("models/probe.phy", "GAME") == "probe")
                 local files, folders = file.Find("models/*", addon.title)

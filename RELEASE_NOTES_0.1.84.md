@@ -15,4 +15,8 @@ Home → アドオン → Steam Workshop に公開アイテムの URL または 
 
 ### GLua と描画の範囲
 
-`util.Decal`、`util.DecalMaterial`、`Entity:RemoveAllDecals`、`util.SpriteTrail`、`util.Compress` と `util.Decompress` を実装しました。モデルの取り付け位置には静止姿勢を使います。アニメーション中のボーン追従、すべてのマテリアル表現、すべての GLua API、ネイティブ拡張やマルチプレイの完全互換は未達です。アドオンの取得成功だけでは Lua の動作は保証できません。
+`util.Decal`、`util.DecalMaterial`、`Entity:RemoveAllDecals`、`util.SpriteTrail`、`util.Compress` と `util.Decompress` を実装しました。JSON と Lua テーブルの相互変換、Base64、CRC にも対応しました。JSON の入出力は 8 MiB までです。
+
+CLIENT / MENU の `steamworks.ShouldMountAddon` と `steamworks.FileInfo` は選択してマウントしたアドオンの情報を使います。アプリが直接取得したファイルでは Steam の公開メタデータも参照します。未登録の ID はコールバックに `nil` を返します。Lua からの任意 ID のネットワーク照会や購読処理は行いません。
+
+モデルの取り付け位置には静止姿勢を使います。アニメーション中のボーン追従、すべてのマテリアル表現、すべての GLua API、ネイティブ拡張やマルチプレイの完全互換は未達です。アドオンの取得成功だけでは Lua の動作は保証できません。

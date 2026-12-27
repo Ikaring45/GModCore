@@ -18,6 +18,7 @@ enum GMLuaCompression {
             guard case let .string(input)? = arguments.first else {
                 throw LuaError.runtime("bad argument #1 to 'util.Compress' (string expected)")
             }
+            if input.isEmpty { return [.string("")] }
             guard input.bytes.count <= maximumBytes else { return [.nilValue] }
             var encoder = Encoder()
             return [.string(LuaString(bytes: encoder.encode(input.bytes)))]
@@ -35,6 +36,7 @@ enum GMLuaCompression {
                 }
                 limit = Int(min(value, Double(maximumBytes)))
             }
+            if input.isEmpty { return [.string("")] }
             guard let data = try? SourceWorkshopLZMA.decode(Data(input.bytes), limit: limit) else {
                 return [.nilValue]
             }

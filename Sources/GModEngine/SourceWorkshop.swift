@@ -15,11 +15,37 @@ public struct SourceWorkshopItem: Sendable, Equatable {
     public let size: Int?
     public let updated: UInt64
     let contentURL: URL?
+    let description: String?
+    let tags: String?
+    let previewURL: String?
+    let numericFields: [String:UInt64]
     public var direct: Bool { contentURL != nil }
     public var page: URL { URL(string:"https://steamcommunity.com/sharedfiles/filedetails/?id=\(id)")! }
 }
 
+/// Associate public metadata with the exact file returned to the picker.
+/// No background requests from mounted Lua, and no metadata for other files
+/// that happen to end in the same Workshop ID.
+private final class WorkshopSelections: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recent: [(URL, SourceWorkshopItem)] = []
+    func insert(_ item: SourceWorkshopItem, for url: URL) {
+        lock.lock()
+        defer { lock.unlock() }
+        if recent.count == 32 { recent.removeFirst() }
+        recent.append((url.standardizedFileURL,item))
+    }
+    func item(for url: URL) -> SourceWorkshopItem? {
+        lock.lock()
+        defer { lock.unlock() }
+        return recent.last { $0.0 == url.standardizedFileURL }?.1
+    }
+}
+
 public enum SourceWorkshop {
+    private static let selections = WorkshopSelections()
+    static func selectedItem(for url: URL) -> SourceWorkshopItem? { selections.item(for: url) }
+
     public static let limit = 256 * 1024 * 1024
     private static let details = URL(string:"https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/")!
 
@@ -74,7 +100,19 @@ public enum SourceWorkshop {
         if let size, size > limit { throw SourceWorkshopError.tooLarge }
         let url = contentURL(item["file_url"] as? String ?? "")
         let title = String((item["title"] as? String ?? String(id)).prefix(256))
-        return SourceWorkshopItem(id:id,title:title,size:size,updated:uint(item["time_updated"]) ?? 0,contentURL:url)
+        let description = (item["description"] as? String).map { String($0.prefix(16_384)) }
+        let tags = (item["tags"] as? [[String:Any]])?.prefix(128).compactMap { entry in
+            (entry["tag"] as? String).map { String($0.prefix(128)) }
+        }.joined(separator:",")
+        var numericFields: [String:UInt64] = [:]
+        for (to,from) in [("created","time_created"),("owner","creator"),("fileid","hcontent_file"),
+                          ("previewid","hcontent_preview"),("previewsize","preview_file_size")] {
+            numericFields[to] = uint(item[from])
+        }
+        return SourceWorkshopItem(id:id,title:title,size:size,updated:uint(item["time_updated"]) ?? 0,
+                                  contentURL:url,description:description,tags:tags,
+                                  previewURL:(item["preview_url"] as? String).map { String($0.prefix(2048)) },
+                                  numericFields:numericFields)
     }
 
     public static func lookup(_ input: String) async throws -> SourceWorkshopItem {
@@ -112,6 +150,7 @@ public enum SourceWorkshop {
         try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
         let file = folder.appendingPathComponent("\(UUID().uuidString)_\(item.id).gma")
         try raw.write(to:file,options:.atomic)
+        selections.insert(item, for:file)
         return file
     }
 

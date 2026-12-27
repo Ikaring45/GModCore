@@ -31,7 +31,7 @@ final class GMLuaCompressionTests: XCTestCase {
         }
     }
 
-    func testImportedUnknownSizeAndNoMarkerKnownSizeEncoding() throws {
+    func testImportedUnknownSizeAndEmptyStringBindings() throws {
         let runtime = GMLuaRuntime(realm: .server, logger: { _ in })
         defer { _ = runtime.close() }
         let fixture = try XCTUnwrap(Data(base64Encoded: "XQAABAD//////////wA0GUnujekXiTozTIWrfb3Y4UT+ef//H5gAAA=="))
@@ -39,11 +39,9 @@ final class GMLuaCompressionTests: XCTestCase {
         try runtime.execute("""
             assert(util.Decompress(PYTHON_LZMA) == "hello workshop!\\n")
             assert(util.Decompress(PYTHON_LZMA, 15) == nil)
-            EMPTY = util.Compress("")
+            assert(util.Compress("") == "")
+            assert(util.Decompress("") == "")
+            assert(util.Decompress("", 0) == "")
             """)
-        guard case let .string(empty) = runtime.state.getGlobal("EMPTY") else {
-            return XCTFail("empty input must produce a valid size-prefixed stream")
-        }
-        XCTAssertEqual(empty.bytes, [0x5d, 0, 0, 128, 0] + Array(repeating: 0, count: 13))
     }
 }

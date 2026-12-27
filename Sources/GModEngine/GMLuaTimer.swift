@@ -192,7 +192,7 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
         lock.unlock()
     }
 
-    fileprivate func createSimple(delay: Double, callback: LuaValue) {
+    func createSimple(delay: Double, callback: LuaValue) {
         lock.lock()
         let identifier = LuaString("__gmod_simple_\(nextSimpleIdentifier)")
         nextSimpleIdentifier &+= 1
