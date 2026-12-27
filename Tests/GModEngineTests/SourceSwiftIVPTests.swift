@@ -7,6 +7,17 @@ import GModGameAssets
 final class SourceSwiftIVPTests: XCTestCase {
     typealias World = SourceDeterministicPhysicsEnvironment
 
+    private func writeTrace(_ csv: String, to path: String) throws {
+        // On Windows a reader of Foundation's temporary file can prevent
+        // the final rename (sharing violation 32). Each trace has a single
+        // writer and the comparison starts after the test process exits.
+        #if os(Windows)
+        try csv.write(toFile:path,atomically:false,encoding:.utf8)
+        #else
+        try csv.write(toFile:path,atomically:true,encoding:.utf8)
+        #endif
+    }
+
     private func crate(at p: SourceVector3, velocity: SourceVector3 = .zero,
                        angular: SourceVector3 = .zero, gravity: Bool = true,
                        collide: Bool = true, drag: Bool = true, number: Int = 8,
@@ -97,7 +108,7 @@ final class SourceSwiftIVPTests: XCTestCase {
             if kind == 11 { XCTAssertEqual(sleepAt, 40) }
         }
         if let path = ProcessInfo.processInfo.environment["IVP_SWIFT_CSV"] {
-            try csv.write(toFile: path, atomically: true, encoding: .utf8)
+            try writeTrace(csv,to:path)
         }
     }
 
@@ -169,7 +180,7 @@ final class SourceSwiftIVPTests: XCTestCase {
             }
         }
         if let path = ProcessInfo.processInfo.environment["IVP_VEHICLE_CSV"] {
-            try csv.write(toFile: path, atomically: true, encoding: .utf8)
+            try writeTrace(csv,to:path)
         }
     }
 
@@ -218,7 +229,7 @@ final class SourceSwiftIVPTests: XCTestCase {
             }
         }
         if let path = ProcessInfo.processInfo.environment["IVP_JOINT_CSV"] {
-            try csv.write(toFile: path, atomically: true, encoding: .utf8)
+            try writeTrace(csv,to:path)
         }
     }
 
@@ -330,7 +341,7 @@ final class SourceSwiftIVPTests: XCTestCase {
             }
         }
         if let path = ProcessInfo.processInfo.environment["IVP_WORLD_CSV"] {
-            try csv.write(toFile: path, atomically: true, encoding: .utf8)
+            try writeTrace(csv,to:path)
         }
     }
 
@@ -389,17 +400,17 @@ final class SourceSwiftIVPTests: XCTestCase {
             }
         }
         if let path = ProcessInfo.processInfo.environment["IVP_CONTACT_CSV"] {
-            try csv.write(toFile:path,atomically:true,encoding:.utf8)
+            try writeTrace(csv,to:path)
         }
     }
 
     func testNativeConstraintSystems() throws {
         typealias V = SourceVector3
         var csv = "case,step,px,py,pz,vx,vy,vz,wx,wy,wz,qx,qy,qz,qw,sleep,contacts\n"
-        for pass in 0..<9 {
+        for pass in 0..<14 {
             let env = World(staticCollisionScene: pass == 6 ? try floor(halfWidth:2000) : nil, useNativeIVP:true)
             var objects = [SourcePhysicsBodyCreationCommand]()
-            for k in 0..<(pass < 3 ? 2 : 3) {
+            for k in 0..<(pass < 3 ? 2 : (pass == 11 || pass == 13 ? 4 : 3)) {
                 var p = V(Float(24*k),0,48), v = V.zero, w = V.zero
                 switch (pass,k) {
                 case (0,1): v = V(0,70,-25); w = V(5,10,20)
@@ -409,11 +420,16 @@ final class SourceSwiftIVPTests: XCTestCase {
                 case (5,_): p.x = Float(32*k); if k == 0 { v.x = 900 }
                 case (6,_): p = V(0,0,8.5 + 16.5*Float(k))
                 case (7,2): v = V(0,45,0)
+                case (9,0): v = V(-70,25,10)
+                case (13,_): p.x = Float(20*k); if k == 0 { v.x = 1900 }
+                case (10,2), (11,3), (12,2): v = V(50,34,-16); w = V(17,-11,27)
                 default: break
                 }
                 let fixed = pass == 8 && k == 0
                 objects.append(try crate(at:p,velocity:v,angular:w,gravity:pass == 6 || (pass == 8 && k > 0),
-                                         drag:false,number:10+k,immovable:fixed))
+                                         drag:false,number:10+k,
+                                         inertia:pass < 10 || pass == 13 ? V(0.33,0.33,0.33) : V(0.15,0.16,0.19)*Float(k+1),
+                                         mass:pass < 10 || pass == 13 ? 12 : 6*Float(k+1),immovable:fixed))
             }
             var actions = objects.map { SourcePhysicsCommandPayload.createBody($0) }
             func fix(_ i: Int) throws {
@@ -433,6 +449,15 @@ final class SourceSwiftIVPTests: XCTestCase {
             case 3: try fix(0); try rope(1,24,24)
             case 7: try fix(0); try fix(1)
             case 8: try rope(0,24,24); try rope(1,24,24)
+            case 9: try rope(0,24,24); try fix(1)
+            case 10: try rope(1,18,18,V(3,4,1),V(-3,4,1)); try fix(0)
+            case 11: try fix(2); try rope(1,24,24); try fix(0)
+            case 12:
+                actions.append(.createLengthConstraint(try .init(constraintID:.init(rawValue:8),
+                    reference:.init(bodyID:objects[0].bodyID,kind:.body,localAnchor:.zero),
+                    attached:.init(bodyID:objects[2].bodyID,kind:.body,localAnchor:.zero),
+                    minimumLength:48,maximumLength:48)))
+                try rope(0,24,24)
             default: break
             }
             _ = try env.execute(.init(commands:actions.enumerated().map {
@@ -477,23 +502,50 @@ final class SourceSwiftIVPTests: XCTestCase {
                         XCTAssertEqual(p.z,8.5+16.5*Float(k),accuracy:1)
                         if tick == 1 { XCTAssertEqual(env.latestContacts.count,2) }
                         if tick == 2 { XCTAssertEqual(env.latestContacts.count,5) }
-                        if tick >= 57 { XCTAssertTrue(b.isSleeping) }
-                        if tick == 120 { XCTAssertEqual(env.latestContacts.count,10) }
+                        XCTAssertEqual(b.isSleeping,tick >= 57)
+                        if tick == 3 { XCTAssertEqual(env.latestContacts.count,6) }
+                        if tick == 9 { XCTAssertEqual(env.latestContacts.count,8) }
+                        if tick == 2 && k == 2 { XCTAssertEqual(v.z,-13.3222,accuracy:0.005) }
+                        if tick == 3 && k == 2 { XCTAssertEqual(v.z,-1.86844,accuracy:0.005) }
+                        if tick == 8 && k == 2 { XCTAssertEqual(w.x,-12.3898,accuracy:0.02) }
+                        if tick >= 57 { XCTAssertEqual(env.latestContacts.count,10) }
+                        if tick == 57 && k == 2 {
+                            XCTAssertLessThan((p-V(0.57812,0.29678,41.23308)).length,0.17)
+                        }
                     case (7,1,1):
                         XCTAssertEqual(v.y,5.13898993,accuracy:0.001)
                         XCTAssertEqual(w.z,82.8927231,accuracy:0.001)
                     case (7,0,120):
                         XCTAssertEqual(p.x,22.7421627,accuracy:0.001)
                         XCTAssertEqual(p.y,3.02626109,accuracy:0.001)
+                    case (9,1,1): XCTAssertEqual(v.x,-17.46582,accuracy:0.001)
+                    case (10,1,1):
+                        XCTAssertEqual(v.x,21.25487,accuracy:0.002)
+                        XCTAssertEqual(w.z,-99.24446,accuracy:0.002)
+                    case (11,2,1):
+                        XCTAssertEqual(v.x,28.57143,accuracy:0.002)
+                        XCTAssertEqual(w.z,64.1952,accuracy:0.002)
+                    case (11,2,108):
+                        XCTAssertEqual(v.x,25.49141,accuracy:0.15)
+                        XCTAssertEqual(w.y,28.63108,accuracy:1)
+                    case (13,_,1):
+                        XCTAssertEqual(v.x,[Float(418.024),390.055,427.246,664.676][k],accuracy:0.01)
+                        XCTAssertEqual(env.latestContacts.count,6)
+                        if k == 2 { XCTAssertEqual(p.x,46.06207,accuracy:0.001) }
+                    case (13,_,7):
+                        XCTAssertEqual(v.x,[Float(400.01196),401.00705,434.3057,664.67554][k],accuracy:0.01)
+                    case (13,0,120):
+                        XCTAssertLessThan((p-V(725.3083,-37.26346,10.73654)).length,0.04)
+                    case (12,0,1): XCTAssertEqual(v.x,12.524318,accuracy:0.001)
                     case (8,0,_): XCTAssertEqual(p,V(0,0,48))
                     case (8,1,120), (8,2,120):
                         XCTAssertEqual(p.x,k == 1 ? 23.61910 : 43.58016,accuracy:0.002)
                         XCTAssertEqual(p.z,k == 1 ? 43.2282 : 29.90248,accuracy:0.002)
                     default: break
                     }
-                    if pass == 5 && k == 0 {
+                    if (pass == 5 || pass == 13) && k == 0 {
                         let sum = frame.bodies.reduce(V.zero) { $0+$1.linearVelocity }
-                        XCTAssertLessThan((sum-V(900,0,0)).length,0.005)
+                        XCTAssertLessThan((sum-V(pass == 5 ? 900 : 1900,0,0)).length,0.005)
                     }
                     csv += "\(pass*10+k),\(tick)," + values.map { String($0) }.joined(separator:",")
                     csv += ",\(b.isSleeping ? 1 : 0),\(env.latestContacts.count)\n"
@@ -501,8 +553,35 @@ final class SourceSwiftIVPTests: XCTestCase {
             }
         }
         if let path = ProcessInfo.processInfo.environment["IVP_SYSTEMS_CSV"] {
-            try csv.write(toFile:path,atomically:true,encoding:.utf8)
+            try writeTrace(csv,to:path)
         }
+    }
+
+    // At the end of step two an impact on the upper box falls after
+    // the public sample but before the next PSI. A failed batch must
+    // restore both visible state and the pending velocity corrections.
+    func testDeferredStackImpactSurvivesRollback() throws {
+        let env = World(staticCollisionScene:try floor(halfWidth:2000),useNativeIVP:true)
+        let boxes = try (0..<3).map { k in
+            try crate(at:.init(0,0,8.5+16.5*Float(k)),drag:false,number:k+10)
+        }
+        _ = try env.execute(.init(commands:boxes.enumerated().map {
+            .init(sequence:UInt64($0.offset+1),payload:.createBody($0.element))
+        }))
+        for n: UInt64 in 1...2 {
+            _ = try env.execute(.init(commands:[.init(sequence:3+n,payload:.simulate(.init(simulationTick:n)))]))
+        }
+        XCTAssertEqual(env.latestContacts.count,5)
+        XCTAssertThrowsError(try env.execute(.init(commands:[
+            .init(sequence:6,payload:.simulate(.init(simulationTick:3))),
+            .init(sequence:7,payload:.createBody(boxes[0]))
+        ])))
+        XCTAssertEqual(env.latestContacts.count,5)
+        let frame = try env.execute(.init(commands:[.init(sequence:6,payload:.simulate(.init(simulationTick:3)))]))
+        XCTAssertEqual(env.latestContacts.count,6)
+        let top = try XCTUnwrap(frame.bodies.first { $0.bodyID == boxes[2].bodyID })
+        XCTAssertEqual(top.linearVelocity.z,-1.86844,accuracy:0.005)
+        XCTAssertEqual(top.angularVelocity.x,-9.42495,accuracy:0.01)
     }
 
     func testFastBodiesCannotSwapSidesInOneTick() throws {

@@ -5,7 +5,8 @@ from pathlib import Path
 from compare import samples, rotation
 
 SYSTEMS = ["固定拘束", "偏心ロープ", "たるみのあるロープ", "固定拘束とロープ",
-           "独立した静止物体", "高速の連鎖衝突", "3段積み", "2本の固定拘束", "二重振り子"]
+           "独立した静止物体", "高速の連鎖衝突", "3段積み", "2本の固定拘束", "二重振り子",
+           "ロープと固定拘束", "異なる質量と偏心ロープ", "4物体の混合拘束", "分岐したロープ", "1ステップ内の4物体衝突"]
 VEHICLE = ["標準", "追加重力", "操舵", "後退", "低摩擦路", "落下"]
 WORLD = {2:"箱の落下", 3:"水中・浮力あり", 4:"水中・浮力なし", 12:"摩擦なし",
          13:"高摩擦", 14:"回転落下", 15:"滑走"}
@@ -34,8 +35,8 @@ def group(folder, native, swift, title, labels, steps):
 
 def render(folder):
     sets = group(folder,"systems","systems-swift","連成・拘束",
-                 {10*i+k:f"{SYSTEMS[i]} ・ 物体 {k+1}" for i in [6,7,8,3,0,1,2,4,5]
-                  for k in range(2 if i<3 else 3)},120)
+                 {10*i+k:f"{SYSTEMS[i]} ・ 物体 {k+1}" for i in [6,5,13,9,10,11,12,7,8,3,0,1,2,4]
+                  for k in range(2 if i<3 else (4 if i in (11,13) else 3))},120)
     sets += group(folder,"reference","world-swift","床・水中",WORLD,160)
     sets += group(folder,"vehicle","car-swift","車両",dict(enumerate(VEHICLE)),290)
     sets += group(folder,"pairs","contact-swift","2物体の衝突",

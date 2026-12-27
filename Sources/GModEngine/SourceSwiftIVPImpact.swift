@@ -227,7 +227,7 @@ extension SourceSwiftDynamics {
     }
 
     static func contactPressures(_ cores: inout [ImpactCore], _ rows: [PressureRow],
-                                 gravity: Float) -> [Float] {
+                                 gravity: Float, coupled: Bool = false) -> [Float] {
         guard !rows.isEmpty else { return [] }
         let input = cores
         var candidate: [Float]?
@@ -249,7 +249,15 @@ extension SourceSwiftDynamics {
                 // response of IVP_MAX_ADHESION_GAUSS times gravity.
                 let n = rows.count
                 let smallLoad = loaded.contains { Double(trial[$0])*matrix[$0*n+$0] < 0.01*Double(gravity) }
-                if smallLoad, let updated = warmLU(matrix,rhs,loaded:loaded) { candidate = updated }
+                let newLoad = rows.indices.contains { !rows[$0].wasActive && trial[$0] > 0 }
+                if (smallLoad || newLoad) && coupled {
+                    switch pivotContacts(matrix,rhs,loaded:loaded.count) {
+                    case .noStep:
+                        return []
+                    case let .solved(answer): candidate = answer
+                    case .refactor: break
+                    }
+                } else if smallLoad, let updated = warmLU(matrix,rhs,loaded:loaded) { candidate = updated }
             }
             if candidate == nil && !loaded.isEmpty { candidate = unilateral(matrix,rhs,active:[]) }
         }

@@ -141,15 +141,50 @@ extension SourceSwiftDynamics {
             if var value = first, value.isDynamic { try a.core.store(&value); bodies[i] = value }
             if var value = second, value.isDynamic { try b.core.store(&value); bodies[j] = value }
         }
-        for state in fixed.values.sorted(by:{ $0.constraintID.rawValue < $1.constraintID.rawValue }) {
-            let c = state.creation
-            try run(c.referenceBodyID,c.attachedBodyID) { a,b in
-                try Self.weld(&a,&b,state.relativePose,dt:dt)
+        // IVP_Controller_Manager::announce_controller_to_environment
+        // appends the attached unit to the reference unit. In a rebuild,
+        // controllers are registered from the last core back to the first,
+        // then simulated in reverse stable priority order. This interleaves
+        // welds and stiff springs even if their public IDs are out of order.
+        typealias Link = (sequence: UInt64, id: CID, a: ID, b: ID)
+        var links: [Link] = fixed.values.map {
+            ($0.creationSequence,$0.constraintID,$0.creation.referenceBodyID,$0.creation.attachedBodyID)
+        }
+        for s in length.values {
+            links.append((s.creationSequence,s.constraintID,s.creation.reference.bodyID,s.creation.attached.bodyID))
+        }
+        links.sort { $0.sequence < $1.sequence }
+        var parent = [ID:ID](), tail = [ID:ID](), next = [ID:ID]()
+        func root(_ id: ID) -> ID {
+            var p = id
+            while let head = parent[p] { p = head }
+            if p != id { parent[id] = p }
+            return p
+        }
+        for c in links where bodies[c.a]?.isDynamic == true && bodies[c.b]?.isDynamic == true {
+            let a = root(c.a), b = root(c.b)
+            guard a != b else { continue }
+            next[tail[a] ?? a] = b
+            parent[b] = a
+            tail[a] = tail[b] ?? b
+        }
+        var position = [ID:Int]()
+        for c in links {
+            for id in [c.a,c.b] where position[id] == nil && bodies[id]?.isDynamic == true {
+                var n: ID? = root(id)
+                while let current = n {
+                    position[current] = position.count
+                    n = next[current]
+                }
             }
         }
-        for state in length.values.sorted(by:{ $0.constraintID.rawValue < $1.constraintID.rawValue }) {
-            let c = state.creation
-            try run(c.reference.bodyID,c.attached.bodyID) { a,b in Self.rope(&a,&b,c,dt:dt) }
+        func last(_ c: Link) -> Int { max(position[c.a] ?? -1, position[c.b] ?? -1) }
+        for c in links.sorted(by:{ last($0) < last($1) }) {
+            if let state = fixed[c.id] {
+                try run(c.a,c.b) { a,b in try Self.weld(&a,&b,state.relativePose,dt:dt) }
+            } else if let state = length[c.id] {
+                try run(c.a,c.b) { a,b in Self.rope(&a,&b,state.creation,dt:dt) }
+            }
         }
     }
 }

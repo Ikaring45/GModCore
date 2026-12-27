@@ -5,12 +5,12 @@ extension SourceSwiftDynamics {
     // A feature pair belongs to its two bodies, including their complete
     // entity serials. A box in the middle of a pile can have several peers.
     struct ContactMemory: Equatable {
-        let armA, armB, normal: V
-        let pressure: Float
-        let spring: V
+        let anchor: PairAnchor
+        let elapsed: Float?
+        let point: FacePoint
     }
 
-    struct FacePoint {
+    struct FacePoint: Equatable {
         let position, normal: V
         let distance: Float
     }
@@ -202,6 +202,72 @@ extension SourceSwiftDynamics {
                 count[j,default:0] += 1
             }
         }
+        // A high-speed sweep may reach several bodies in one PSI. Include
+        // their mutual edges before the first impact, then recalculate the
+        // actual time of each hit with the updated speeds in solveGroup.
+        if free.count > 2 {
+            let travel = free.map { (bodies[$0]?.linearVelocity.length ?? 0)*dt }
+            let reach = travel.max() ?? 0
+            if reach > Self.frictionDistance {
+                // A box struck halfway through the step can in turn
+                // reach a third box outside the original swept bounds.
+                let margin = V(reach,reach,reach)*0.5
+                let extended = boxes.map { SourcePhysicsDynamicBroadphaseEntry(
+                    sourceOrder:$0.sourceOrder,minimums:$0.minimums-margin,maximums:$0.maximums+margin,
+                    isMovable:true,isDynamic:true) }
+                var edges = [Int:[(Int,Float)]]()
+                for edge in SourcePhysicsDynamicSweepAndPrune.candidates(from:extended).candidatePairs {
+                    let i = edge.firstSourceOrder, j = edge.secondSourceOrder
+                    guard allowed(free[i],free[j]), allows(free[i],free[j]),
+                          let a = bodies[free[i]], let b = bodies[free[j]],
+                          a.ivpPair == nil && b.ivpPair == nil else { continue }
+                    let x = boxes[i], y = boxes[j]
+                    var gap = V.zero
+                    for k in 0..<3 {
+                        let d = max(x.minimums[k]-y.maximums[k],y.minimums[k]-x.maximums[k])
+                        gap[k] = max(0,d+Self.releaseDistance-Self.tolerance)
+                    }
+                    if gap.length <= reach {
+                        edges[i,default:[]].append((j,gap.length))
+                        edges[j,default:[]].append((i,gap.length))
+                    }
+                }
+                var nearby = [Int:[Int]]()
+                for i in travel.indices where travel[i] > Self.frictionDistance && edges[i] != nil {
+                    guard let a = bodies[free[i]] else { continue }
+                    var left = [i:travel[i]], queue = [i], cursor = 0
+                    while cursor < queue.count {
+                        let k = queue[cursor]
+                        cursor += 1
+                        for (u,dist) in edges[k] ?? [] {
+                            let remainder = (left[k] ?? 0)-dist
+                            guard remainder >= 0, remainder > (left[u] ?? -1),
+                                  let b = bodies[free[u]],
+                                  (a.linearVelocity-b.linearVelocity).dot(b.worldMassCenter-a.worldMassCenter) > 0 else { continue }
+                            left[u] = remainder
+                            queue.append(u)
+                        }
+                    }
+                    if left.count >= 3 { nearby[i] = left.keys.filter { $0 != i } }
+                }
+                var seen = [ID:Set<ID>]()
+                for edge in pending { seen[edge.a,default:[]].insert(edge.b) }
+                for i in nearby.keys.sorted() {
+                    guard let group = nearby[i], group.count > 1 else { continue }
+                    let sweep = ([i]+group).sorted()
+                    for (k,u) in sweep.enumerated() {
+                        let x = free[u]
+                        for v in sweep.dropFirst(k+1) {
+                            let y = free[v]
+                            if !allowed(x,y) || !allows(x,y) || !seen[x,default:[]].insert(y).inserted { continue }
+                            pending.append(.init(a:x,b:y,points:[]))
+                            count[x,default:0] += 1
+                            count[y,default:0] += 1
+                        }
+                    }
+                }
+            }
+        }
         return pending.filter {
             count[$0.a,default:0] > 1 || count[$0.b,default:0] > 1 ||
             bodies[$0.a]?.ivpAnchors.isEmpty == false || bodies[$0.b]?.ivpAnchors.isEmpty == false ||
@@ -209,21 +275,11 @@ extension SourceSwiftDynamics {
         }
     }
 
-    private struct CoupledRow {
-        let i,j: Int
-        let impact: Impact
-        let gap: Float
-        let face: FacePoint
-        var impulse: Float = 0
-        var tangent = V.zero
-        var spring = V.zero
-        var lastPressure: Float = 0
-    }
-
     // Solve J M^-1 J^T across every row that shares a core. The same
     // velocity is used for the next row, including the world's reactions.
     // Index zero is the immovable world, with zero inverse mass.
-    func solveBridges(_ links: [Bridge], bodies: inout [ID:Body], before: [ID:Body], dt: Float,
+    func solveBridges(_ links: [Bridge], bodies: inout [ID:Body], before: [ID:Body],
+                      planes: [ID:[Patch]], dt: Float,
                       coefficients: (ID?,ID,Int?) throws -> SourcePhysicsContactMaterialCoefficients,
                       record: (ID,ID,FacePoint) -> Void) throws {
         // Disjoint stacks have independent matrices and energy budgets.
@@ -250,17 +306,257 @@ extension SourceSwiftDynamics {
                 for link in group {
                     let saved = before[link.a]?.ivpFriction[link.b] ?? []
                     bodies[link.a]?.ivpFriction[link.b] = saved
-                    for (k,point) in link.points.enumerated() where k < saved.count {
-                        record(link.a,link.b,point)
-                    }
+                    for memory in saved { record(link.a,link.b,memory.point) }
                 }
                 continue
             }
-            try solveGroup(group,bodies:&bodies,before:before,dt:dt,coefficients:coefficients,record:record)
+            try solveGroup(group,bodies:&bodies,before:before,planes:planes,dt:dt,coefficients:coefficients,record:record)
         }
     }
 
-    private func solveGroup(_ links: [Bridge], bodies: inout [ID:Body], before: [ID:Body], dt: Float,
+    // The world is slot zero. Store moving witnesses in their own inertia
+    // frames. Calculating an impact updates both cores immediately.
+    private struct Support {
+        let i,j: Int
+        var floor: Anchor?
+        var pair: PairAnchor?
+        let material: SourcePhysicsContactMaterialCoefficients
+        var elapsed: Float?
+
+        func contact(_ bodies: [ImpactCore], _ positions: [V]) -> FacePoint? {
+            if let f = floor {
+                let p = positions[j] + bodies[j].frame.rotate(f.arm)
+                return FacePoint(position:p,normal:f.normal,distance:p.dot(f.normal)-f.distance)
+            }
+            guard let f = pair else { return nil }
+            let onB = f.owner == 1
+            let k = onB ? j : i, other = onB ? i : j
+            let p = positions[k]+bodies[k].frame.rotate(f.local)
+            let r = p-positions[other]
+            let n = bodies[other].frame.rotate(f.normal)
+            if let v = f.oppositeVertex {
+                let separation = r-bodies[other].frame.rotate(v)
+                let d = separation.length
+                guard d > 1e-6 else { return nil }
+                return FacePoint(position:p,normal:separation*(onB ? 1/d : -1/d),distance:d)
+            }
+            let d = r.dot(n)-f.plane
+            return FacePoint(position:p,normal:n,distance:onB ? d : -d)
+        }
+
+        func impact(_ p: FacePoint, _ bodies: [ImpactCore], _ positions: [V]) -> Impact {
+            let a = i == 0 ? V.zero : bodies[i].frame.inverse.rotate(p.position-positions[i])*inch
+            let b = bodies[j].frame.inverse.rotate(p.position-positions[j])*inch
+            return Impact(ra:a,rb:b,n:p.normal,material:material)
+        }
+
+        // IVP_Contact_Point stores two components in the live tangent
+        // basis. Update it whenever impact propagation reaches the contact,
+        // including multiple updates within the same PSI.
+        mutating func updateSpring(_ r: Impact, _ cores: [ImpactCore], duration: Float,
+                                   limit: Float = .infinity, adjustment: V = .zero) -> V {
+            var offset = spring
+            var x: V?, y: V?, face: Q?
+            if let anchor = pair {
+                if anchor.oppositeVertex != nil {
+                    let n = r.n
+                    let axis = n.x*n.x < 0.9 ? V(1,0,0) : V(0,1,0)
+                    let u = r.unitVector(SourceSwiftDynamics.cross(n,axis))
+                    let v = SourceSwiftDynamics.cross(n,u)
+                    x = u
+                    y = v
+                    offset = u * offset.x + v * offset.y
+                } else {
+                    let q = cores[anchor.owner == 1 ? i : j].frame
+                    face = q
+                    offset = q.rotate(offset)
+                }
+            }
+            let value = r.pretension(offset+adjustment,cores[i],cores[j],duration,limit:limit)
+            if let x, let y {
+                pair?.spring = V(value.dot(x),value.dot(y),0)
+            } else if let face {
+                pair?.spring = face.inverse.rotate(value)
+            } else {
+                floor?.spring = value
+            }
+            return value
+        }
+
+        var steps: Int { floor?.loadedSteps ?? pair?.loadedSteps ?? 0 }
+        var order: Int { floor?.priorityIndex ?? pair?.priorityIndex ?? 0 }
+        var load: Float { floor?.lastPressure ?? pair?.pressure ?? 0 }
+        var spring: V { floor?.spring ?? pair?.spring ?? .zero }
+    }
+
+    // IVP_Mutual_Energizer. Work from closing normal gaps and stretching
+    // friction springs belongs to one core pair. Pending impulses are
+    // calculated from the same incoming speeds, before gravity is applied.
+    private static func removeWork(_ work: Float, _ i: Int, _ j: Int,
+                                   _ before: [ImpactCore], _ cores: inout [ImpactCore]) -> Float {
+        guard work > 0 else { return 0 }
+        let a = before[i], b = before[j]
+        let v = b.velocity-a.velocity, w = b.frame.rotate(b.spin)-a.frame.rotate(a.spin)
+        let u = w.length > 1e-9 ? w/w.length : V(1,0,0)
+        func inverse(_ c: ImpactCore) -> Float {
+            let d = c.frame.inverse.rotate(u)
+            return 1/V(d.x/c.invI.x,d.y/c.invI.y,d.z/c.invI.z).length
+        }
+        let mb = b.invMass, ma = i == 0 ? mb*0.0001 : a.invMass
+        let rb = inverse(b), ra = i == 0 ? rb*0.0001 : inverse(a)
+        let energy = 0.5*(v.lengthSquared/(ma+mb)+w.lengthSquared/(ra+rb))
+        guard energy > 1e-12 else { return work }
+        let loss = min(work,0.1*energy)
+        let scale = 1-(1-loss/energy).squareRoot()
+        let linear = v*(scale/(ma+mb)), angular = w*(scale/(ra+rb))
+        if i != 0 {
+            cores[i].velocity += linear*ma
+            cores[i].spin += a.frame.inverse.rotate(angular)*ra
+        }
+        cores[j].velocity -= linear*mb
+        cores[j].spin -= b.frame.inverse.rotate(angular)*rb
+        return work-loss
+    }
+
+    private struct Event {
+        let fraction: Float
+        let hit: Support
+    }
+
+    private static func pairSupport(_ i:Int, _ j:Int, _ p: PairFeature, _ ca: V, _ cb: V,
+                                    _ qa: Q, _ qb: Q, _ a: [Ledge], _ b: [Ledge],
+                                    _ material: SourcePhysicsContactMaterialCoefficients) -> Support {
+        let onB = p.owner == 1
+        let r = (onB ? qb : qa).inverse.rotate(p.point-(onB ? cb : ca))
+        let inverse = (onB ? qa : qb).inverse
+        let normal = inverse.rotate(p.n)
+        let opposite = inverse.rotate(p.point-(onB ? ca : cb)) + normal*(onB ? -p.gap : p.gap)
+        let vertex = (onB ? a : b).lazy.compactMap { hull in
+            hull.points.first(where: { ($0-opposite).lengthSquared < 1e-10 })
+        }.first
+        let anchor = PairAnchor(local:r,plane:opposite.dot(normal),normal:normal,
+                                owner:p.owner,oppositeVertex:vertex,gap:p.gap)
+        return .init(i:i,j:j,pair:anchor,material:material)
+    }
+
+    // IVP_Impact_System::test_loop_all_pairs. After each push, search all
+    // contacts reachable from a pushed core for the least predicted gap.
+    private static func propagate(_ contacts: inout [Support], remaining: Float, cores: inout [ImpactCore],
+                                  positions: [V], radii: [Float], original: inout [ImpactCore],
+                                  centers: inout [V], delayed: inout [Int:ImpactCore], dt: Float) -> Bool {
+        guard let first = contacts.first else { return false }
+        var touched = Set<Int>([first.i,first.j])
+        // Only cores reached by this impact are synchronized. A body at
+        // the far end of a chain can still be on a much earlier free flight.
+        defer {
+            for i in touched {
+                original[i] = cores[i]
+                centers[i] = positions[i]
+            }
+        }
+        var attempts = [Int](repeating:0,count:contacts.count)
+        // An impact may defer the push on the higher virtual mass. The
+        // queued change enters the next actual impact, while closing speed
+        // predictions still see its pre-impulse velocity.
+
+        var info = [(Impact,Float)?](repeating:nil,count:contacts.count)
+        var pushed = Set<Int>()
+        var predicted = [(distance:Float,rescue:Float)?](repeating:nil,count:contacts.count)
+        for pass in 0..<min(128,16*contacts.count) {
+            var winner: Int?, distance = tolerance*inch, rescue: Float = 0
+            for k in contacts.indices {
+                let f = contacts[k]
+                if pass == 0 && k != 0 { continue }
+                let primary = f.i == first.i && f.j == first.j
+                guard primary || pushed.contains(f.i) || pushed.contains(f.j) else { continue }
+                if let cached = predicted[k] {
+                    if cached.distance < distance-1e-7 {
+                        distance = cached.distance
+                        rescue = cached.rescue
+                        winner = k
+                    }
+                    continue
+                }
+                if info[k] == nil, let point = f.contact(cores,positions) {
+                    // Newly reached cores still use the preceding PSI frame
+                    // to express the lever arm until synchronized.
+                    func local(_ i: Int) -> V {
+                        if i == 0 { return .zero }
+                        let pose = touched.contains(i) ? cores[i].frame : original[i].frame
+                        return pose.inverse.rotate(point.position-(touched.contains(i) ? positions[i] : centers[i]))*inch
+                    }
+                    let r = Impact(ra:local(f.i),rb:local(f.j),n:point.normal,material:f.material)
+                    info[k] = (r,point.distance)
+                    let elapsed = (f.elapsed ?? dt)-remaining
+                    if elapsed > 0 {
+                        _ = contacts[k].updateSpring(r,cores,duration:elapsed)
+                        contacts[k].elapsed = remaining
+                        contacts[k].floor?.elapsed = remaining
+                        contacts[k].pair?.gap = point.distance
+                        contacts[k].floor?.previousGap = point.distance
+                    }
+                }
+                guard let (hit,gap) = info[k], gap < 22*tolerance else { continue }
+                var margin = max(0,tolerance-gap)*inch
+                for i in [f.i,f.j] {
+                    let theta = min(0.5,cores[i].spin.length*0.005)
+                    margin += (1-cos(theta))*radii[i]*inch
+                }
+                let speed = hit.velocity(cores[f.i],cores[f.j]).dot(hit.n)
+                let remaining = gap*inch + speed*dt-margin
+                if pass != 0 { predicted[k] = (remaining,2*margin/dt) }
+                if pass == 0 || remaining < distance-1e-7 {
+                    distance = remaining
+                    rescue = 2*margin/dt
+                    winner = k
+                }
+            }
+            guard let k = winner, let (hit,_) = info[k] else { break }
+            let f = contacts[k]
+            var a = cores[f.i], b = cores[f.j]
+            if let held = delayed.removeValue(forKey:f.i) {
+                a.velocity = held.velocity
+                a.spin = held.spin
+            }
+            if let held = delayed.removeValue(forKey:f.j) {
+                b.velocity = held.velocity
+                b.spin = held.spin
+            }
+            if pass > 0 { attempts[k] += 1 }
+            guard hit.collide(&a,&b,system:attempts[k],rescue:rescue) else {
+                cores[f.i] = a
+                cores[f.j] = b
+                return pass != 0
+            }
+            let invA = a.response(hit.ra,hit.n).length, invB = b.response(hit.rb,hit.n).length
+            let minimum = 2*tolerance*inch+rescue
+            if invA < invB && a.invMass > 0 && hit.velocity(cores[f.i],b).dot(hit.n) > minimum {
+                delayed[f.i] = a
+                cores[f.j] = b
+            } else if invB <= invA && b.invMass > 0 && hit.velocity(a,cores[f.j]).dot(hit.n) > minimum {
+                delayed[f.j] = b
+                cores[f.i] = a
+            } else {
+                cores[f.i] = a
+                cores[f.j] = b
+            }
+            // A new core adds its other pairs. Only a further push to an
+            // already pushed core invalidates its cached gap predictions.
+            for index in [f.i,f.j] where index != 0 && delayed[index] == nil {
+                if !pushed.insert(index).inserted {
+                    for key in contacts.indices where contacts[key].i == index || contacts[key].j == index {
+                        predicted[key] = nil
+                    }
+                }
+            }
+            touched.insert(f.i)
+            touched.insert(f.j)
+        }
+        return true
+    }
+
+    private func solveGroup(_ links: [Bridge], bodies: inout [ID:Body], before: [ID:Body],
+                            planes: [ID:[Patch]], dt: Float,
                             coefficients: (ID?,ID,Int?) throws -> SourcePhysicsContactMaterialCoefficients,
                             record: (ID,ID,FacePoint) -> Void) throws {
         var ids = [ID](), index = [ID:Int]()
@@ -271,134 +567,291 @@ extension SourceSwiftDynamics {
             }
         }
         guard !ids.isEmpty else { return }
-        var cores = [ImpactCore()]
-        var centers = [V.zero]
-        var rows = [CoupledRow]()
-        var freshWorldHit = Set<ID>()
-        var groundRanges = [Range<Int>]()
+        var cores = [ImpactCore()], previous = [ImpactCore()]
+        var centers = [V.zero], radii: [Float] = [0]
+        var geometry: [[Ledge]] = [[]], vertices: [[V]] = [[]]
+        var inertia = [V.zero], contacts = [Support]()
+        var pairs = [(Int,Int,SourcePhysicsContactMaterialCoefficients)]()
         for id in ids {
-            guard let body = bodies[id], let start = before[id] else { throw Failure.invalidStep }
-            let hit = body.ivpAnchors.contains { $0.elapsed != nil }
-            let p = ContactPose(hit ? body : start)
-            let first = rows.count
-            let i = cores.count
-            cores.append(ImpactCore(body,orientation:p.q))
+            guard let b = bodies[id], let initial = before[id] else { throw Failure.invalidStep }
+            let p = ContactPose(initial), j = cores.count
+            cores.append(ImpactCore(b,orientation:p.q))
+            previous.append(ImpactCore(initial,orientation:p.q))
             centers.append(p.center)
-            for a in body.ivpAnchors {
-                let point = p.center + p.q.rotate(a.arm)
-                let d = point.dot(a.normal)-a.distance
-                let mat = try coefficients(nil,id,a.surface)
-                let impact = Impact(ra:.zero,rb:a.arm*Self.inch,n:a.normal,material:mat)
-                rows.append(.init(i:0,j:i,impact:impact,gap:d,
-                    face:.init(position:point,normal:a.normal,distance:d),lastPressure:a.lastPressure))
-                if hit { freshWorldHit.insert(id) }
-                else {
-                    // Undo only this PSI's isolated normal push. Tangential
-                    // work stays in place. The matrix now distributes the full
-                    // load through all cores down to the floor in one solve.
-                    cores[i].push(impact.rb,impact.n * (-a.lastPressure*dt))
-                }
+            inertia.append(b.massProperties.principalInertia)
+            let shapes = b.creation.shape.parts.map { Ledge($0,pivot:b.massProperties.massCenterLocal) }
+            geometry.append(shapes)
+            radii.append(shapes.map { $0.radius }.max() ?? 0)
+            vertices.append(shapes.flatMap { $0.points }.sorted {
+                if $0.z != $1.z { return $0.z > $1.z }
+                if $0.y != $1.y { return $0.y > $1.y }
+                return $0.x > $1.x
+            })
+            for anchor in initial.ivpAnchors {
+                let point = p.center+p.q.rotate(anchor.arm)
+                let gap = point.dot(anchor.normal)-anchor.distance
+                guard gap >= -Self.tolerance && gap <= Self.releaseDistance,
+                      planes[id]?.contains(where:{ anchor.matches($0) && $0.contains(point) }) == true else { continue }
+                contacts.append(.init(i:0,j:j,floor:anchor,material:try coefficients(nil,id,anchor.surface),elapsed:anchor.elapsed))
             }
-            groundRanges.append(first..<rows.count)
         }
-        let incoming = cores
-        let previous = [ImpactCore()] + ids.map { id -> ImpactCore in
-            guard let start = before[id] else { return ImpactCore() }
-            return ImpactCore(start,orientation:ContactPose(start).q)
-        }
-        var rowRanges = [Range<Int>]()
         for link in links {
-            let start = rows.count
             guard let i = index[link.a], let j = index[link.b] else { throw Failure.invalidStep }
             let mat = try coefficients(link.a,link.b,nil)
-            let old = before[link.a]?.ivpFriction[link.b] ?? []
-            var candidates = [CoupledRow]()
-            var nearest = Float.infinity
-            for p in link.points {
-                let ra = cores[i].frame.inverse.rotate(p.position-centers[i]) * Self.inch
-                let rb = cores[j].frame.inverse.rotate(p.position-centers[j]) * Self.inch
-                let impact = Impact(ra:ra,rb:rb,n:p.normal,material:mat)
-                var row = CoupledRow(i:i,j:j,impact:impact,gap:p.distance,face:p)
-                let range = Self.releaseDistance * Self.inch
-                if let last = old.first(where:{ $0.normal.dot(p.normal) > 0.98 &&
-                    min(($0.armA-ra).lengthSquared,($0.armB-rb).lengthSquared) < range*range }) {
-                    row.lastPressure = last.pressure
-                    row.spring = last.spring
+            pairs.append((i,j,mat))
+            let start = contacts.count
+            for memory in before[link.a]?.ivpFriction[link.b] ?? [] {
+                let row = Support(i:i,j:j,pair:memory.anchor,material:mat,elapsed:memory.elapsed)
+                guard let p = row.contact(cores,centers), p.distance >= -Self.tolerance,
+                      p.distance <= Self.releaseDistance, p.normal.dot(memory.point.normal) > 0 else { continue }
+                contacts.append(row)
+            }
+            if start == contacts.count && !link.points.isEmpty {
+                let a = try Trajectory(centers[i],cores[i],duration:0,inertia:inertia[i])
+                let b = try Trajectory(centers[j],cores[j],duration:0,inertia:inertia[j])
+                for x in geometry[i] {
+                    for y in geometry[j] {
+                        let p = Self.feature(x,y,a,b,time:0,reach:Self.releaseDistance)
+                        if abs(p.gap) > Self.releaseDistance { continue }
+                        contacts.append(Self.pairSupport(i,j,p,centers[i],centers[j],a.pose,b.pose,[x],[y],mat))
+                    }
                 }
-                else {
-                    let prediction = p.distance + impact.velocity(incoming[i],incoming[j]).dot(impact.n)*dt/Self.inch
-                    nearest = min(nearest,prediction)
-                    candidates.append(row)
-                    continue
-                }
-                rows.append(row)
-            }
-            // Only the minimum distance exists when a pair first enters
-            // the friction band. Other corners must first reach impact.
-            if start == rows.count, !candidates.isEmpty { rows.append(candidates.removeFirst()) }
-            if old.count > 1 || candidates.contains(where: { $0.gap <= Self.tolerance }) {
-                // The cores have already reached the collision band.
-                // Resolve the complete contact patch, including edge hits.
-                rows.append(contentsOf:candidates)
-            } else if nearest < Self.tolerance, let next = candidates.min(by: { $0.gap < $1.gap }) {
-                rows.append(next)
-            }
-            rowRanges.append(start..<rows.count)
-        }
-        for range in rowRanges {
-            var limit: Float = 0
-            for k in range {
-                let r = rows[k]
-                limit += r.impact.slideDistance(cores[r.i],cores[r.j],r.lastPressure,dt)
-            }
-            for k in range {
-                var r = rows[k], a = cores[r.i], b = cores[r.j]
-                r.spring = r.impact.pretension(r.spring,previous[r.i],previous[r.j],dt,limit:limit)
-                _ = r.impact.friction(&a,&b,pressure:r.lastPressure*dt,spring:r.spring,previous:&r.tangent,dt:dt)
-                cores[r.i] = a
-                cores[r.j] = b
-                rows[k] = r
             }
         }
-        let normals = rows.map { r in
-            PressureRow(i:r.i,j:r.j,impact:r.impact,gap:r.gap,wasActive:r.lastPressure > 0)
+
+        var rows = [PressureRow](), limits = [Int:Float]()
+        let count = cores.count
+        for f in contacts {
+            guard let p = f.contact(cores,centers) else { throw Failure.invalidStep }
+            let impact = f.impact(p,cores,centers)
+            rows.append(.init(i:f.i,j:f.j,impact:impact,gap:p.distance,wasActive:f.load > 0))
+            limits[f.i*count+f.j,default:0] += impact.slideDistance(cores[f.i],cores[f.j],f.load,dt)
         }
-        let solution = Self.contactPressures(&cores,normals,gravity:host.configuration.gravity.length*Self.inch)
-        for k in rows.indices { rows[k].impulse = solution[k] }
-        for (id,range) in zip(ids,groundRanges) {
-            guard let i = index[id], var b = bodies[id], let initial = before[id] else { throw Failure.invalidStep }
-            if b.isSleeping { continue }
-            for (k,l) in range.enumerated() {
-                b.ivpAnchors[k].lastPressure = rows[l].impulse/dt
+        // fr_pairs_of_objs and fr_dists are both visited newest first.
+        // A support against the world is created after the initial PP pairs.
+        let groups = Dictionary(grouping:contacts.indices) { contacts[$0].i*count+contacts[$0].j }
+        let keys = groups.keys.sorted { a,b in
+            if (a < count) != (b < count) { return a < count }
+            return a > b
+        }
+        let fast = previous.contains { $0.velocity.lengthSquared > 1 }
+        var budgets = [Int:Float]()
+        var springs = [V](repeating:.zero,count:contacts.count)
+        for key in keys {
+            guard let indices = groups[key], let first = indices.first else { continue }
+            var work: Float = 0, excess: Float = 0
+            for k in indices {
+                let f = contacts[k], gap = rows[k].gap
+                let old = f.floor?.previousGap ?? f.pair?.gap ?? gap
+                work += (old-gap)*Self.inch*f.load
+                excess += f.floor?.excess ?? f.pair?.excess ?? 0
+                contacts[k].floor?.excess = 0
+                contacts[k].pair?.excess = 0
+                contacts[k].floor?.previousGap = gap
+                contacts[k].pair?.gap = gap
             }
-            let v = cores[i]
-            if !range.isEmpty || v.velocity != incoming[i].velocity || v.spin != incoming[i].spin {
-                try v.store(&b)
-                if !freshWorldHit.contains(id) {
-                    // The host has advanced to the displayed sample already.
-                    // Reintegrate this PSI from the saved core using the coupled speeds.
-                    let start = ContactPose(initial)
-                    let path = try Trajectory(start.center,ImpactCore(b,orientation:start.q),
-                                              duration:dt,inertia:b.massProperties.principalInertia)
-                    let q = path.orientation(Self.sample), end = path.center+path.delta
-                    b.transform.origin = path.center + path.delta*Self.sample - q.rotate(b.massProperties.massCenterLocal)
-                    b.transform.angles = q.sourceAngles
-                    b.ivpMovement = .init(point:start.center,start:start.q,end:path.endPose)
-                    b.ivpPhase = .init(sampled:b.transform,exactCenter:SIMD3(Double(end.x),Double(end.y),Double(end.z)),
-                                       orientation:path.endPose)
+            if !fast {
+                let value = (excess + max(0,work))*exp(log(0.9)*dt)
+                budgets[key] = Self.removeWork(value,contacts[first].i,contacts[first].j,previous,&cores)
+            }
+        }
+        for key in keys {
+            guard let indices = groups[key], let first = indices.first else { continue }
+            var change: Float = 0
+            for k in indices {
+                let f = contacts[k], r = rows[k].impact
+                let spring = contacts[k].updateSpring(r,previous,duration:f.elapsed ?? dt,limit:limits[key] ?? 0)
+                springs[k] = spring
+                var a = cores[f.i], b = cores[f.j], tangent = V.zero
+                let stored = r.friction(&a,&b,pressure:f.load*dt,spring:spring,previous:&tangent,dt:dt)
+                cores[f.i] = a
+                cores[f.j] = b
+                if f.load*dt*f.material.dynamicFriction >= 1e-6 {
+                    change += stored-(f.floor?.storedEnergy ?? f.pair?.storedEnergy ?? 0)
+                    contacts[k].floor?.storedEnergy = stored
+                    contacts[k].pair?.storedEnergy = stored
                 }
+                contacts[k].elapsed = nil
+                contacts[k].floor?.elapsed = nil
+            }
+            // IVP_Friction_Solver::ease_friction_pair. Redistribute only
+            // the spring component along the line between nearly parallel
+            // contacts. Accumulate simultaneous differences before applying.
+            let countdown = indices.map { contacts[$0].floor?.nextEase ?? contacts[$0].pair?.nextEase ?? 1 }.max() ?? 1
+            if countdown == 1 && indices.count > 1 {
+                var delta = [V](repeating:.zero,count:indices.count)
+                for (u,k) in indices.enumerated() {
+                    guard let p = contacts[k].contact(previous,centers) else { continue }
+                    for v in (u+1)..<indices.count {
+                        let l = indices[v]
+                        guard let q = contacts[l].contact(previous,centers),
+                              abs(p.normal.dot(q.normal)) > 0.999 else { continue }
+                        let d = rows[k].impact.unitVector(q.position-p.position)
+                        let part = d * ((springs[l]-springs[k]).dot(d)*(0.5/Float(indices.count)))
+                        delta[u] += part
+                        delta[v] -= part
+                    }
+                }
+                for (u,k) in indices.enumerated() {
+                    _ = contacts[k].updateSpring(rows[k].impact,previous,duration:0,adjustment:delta[u])
+                }
+            }
+            for k in indices {
+                let next = countdown == 1 ? 5 : countdown-1
+                contacts[k].floor?.nextEase = next
+                contacts[k].pair?.nextEase = next
+            }
+            let rest = (budgets[key] ?? 0)+max(0,change)
+            contacts[first].floor?.excess = rest
+            contacts[first].pair?.excess = rest
+        }
+        // Stable sort by the number of consecutive positive pushes.
+        // New contacts enter the front of the unranked list.
+        let order = contacts.indices.sorted {
+            let a = contacts[$0], b = contacts[$1]
+            if a.steps != b.steps { return a.steps > b.steps }
+            if a.order != b.order { return a.order < b.order }
+            return $0 < $1
+        }
+        let solution = Self.contactPressures(&cores,order.map { rows[$0] },
+            gravity:host.configuration.gravity.length*Self.inch,coupled:true)
+        for (rank,k) in order.enumerated() {
+            contacts[k].floor?.priorityIndex = rank+1
+            contacts[k].pair?.priorityIndex = rank+1
+            if solution.isEmpty { continue }
+            let pressure = solution[rank]/dt
+            let age = pressure > 0 ? contacts[k].steps+1 : 0
+            contacts[k].floor?.lastPressure = pressure
+            contacts[k].pair?.pressure = pressure
+            contacts[k].floor?.loadedSteps = age
+            contacts[k].pair?.loadedSteps = age
+        }
+        func flight(_ duration: Float) throws -> [Trajectory] {
+            try cores.indices.map { try Trajectory(centers[$0],cores[$0],duration:duration,inertia:inertia[$0]) }
+        }
+        // The public velocity includes an outstanding postponed push.
+        // Free flight continues on the pre-push velocity until the next
+        // actual impact or the next PSI, whichever comes first.
+        var delayed = [Int:ImpactCore]()
+        func velocitySnapshot() -> [ImpactCore] {
+            var result = cores
+            for (k,motion) in delayed {
+                result[k].velocity = motion.velocity
+                result[k].spin = motion.spin
+            }
+            return result
+        }
+        var left = dt
+        var paths = try flight(left)
+        let originalPaths = paths
+        var synchronized = cores, origins = centers
+        var samplePaths: [Trajectory]?, sampleCores: [ImpactCore]?, sampleContacts: [Support]?
+        let tail = dt*(1-Self.sample)
+        var sampleLeft = dt
+        for pass in 0..<32 {
+            var event: Event?
+            for j in 1..<count {
+                let id = ids[j-1]
+                guard let patches = planes[id], !patches.isEmpty else { continue }
+                let active = contacts.compactMap { $0.j == j ? $0.floor : nil }
+                var hit = Self.nextEvent(paths[j],vertices:vertices[j],patches:patches,active:active,afterImpact:pass > 0)
+                if pass != 0, let anchor = active.first, let patch = patches.first(where:anchor.matches),
+                   let hull = geometry[j].first(where:{ $0.points.contains(anchor.arm) }),
+                   let next = Self.nextSupport(paths[j],anchor,patch,hull,cores[j],dt,active:active),
+                   next.time < (hit?.time ?? 1) { hit = next }
+                if let hit, hit.time < (event?.fraction ?? 1) {
+                    let mat = try coefficients(nil,id,hit.anchor.surface)
+                    event = Event(fraction:hit.time,hit:.init(i:0,j:j,floor:hit.anchor,material:mat))
+                }
+            }
+            for (i,j,mat) in pairs {
+                for a in geometry[i] {
+                    for b in geometry[j] {
+                        guard let (t,p) = Self.pairEvent(a,b,paths[i],paths[j],previous:true),
+                              t < (event?.fraction ?? 1) else { continue }
+                        let ca = centers[i]+paths[i].delta*t, cb = centers[j]+paths[j].delta*t
+                        let hit = Self.pairSupport(i,j,p,ca,cb,paths[i].orientation(t),paths[j].orientation(t),[a],[b],mat)
+                        event = Event(fraction:t,hit:hit)
+                    }
+                }
+            }
+            guard let event, left > 0 else { break }
+            if samplePaths == nil && left*(1-event.fraction) < tail {
+                samplePaths = paths
+                sampleCores = velocitySnapshot()
+                sampleContacts = contacts
+                sampleLeft = left
+            }
+            left *= 1-event.fraction
+            for i in 1..<count {
+                centers[i] += paths[i].delta*event.fraction
+                let old = cores[i]
+                cores[i] = ImpactCore(bodies[ids[i-1]],orientation:paths[i].orientation(event.fraction))
+                cores[i].spin = old.spin
+                cores[i].velocity = old.velocity
+            }
+            var hit = event.hit
+            if let k = contacts.firstIndex(where:{
+                $0.i == hit.i && $0.j == hit.j && $0.floor?.arm == hit.floor?.arm &&
+                $0.pair?.owner == hit.pair?.owner &&
+                (($0.pair?.local ?? .zero)-(hit.pair?.local ?? .zero)).lengthSquared < 1e-6 &&
+                $0.pair?.oppositeVertex == hit.pair?.oppositeVertex
+            }) {
+                hit = contacts.remove(at:k)
+                if let p = hit.contact(cores,centers) {
+                    let r = hit.impact(p,cores,centers)
+                    _ = hit.updateSpring(r,cores,duration:max(0,(hit.elapsed ?? dt)-left))
+                    hit.floor?.previousGap = p.distance
+                    hit.pair?.gap = p.distance
+                }
+            }
+            if hit.order == 0 {
+                let priority = min(0,contacts.map { $0.order }.min() ?? 0)-1
+                hit.floor?.priorityIndex = priority
+                hit.pair?.priorityIndex = priority
+            }
+            hit.elapsed = left
+            hit.floor?.elapsed = left
+            contacts.insert(hit,at:0)
+            let pushed = Self.propagate(&contacts,remaining:left,cores:&cores,positions:centers,radii:radii,
+                                        original:&synchronized,centers:&origins,delayed:&delayed,dt:dt)
+            paths = try flight(left)
+            if !pushed { break }
+        }
+        cores = velocitySnapshot()
+        for i in 1..<count {
+            let id = ids[i-1], path = (samplePaths ?? paths)[i]
+            guard var b = bodies[id] else { throw Failure.invalidStep }
+            try (sampleCores ?? cores)[i].store(&b)
+            let fraction = max(0,1-tail/(samplePaths == nil ? left : sampleLeft))
+            let q = path.orientation(fraction), end = paths[i].center+paths[i].delta
+            b.transform.origin = path.center + path.delta*fraction - q.rotate(b.massProperties.massCenterLocal)
+            b.transform.angles = q.sourceAngles
+            let original = originalPaths[i]
+            b.ivpMovement = .init(point:original.center,start:original.pose,end:original.endPose)
+            b.ivpPhase = .init(sampled:b.transform,exactCenter:SIMD3(Double(end.x),Double(end.y),Double(end.z)),
+                               orientation:paths[i].endPose)
+            b.ivpAnchors = (sampleContacts ?? contacts).compactMap { $0.j == i ? $0.floor : nil }
+            if samplePaths != nil {
+                var final = b
+                try cores[i].store(&final)
+                var friction = [ID:[ContactMemory]]()
+                for f in contacts where f.i == i {
+                    guard let a = f.pair, let p = f.contact(cores,centers) else { continue }
+                    friction[ids[f.j-1],default:[]].append(.init(anchor:a,elapsed:f.elapsed,point:p))
+                }
+                b.ivpPhase?.pending = .init(linearChange:final.linearVelocity-b.linearVelocity,
+                    angularChange:final.angularVelocity-b.angularVelocity,
+                    anchors:contacts.compactMap { $0.j == i ? $0.floor : nil }, friction:friction)
             }
             bodies[id] = b
         }
-        for (link,range) in zip(links,rowRanges) {
-            var memory = [ContactMemory]()
-            for k in range {
-                let r = rows[k]
-                memory.append(.init(armA:r.impact.ra,armB:r.impact.rb,normal:r.impact.n,
-                                    pressure:r.impulse/dt,spring:r.spring))
-                record(link.a,link.b,r.face)
-            }
-            bodies[link.a]?.ivpFriction[link.b] = memory
+        let shown = samplePaths?.map { $0.center } ?? centers
+        for f in sampleContacts ?? contacts {
+            guard let a = f.pair, let p = f.contact(sampleCores ?? cores,shown) else { continue }
+            let i = ids[f.i-1], j = ids[f.j-1]
+            bodies[i]?.ivpFriction[j,default:[]].append(.init(anchor:a,elapsed:f.elapsed,point:p))
+            record(i,j,p)
         }
     }
 }

@@ -33,6 +33,8 @@ extension SourceSwiftDynamics {
         var facet: Facet?
         var expired = false
         var loadedSteps = 0
+        var priorityIndex = 0
+        var nextEase = 1
         var spring = V.zero
         var lastPressure: Float = 0
         var elapsed: Float?
@@ -175,7 +177,7 @@ extension SourceSwiftDynamics {
     // supporting vertex may change while the face is already inside the
     // safety distance. Resolve that change before another vertex arrives
     // at real_coll_dist. Event-queue delays use the full PSI duration.
-    private static func nextSupport(_ path: Trajectory, _ current: Anchor,
+    static func nextSupport(_ path: Trajectory, _ current: Anchor,
                                     _ patch: Patch, _ hull: Ledge, _ motion: ImpactCore,
                                     _ dt: Float, active: [Anchor]) -> Hit? {
         let n = patch.normal

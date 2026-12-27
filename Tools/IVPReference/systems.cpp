@@ -14,11 +14,11 @@ static PADIVPSurface *box(float x, float y, float z) {
 }
 int main() {
     std::puts("case,step,px,py,pz,vx,vy,vz,wx,wy,wz,qx,qy,qz,qw,sleep,contacts");
-    for (int pass=0; pass<9; ++pass) {
+    for (int pass=0; pass<14; ++pass) {
         auto *s = PADIVPCreate({0,0,-800},.015f);
         auto *shape = box(8,8,8);
         auto *floor = box(2000,2000,8);
-        int n = pass<3 ? 2 : 3;
+        int n = pass<3 ? 2 : ((pass==11 || pass==13) ? 4 : 3);
         PADIVPBody a{};
         a.mass=12; a.inertia={.33f,.33f,.33f}; a.pose.rotation.w=1; a.collision=1;
         if (pass==6) {
@@ -36,6 +36,13 @@ int main() {
             if (pass==6) { b.pose.origin={0,0,8.5f+16.5f*k}; b.gravity=1; }
             if (pass==7 && k==2) b.pose.velocity={0,45,0};
             if (pass==8) { b.gravity=k>0; if(k==0) b.immovable=1; }
+            if (pass==9 && k==0) b.pose.velocity={-70,25,10};
+            if (pass>=10 && pass<=12) {
+                b.mass=6.f*(k+1);
+                b.inertia={.15f*(k+1),.16f*(k+1),.19f*(k+1)};
+                if (k==n-1) { b.pose.velocity={50,34,-16}; b.pose.spin={17,-11,27}; }
+            }
+            if (pass==13) { b.pose.origin.x=20.f*k; if (k==0) b.pose.velocity.x=1900; }
             check(PADIVPAdd(s,k+1,shape,&b));
         }
         auto fix=[&](int i) { check(PADIVPAttachFixed(s,i,i+1,{24,0,0},{0,0,0,1})); };
@@ -48,8 +55,18 @@ int main() {
         if (pass==3) { fix(1); rope(2,24,24); }
         if (pass==7) { fix(1); fix(2); }
         if (pass==8) { rope(1,24,24); rope(2,24,24); }
+        if (pass==9) { rope(1,24,24); fix(2); }
+        if (pass==10) {
+            check(PADIVPAttachRope(s,2,3,{3,4,1},{-3,4,1},18,18));
+            fix(1);
+        }
+        if (pass==11) { fix(3); rope(2,24,24); fix(1); }
+        if (pass==12) { // Two rods share the first core. Attach the longer one first.
+            check(PADIVPAttachRope(s,1,3,{},{},48,48));
+            rope(1,24,24);
+        }
         for (int tick=1;tick<=120;tick++) {
-            PADIVPPose state[3]{};
+            PADIVPPose state[4]{};
             check(PADIVPAdvance(s,state,n));
             int contacts=PADIVPContacts(s,nullptr,0);
             for (int k=0;k<n;k++) {

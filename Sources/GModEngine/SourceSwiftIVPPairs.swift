@@ -284,7 +284,12 @@ extension SourceSwiftDynamics {
                 transition = edgeTransition(a,b,fa,fb,point)
                 target = minGap
             }
-            if point.gap <= target + 0.00003 {
+            if target == minGap && point.gap > tolerance+0.0001 {
+                target = tolerance
+                initial = nil
+                transition = nil
+            }
+            if point.gap <= target + 0.000002 {
                 if t == 0 { return nil }
                 if let initial, let earlier = sectorEvent(a,b,fa,fb,initial,upper:t) { return earlier }
                 return (t,point)
@@ -312,9 +317,15 @@ extension SourceSwiftDynamics {
         let plane: Float
         let normal: V
         let owner: Int
+        var oppositeVertex: V?
         var gap: Float
         var spring = V.zero
         var pressure: Float = 0
+        var storedEnergy: Float = 0
+        var loadedSteps = 0
+        var priorityIndex = 0
+        var nextEase = 1
+        var excess: Float = 0
     }
 
     // Two finite masses share the contact impulse. A stored point on a
@@ -330,7 +341,14 @@ extension SourceSwiftDynamics {
             let point = onB ? cb + qb.rotate(anchor.local) : ca + qa.rotate(anchor.local)
             let local = onB ? qa.inverse.rotate(point-ca) : qb.inverse.rotate(point-cb)
             let offset = anchor.normal.dot(local) - anchor.plane
-            let gap = onB ? offset : -offset
+            var gap = onB ? offset : -offset
+            var n = (onB ? qa : qb).rotate(anchor.normal)
+            if let vertex = anchor.oppositeVertex {
+                let direction = onB ? (point-ca)-qa.rotate(vertex) : (cb-point)+qb.rotate(vertex)
+                gap = direction.length
+                guard gap > 1e-6 && direction.dot(n) > 0 else { continue }
+                n = direction/gap
+            }
             guard gap >= -tolerance && gap <= releaseDistance else { continue }
             let projected = local - anchor.normal * offset
             let hulls = onB ? a : b
@@ -341,7 +359,6 @@ extension SourceSwiftDynamics {
                            hull.points.contains { $0.dot(axis) <= h+tolerance }
                 }
             }) else { continue }
-            let n = (onB ? qa : qb).rotate(anchor.normal)
             // A point/face contact uses the actual vertex as the common
             // application point, including its true lever arm for friction.
             let impact = Impact(ra:qa.inverse.rotate(point-ca)*inch,rb:qb.inverse.rotate(point-cb)*inch,
@@ -434,8 +451,12 @@ extension SourceSwiftDynamics {
             changed = true
             let axis = (hit.owner == 1 ? qa : qb).inverse.rotate(hit.n)
             let plane = hit.owner == 1 ? armA.dot(axis) - hit.gap : armB.dot(axis) + hit.gap
+            let projected = hit.owner == 1 ? armA-axis*hit.gap : armB+axis*hit.gap
+            let opposite = (hit.owner == 1 ? shapeA : shapeB).lazy.compactMap { hull in
+                hull.points.first(where:{ ($0-projected).lengthSquared < 1e-8 })
+            }.first
             let anchor = PairAnchor(local:hit.owner == 1 ? armB : armA,plane:plane,
-                                    normal:axis,owner:hit.owner,gap:hit.gap)
+                                    normal:axis,owner:hit.owner,oppositeVertex:opposite,gap:hit.gap)
             anchors.insert(anchor,at:0)
             result.append(hit)
             var counts = [Int](repeating:0,count:anchors.count)
@@ -447,12 +468,19 @@ extension SourceSwiftDynamics {
                 let error = uncertainty(first,second)
                 for (i,f) in anchors.enumerated() {
                     let point = f.owner == 1 ? cb + qb.rotate(f.local) : ca + qa.rotate(f.local)
-                    let axis = (f.owner == 1 ? qa : qb).rotate(f.normal)
+                    var axis = (f.owner == 1 ? qa : qb).rotate(f.normal)
+                    var gap = f.gap
+                    if let vertex = f.oppositeVertex {
+                        let direction = f.owner == 1 ? (point-ca)-qa.rotate(vertex) : (cb-point)+qb.rotate(vertex)
+                        gap = direction.length
+                        guard gap > 1e-6 && direction.dot(axis) > 0 else { continue }
+                        axis = direction/gap
+                    }
                     let row = Impact(ra:qa.inverse.rotate(point-ca)*inch,rb:qb.inverse.rotate(point-cb)*inch,
                                      n:axis,material:material)
                     let speed = row.velocity(first,second).dot(axis)
-                    let margin = max(0,tolerance-f.gap)*inch + error
-                    let predicted = f.gap * inch + speed * dt - margin
+                    let margin = max(0,tolerance-gap)*inch + error
+                    let predicted = gap * inch + speed * dt - margin
                     if predicted < least - 1e-7 {
                         winner = row
                         index = i
@@ -478,8 +506,18 @@ extension SourceSwiftDynamics {
             let delayB = delay && massA >= massB && primary.velocity(first,vb).dot(primary.n) > minimum
             try first.store(&a)
             try second.store(&b)
-            va = delayA ? va : first
-            vb = delayB ? vb : second
+            // Even a deferred core has already travelled to the impact
+            // pose. Reuse its incoming velocities in the new local frame.
+            if delayA {
+                first.velocity = va.velocity
+                first.spin = va.spin
+            }
+            if delayB {
+                second.velocity = vb.velocity
+                second.spin = vb.spin
+            }
+            va = first
+            vb = second
             fa = try Trajectory(ca,va,duration:left,inertia:ia)
             fb = try Trajectory(cb,vb,duration:left,inertia:ib)
         }

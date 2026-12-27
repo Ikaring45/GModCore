@@ -11,6 +11,15 @@ struct SourceIVPPhase: Equatable {
     let exactCenter: SIMD3<Double>
     var center: V { V(Float(exactCenter.x), Float(exactCenter.y), Float(exactCenter.z)) }
     let orientation: Q
+    var pending: PendingImpact?
+
+    // The public snapshot precedes the PSI boundary. Impulses in the
+    // unsampled interval enter the next controller pass exactly once.
+    struct PendingImpact: Equatable {
+        let linearChange, angularChange: V
+        let anchors: [SourceSwiftDynamics.Anchor]
+        let friction: [SourcePhysicsBodyID:[SourceSwiftDynamics.ContactMemory]]
+    }
 }
 
 extension SourceSwiftDynamics {
