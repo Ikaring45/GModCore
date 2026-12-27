@@ -29,6 +29,7 @@ public struct SourceDynamicsFrame: Equatable, Sendable {
     public var flashlight: SourceFlashlight?
     public var projectors: [SourceFlashlight] = []
     public var brushes = SourceBrushFrame()
+    public var sandbox = SourceSandboxFrame()
     public var activeProjectors: [SourceFlashlight] {
         Array(((flashlight.map { [$0] } ?? []) + projectors).prefix(SourceFlashlight.maximumLights))
     }
@@ -43,11 +44,17 @@ public struct SourceDynamicsFrame: Equatable, Sendable {
             }
             return next
         }
-        return .init(pieces: pieces.map { piece in
+        var next = Self(pieces: pieces.map { piece in
             var value = piece
             value.ambient = map.studioAmbient(at: value.transform.origin)
             return value
         }, wheels: wheels, velocity: velocity, gear: gear, engineRPM: engineRPM)
+        next.sandbox = sandbox
+        next.brushes = brushes
+        next.flashlight = flashlight
+        next.projectors = projectors
+        next.shadowControl = shadowControl
+        return next
     }
     public static let empty = Self(pieces: [], wheels: [], velocity: .zero, gear: 0, engineRPM: 0)
 }

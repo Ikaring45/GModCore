@@ -771,6 +771,23 @@ extension SourceSwiftDynamics {
             }
             return result
         }
+        // The friction pressure solve already limits the work done by
+        // correcting penetration. A cyclic set of closing contacts can
+        // accumulate the same rescue impulse repeatedly in propagate().
+        // Apply the same per-core energy budget to the complete set of
+        // simultaneous impacts, including postponed pushes.
+        func kinetic(_ values: [ImpactCore]) -> Double {
+            var total = 0.0
+            for core in values where core.invMass > 0 {
+                total += Double(core.velocity.lengthSquared / core.invMass)
+                for k in 0..<3 where core.invI[k] > 0 {
+                    total += Double(core.spin[k] * core.spin[k] / core.invI[k])
+                }
+            }
+            return total * 0.5
+        }
+        let budget = cores.reduce(0.0) { $0 + ($1.invMass > 0 ? 0.981 / Double($1.invMass) : 0) }
+        let ceiling = kinetic(cores) + budget
         var left = dt
         var paths = try flight(left)
         let originalPaths = paths
@@ -864,8 +881,31 @@ extension SourceSwiftDynamics {
             hit.floor?.elapsed = left
             contacts.insert(hit,at:0)
             let incoming = cores
+            let prior = velocitySnapshot()
             let pushed = Self.propagate(&contacts,remaining:left,cores:&cores,positions:centers,radii:radii,
                                         original:&synchronized,centers:&origins,delayed:&delayed,dt:dt)
+            if !(kinetic(velocitySnapshot()) <= ceiling) {
+                // Reject this unstable push and solve closing velocities at
+                // the actual contact points. Zero restitution here can only
+                // remove kinetic energy. Do not teleport or scale free bodies.
+                cores = prior
+                delayed.removeAll()
+                for _ in 0..<6 {
+                    for f in contacts {
+                        guard let p = f.contact(cores,centers), p.distance <= Self.frictionDistance else { continue }
+                        let r = f.impact(p,cores,centers)
+                        var a = cores[f.i], b = cores[f.j]
+                        let v = r.velocity(a,b).dot(r.n)
+                        let inverse = r.response(a,b,r.n).dot(r.n)
+                        guard v < 0, inverse > 1e-9 else { continue }
+                        r.push(&a,&b,r.n * (-v/inverse))
+                        cores[f.i] = a
+                        cores[f.j] = b
+                    }
+                }
+                paths = try flight(left)
+                break
+            }
             pushedCores = Set(cores.indices.filter {
                 cores[$0].velocity != incoming[$0].velocity || cores[$0].spin != incoming[$0].spin
             })

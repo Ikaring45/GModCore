@@ -349,6 +349,8 @@ public final class SourceDeterministicPhysicsEnvironment:
         // corresponding Source velocity has not been overwritten.
         var ivpJointVelocity: SourceVector3?
         var ivpDrag: SourceSwiftDynamics.DragBasis?
+        var ivpMotorLinear = false
+        var ivpMotorAngular = false
         #endif
 
         var bodyID: SourcePhysicsBodyID { creation.bodyID }
@@ -999,7 +1001,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                 guard var body = candidateBodies[command.bodyID] else {
                     throw Error.missingBody(command.bodyID)
                 }
-                try apply(command.mutation, to: &body)
+                try apply(command.mutation, to: &body, physgun: command.isPhysgunMotor)
                 candidateBodies[command.bodyID] = body
 
             case let .createFixedConstraint(creation):
@@ -1252,7 +1254,8 @@ public final class SourceDeterministicPhysicsEnvironment:
 
     private func apply(
         _ mutation: SourcePhysicsBodyMutation,
-        to body: inout BodyState
+        to body: inout BodyState,
+        physgun: Bool = false
     ) throws {
         func requireMotionSupport() throws {
             guard body.supportsMotion else {
@@ -1289,6 +1292,10 @@ public final class SourceDeterministicPhysicsEnvironment:
             wake(&body)
         case .sleep:
             try requireEnabledDynamicMotion()
+            #if !canImport(PADIVP)
+            body.ivpMotorLinear = false
+            body.ivpMotorAngular = false
+            #endif
             body.isSleeping = true
             body.settledTicks = 0
             body.linearVelocity = .zero
@@ -1305,6 +1312,10 @@ public final class SourceDeterministicPhysicsEnvironment:
                 }
             } else {
                 body.isSleeping = true
+                #if !canImport(PADIVP)
+                body.ivpMotorLinear = false
+                body.ivpMotorAngular = false
+                #endif
                 body.linearVelocity = .zero
                 body.angularVelocity = .zero
                 body.accumulatedCenterForce = .zero
@@ -1322,6 +1333,9 @@ public final class SourceDeterministicPhysicsEnvironment:
         case let .setLinearVelocity(value):
             try requireMotionSupport()
             body.linearVelocity = value
+            #if !canImport(PADIVP)
+            body.ivpMotorLinear = physgun && body.isDynamic && ivp != nil
+            #endif
             if body.isDynamic { wake(&body) }
         case let .addLinearVelocity(delta):
             try requireMotionSupport()
@@ -1333,6 +1347,9 @@ public final class SourceDeterministicPhysicsEnvironment:
         case let .setAngularVelocity(value):
             try requireMotionSupport()
             body.angularVelocity = value
+            #if !canImport(PADIVP)
+            body.ivpMotorAngular = physgun && body.isDynamic && ivp != nil
+            #endif
             if body.isDynamic { wake(&body) }
         case let .addAngularVelocity(delta):
             try requireMotionSupport()
@@ -1516,7 +1533,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         // Keep the temporary slots outside the replicated entity snapshot.
         let localIDs = try ivp?.insertSegments(into: &bodies, dt: delta, part: part, count: count) ?? []
         #endif
-        let orderedIDs = bodies.keys.sorted(by: Self.bodyIDPrecedes)
+        let orderedIDs = bodies.keys.sorted(by: Self.solverOrder)
         #if canImport(PADIVP)
         if let ivp {
             for id in orderedIDs {
@@ -1811,7 +1828,14 @@ public final class SourceDeterministicPhysicsEnvironment:
             }
             #if !canImport(PADIVP)
             if !solvedPairs.isEmpty {
-                contacts.removeAll { solvedPairs.contains(BodyPair($0.firstBodyID,$0.secondBodyID)) }
+                // A retained friction witness can refer to one corner of a
+                // rotating face while the opposite edge has already crossed
+                // the other hull. Keep deep SAT contacts for correction now
+                // instead of deferring the whole overlap until the link expires.
+                contacts.removeAll { c in
+                    c.penetration <= collisionGap + 0.01 &&
+                        solvedPairs.contains(BodyPair(c.firstBodyID,c.secondBodyID))
+                }
             }
             if let ivp {
                 // The broad phase uses friction_dist for carrying existing
@@ -2721,7 +2745,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         bodies: [SourcePhysicsBodyID: BodyState],
         excludedPairs: Set<BodyPair> = []
     ) -> [Contact] {
-        let orderedIDs = bodies.keys.sorted(by: Self.bodyIDPrecedes)
+        let orderedIDs = bodies.keys.sorted(by: Self.solverOrder)
         var shapes: [SourcePhysicsBodyID: WorldShape] = [:]
         shapes.reserveCapacity(orderedIDs.count)
         var broadphaseEntries: [SourcePhysicsDynamicBroadphaseEntry] = []
@@ -4471,6 +4495,16 @@ public final class SourceDeterministicPhysicsEnvironment:
             jointConstraints: jointConstraintSnapshots,
             noCollideConstraints: noCollideConstraintSnapshots
         )
+    }
+
+    // Handle serials are randomized at boot to reject stale references.
+    // Feeding those high bits into sweep/impact order changes the selected
+    // face, and therefore the impulses, for identical simultaneous arrivals.
+    // Leave the wire and replay sort unchanged. Only the solver orders by slot.
+    private static func solverOrder(_ lhs: SourcePhysicsBodyID, _ rhs: SourcePhysicsBodyID) -> Bool {
+        let a = lhs.entityIdentity.entryIndex, b = rhs.entityIdentity.entryIndex
+        if a != b { return a < b }
+        return bodyIDPrecedes(lhs,rhs)
     }
 
     private static func bodyIDPrecedes(

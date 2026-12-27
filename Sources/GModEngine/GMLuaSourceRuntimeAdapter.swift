@@ -1469,6 +1469,19 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
     public func spawnCanonicalEntity(
         _ identity: SourceCanonicalEntityIdentity
     ) throws -> SourceCanonicalEntitySnapshot {
+        try spawnEntity(identity, construction: nil)
+    }
+
+    /// This explicit host path only accepts an exact, app-owned construction
+    /// descriptor. Mounted and Lua-supplied models still require asset evidence.
+    @discardableResult
+    public func spawnConstructionProp(_ identity: SourceCanonicalEntityIdentity,
+                                      kind: SourceSandboxKind) throws -> SourceCanonicalEntitySnapshot {
+        try spawnEntity(identity, construction: kind)
+    }
+
+    private func spawnEntity(_ identity: SourceCanonicalEntityIdentity,
+                             construction: SourceSandboxKind?) throws -> SourceCanonicalEntitySnapshot {
         try withMutationBoundary {
             try requireCanonicalServerProjectionLocked(identity)
             try preflightCanonicalMutationJournalLocked(additionalOperations: 1)
@@ -1476,6 +1489,11 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
                 throw GMLuaSourceRuntimeAdapterError.unknownEntity(identity)
             }
 
+            if let construction {
+                guard current.kind == .propPhysics, current.model == construction.model else {
+                    throw SourceCanonicalEntityError.modelRejected(construction.model)
+                }
+            }
             guard current.kind == .propPhysics else {
                 return try canonicalEntities.spawn(
                     identity,
@@ -1490,26 +1508,34 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
             guard let model = current.model else {
                 throw SourceCanonicalEntityError.modelRequired(.propPhysics)
             }
-            let asset: SourceAttestedPropPhysicsAsset
-            switch canonicalPropPhysicsAssetResolver(model) {
-            case let .valid(resolved):
-                let normalized = try? SourceLogicalPath
-                    .normalize(model.path, allowEmpty: false)
-                    .lowercased()
-                guard normalized == resolved.normalizedModelPath else {
+            let definition: SourceCanonicalPropPhysicsBodyDefinition
+            let bounds: SourceCollisionProperty
+            if let construction {
+                definition = try construction.makeBody()
+                bounds = try .init(mins: -construction.halfSize, maxs: construction.halfSize)
+            } else {
+                switch canonicalPropPhysicsAssetResolver(model) {
+                case let .valid(resolved):
+                    let normalized = try? SourceLogicalPath
+                        .normalize(model.path, allowEmpty: false)
+                        .lowercased()
+                    guard normalized == resolved.normalizedModelPath else {
+                        throw SourceCanonicalEntityError.modelRejected(model)
+                    }
+                    definition = resolved.bodyDefinition
+                    bounds = resolved.collisionProperty
+                case .invalid:
                     throw SourceCanonicalEntityError.modelRejected(model)
+                case .unavailable:
+                    throw SourceCanonicalEntityError
+                        .modelValidationUnavailable(model)
                 }
-                asset = resolved
-            case .invalid:
-                throw SourceCanonicalEntityError.modelRejected(model)
-            case .unavailable:
-                throw SourceCanonicalEntityError
-                    .modelValidationUnavailable(model)
+
             }
 
             let bodyID = try SourcePhysicsBodyID(
                 entityIdentity: identity,
-                solidIndex: asset.bodyDefinition.solidIndex
+                solidIndex: definition.solidIndex
             )
             guard canonicalPhysicsBodyDefinitions[bodyID] == nil,
                   canonicalPhysicsBodySnapshots[bodyID] == nil else {
@@ -1520,7 +1546,7 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
             let spawned = try canonicalEntities.spawn(
                 identity,
                 mutating: { candidate in
-                    candidate.collisionProperty = asset.collisionProperty
+                    candidate.collisionProperty = bounds
                     candidate.solidType = .vPhysics
                     candidate.moveType = .vPhysics
                 },
@@ -1533,7 +1559,7 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
             // No throwing operation follows the canonical commit. The body
             // map becomes visible under the same mutation lock as state and
             // journal publication.
-            canonicalPhysicsBodyDefinitions[bodyID] = asset.bodyDefinition
+            canonicalPhysicsBodyDefinitions[bodyID] = definition
             return spawned
         }
     }

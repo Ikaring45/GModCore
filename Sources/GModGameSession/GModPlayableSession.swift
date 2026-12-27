@@ -197,6 +197,10 @@ public struct GModPlayableSessionConfiguration: Sendable, Equatable {
     /// Source leaves constraints without a breaksound key silent. The
     /// Playgrounds app can opt in to original effects for these helpers.
     public let useDefaultConstraintSounds: Bool
+    /// Enables the local construction palette without changing external asset validation.
+    public let enableSandboxTools: Bool
+    /// A host-owned folder, never a mounted search path. Nil keeps the slot in memory.
+    public let sandboxSaveDirectory: URL?
 
     public init(
         map: GModBundledMap = .construct,
@@ -214,7 +218,9 @@ public struct GModPlayableSessionConfiguration: Sendable, Equatable {
         languagePhrases: [String: String] = [:],
         hostName: String = "Garry's PAD",
         spawnLocalPlayer: Bool? = nil,
-        useDefaultConstraintSounds: Bool = false
+        useDefaultConstraintSounds: Bool = false,
+        enableSandboxTools: Bool = false,
+        sandboxSaveDirectory: URL? = nil
     ) {
         self.map = map
         self.gamemodeName = gamemodeName
@@ -234,6 +240,8 @@ public struct GModPlayableSessionConfiguration: Sendable, Equatable {
         self.hostName = hostName
         self.spawnLocalPlayer = spawnLocalPlayer ?? (contentPackURL != nil)
         self.useDefaultConstraintSounds = useDefaultConstraintSounds
+        self.enableSandboxTools = enableSandboxTools
+        self.sandboxSaveDirectory = sandboxSaveDirectory
     }
 }
 
@@ -639,6 +647,7 @@ public final class GModPlayableSession {
     public func executeClientConsoleCommandLine(_ source: String) throws -> Int {
         try ensureOpen()
         let tokens = source.split(whereSeparator: \.isWhitespace)
+        if configuration.enableSandboxTools, try construction.enqueue(tokens) { return 1 }
         switch tokens.first?.lowercased() {
         case "impulse" where tokens.count == 2 && tokens[1] == "100", "pad_flashlight":
             guard tokens.count == 1 || (tokens.count == 2 &&
@@ -1271,9 +1280,20 @@ public final class GModPlayableSession {
                     )
                 }
             }
+            let modelValidator: SourceCanonicalModelValidator?
+            if configuration.enableSandboxTools {
+                modelValidator = { model, kind in
+                    if kind == .propPhysics && SourceSandboxKind.allCases.contains(where: { $0.model == model }) {
+                        return .valid
+                    }
+                    return activeModelValidator?(model, kind) ?? .unavailable
+                }
+            } else {
+                modelValidator = activeModelValidator
+            }
             let sourceAdapter = try GMLuaSourceRuntimeAdapter(
                 serverRuntime: server,
-                canonicalModelValidator: activeModelValidator,
+                canonicalModelValidator: modelValidator,
                 canonicalBodyGroupResolver: activeBodyGroupResolver,
                 canonicalBodyGroupLayoutResolver:
                     activeBodyGroupLayoutResolver,
@@ -1632,6 +1652,7 @@ public final class GModPlayableSession {
 
             self.initialSpawnFailure = spawnFailure
             self.configuration = configuration
+            construction = GModSandboxTools(configuration)
             serverRuntime = server
             clientRuntime = client
             sharedSession = session
@@ -1761,7 +1782,7 @@ public final class GModPlayableSession {
                 .filter { $0.kind == .player }
                 .flatMap { $0.weaponInventory.weapons.map(\.identity) })
             let renderable = snapshots.filter { entity in
-                entity.kind == .propPhysics ||
+                (entity.kind == .propPhysics && !construction.owns(entity.identity)) ||
                     (entity.kind == .weapon &&
                         !ownedWeapons.contains(entity.identity))
             }
@@ -1901,6 +1922,7 @@ public final class GModPlayableSession {
     }
     private var studioReflections: SourceStudioReflectionLibrary?
     private var studioRigs: [SourceStudioRig.Kind: SourceStudioRig] = [:]
+    private let construction: GModSandboxTools
     private var piloting = false
     private var cockpit = false
 
@@ -2069,6 +2091,9 @@ public final class GModPlayableSession {
         )
         let serverReport = try sourceAdapter.runServerFixedTick()
         try advanceCanonicalWeaponAnimations()
+        if configuration.enableSandboxTools {
+            construction.update(self, walk: movement.state, world: projectorWorld, piloting: piloting)
+        }
         let physicsInputs = try sourceAdapter.prepareCanonicalPropPhysicsStep()
         physicsEnvironment.updateCollisionGroups(physicsInputs)
         let propPhysics = try propPhysicsCoordinator.step(
@@ -2108,6 +2133,10 @@ public final class GModPlayableSession {
             updatePlayerFootsteps(state: tick.state, surface: tick.groundSurface)
         }
         var frame = physicsEnvironment.dynamicsFrame.lit(in: bsp, reflections: studioReflections)
+        if configuration.enableSandboxTools {
+            frame.sandbox = construction.snapshot(self, walk: movement.state, world: projectorWorld,
+                                                  physics: propPhysics, piloting: piloting)
+        }
         frame.brushes = brushController.frame
         frame.projectors = projectors.active
         let camera = try chaseCamera(frame)

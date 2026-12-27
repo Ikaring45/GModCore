@@ -55,6 +55,35 @@ struct SourcePhysicsDeterministicReplayTests {
         #expect(replayProbe.executionCount == 4)
     }
 
+    @Test("Physgun motor velocity survives replay without relabeling ordinary velocity")
+    func physgunMotorRoundTrips() throws {
+        let bodyID = try makeBodyID(entryIndex: 42, serialNumber: 9)
+        let creation = try makeCreation(bodyID: bodyID, x: 0)
+        let motor = try SourcePhysicsBodyMutationCommand.physgunMotion(
+            bodyID: bodyID, linear: SourceVector3(70, 5, -2), angular: SourceVector3(3, -7, 12)
+        )
+        let ordinary = try SourcePhysicsBodyMutationCommand(bodyID: bodyID, mutation: motor[0].mutation)
+        let batch = try SourcePhysicsCommandBatch(commands: [
+            SourcePhysicsCommand(sequence: 1, payload: .createBody(creation)),
+            SourcePhysicsCommand(sequence: 2, payload: .mutateBody(ordinary)),
+            SourcePhysicsCommand(sequence: 3, payload: .mutateBody(motor[0])),
+            SourcePhysicsCommand(sequence: 4, payload: .mutateBody(motor[1])),
+            SourcePhysicsCommand(sequence: 5, payload: .simulate(SourcePhysicsSimulateCommand(simulationTick: 1)))
+        ])
+        let harness = SourcePhysicsDeterministicReplayHarness()
+        let log = try harness.record(
+            commandBatches: [batch], using: SourceDeterministicPhysicsEnvironment(useNativeIVP: true)
+        )
+        let decoded = try SourcePhysicsReplayLog(canonicalBytes: log.canonicalBytes)
+        let flags = decoded.frames[0].commandBatch.commands.compactMap { command -> Bool? in
+            guard case let .mutateBody(change) = command.payload else { return nil }
+            return change.isPhysgunMotor
+        }
+        #expect(flags == [false, true, true])
+        #expect(decoded == log)
+        _ = try harness.replay(decoded, using: SourceDeterministicPhysicsEnvironment(useNativeIVP: true))
+    }
+
     @Test("offset-force world point round-trips through canonical replay bytes")
     func offsetForceMutationRoundTrips() throws {
         let bodyID = try makeBodyID(entryIndex: 42, serialNumber: 9)

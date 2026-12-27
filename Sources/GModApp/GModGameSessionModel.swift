@@ -691,7 +691,11 @@ final class GModGameSessionModel: ObservableObject {
                         languageCode: languageCode,
                         languagePhrases: languagePhrases,
                         spawnLocalPlayer: contentPackURL != nil,
-                        useDefaultConstraintSounds: true
+                        useDefaultConstraintSounds: true,
+                        enableSandboxTools: true,
+                        sandboxSaveDirectory: FileManager.default.urls(
+                            for: .applicationSupportDirectory, in: .userDomainMask
+                        ).first?.appendingPathComponent("GarrysPAD/Blueprints", isDirectory: true)
                     ),
                     logger: { [weak self] realm, message in
                         // Emit on the Lua worker before the MainActor hop so
@@ -768,7 +772,8 @@ final class GModGameSessionModel: ObservableObject {
                         viewAngles: snapshot.playerWalkState.viewAngles,
                         worldHorizontalFieldOfViewDegrees:
                             snapshot.worldHorizontalFieldOfViewDegrees,
-                        textureResolver: textureResolver
+                        textureResolver: textureResolver,
+                        usesBundledMaterialFallbacks: contentPackURL == nil && studioDirectory == nil
                     )
                 }.value
                 guard requestedGeneration == sessionGeneration else { return }
@@ -2807,7 +2812,8 @@ final class GModGameSessionModel: ObservableObject {
             GModPlayableWorldFieldOfView.defaultHorizontalDegrees,
         textureResolver: GModMetalSurfaceSourceMaterialResolver,
         maximumRetainedBitmapByteCount: Int =
-            GModMetalWorldBitmapRetentionBudget.defaultMaximumByteCount
+            GModMetalWorldBitmapRetentionBudget.defaultMaximumByteCount,
+        usesBundledMaterialFallbacks: Bool = false
     ) throws -> GModMetalWorldScene {
         var retentionBudget = GModMetalWorldBitmapRetentionBudget(
             maximumByteCount: maximumRetainedBitmapByteCount
@@ -2931,6 +2937,7 @@ final class GModGameSessionModel: ObservableObject {
         let meshIdentifier =
             "session-\(sessionGeneration):\(map.rawValue):" +
             "\(mesh.vertices.count):\(mesh.indices.count)"
+        var sandboxMaterials = GModSandboxMaterials()
         let ranges: [GModMetalWorldMaterialRange] = mesh.materialRanges.map { range in
             let waterSurface = range.waterSurface.map {
                 GModMetalWorldWaterSurface(
@@ -2942,6 +2949,9 @@ final class GModGameSessionModel: ObservableObject {
                 range.materialName.map(resolveWorldWaterMaterial(named:))
             }
             let waterMaterial = waterResolution?.material
+            let fallbackWater = usesBundledMaterialFallbacks && waterSurface != nil && waterMaterial == nil
+                ? GModSandboxMaterials.water(named: range.materialName)
+                : nil
             let glass: GModMetalReflectiveGlass? = range.isReflectiveGlass ? range.materialName.flatMap { name in
                 textureResolver.resolveGlass(named:name) { retentionBudget.retain($0) }
             } : nil
@@ -2964,6 +2974,19 @@ final class GModGameSessionModel: ObservableObject {
             case .sky3D: renderLayer = .sky3D
             case .sky2D: renderLayer = .sky2D
             }
+            var fallback: GModMetalSurfaceBitmap?
+            if usesBundledMaterialFallbacks, waterSurface == nil, glass == nil,
+               let name = range.materialName {
+                switch materialResolution {
+                case .sourceMissing, .decodeFailed:
+                    if let image = sandboxMaterials.bitmap(named: name, layer: renderLayer),
+                       retentionBudget.retain(image) {
+                        fallback = image
+                    }
+                default:
+                    break
+                }
+            }
             return GModMetalWorldMaterialRange(
                 materialName: range.materialName,
                 firstIndex: range.firstIndex,
@@ -2975,7 +2998,9 @@ final class GModGameSessionModel: ObservableObject {
                 renderLayer: renderLayer,
                 isDisplacement: range.isDisplacement,
                 glass: glass,
-                movingModel: range.movingModel
+                movingModel: range.movingModel,
+                fallbackBitmap: fallback,
+                fallbackWaterMaterial: fallbackWater
             )
         }
         func metalVisibility(

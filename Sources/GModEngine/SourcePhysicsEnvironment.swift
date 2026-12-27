@@ -439,6 +439,23 @@ public enum SourcePhysicsBodyMutation: Equatable, Sendable {
 public struct SourcePhysicsBodyMutationCommand: Equatable, Sendable {
     public let bodyID: SourcePhysicsBodyID
     public let mutation: SourcePhysicsBodyMutation
+    /// Distinguish a one-tick shadow motor from ordinary PhysObj:SetVelocity.
+    /// Both commands retain the standard FIFO representation for other backends.
+    public private(set) var isPhysgunMotor = false
+
+    public static func physgunMotion(
+        bodyID: SourcePhysicsBodyID, linear: SourceVector3, angular: SourceVector3
+    ) throws -> [Self] {
+        try [
+            Self(bodyID: bodyID, physgunVelocity: linear, angular: false),
+            Self(bodyID: bodyID, physgunVelocity: angular, angular: true)
+        ]
+    }
+
+    init(bodyID: SourcePhysicsBodyID, physgunVelocity value: SourceVector3, angular: Bool) throws {
+        try self.init(bodyID: bodyID, mutation: angular ? .setAngularVelocity(value) : .setLinearVelocity(value))
+        isPhysgunMotor = true
+    }
 
     public init(
         bodyID: SourcePhysicsBodyID,

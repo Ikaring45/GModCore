@@ -1660,13 +1660,13 @@ private struct SourcePhysicsReplayEncoder {
             try writeUInt8(4)
             try writeBool(enabled)
         case let .setLinearVelocity(value):
-            try writeUInt8(5)
+            try writeUInt8(command.isPhysgunMotor ? 20 : 5)
             try write(value, field: "mutation.linearVelocity")
         case let .addLinearVelocity(value):
             try writeUInt8(6)
             try write(value, field: "mutation.linearVelocityDelta")
         case let .setAngularVelocity(value):
-            try writeUInt8(7)
+            try writeUInt8(command.isPhysgunMotor ? 21 : 7)
             try write(value, field: "mutation.angularVelocity")
         case let .addAngularVelocity(value):
             try writeUInt8(8)
@@ -2354,6 +2354,13 @@ private struct SourcePhysicsReplayDecoder {
             mutation = .setBuoyancyRatio(try readFloat(
                 field: "mutation.buoyancyRatio"
             ))
+        case 20, 21:
+            let angular = tag == 21
+            return try SourcePhysicsBodyMutationCommand(
+                bodyID: bodyID,
+                physgunVelocity: readVector(field: angular ? "mutation.angularVelocity" : "mutation.linearVelocity"),
+                angular: angular
+            )
         default:
             throw SourcePhysicsReplayError.invalidTag(
                 field: "bodyMutation",

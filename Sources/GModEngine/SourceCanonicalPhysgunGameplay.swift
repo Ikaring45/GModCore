@@ -1088,50 +1088,13 @@ public final class SourceCanonicalPhysgunGameplayController {
         let eye = player.transform.origin + player.viewOffset
         let targetGrabPoint = eye +
             player.transform.angles.sourceBasis.forward * held.grabDistance
-        // Position and rotation target the same pose. Rotating the local hit
-        // point by the OLD pose makes an off-center grab slide as it turns.
-        let targetTransform = SourceEntityTransform(
-            origin: .zero,
-            angles: held.targetAngles
+        let (desiredLinear, desiredAngular) = Self.shadowVelocities(
+            body: body, targetGrabPoint: targetGrabPoint, localGrabPoint: held.localGrabPoint,
+            targetAngles: held.targetAngles)
+        let motor = try SourcePhysicsBodyMutationCommand.physgunMotion(
+            bodyID: held.bodyID, linear: desiredLinear, angular: desiredAngular
         )
-        let targetGrabOffset = targetTransform
-            .transformDirectionFromLocal(held.localGrabPoint)
-        let targetOrigin = targetGrabPoint - targetGrabOffset
-        let targetMassCenter = targetOrigin + targetTransform
-            .transformDirectionFromLocal(body.massProperties.massCenterLocal)
-        let delta = targetMassCenter - body.massProperties
-            .worldMassCenter(for: body.transform)
-        #if canImport(PADSourceRuntime)
-        let angularDelta = PADShadowRotationDelta(body.transform.angles.native, held.targetAngles.native)
-        // Use the original VPhysics controller on both axes. A one-tick
-        // target and dampFactor=1 match the held-object controller defaults.
-        let inverseDT = 1 / SourcePhysicsContract.fixedTimeStepSeconds
-        let desiredLinear = SourceVector3(PADShadowVelocity(
-            body.linearVelocity.native, delta.native, Self.maximumLinearSpeed,
-            2 * Self.maximumLinearSpeed, inverseDT, 1, 0))
-        let desiredAngular = SourceVector3(PADShadowVelocity(
-            body.angularVelocity.native, angularDelta, Self.maximumAngularSpeed,
-            Self.maximumAngularSpeed, inverseDT, 1, 1))
-        #else
-        let angularDelta = SourcePhysicsConstraintQuaternion(body.transform.angles)
-            .localAngularDisplacement(to: SourcePhysicsConstraintQuaternion(
-                held.targetAngles
-            ))
-        let desiredLinear = clamped(
-            delta / SourcePhysicsContract.fixedTimeStepSeconds,
-            maximumLength: Self.maximumLinearSpeed
-        )
-        let desiredAngular = clamped(
-            angularDelta / SourcePhysicsContract.fixedTimeStepSeconds,
-            maximumLength: Self.maximumAngularSpeed
-        )
-        #endif
-        for mutation in [
-            SourcePhysicsBodyMutation.setMotionEnabled(true),
-            .wake,
-            .setLinearVelocity(desiredLinear),
-            .setAngularVelocity(desiredAngular),
-        ] {
+        for mutation in [SourcePhysicsBodyMutation.setMotionEnabled(true), .wake] {
             try host.enqueueCanonicalPhysicsObjectMutation(
                 SourcePhysicsBodyMutationCommand(
                     bodyID: held.bodyID,
@@ -1139,6 +1102,7 @@ public final class SourceCanonicalPhysgunGameplayController {
                 )
             )
         }
+        for command in motor { try host.enqueueCanonicalPhysicsObjectMutation(command) }
     }
 
     private func dispatchDropHook(
@@ -1444,7 +1408,55 @@ public final class SourceCanonicalPhysgunGameplayController {
         )
     }
 
-    private func clamped(
+    /// Shared by the equipped weapon and touch construction controls.
+    public static func shadowVelocities(
+        body: SourceCanonicalPhysicsObjectSnapshot,
+        targetGrabPoint: SourceVector3,
+        localGrabPoint: SourceVector3,
+        targetAngles: SourceQAngle
+    ) -> (linear: SourceVector3, angular: SourceVector3) {
+        // Position and rotation target the same pose. Rotating the local hit
+        // point by the OLD pose makes an off-center grab slide as it turns.
+        let targetTransform = SourceEntityTransform(
+            origin: .zero,
+            angles: targetAngles
+        )
+        let targetGrabOffset = targetTransform
+            .transformDirectionFromLocal(localGrabPoint)
+        let targetOrigin = targetGrabPoint - targetGrabOffset
+        let targetMassCenter = targetOrigin + targetTransform
+            .transformDirectionFromLocal(body.massProperties.massCenterLocal)
+        let delta = targetMassCenter - body.massProperties
+            .worldMassCenter(for: body.transform)
+        #if canImport(PADSourceRuntime)
+        let angularDelta = PADShadowRotationDelta(body.transform.angles.native, targetAngles.native)
+        // Use the original VPhysics controller on both axes. A one-tick
+        // target and dampFactor=1 match the held-object controller defaults.
+        let inverseDT = 1 / SourcePhysicsContract.fixedTimeStepSeconds
+        let desiredLinear = SourceVector3(PADShadowVelocity(
+            body.linearVelocity.native, delta.native, Self.maximumLinearSpeed,
+            2 * Self.maximumLinearSpeed, inverseDT, 1, 0))
+        let desiredAngular = SourceVector3(PADShadowVelocity(
+            body.angularVelocity.native, angularDelta, Self.maximumAngularSpeed,
+            Self.maximumAngularSpeed, inverseDT, 1, 1))
+        #else
+        let angularDelta = SourcePhysicsConstraintQuaternion(body.transform.angles)
+            .localAngularDisplacement(to: SourcePhysicsConstraintQuaternion(
+                targetAngles
+            ))
+        let desiredLinear = clamped(
+            delta / SourcePhysicsContract.fixedTimeStepSeconds,
+            maximumLength: Self.maximumLinearSpeed
+        )
+        let desiredAngular = clamped(
+            angularDelta / SourcePhysicsContract.fixedTimeStepSeconds,
+            maximumLength: Self.maximumAngularSpeed
+        )
+        #endif
+        return (desiredLinear, desiredAngular)
+    }
+
+    fileprivate static func clamped(
         _ value: SourceVector3,
         maximumLength: Float
     ) -> SourceVector3 {
@@ -1462,3 +1474,43 @@ public final class SourceCanonicalPhysgunGameplayController {
         return result
     }
 }
+
+#if !canImport(PADIVP)
+extension SourceSwiftDynamics {
+    /// A grab is a velocity motor. Its target is the *visible* pose one tick
+    /// from the current sample, while the integrator starts at the last PSI.
+    /// Compute a bounded velocity, leaving the real solver free to collide.
+    static func grabLinear(_ v: V, body: Body, center: V, gravity: V, dt: Float) -> V {
+        typealias Motor = SourceCanonicalPhysgunGameplayController
+        let offset = body.worldMassCenter - center
+        let desired = (v + offset / dt + gravity * (1 - sample)) / sample
+        return Motor.clamped(desired, maximumLength: Motor.maximumLinearSpeed)
+    }
+
+    static func grabSpin(_ v: V, body: Body, pose: Q, dt: Float) -> V {
+        typealias Motor = SourceCanonicalPhysgunGameplayController
+        let target = Q(body.transform.angles).advanced(localAngularVelocity: v, deltaSeconds: dt)
+        let duration = dt * sample
+        var spin = pose.localAngularDisplacement(to: target) / duration
+        var best = v
+        var least = Float.infinity
+        // Predict the actual asymmetric inertia substeps. Correct local-axis
+        // error only while it decreases, never by writing a pose directly.
+        for _ in 0..<6 {
+            spin = Motor.clamped(spin, maximumLength: Motor.maximumAngularSpeed)
+            var trial = spin
+            guard let turn = try? gyroscopicRotation(
+                spin: &trial, inertia: body.massProperties.principalInertia, dt: dt
+            ) else { break }
+            let shown = interpolate(pose, pose * turn, sample)
+            let error = shown.localAngularDisplacement(to: target)
+            guard error.lengthSquared < least else { break }
+            least = error.lengthSquared
+            best = spin
+            if least < 1e-10 { break }
+            spin += error / duration
+        }
+        return best
+    }
+}
+#endif

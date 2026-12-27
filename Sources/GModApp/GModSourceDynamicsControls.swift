@@ -7,28 +7,69 @@ struct GModSourceDynamicsControls: View {
     let frame: SourceDynamicsFrame
     let driving: Bool
     let japanese: Bool
+    let availableWidth: CGFloat
+    let onBuild: () -> Void
     let execute: (String) -> Void
     @State private var expanded: Bool
 
     init(frame: SourceDynamicsFrame, driving: Bool, japanese: Bool, open: Bool,
+         availableWidth: CGFloat, onBuild: @escaping () -> Void,
          execute: @escaping (String) -> Void) {
         self.frame = frame
         self.driving = driving
         self.japanese = japanese
+        self.availableWidth = availableWidth
+        self.onBuild = onBuild
         self.execute = execute
         _expanded = State(initialValue: open)
     }
 
     var body: some View {
+        HStack(spacing: 8) {
+            if frame.sandbox.enabled && !driving {
+                Button(action: onBuild) {
+                    HStack(spacing: 7) {
+                        Image(systemName: "hammer.fill")
+                        if availableWidth >= 175 {
+                            Text(japanese ? "組み立て" : "Build").lineLimit(1)
+                        }
+                    }
+                    .font(.system(size: 14, weight: .bold))
+                    .frame(minWidth: 44, minHeight: 46)
+                    .padding(.horizontal, availableWidth >= 175 ? 10 : 0)
+                    .foregroundColor(GModSandboxStyle.ink)
+                    .background(GModSandboxStyle.mint, in: RoundedRectangle(cornerRadius: 11))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(japanese ? "組み立てメニュー" : "Open build menu"))
+                .accessibilityIdentifier("garryspad.sandbox.open")
+            }
+            ViewThatFits(in: .horizontal) {
+                physicsBar.fixedSize(horizontal: true, vertical: false)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    physicsBar
+                }
+                .frame(height: 46)
+            }
+            .layoutPriority(-1)
+        }
+        .frame(width: availableWidth, alignment: .leading)
+    }
+
+    private var physicsBar: some View {
         HStack(spacing: 4) {
             Button { expanded.toggle() } label: {
                 HStack(spacing: 5) {
                     Image(systemName: expanded ? "chevron.left" : "chevron.right")
-                    Text(japanese ? "物理" : "Physics").bold()
+                    if availableWidth >= 200 {
+                        Text(japanese ? "物理" : "Physics").bold()
+                    }
                 }
-                .padding(.horizontal, 10)
-                .frame(height: 44)
+                .padding(.horizontal, 9)
+                .frame(minWidth: 44, minHeight: 46)
+                .contentShape(Rectangle())
             }
+            .accessibilityLabel(Text(japanese ? "物理" : "Physics"))
             .accessibilityIdentifier("garryspad.ivp.toggle")
             if expanded {
                 action(frame.flashlight == nil ? "flashlight.off.fill" : "flashlight.on.fill",

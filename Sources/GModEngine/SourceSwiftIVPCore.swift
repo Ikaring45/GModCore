@@ -212,6 +212,8 @@ extension SourceSwiftDynamics {
     // IVP_Standard_Gravity_Controller applies global damping before
     // accumulated controller impulses and gravity. Removing it disables both.
     func applyControllers(_ b: inout Body, center: V, pose: Q, dt: Float) {
+        let linearInput = b.linearVelocity
+        let angularInput = b.angularVelocity
         let lift = liquidImpulse(&b, at: center, pose: pose, dt: dt)
         if b.isGravityEnabled {
             let linear = b.damping.linear * dt
@@ -225,6 +227,18 @@ extension SourceSwiftDynamics {
         if b.isDragEnabled {
             if b.ivpDrag == nil { b.ivpDrag = DragBasis(body: b) }
             b.ivpDrag?.apply(to: &b, orientation: pose, dt: dt)
+        }
+        // The held-object motor acts after passive damping and air drag.
+        // Preserve external acceleration and all subsequent solver impulses.
+        if b.ivpMotorLinear {
+            b.ivpMotorLinear = false
+            let gravity = b.isGravityEnabled ? host.configuration.gravity * dt : V.zero
+            b.linearVelocity = Self.grabLinear(linearInput, body: b, center: center,
+                                              gravity: gravity, dt: dt) + gravity + lift.linear
+        }
+        if b.ivpMotorAngular {
+            b.ivpMotorAngular = false
+            b.angularVelocity = Self.grabSpin(angularInput, body: b, pose: pose, dt: dt) + lift.angular
         }
     }
 

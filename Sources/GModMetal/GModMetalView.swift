@@ -698,6 +698,7 @@ public struct GModMetalView:
         }
 
         private struct DynamicEntityRenderPipelines {
+            let sandbox, sandboxBeam: MTLRenderPipelineState
             let studioOpaque, studioAlpha, studioAdditive: MTLRenderPipelineState
             let opaque: DynamicEntityPipelinePair
             let sourceAlpha: DynamicEntityPipelinePair
@@ -1295,6 +1296,8 @@ public struct GModMetalView:
                     let studioReceiver = library.makeFunction(name: "padStudioShadowReceiver"),
                     let worldCutout = library.makeFunction(name: "padWorldShadowCutout"),
                     let shadowCutout = library.makeFunction(name: "padShadowCutout"),
+                    let sandboxVertex = library.makeFunction(name:"padSandboxVertex"),
+                    let sandboxFragment = library.makeFunction(name:"padSandboxFragment"),
                     let studioVertex = library.makeFunction(name: "padStudioVertexMain"),
                     let studioFragment = library.makeFunction(name: "padStudioFragmentMain"),
                     let dynamicEntityVertexFunction =
@@ -1614,7 +1617,15 @@ public struct GModMetalView:
                         propReceiver:propPass,studioReceiver:rigPass,equalDepth:equalState)
                 }
 
+                func sandboxPipeline(_ blend: GModMetalDynamicEntityBlendMode) throws -> MTLRenderPipelineState {
+                    try device.makeRenderPipelineState(descriptor: Self.makeDynamicEntityPipelineDescriptor(
+                        vertexFunction:sandboxVertex,fragmentFunction:sandboxFragment,blendMode:blend,
+                        colorPixelFormat:sceneFormat,depthPixelFormat:depthPixelFormat))
+                }
+
                 dynamicEntityPipelines = try DynamicEntityRenderPipelines(
+                    sandbox: sandboxPipeline(.opaque),
+                    sandboxBeam: sandboxPipeline(.additive),
                     studioOpaque: studioPipeline(.opaque),
                     studioAlpha: studioPipeline(.sourceAlpha),
                     studioAdditive: studioPipeline(.additive),
@@ -3021,7 +3032,7 @@ public struct GModMetalView:
                         scene.skyboxVisibility
                     ) else { continue }
                 }
-                if let bitmap = range.materialResolution.bitmap {
+                if let bitmap = range.bitmap {
                     required[Self.worldTextureKey(
                         for: bitmap,
                         isSRGB: true
@@ -3300,6 +3311,7 @@ public struct GModMetalView:
                 return (scene, mesh)
             }()
             var worldUploadBudget = WorldUploadBudget()
+            prepareSandbox(device:device)
             prepareFlashlight(device:device, command:commandBuffer, depth:depthState, pair:worldPair,
                               sampler:worldSamplerState, budget:&worldUploadBudget)
             var waterPlan: GModMetalWaterRenderTargetPlan?
@@ -4773,6 +4785,19 @@ public struct GModMetalView:
                 encoder.setDepthStencilState(worldDepthState)
             }
 
+            if drawsDynamicEntities {
+                let sandbox = activeDynamics.sandbox
+                if !sandbox.props.isEmpty {
+                    drawSandboxProps(encoder,eye:metalCameraEye,pipeline:dynamicEntityPipelines.sandbox,
+                                     depth:worldDepthState)
+                }
+                if !sandbox.lines.isEmpty {
+                    drawSandboxLines(encoder,eye:metalCameraEye,beam:false,
+                                     pipeline:dynamicEntityPipelines.sandbox,depth:worldDepthState)
+                }
+                encoder.setVertexBuffer(mesh.vertexBuffer,offset:0,index:0)
+            }
+
             if drawsDynamicEntities && (!activeDynamics.studio.isEmpty || !rigMeshes.isEmpty) {
                 drawDynamics(device: device, pipelines: dynamicEntityPipelines, eye: metalCameraEye,
                              opaque: worldDepthState, translucent: waterDepthState, encoder: encoder)
@@ -4797,6 +4822,13 @@ public struct GModMetalView:
                 lastDynamicEntityInstanceDrawCount = 0
                 lastDynamicEntityRangeDrawCount = 0
                 lastDynamicEntityCheckerRangeCount = 0
+            }
+
+            if drawsDynamicEntities && activeDynamics.sandbox.lines.contains(where: { $0.kind == .beam }) {
+                drawSandboxLines(encoder,eye:metalCameraEye,beam:true,
+                                 pipeline:dynamicEntityPipelines.sandboxBeam,depth:waterDepthState)
+                encoder.setVertexBuffer(mesh.vertexBuffer,offset:0,index:0)
+                encoder.setDepthStencilState(worldDepthState)
             }
 
             // Source translucent brush pass. Restore the BSP bindings after
@@ -5441,6 +5473,7 @@ public struct GModMetalView:
             let equalDepth: MTLDepthStencilState
         }
         private enum ShadowCaster {
+            case sandbox(SourceSandboxProp,SandboxGeometry)
             case studio(SourceStudioRigPose,RigResource)
             case prop(GModMetalDynamicEntityInstance,CachedDynamicEntityGeometry)
         }
@@ -5584,6 +5617,11 @@ public struct GModMetalView:
                 draw(range.firstIndex,range.indexCount)
                 if range.movingModel != nil { bindBrush(encoder) }
             }
+            for prop in activeDynamics.sandbox.props {
+                if let geometry = sandboxMeshes[.prop(prop.kind)] {
+                    encodeCaster(.sandbox(prop,geometry),layer:nil,pipelines:pipelines,encoder:encoder)
+                }
+            }
             for pose in activeDynamics.studio {
                 let key = ObjectIdentifier(pose.model)
                 if rigMeshes[key] == nil { rigMeshes[key] = RigResource(device:device,model:pose.model) }
@@ -5607,6 +5645,7 @@ public struct GModMetalView:
                                     viewport: SIMD2<Int>, glass: [GModMetalGlassView],
                                     water: GModMetalWaterRenderTargetPlan?) {
             shadowProjections.removeAll(keepingCapacity: true)
+            sandboxLayers.removeAll(keepingCapacity:true)
             studioLayers.removeAll(keepingCapacity:true)
             propLayers.removeAll(keepingCapacity:true)
             guard let scene, let pipelines = shadowPipelines,
@@ -5631,6 +5670,12 @@ public struct GModMetalView:
                                     minimum:box.low, maximum:box.high, control:control) else { continue }
                     jobs.append((p,.prop(prop,geometry)))
                 }
+            }
+            for prop in activeDynamics.sandbox.props {
+                guard let geometry = sandboxMeshes[.prop(prop.kind)],
+                      let p = SourceShadowProjection(transform:prop.transform,minimum:-prop.halfSize,
+                                                     maximum:prop.halfSize,control:control) else { continue }
+                jobs.append((p,.sandbox(prop,geometry)))
             }
             typealias View = GModMetalShadowAtlas.View
             let vertical = scene.verticalFieldOfViewRadians
@@ -5688,6 +5733,10 @@ public struct GModMetalView:
         private func encodeCaster(_ job: ShadowCaster, layer: Int32?, pipelines: ShadowPipelines,
                                   encoder: MTLRenderCommandEncoder) {
             switch job {
+            case let .sandbox(prop,geometry):
+                if let layer { sandboxLayers[prop.id] = layer }
+                encoder.setRenderPipelineState(pipelines.prop)
+                geometry.draw(sandboxTransform(prop),encoder:encoder)
             case let .studio(pose,resource):
                 if let layer { studioLayers[ObjectIdentifier(pose.model)] = layer }
                 encoder.setRenderPipelineState(pipelines.studio)
@@ -5835,6 +5884,143 @@ public struct GModMetalView:
         private var emptyWorldCube: StudioCubeTexture?
         private var studioCubes: [StudioCubeTexture] = []
         private var rigMeshes: [ObjectIdentifier: RigResource] = [:]
+
+        // All procedural stock shares one immutable mesh per catalogue kind.
+        // Endpoints, tool state and body poses travel as small inline uniforms.
+        private struct SandboxGeometry {
+            let buffer: MTLBuffer
+            let count: Int
+
+            init?(device: MTLDevice, key: GModDynamicsMesh.Key) {
+                let mesh = GModDynamicsMesh(sandbox:key)
+                guard !mesh.vertices.isEmpty,
+                      let buffer = mesh.vertices.withUnsafeBytes({ bytes -> MTLBuffer? in
+                          guard let base = bytes.baseAddress else { return nil }
+                          return device.makeBuffer(bytes:base,length:bytes.count,options:.storageModeShared)
+                      }) else { return nil }
+                buffer.label = "Construction \(key)"
+                self.buffer = buffer
+                count = mesh.vertices.count
+            }
+
+            func draw(_ model: DynamicEntityTransformUniforms, encoder: MTLRenderCommandEncoder) {
+                var transform = model
+                encoder.setVertexBuffer(buffer,offset:0,index:0)
+                encoder.setVertexBytes(&transform,length:MemoryLayout<DynamicEntityTransformUniforms>.stride,index:2)
+                encoder.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:count)
+            }
+        }
+
+        private var sandboxMeshes = [GModDynamicsMesh.Key:SandboxGeometry]()
+        private var sandboxLayers = [Int:Int32]()
+
+        private func prepareSandbox(device: MTLDevice) {
+            func prepare(_ key: GModDynamicsMesh.Key) {
+                if sandboxMeshes[key] == nil {
+                    sandboxMeshes[key] = SandboxGeometry(device:device,key:key)
+                }
+            }
+            let frame = activeDynamics.sandbox
+            for prop in frame.props { prepare(.prop(prop.kind)) }
+            if !frame.lines.isEmpty {
+                prepare(.pin)
+                prepare(.cable)
+                prepare(.ribbon)
+            }
+        }
+
+        private func sandboxTransform(_ prop: SourceSandboxProp) -> DynamicEntityTransformUniforms {
+            let t = GModMetalDynamicEntityTransform(sourceTransform:prop.transform)
+            return .init(metalXAxis:.init(t.metalXAxis,0),metalYAxis:.init(t.metalYAxis,0),
+                         metalZAxis:.init(t.metalZAxis,0),metalTranslation:.init(t.metalTranslation,1))
+        }
+
+        private struct SandboxStyle {
+            let eyeAndLength: SIMD4<Float>
+            let halfSizeAndShape: SIMD4<Float>
+        }
+
+        private func bindSandbox(_ encoder: MTLRenderCommandEncoder, eye: SIMD3<Float>,
+                                 color: SIMD4<Float>, probe: SourceAmbientCube? = nil,
+                                 bounds: SIMD4<Float> = .zero, length: Float = 0) {
+            var appearance = DynamicEntityAppearanceUniforms(displayRGBAndAlpha:color,ambient:probe,litColor:true)
+            var style = SandboxStyle(eyeAndLength:.init(eye,length),halfSizeAndShape:bounds)
+            encoder.setFragmentBytes(&appearance,length:MemoryLayout<DynamicEntityAppearanceUniforms>.stride,index:2)
+            encoder.setFragmentBytes(&style,length:MemoryLayout<SandboxStyle>.stride,index:3)
+        }
+
+        private func drawSandboxProps(_ encoder: MTLRenderCommandEncoder, eye: SIMD3<Float>,
+                                      pipeline: MTLRenderPipelineState, depth: MTLDepthStencilState) {
+            let frame = activeDynamics.sandbox
+            encoder.setCullMode(.none)
+            encoder.setDepthStencilState(depth)
+            for prop in frame.props {
+                guard let mesh = sandboxMeshes[.prop(prop.kind)] else { continue }
+                let accent: SIMD4<Float>
+                if prop.id == frame.heldID { accent = .init(0.14,0.92,1,1) }
+                else if prop.id == frame.anchorID { accent = .init(0.81,0.46,1,1) }
+                else if prop.id == frame.aimedID { accent = .init(1,0.76,0.20,0.82) }
+                else if prop.frozen { accent = .init(0.36,0.68,1,0.64) }
+                else { accent = .zero }
+                let h = prop.halfSize
+                let shape: Float = prop.kind == .drum ? 1 : 0
+                let bounds = SIMD4<Float>(h.y,h.z,h.x,shape + (prop.frozen ? 2 : 0))
+                bindSandbox(encoder,eye:eye,color:accent,probe:prop.ambient,bounds:bounds)
+                let model = sandboxTransform(prop)
+                encoder.setRenderPipelineState(pipeline)
+                mesh.draw(model,encoder:encoder)
+                if let shadowPipelines, bindShadows(encoder,excluding:sandboxLayers[prop.id]) {
+                    encoder.setRenderPipelineState(shadowPipelines.propReceiver)
+                    mesh.draw(model,encoder:encoder)
+                    encoder.setDepthStencilState(depth)
+                }
+            }
+        }
+
+        private func drawSandboxLines(_ encoder: MTLRenderCommandEncoder, eye: SIMD3<Float>,
+                                      beam: Bool, pipeline: MTLRenderPipelineState, depth: MTLDepthStencilState) {
+            typealias V = SIMD3<Float>
+            func metal(_ p: SourceVector3) -> V { V(-p.y,p.z,-p.x) }
+            func transform(_ p: V, _ x: V, _ y: V, _ z: V) -> DynamicEntityTransformUniforms {
+                .init(metalXAxis:.init(x,0),metalYAxis:.init(y,0),metalZAxis:.init(z,0),metalTranslation:.init(p,1))
+            }
+            encoder.setCullMode(.none)
+            encoder.setDepthStencilState(depth)
+            encoder.setRenderPipelineState(pipeline)
+            for line in activeDynamics.sandbox.lines where (line.kind == .beam) == beam {
+                let a = metal(line.start), b = metal(line.end), axis = b-a
+                let length = simd_length(axis)
+                guard length.isFinite else { continue }
+                let color: SIMD4<Float>
+                switch line.kind {
+                case .rope: color = .init(0.93,0.67,0.36,1)
+                case .beam: color = .init(0.13,0.83,1,1)
+                case .weld: color = .init(1,0.56,0.17,1)
+                case .axis: color = .init(0.38,0.95,0.66,1)
+                case .slider: color = .init(0.25,0.76,1,1)
+                case .socket: color = .init(0.81,0.46,1,1)
+                }
+                bindSandbox(encoder,eye:eye,color:color,length:line.kind == .rope ? length : 0)
+                if length > 0.001 {
+                    let dir = axis/length
+                    let reference = abs(dir.y) > 0.95 ? V(0,0,1) : V(0,1,0)
+                    var side = simd_cross(dir,beam ? eye-a : reference)
+                    if simd_length_squared(side) < 1e-8 { side = simd_cross(dir,reference) }
+                    side = simd_normalize(side)
+                    let radius: Float = beam ? 1.2 : (line.kind == .rope ? 0.44 : 0.22)
+                    let model = transform(a,side*radius,axis,simd_cross(side,dir)*radius)
+                    sandboxMeshes[beam ? .ribbon : .cable]?.draw(model,encoder:encoder)
+                }
+                // Keep coincident joint anchors visible even for a zero-length link.
+                let r: Float = beam ? 0.7 : 0.95
+                func pin(_ p: V) {
+                    let model = transform(p,V(r,0,0),V(0,r,0),V(0,0,r))
+                    sandboxMeshes[.pin]?.draw(model,encoder:encoder)
+                }
+                if !beam && length > 0.001 { pin(a) }
+                pin(b)
+            }
+        }
 
         private func drawDynamics(
             device: MTLDevice, pipelines: DynamicEntityRenderPipelines, eye: SIMD3<Float>,
@@ -8681,6 +8867,125 @@ public struct GModMetalView:
                     padProjectors(input.worldPosition,normalize(input.normal),false,projector,flashCookie,flashDepth)),
                 appearance.displayRGBAndAlpha.a
             );
+        }
+
+        // The first two fields and 48-byte stride also serve the existing
+        // dynamic-entity depth and projected-shadow pipelines.
+        struct PADSandboxVertex { float4 position, normal, surface; };
+        struct PADSandboxStyle { float4 eyeAndLength, halfSizeAndShape; };
+        struct PADSandboxVarying
+        {
+            float4 position [[position]];
+            float3 worldPosition, normal, modelPosition;
+            float4 surface;
+        };
+
+        vertex PADSandboxVarying padSandboxVertex(
+            const device PADSandboxVertex *src [[buffer(0)]],
+            constant WorldUniforms &uniforms [[buffer(1)]],
+            constant DynamicEntityTransform &model [[buffer(2)]],
+            uint index [[vertex_id]])
+        {
+            PADSandboxVertex v = src[index];
+            PADSandboxVarying o;
+            o.modelPosition = v.position.xyz;
+            o.worldPosition = model.metalTranslation.xyz
+                + model.metalXAxis.xyz * v.position.x
+                + model.metalYAxis.xyz * v.position.y
+                + model.metalZAxis.xyz * v.position.z;
+            o.position = uniforms.viewProjection * float4(o.worldPosition,1.0f);
+            o.normal = normalize(model.metalXAxis.xyz * v.normal.x
+                               + model.metalYAxis.xyz * v.normal.y
+                               + model.metalZAxis.xyz * v.normal.z);
+            o.surface = v.surface;
+            return o;
+        }
+
+        fragment float4 padSandboxFragment(
+            PADSandboxVarying v [[stage_in]],
+            constant WorldUniforms &uniforms [[buffer(1)]],
+            constant DynamicEntityAppearance &appearance [[buffer(2)]],
+            constant PADSandboxStyle &style [[buffer(3)]],
+            constant PADProjectors &projector [[buffer(7)]],
+            array<texture2d<float>,4> flashCookie [[texture(8)]],
+            array<depth2d<float>,4> flashDepth [[texture(12)]])
+        {
+            WorldVertexOutput input = {};
+            input.position = v.position;
+            input.worldPosition = v.worldPosition;
+            input.normal = v.normal;
+            gmodApplyWorldClip(input,uniforms);
+            float3 accent = gmodDecodeDisplaySRGB(appearance.displayRGBAndAlpha.rgb);
+            int finish = int(v.surface.w + 0.5f);
+            float3 p = v.modelPosition;
+            if (finish == 6) {
+                // Camera-facing ribbon with a white core, soft shoulders and
+                // a bright contact point. The additive pass tests world depth.
+                float x = abs(p.x);
+                float core = 1.0f - smoothstep(0.02f,0.23f,x);
+                float glow = (1.0f-x)*(1.0f-x);
+                float3 color = accent*1.45f + float3(core*0.94f);
+                return float4(color,glow*(1.0f-gmodWorldFogFactor(input,uniforms)));
+            }
+
+            float3 n = normalize(v.normal);
+            float3 eye = style.eyeAndLength.xyz - v.worldPosition;
+            float3 view = eye * rsqrt(max(dot(eye,eye),1e-8f));
+            float rim = 1.0f-saturate(abs(dot(view,n)));
+            float3 albedo = gmodDecodeDisplaySRGB(v.surface.rgb);
+            float3 emission = float3(0.0f);
+            if (finish == 1) {
+                // Grain stays in model space as the prop tumbles.
+                float g = p.x + 0.29f*sin(p.z*0.37f+p.y*0.51f) + p.y*0.68f;
+                float grain = sin(6.4f*g + 1.5f*sin(1.2f*g));
+                albedo *= 0.93f + 0.12f*grain*(1.0f-smoothstep(0.10f,0.65f,fwidth(g)));
+            } else if (finish == 3) {
+                float3 cell = floor(3.6f*p);
+                float stone = fract(dot(cell,float3(0.256f,0.697f,0.414f)) * 17.19f);
+                float footprint = length(fwidth(p));
+                albedo *= 1.0f + 0.24f*(stone-0.5f)*(1.0f-smoothstep(0.18f,0.45f,footprint));
+            } else if (finish == 4) {
+                albedo = accent;
+                if (style.eyeAndLength.w > 0.0f) {
+                    float along = p.y*style.eyeAndLength.w;
+                    float braid = cos(atan2(p.z,p.x)*3.0f+along*4.9f);
+                    albedo *= 0.78f + 0.21f*braid*(1.0f-smoothstep(0.16f,1.2f,fwidth(along)));
+                } else {
+                    emission = accent*0.54f;
+                }
+            } else if (finish == 5) {
+                albedo = accent*0.48f;
+                emission = accent*(0.63f + 0.6f*rim);
+            }
+
+            float3 light = padStudioLight(n,uniforms,appearance);
+            // The unlit construction scene may lack both map probes and
+            // light_environment. Retain a readable upper/lower hemisphere.
+            if (uniforms.lightDirection.w < 0.5f && appearance.flags.x < 0.5f)
+                light = float3(0.68f + 0.30f*n.y - 0.13f*n.x);
+            light += padProjectors(v.worldPosition,n,false,projector,flashCookie,flashDepth);
+            if (finish <= 3) {
+                float3 extent = style.halfSizeAndShape.xyz;
+                float flags = style.halfSizeAndShape.w;
+                if (flags >= 2.0f)
+                    albedo = mix(albedo,float3(0.16f,0.45f,0.78f),0.32f);
+                if (finish == 2 || finish == 0) {
+                    float gloss = finish == 2 ? 0.18f : 0.055f;
+                    emission += gloss * rim*rim * light;
+                }
+                if (appearance.displayRGBAndAlpha.a > 0.0f) {
+                    // Trace a narrow border along actual box edges or drum
+                    // rims, so selection remains readable face-on as well.
+                    float3 d = extent-abs(p);
+                    float edge = min(max(d.x,d.y),min(max(d.y,d.z),max(d.x,d.z)));
+                    if (fmod(flags,2.0f) > 0.5f)
+                        edge = max(extent.x-length(p.xz),d.y);
+                    float line = 1.0f-smoothstep(0.45f,1.1f,edge);
+                    emission += accent * appearance.displayRGBAndAlpha.a
+                        * (0.12f + 0.83f*max(line,rim*rim));
+                }
+            }
+            return gmodWorldFogOutput(input,uniforms,albedo*light+emission,1.0f);
         }
 
         fragment float4 dynamicEntityColorFragmentMain(

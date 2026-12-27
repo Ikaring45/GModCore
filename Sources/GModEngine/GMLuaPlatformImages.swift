@@ -5,6 +5,8 @@ import GModImageDecode
 import CoreFoundation
 import CoreGraphics
 import ImageIO
+#elseif os(Windows) && canImport(WinSDK)
+import WinSDK
 #endif
 import GModLua
 
@@ -176,10 +178,76 @@ public enum GMLuaPlatformImageDecoder {
             bytesPerRow: bytesPerRow,
             rgbaBytes: rgbaBytes
         )
+#elseif os(Windows) && canImport(WinSDK)
+        return try decodeWindows(encodedImage)
 #else
         throw GMLuaImageDecodeError.unsupportedPlatform
 #endif
     }
+
+#if os(Windows) && canImport(WinSDK) && !canImport(GModImageDecode)
+    // Swift-only packages do not include the GModImageDecode target. Use the
+    // same WIC first-frame conversion and straight-alpha pixel format directly.
+    private static func decodeWindows(_ data: Data) throws -> GMLuaDecodedRGBAImage {
+        guard let length = UINT(exactly: data.count) else { throw GMLuaImageDecodeError.invalidArgument }
+        let apartment = CoInitializeEx(nil, DWORD(COINIT_MULTITHREADED.rawValue))
+        // RPC_E_CHANGED_MODE means COM is already initialized in another apartment.
+        guard apartment >= 0 || apartment == HRESULT(bitPattern: 0x80010106) else {
+            throw GMLuaImageDecodeError.platformFailure
+        }
+        defer { if apartment >= 0 { CoUninitialize() } }
+
+        var clsid = CLSID_WICImagingFactory
+        var iid = IID_IWICImagingFactory
+        var object: UnsafeMutableRawPointer?
+        guard CoCreateInstance(&clsid, nil, DWORD(CLSCTX_INPROC_SERVER.rawValue), &iid, &object) >= 0,
+              let factory = object?.assumingMemoryBound(to: IWICImagingFactory.self) else {
+            throw GMLuaImageDecodeError.platformFailure
+        }
+        let api = factory.pointee.lpVtbl.pointee
+        defer { _ = api.Release(factory) }
+
+        let memoryStream = data.withUnsafeBytes { bytes in
+            SHCreateMemStream(bytes.bindMemory(to: UInt8.self).baseAddress, length)
+        }
+        guard let stream = memoryStream else { throw GMLuaImageDecodeError.allocationFailed }
+        defer { _ = stream.pointee.lpVtbl.pointee.Release(stream) }
+        var source: UnsafeMutablePointer<IWICBitmapDecoder>?
+        guard api.CreateDecoderFromStream(factory, stream, nil, WICDecodeMetadataCacheOnLoad, &source) >= 0,
+              let decoder = source else { throw GMLuaImageDecodeError.malformedImage }
+        defer { _ = decoder.pointee.lpVtbl.pointee.Release(decoder) }
+        var first: UnsafeMutablePointer<IWICBitmapFrameDecode>?
+        guard decoder.pointee.lpVtbl.pointee.GetFrame(decoder, 0, &first) >= 0,
+              let frame = first else { throw GMLuaImageDecodeError.malformedImage }
+        defer { _ = frame.pointee.lpVtbl.pointee.Release(frame) }
+
+        var width: UINT = 0
+        var height: UINT = 0
+        guard frame.pointee.lpVtbl.pointee.GetSize(frame, &width, &height) >= 0,
+              width > 0, height > 0, width <= UINT.max / 4,
+              height <= UINT.max / (width * 4) else { throw GMLuaImageDecodeError.malformedImage }
+        let stride = width * 4
+        let count = stride * height
+        var out: UnsafeMutablePointer<IWICFormatConverter>?
+        guard api.CreateFormatConverter(factory, &out) >= 0, let converter = out else {
+            throw GMLuaImageDecodeError.platformFailure
+        }
+        let conversion = converter.pointee.lpVtbl.pointee
+        defer { _ = conversion.Release(converter) }
+        var format = GUID_WICPixelFormat32bppRGBA
+        let bitmap = UnsafeMutableRawPointer(frame).assumingMemoryBound(to: IWICBitmapSource.self)
+        guard conversion.Initialize(converter, bitmap, &format, WICBitmapDitherTypeNone, nil, 0,
+                                    WICBitmapPaletteTypeCustom) >= 0 else {
+            throw GMLuaImageDecodeError.malformedImage
+        }
+        var pixels = Data(count: Int(count))
+        let result = pixels.withUnsafeMutableBytes { bytes in
+            conversion.CopyPixels(converter, nil, stride, count, bytes.bindMemory(to: UInt8.self).baseAddress)
+        }
+        guard result >= 0 else { throw GMLuaImageDecodeError.malformedImage }
+        return GMLuaDecodedRGBAImage(width: Int(width), height: Int(height), bytesPerRow: Int(stride), rgbaBytes: pixels)
+    }
+#endif
 }
 
 /// Cached bridge from encoded material bytes to IMaterial/ITexture pixels.
