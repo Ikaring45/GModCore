@@ -54,7 +54,18 @@ final class GModOptionalStudioMountTests: XCTestCase {
         } else {
             XCTAssertNil(projection.images[1])
         }
-        if !game.fileExists(at:duDvPath) { XCTAssertNil(projection.images[3]) }
+        if !game.fileExists(at:duDvPath) {
+            XCTAssertNil(projection.images[3])
+            if let normal = projection.images[1] {
+                let legacy = GMLuaSourceMaterialResolver(preferDX80Studio:true) { try source.data(for:$0) }
+                let variant = try XCTUnwrap(legacy.studioMaterialDocument(named:"models/shadertest/glassbrick"))
+                XCTAssertEqual(variant.shader,"Refract_DX80")
+                let old = try loader.material(.init(variant),firstIndex:0,count:3,using:legacy,remaining:&remaining)
+                XCTAssertTrue(old.projection?.signedDuDv == true)
+                XCTAssertEqual(old.projection?.images[3],try SourceDuDv.generate(from:normal).first)
+                XCTAssertFalse(game.fileExists(at:duDvPath))
+            }
+        }
     }
 
     /// Tiny preloaded VPK with one byte per entry, no game artwork.

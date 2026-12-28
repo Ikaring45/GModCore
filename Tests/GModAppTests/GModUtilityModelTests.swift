@@ -63,11 +63,14 @@ final class GModUtilityModelTests: XCTestCase {
         initial.setMenuBackgroundsEnabled(false)
         XCTAssertFalse(initial.waterFrameCopies)
         initial.setWaterFrameCopies(true)
+        XCTAssertFalse(initial.dx80Studio)
+        initial.setDX80Studio(true)
 
         let restored = GModContentSettingsStore(defaults: defaults)
         XCTAssertFalse(restored.automaticallyReloadsLastPack)
         XCTAssertFalse(restored.menuBackgroundsEnabled)
         XCTAssertTrue(restored.waterFrameCopies)
+        XCTAssertTrue(restored.dx80Studio)
     }
 
     func testProblemSnapshotSeparatesVGUIMissingLuaErrorsAndCapabilities() {

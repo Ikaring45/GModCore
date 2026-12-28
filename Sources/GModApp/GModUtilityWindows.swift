@@ -517,6 +517,13 @@ struct GModOptionsWindow: View {
                     )
                 )
                 Toggle(
+                    text("garryspad.options.dx80-studio"),
+                    isOn: Binding(
+                        get: { contentSettings.dx80Studio },
+                        set: { contentSettings.setDX80Studio($0) }
+                    )
+                )
+                Toggle(
                     text("garryspad.options.backgrounds"),
                     isOn: Binding(
                         get: { contentSettings.menuBackgroundsEnabled },

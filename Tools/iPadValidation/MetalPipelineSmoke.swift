@@ -69,6 +69,8 @@ enum MetalPipelineSmoke {
                                    padTransitionWeight(0.75f,0.75f,0.75f,false),
                                    padTransitionWeight(0.5f,0.5f,0.0f,false),
                                    padTransitionWeight(0.4f,0.5f,0.0f,false));
+                pixels[7] = float4(padWaterDX80Blend(float3(0.5f),float3(0.5f,1,0),float3(1),0.5f),
+                                   padWaterDX80Fresnel(-0.25f));
             }
             """
             let library = try device.makeLibrary(source: shaderSource + "\n" + probeVertex, options: nil)
@@ -491,7 +493,8 @@ enum MetalPipelineSmoke {
             .init(0.2,0.2,0.175,0.03125), .init(0.3875,0.475,0.70625,0.53125),
             .init(0.7,0.4,0.2,0.125), .init(0.686887,0.156557,0.156557,1),
             .init(0.905882,0.047059,0.047059,0),
-            .init(0.1875,0.75,0.15625,0.75), .init(0.15625,0.84375,1,0)
+            .init(0.1875,0.75,0.15625,0.75), .init(0.15625,0.84375,1,0),
+            .init(0.2734375,0.515625,0.03125,1)
         ]
         let kernel = try function(named:"probeWorldMath",in:library)
         let pipeline = try device.makeComputePipelineState(function:kernel)
@@ -621,12 +624,16 @@ enum MetalPipelineSmoke {
         }
         let tests: [(Float,Float,Float,Int)] = [
             (0,0,0,128), (0,2,0,160), (0,6,0,151), (0,34,1,80),
-            (1,34,0,160), (2,194,0,210), (3,2,0,64), (4,32,0,32), (5,2,0,176), (6,32,0,30)
+            (1,34,0,160), (2,194,0,210), (3,2,0,64), (4,32,0,32), (5,2,0,176), (6,32,0,30),
+            (7,10,0,160), (7,42,0,80), (8,138,0,210)
         ]
         for (mode,maps,blur,expected) in tests {
             let red = try sample(mode,maps,blur:blur)
             guard abs(red-expected) <= 2 else { throw SmokeError.studioRefraction }
         }
+        // DX80 uses the DuDv read even when a half-alpha normal is bound.
+        let legacy = try sample(7,10,cutoff:0.25)
+        guard abs(legacy-160) <= 2 else { throw SmokeError.studioRefraction }
         let cropped = try sample(0,2,origin:4,width:6)
         let clamped = try sample(0,2,blur:1,origin:4,width:5)
         let named = try sample(0,0,origin:4,width:6,named:true)

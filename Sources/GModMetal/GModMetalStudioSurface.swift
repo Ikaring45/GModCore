@@ -6,7 +6,7 @@ import GModEngine
 struct GModMetalStudioRefract: Sendable, Equatable {
     let isCore, isRift, masked, writeDepth, forceAlphaWrite, usesSceneColor, usesSignedDuDv: Bool
     let vertexColorModulate, fadeOutOnSilhouette: Bool
-    let isAftershock, isMonitor: Bool
+    let isAftershock, isMonitor, isDX80: Bool
     let monitorLayerTarget: String?
     let silhouette: SIMD4<Float>
     let groundBlur: SIMD3<Float>
@@ -24,12 +24,7 @@ struct GModMetalStudioRefract: Sendable, Equatable {
     private let sine: FlowSine?
 
     static func supports(_ shader: String) -> Bool {
-        switch shader.lowercased() {
-        case "refract", "refract_dx9", "refract_dx90", "core", "core_dx9", "core_dx90", "rift_dx6", "rift_dx8",
-             "aftershock", "aftershock_dx9", "aftershock_dx90",
-             "monitorscreen", "monitorscreen_dx9", "monitorscreen_dx90": return true
-        default: return false
-        }
+        SourceStudioRig.Projection.supports(shader)
     }
 
     private static func source(_ document: SourceVMTDocument) -> String? {
@@ -69,6 +64,8 @@ struct GModMetalStudioRefract: Sendable, Equatable {
         let shock = doc.shader.lowercased().hasPrefix("aftershock")
         let monitor = doc.shader.lowercased().hasPrefix("monitorscreen")
         let layer = (try? doc.string(named:"$texture2"))?.trimmingCharacters(in:.whitespacesAndNewlines)
+        let dx80 = doc.isDX80Projection
+        isDX80 = dx80
         isAftershock = shock
         isMonitor = monitor
         monitorProxies = monitor && !doc.proxies.isEmpty ? .init(doc) : nil
@@ -83,7 +80,8 @@ struct GModMetalStudioRefract: Sendable, Equatable {
         usesSceneColor = Self.readsScene(doc)
         renderTarget = usesSceneColor && !shock ? Self.source(doc) : nil
         amount = number("$refractamount",shock ? 0.1 : 2)
-        if shock { tint = rgb("$colortint",.init(repeating:1)) }
+        if dx80 { tint = rgb("$refracttint",.init(repeating:1)) }
+        else if shock { tint = rgb("$colortint",.init(repeating:1)) }
         else if monitor { tint = rgb("srgb?$tint",rgb("$tint",.init(repeating:1))) }
         else { tint = GModMetalSurfaceSourceMaterialResolver.linearTint(doc,"$refracttint") ?? .init(repeating:1) }
         probeTint = GModMetalSurfaceSourceMaterialResolver.linearTint(doc,"$envmaptint") ?? .init(repeating:1)
@@ -92,10 +90,10 @@ struct GModMetalStudioRefract: Sendable, Equatable {
         fresnelReflection = number("$fresnelreflection",1)
         // InitParamsRefract_DX9 overrides the advertised blur and silhouette
         // defaults. MAXBLUR is one on this branch.
-        let refractive = !core && !shock && !monitor
+        let refractive = !dx80 && !core && !shock && !monitor
         blur = !refractive ? 0 : Int(min(1,max(0,number("$bluramount"))))
-        masked = refractive && number("$masked") != 0
-        writeDepth = !shock && (core || monitor || number("$nowritez") == 0)
+        masked = (dx80 || refractive) && number("$masked") != 0
+        writeDepth = !shock && ((core && !dx80) || monitor || number("$nowritez") == 0)
         forceAlphaWrite = refractive && number("$forcealphawrite") != 0
         vertexColorModulate = refractive && number("$vertexcolormodulate") != 0
         fadeOutOnSilhouette = refractive && number("$fadeoutonsilhouette") != 0
@@ -259,17 +257,17 @@ public struct GModMetalStudioSurface: Sendable, Equatable {
                     attach(.emission, layer, srgb:true, frameVariable:"$frame2")
                 }
             } else if core {
-                attach(.detail, path("$flowmap"), frameVariable:"$flowmapframe")
+                if !doc.isDX80Projection { attach(.detail, path("$flowmap"), frameVariable:"$flowmapframe") }
                 attach(.diffuseRamp, path("$corecolortexture"), frameVariable:"$corecolortextureframe")
             } else if !shock {
-                attach(.exponent, path("$normalmap2"), frameVariable:"$bumpframe2")
+                if !doc.isDX80Projection { attach(.exponent, path("$normalmap2"), frameVariable:"$bumpframe2") }
                 attach(.emission, path("$refracttinttexture"), srgb:true, frameVariable:"$refracttinttextureframe")
             }
             var signed = false
             let explicit = path("$dudvmap")
             if !monitor, !shock, let map = explicit ?? (bindings.contains { $0.slot == .normal } ? nil : primary),
                let duDv = resolver.studioDuDv(named:map, document:doc,
-                   frameVariable:explicit != nil ? "$dudvframe" : "$bumpframe", budget:&budget) {
+                   frameVariable:explicit != nil ? doc.studioDuDvFrameVariable : "$bumpframe", budget:&budget) {
                 signed = duDv.signed
                 bindings.append(.init(slot:.environmentMask,bitmap:duDv.bitmap,isSRGB:false))
             }

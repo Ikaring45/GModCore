@@ -588,6 +588,7 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         let mipPolicy: GMLuaSourceTextureMipPolicy
     }
 
+    private let preferDX80Studio: Bool
     private let loader: Loader
     private let contentEpochProvider: ContentEpochProvider
     private let maximumPatchDepth: Int
@@ -619,8 +620,10 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         maximumDecodedTextureByteCount: Int =
             GMLuaSourceMaterialResolver.defaultMaximumDecodedTextureByteCount,
         contentEpochProvider: @escaping ContentEpochProvider = { 0 },
+        preferDX80Studio: Bool = false,
         loader: @escaping Loader
     ) {
+        self.preferDX80Studio = preferDX80Studio
         self.maximumPatchDepth = max(0, maximumPatchDepth)
         self.maximumCachedEntryCount = max(1, maximumCachedEntryCount)
         self.maximumCachedByteCount = max(1, maximumCachedByteCount)
@@ -788,8 +791,29 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
     /// Use the same bounded VMT loader and Patch include policy as Water.
     /// Refract/Core's fallback DuDv image uses signed UV88, with the same
     /// frame selection, mip order and allocation checks as Water.
-    public func resolveStudioDuDvTexture(named name: String, frame: Int = 0) throws -> GMLuaResolvedSourceTexture? {
-        try resolveSourceTexture(named:name, mipPolicy:.authoredChain, semantic:.waterDuDv, frame:frame)
+    public func resolveStudioDuDvTexture(named name: String, frame: Int = 0,
+                                         deriveFrom normal: String? = nil,
+                                         mipPolicy: GMLuaSourceTextureMipPolicy = .authoredChain) throws -> GMLuaResolvedSourceTexture? {
+        let authored = try resolveSourceTexture(named:name, mipPolicy:mipPolicy, semantic:.waterDuDv, frame:frame)
+        // An invalid, unsupported or oversized file is never treated as absent.
+        guard authored?.status == .missing, let normal,
+              SourceDuDv.matches(normal:normal,duDv:name),
+              let source = try resolveSourceTexture(named:normal,mipPolicy:mipPolicy,frame:frame)
+        else { return authored }
+        return try derivedDuDv(source) ?? authored
+    }
+
+    private func derivedDuDv(_ normal: GMLuaResolvedSourceTexture) throws -> GMLuaResolvedSourceTexture? {
+        guard let image = normal.mipImages.first, let flags = normal.flags,
+              flags.intersection([.environmentMap,.renderTarget]).isEmpty else { return nil }
+        let mips = try SourceDuDv.generate(from:image,mipCount:normal.mipImages.count,
+                                          clampS:flags.contains(.clampS),clampT:flags.contains(.clampT),
+                                          allocationLimits:vtfLimits)
+        guard let first = mips.first else { return nil }
+        return .init(logicalPath:"generated:uv88:" + normal.logicalPath.lowercased(),
+                     width:first.width,height:first.height,rgbaBytes:first.rgbaBytes,imageFormat:.uv88,
+                     flags:flags.subtracting([.normal,.sRGB,.oneBitAlpha,.eightBitAlpha]).union(.trilinear),
+                     mipImages:mips,status:.decoded)
     }
 
     /// VBSP emits a material patch per probe. Read its actual replacement so
@@ -872,18 +896,22 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         let fogColor = fogVector?.map { Float($0) * (unitFog ? 255 : 1) }
         let optics = SourceWaterOptics(document)
         let bumpFrame = document.textureFrame(named:"$bumpframe")
-        let normalTexture = try document.string(named: "$normalmap")
+        let normalName = try document.string(named: "$normalmap")
+        let normalTexture = try normalName
             .flatMap { try resolveSourceTexture(named: $0, mipPolicy: mipPolicy, frame:bumpFrame) }
         // Legacy Water materials store a V8U8 displacement field in $bumpmap
         // alongside an independent $normalmap. Keep both original bindings.
-        let bumpTexture = try document.string(named: "$bumpmap")
-            .flatMap { try resolveSourceTexture(named: $0, mipPolicy: mipPolicy, semantic: .waterDuDv, frame:bumpFrame) }
+        let bumpTexture = try document.string(named: "$bumpmap").flatMap {
+            try resolveStudioDuDvTexture(named:$0,frame:bumpFrame,
+                                        deriveFrom:usesDX80DuDv ? normalName : nil,mipPolicy:mipPolicy)
+        }
         let duDvTexture: GMLuaResolvedSourceTexture?
         if let name = try document.string(named: "$dudvmap") {
             if let bumpTexture, try Self.normalizedVTFPath(name) == bumpTexture.logicalPath {
                 duDvTexture = bumpTexture
             } else {
-                duDvTexture = try resolveSourceTexture(named: name, mipPolicy: mipPolicy, semantic: .waterDuDv, frame:bumpFrame)
+                duDvTexture = try resolveStudioDuDvTexture(named:name,frame:bumpFrame,
+                    deriveFrom:usesDX80DuDv ? normalName : nil,mipPolicy:mipPolicy)
             }
         } else {
             duDvTexture = bumpTexture?.imageFormat == .uv88 ? bumpTexture : nil
@@ -937,27 +965,33 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
     ) throws -> GMLuaResolvedSourceUnderwaterOverlay? {
         guard let name = try water.string(named: "$underwateroverlay"),
               let path = try Self.normalizedMaterialPath(name),
-              let doc = try loadVMTDocument(logicalPath: path),
-              doc.shader.caseInsensitiveCompare("Refract") == .orderedSame,
-              let blur = Int(exactly: try doc.number(named: "$bluramount") ?? 0),
+              let raw = try loadVMTDocument(logicalPath: path),
+              ["refract","refract_dx80","refract_dx8","refract_dx9","refract_dx90"].contains(raw.shader.lowercased())
+        else { return nil }
+        let doc = raw.isDX80Projection ? raw.dx80Projection() : raw
+        guard let blur = Int(exactly: try doc.number(named: "$bluramount") ?? 0),
               blur >= 0 else { return nil }
         let amount = try doc.number(named: "$refractamount") ?? 2
         guard Float(amount).isFinite else { return nil }
         let bumpFrame = doc.textureFrame(named:"$bumpframe")
-        let normal = try doc.string(named: "$normalmap")
-            .flatMap { try resolveSourceTexture(named: $0, mipPolicy: mipPolicy, frame:bumpFrame) }
-        let explicit = try doc.string(named: "$dudvmap")
-        let flow = try (explicit ?? doc.string(named: "$bumpmap")).flatMap {
-            try resolveSourceTexture(named: $0, mipPolicy: mipPolicy, semantic: .waterDuDv, frame:bumpFrame)
+        let normalName = try doc.string(named:"$normalmap")
+        let normal = try normalName.flatMap {
+            try resolveSourceTexture(named:$0,mipPolicy:mipPolicy,frame:bumpFrame)
+        }
+        let explicit = try doc.string(named:"$dudvmap")
+        let frame = doc.isDX80Projection ? doc.studioDuDvFrameVariable : "$bumpframe"
+        let flow = try (explicit ?? doc.string(named:"$bumpmap")).flatMap {
+            try resolveStudioDuDvTexture(named:$0,frame:doc.textureFrame(named:frame),
+                                        deriveFrom:doc.isDX80Projection ? normalName : nil,mipPolicy:mipPolicy)
         }
         return GMLuaResolvedSourceUnderwaterOverlay(
             document: doc,
-            bumpAnimation: doc.animatedTexture(forFrame:"$bumpframe"),
+            bumpAnimation: doc.animatedTexture(forFrame:frame),
             materialPath: path,
-            normalTexture: normal,
+            normalTexture: doc.isDX80Projection ? nil : normal,
             duDvTexture: explicit != nil || flow?.imageFormat == .uv88 ? flow : nil,
             refractionAmount: Float(amount),
-            blurAmount: blur,
+            blurAmount: doc.isDX80Projection ? 0 : blur,
             textureScroll: Self.textureScroll(doc)
         )
     }
@@ -1184,8 +1218,22 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
     /// Resolve through the same bounded mount and Patch include chain as
     /// the base map. Studio inputs must track the VMT, not the VTF cache key.
     public func studioMaterialDocument(named name: String) throws -> SourceVMTDocument? {
-        guard let path = try Self.normalizedVMTPath(name) else { return nil }
-        return try loadVMTDocument(logicalPath: path)
+        guard var path = try Self.normalizedVMTPath(name) else { return nil }
+        var visited = Set<String>()
+        for _ in 0...min(10,maximumPatchDepth) {
+            guard visited.insert(path.lowercased()).inserted,
+                  let document = try loadVMTDocument(logicalPath:path) else { return nil }
+            let shader = document.shader.lowercased()
+            guard document.isDX80Projection || (preferDX80Studio &&
+                ["refract","core","aftershock"].contains(shader)) else { return document }
+            let variant = document.dx80Projection()
+            guard let fallback = try variant.string(named:"$fallbackmaterial"), !fallback.isEmpty else { return variant }
+            guard let next = try Self.normalizedVMTPath(fallback) else {
+                throw GMLuaSourceMaterialError.unsafeLogicalPath(fallback)
+            }
+            path = next
+        }
+        return nil
     }
 
     private func loadVMTDocument(
@@ -1208,12 +1256,36 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         )
     }
 
+    /// DX8 can bind two different VTFs to BUMPFRAME. AnimatedTexture
+    /// advances modulo its own source, while BindTexture resets to zero
+    /// when that index falls outside the other texture's frame range.
+    public func sharedBumpClock(_ proxy: SourceTextureAnimation?, for texture: String) -> SourceTextureAnimation? {
+        guard let proxy else { return nil }
+        if proxy.textureName.caseInsensitiveCompare(texture) == .orderedSame { return proxy }
+        guard proxy.frameVariable == "$bumpframe",
+              let path = try? Self.normalizedVTFPath(proxy.textureName),
+              let data = try? load(path),
+              let source = try? SourceVTFFile(data:data,allocationLimits:vtfLimits),
+              source.frameCount > 1 else { return nil }
+        return .init(textureVariable:proxy.textureVariable,textureName:texture,
+                     frameVariable:proxy.frameVariable,frameRate:proxy.frameRate,
+                     noWrap:proxy.noWrap,sourceFrameCount:source.frameCount)
+    }
+
     /// Decode the sequence in disk order from one bounded VTF read. All
     /// frames must fit, otherwise keep the material's authored static bind.
     public func animatedTextureFrames(
         named textureName: String, mipPolicy: GMLuaSourceTextureMipPolicy = .authoredChain,
-        waterDuDv: Bool = false, maximumBytes: Int = 32 * 1_024 * 1_024
+        waterDuDv: Bool = false, maximumBytes: Int = 32 * 1_024 * 1_024,
+        deriveFrom normal: String? = nil
     ) throws -> [GMLuaResolvedSourceTexture]? {
+        if waterDuDv, let normal, SourceDuDv.matches(normal:normal,duDv:textureName),
+           let destination = try Self.normalizedVTFPath(textureName), try load(destination) == nil {
+            guard let frames = try animatedTextureFrames(named:normal,mipPolicy:mipPolicy,
+                                                          maximumBytes:maximumBytes) else { return nil }
+            let result = try frames.compactMap { try derivedDuDv($0) }
+            return result.count == frames.count ? result : nil
+        }
         guard maximumBytes > 0, let path = try Self.normalizedVTFPath(textureName),
               let data = try load(path) else { return nil }
         let file = try SourceVTFFile(data:data,allocationLimits:vtfLimits)
@@ -1590,21 +1662,23 @@ public struct SourceTextureAnimation: Sendable, Equatable {
     public let frameVariable: String
     public let frameRate: Float
     public let noWrap: Bool
+    public internal(set) var sourceFrameCount: Int? = nil
 
     public func frame(at time: Float, frameCount: Int, frameTime: Float = 0.015) -> Int {
         guard time.isFinite, frameRate.isFinite, frameCount > 1 else { return 0 }
+        let period = sourceFrameCount ?? frameCount
+        guard period > 1 else { return 0 }
         func index(_ age: Float) -> Int {
             let value = frameRate * max(0,age)
             guard value.isFinite, value > 0 else { return 0 }
-            return Int(Double(value.rounded(.towardZero)).truncatingRemainder(dividingBy:Double(frameCount)))
+            return Int(Double(value.rounded(.towardZero)).truncatingRemainder(dividingBy:Double(period)))
         }
         let current = index(time)
         // CBaseAnimatedTextureProxy::OnBind only overrides the bind on
         // which the modulo frame decreases, even for animationNoWrap.
-        if noWrap, frameTime.isFinite, frameTime > 0, index(time-frameTime) > current {
-            return frameCount - 1
-        }
-        return current
+        let wrapped = noWrap && frameTime.isFinite && frameTime > 0 && index(time-frameTime) > current
+        let frame = wrapped ? period-1 : current
+        return frame < frameCount ? frame : 0
     }
 }
 
@@ -1642,5 +1716,32 @@ extension SourceVTFFile {
     /// cubemap face must be decoded from that same selected frame.
     func bindingFrame(_ requested: Int) -> Int {
         (0..<frameCount).contains(requested) ? requested : 0
+    }
+}
+
+extension SourceVMTDocument {
+    public var isDX80Projection: Bool {
+        ["refract_dx80","refract_dx8","core_dx80","core_dx8"].contains(shader.lowercased())
+    }
+
+    // Resolve the declared hardware-specific keys after Patch expansion.
+    // The first matching KeyValues entry wins. Retain shared proxy blocks.
+    func dx80Projection() -> Self {
+        let kind = shader.lowercased()
+        let variant = kind.hasPrefix("core") ? "Core_DX80" :
+            (kind.hasPrefix("refract") ? "Refract_DX80" : shader)
+        var result = [Entry]()
+        for key in [variant, ">=dx80", "dx80", "<dx90"] {
+            if case let .object(values)? = firstEntry(named:key)?.value { result.append(contentsOf:values) }
+        }
+        return .init(shader:variant, entries:result + entries)
+    }
+
+    // Refract_DX80 and Core_DX80 pass BUMPFRAME to BindTexture when
+    // DUDVFRAME is zero. An animated DuDv variable owns its own counter.
+    public var studioDuDvFrameVariable: String {
+        if isDX80Projection && textureFrame(named:"$dudvframe") == 0 &&
+            animatedTexture(forFrame:"$dudvframe") == nil { return "$bumpframe" }
+        return "$dudvframe"
     }
 }

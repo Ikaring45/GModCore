@@ -87,7 +87,7 @@ def condition_summary(folder, entries):
                              *[f"{maximum(k):.9g}" for k in "pvw"],
                              f"{max(r['rotation'][1] for r in rows):.9g}", contacts, sleeps])
 
-def render(folder, baseline=None, impacts=None, sounds=None, sliding=None, focus_stack=False, focus_vehicle=False, focus_four_way=False, focus_chain=False):
+def render(folder, baseline=None, impacts=None, sounds=None, sliding=None, focus_stack=False, focus_vehicle=False, focus_four_way=False, focus_chain=False, focus_fast=False):
     sets = []
     for label,groupIDs in [("同時多点接触",range(7)),("球関節とヒンジ",range(7,18))]:
         sets += group(folder,"coupled","coupled-swift",label,
@@ -150,6 +150,7 @@ def render(folder, baseline=None, impacts=None, sounds=None, sliding=None, focus
             preview += f'<label>{label}<audio controls preload="none" src="data:audio/wav;base64,{data}"></audio></label>'
         preview += "</details>"
     page = PAGE.replace("__SAMPLES__",payload).replace("__AUDIO__",preview)
+    page = page.replace("__FOCUS_FAST__",json.dumps(focus_fast))
     page = page.replace("__FOCUS_CHAIN__",json.dumps(focus_chain))
     page = page.replace("__FOCUS_FOUR_WAY__",json.dumps(focus_four_way))
     page = page.replace("__FOCUS_VEHICLE__",json.dumps(focus_vehicle))
@@ -176,9 +177,13 @@ footer{margin-top:14px;overflow-wrap:anywhere} @media(max-width:540px){section{p
 details{margin:18px 0;background:white;border:1px solid #d6e0ee;border-radius:12px;padding:15px}
 summary{cursor:pointer;color:#163e76;font-weight:650}details label{display:inline-block;width:min(100%,393px);padding:0 8px 0 0}
 audio{display:block;width:100%;margin-top:5px}
+#impacts{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 18px}
+#impacts a{font-size:13px;border:1px solid #ccdaec;color:#1c4c84;text-decoration:none;border-radius:7px;padding:7px 10px}
+#impacts a[aria-current],#impacts a:hover{color:white;background:#174b88;border-color:#174b88}
 </style></head><body><main>
 <small>Garry’s PAD　/　Swift IVP</small><h1>物理シミュレーションの比較</h1>
 <p id="summary"></p><section>
+<nav aria-label="衝突の比較" id="impacts"></nav>
 <div class="controls">
 <label>試験区分<select id="group"></select></label>
 <label>条件と物体<select id="case"></select></label>
@@ -325,8 +330,12 @@ function draw(){
  el("native").textContent="C++　"+fmt(now[0]);el("swift").textContent="Swift　"+fmt(now[1]);
  const isError=m.value.endsWith("Error") || m.value==="rotation";
  el("diff").textContent=overlay && isError && now[2]>0
-   ? "修正前からの差の減少率　"+((1-now[1]/now[2])*100).toFixed(1)+"%"
+   ? now[1]===now[2]?"修正前と同じ":("誤差が "+(Math.abs(1-now[1]/now[2])*100).toFixed(1)+"% "+(now[1]<now[2]?"減少":"増加"))
    : "C++ と Swift の差　"+fmt(Math.abs(now[1]-now[0]));
+ for(const link of el("impacts").children) {
+   if(link.dataset.index===c.value)link.setAttribute("aria-current","true");
+   else link.removeAttribute("aria-current");
+ }
  plotCenters(idx,limit,overlay);
  el("step").textContent="ステップ "+(idx+1)+" / "+series.length+"　"+((idx+1)*15)+" ms";
 }
@@ -346,6 +355,30 @@ else if(focusStack)g.value="連成・拘束";
 else if(sliding)g.value="床・水中";
 window.addEventListener("resize",draw);category();
 if(focusStack){slider.value=21;draw()}
+const jumps=new Map();
+for(const [key,label,source,id] of [
+ ["fast","高速3物体","systems",51],["both","両側同時","coupled",1],
+ ["swapped","左右反転","coupled",11],["far","右を0.001インチ遠く","coupled",21],
+ ["near","右を0.001インチ近く","coupled",31],["cross","四方向","coupled",40],
+ ["chain","4物体連鎖","systems",132]]) {
+ const index=traces.findIndex(t=>t.file===source+"-swift.csv" && t.id===id);
+ if(index<0)continue;
+ const link=document.createElement("a");
+ link.textContent=label;link.href="#"+key;link.dataset.index=String(index);
+ el("impacts").append(link);
+ function show(){
+   g.value=traces[index].group;el("early").checked=false;
+   category();c.value=String(index);refresh();m.value="positionError";
+   const i=series[0].px.length>2 && el("compare").checked?2:1;
+   const values=series.map(r=>r.positionError[i]);
+   slider.value=values.indexOf(Math.max(...values))+1;draw();
+ }
+ jumps.set(key,show);
+ link.addEventListener("click",()=>{if(location.hash===link.hash)show()});
+}
+function openImpact(){const show=jumps.get(location.hash.slice(1));if(show)show();else draw()}
+window.addEventListener("hashchange",openImpact);
+if (!location.hash && __FOCUS_FAST__ && jumps.has("fast")) jumps.get("fast")();else openImpact()
 </script></body></html>"""
 
 if __name__ == "__main__":
@@ -357,8 +390,9 @@ if __name__ == "__main__":
     parser.add_argument("--baseline-sliding",type=Path,help="Previous world, systems and optional vehicle CSV directory")
     focus = parser.add_mutually_exclusive_group()
     focus.add_argument("--focus-vehicle",action="store_true",help="Open the steering position error plot first")
+    focus.add_argument("--focus-fast",action="store_true",help="Compare the fast three-body impacts first")
     focus.add_argument("--focus-chain",action="store_true",help="Open the four-body chain position error plot first")
     focus.add_argument("--focus-four-way",action="store_true",help="Open the full four-way position error plot first")
     focus.add_argument("--focus-stack",action="store_true",help="Open the three-body stack contact trace first")
     args = parser.parse_args()
-    render(args.folder,args.baseline_edges,args.baseline_impacts,args.sounds,args.baseline_sliding,args.focus_stack,args.focus_vehicle,args.focus_four_way,args.focus_chain)
+    render(args.folder,args.baseline_edges,args.baseline_impacts,args.sounds,args.baseline_sliding,args.focus_stack,args.focus_vehicle,args.focus_four_way,args.focus_chain,args.focus_fast)

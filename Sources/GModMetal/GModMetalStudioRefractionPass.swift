@@ -27,8 +27,8 @@ enum GModMetalStudioView: Equatable, Sendable {
 
     static func requestsFrameCopy(_ shader: String, hasBaseTexture: Bool) -> Bool {
         switch shader.lowercased() {
-        case "refract", "refract_dx9", "refract_dx90", "aftershock", "aftershock_dx9", "aftershock_dx90": return true
-        case "core", "core_dx9", "core_dx90": return !hasBaseTexture
+        case "refract", "refract_dx8", "refract_dx80", "refract_dx9", "refract_dx90", "aftershock", "aftershock_dx9", "aftershock_dx90": return true
+        case "core", "core_dx8", "core_dx80", "core_dx9", "core_dx90": return !hasBaseTexture
         default: return false
         }
     }
@@ -106,13 +106,18 @@ struct GModMetalStudioRefractionPass: Sendable, Equatable {
                          foreground ? 1 : 0, effect.usesSignedDuDv ? 1 : 0)
         // Match the PS2.x static combinations. MASKED excludes BLUR.
         let mode: Float
-        if effect.isMonitor { mode = 6 }
+        if effect.isDX80 {
+            // The additive pass reads the bump normal. The first pass needs
+            // an independent displacement even when that normal is present.
+            mode = reflection ? 3 : (effect.isCore ? 8 : 7)
+        } else if effect.isMonitor { mode = 6 }
         else if effect.isAftershock { mode = 5 }
         else if effect.isRift { mode = 4 }
         else if effect.isCore { mode = reflection ? 3 : 2 }
         else { mode = effect.masked ? 1 : 0 }
         options = .init(mode, Float(resident & 0xff),
-                        effect.fadeOutOnSilhouette ? 1 : 0,
+                        (effect.isDX80 ? blended && !effect.masked && environment == .zero
+                                       : effect.fadeOutOnSilhouette) ? 1 : 0,
                         mode == 0 && effect.blur > 0 ? 1 : 0)
         if effect.isMonitor {
             let c = effects.baseModulation

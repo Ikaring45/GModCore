@@ -4,6 +4,11 @@ import GModEngine
 /// Read only the selected game's VPK families in engine mount order. This
 /// narrow mount is also useful on hosts where only the model library is present.
 public final class GModInstalledStudioReader: SourceStudioBoundedAssetReading, @unchecked Sendable {
+    /// One process-wide snapshot keeps the static material cache and rigs
+    /// on the same profile while a map is running.
+    public static let dx80StudioKey = "GarrysPAD.Graphics.DX80Studio.v1"
+    public static let usesDX80Studio = UserDefaults.standard.bool(forKey: dx80StudioKey)
+
     private let archives: [GMLuaVPKArchive]
     private let root: URL
     private let scoped: Bool
@@ -142,7 +147,8 @@ extension GModStudioModelRepository {
             textures[identity] = (decoded,file.flags)
             return (decoded,file.flags)
         }
-        let resolver = GMLuaSourceMaterialResolver(maximumEncodedMaterialByteCount: 131_072) { logicalPath in
+        let resolver = GMLuaSourceMaterialResolver(maximumEncodedMaterialByteCount: 131_072,
+            preferDX80Studio: GModInstalledStudioReader.usesDX80Studio) { logicalPath in
             guard case let .data(data) = reader.read(path: logicalPath, pathID: "GAME", maximumBytes: logicalPath.hasSuffix(".vtf") ? 33_554_432 : 131_072)
             else { return nil }
             return data

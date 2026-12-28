@@ -497,6 +497,58 @@ final class GModMetalStudioSurfaceTests: XCTestCase {
         }
     }
 
+    func testDX80KeepsNormalAlphaAndIndependentAuthoredDisplacement() throws {
+        var uv = texture(0)
+        uv[52] = 22
+        uv[24] = 2
+        uv.replaceSubrange(80..<84,with:[0,0,255,127])
+        let data: [String:Data] = [
+            "materials/models/legacy.vmt": Data("""
+                Refract {
+                    "$normalmap" "models/p_normal"
+                    "$dudvmap" "models/p_dudv" "$bumpframe" "1"
+                    "$normalmap2" "models/p_normal" "$bluramount" "1"
+                    "Refract_DX80" { "$nowritez" "1" "$refractamount" "0.03" }
+                }
+                """.utf8),
+            "materials/models/p_dudv.vtf":uv,
+            "materials/models/p_normal.vtf":texture(180)
+        ]
+        let reader = GModMetalSurfaceSourceMaterialResolver(preferDX80Studio:true) { data[$0] }
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount:128)
+        let range = try resource(reader,candidate:"models/legacy",budget:&budget).drawRanges[0]
+        let surface = try XCTUnwrap(range.studioSurface)
+        let fx = try XCTUnwrap(surface.refract)
+        XCTAssertTrue(fx.isDX80 && fx.usesSignedDuDv && fx.requestsFrameCopy)
+        XCTAssertFalse(fx.writeDepth)
+        XCTAssertEqual(fx.blur,0)
+        XCTAssertEqual(fx.amount,0.03)
+        XCTAssertEqual(surface.maps.map { Int($0.slot.rawValue) },[1,3])
+        XCTAssertEqual(surface.maps.last?.bitmap.premultipliedRGBA8,Data([127,255,0,255]))
+        let pass = GModMetalStudioRefractionPass(effect:fx,effects:surface.effects,environment:.zero,
+            resident:10,eye:.zero,time:0,width:64,height:64,foreground:false,color:.init(repeating:1),blended:true)
+        XCTAssertEqual(pass.options,.init(7,10,1,0))
+        XCTAssertEqual(pass.viewport.w,1)
+    }
+
+    func testCoreDX80UsesSeparateColorAndReflectionPass() throws {
+        let doc = try SourceVMTDocument.parse(source:#"""
+            Core_DX80 { "$basetexture" "_rt_Camera" "$masked" "1"
+                "$flowmaptexcoordoffset" "0.375" "$envmap" "env_cubemap" }
+            """#)
+        let effect = GModMetalStudioRefract(doc,signedDuDv:true)
+        XCTAssertTrue(effect.isCore && effect.isDX80 && effect.masked)
+        XCTAssertFalse(effect.requestsFrameCopy)
+        func block(_ reflection:Bool) -> GModMetalStudioRefractionPass {
+            .init(effect:effect,effects:.init(),environment:.init(1,1,1),resident:138,
+                  eye:.zero,time:0,width:32,height:32,foreground:false,color:.init(repeating:1),
+                  reflection:reflection)
+        }
+        XCTAssertEqual(block(false).options,.init(8,138,0,0))
+        XCTAssertEqual(block(false).flowTime.w,0.375)
+        XCTAssertEqual(block(true).options.x,3)
+    }
+
     func testStudioDuDvUsesUV88FilteringBiasAndOwnFrameIndex() throws {
         var uv = texture(0)
         uv[52] = 22

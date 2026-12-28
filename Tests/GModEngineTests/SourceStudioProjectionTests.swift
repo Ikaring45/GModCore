@@ -144,4 +144,87 @@ final class SourceStudioProjectionTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(state.layer).offset(at:0.25).x,0.75,accuracy:0.000001)
         XCTAssertEqual(state.modulation,.init(0.9,1,1))
     }
+
+    func testDX80UsesAuthoredDisplacementAndBumpFrameUnlessOverridden() throws {
+        let images = ["materials/o_normal.vtf":vtf([12,19,26]),
+                      "materials/o_dudv.vtf":vtf([1,2,3],signed:true)]
+        let resolver = GMLuaSourceMaterialResolver { images[$0] }
+        for (key,expected) in [("",130),("\"$dudvframe\" \"2\"",131)] {
+            let doc = try SourceVMTDocument.parse(source:"""
+            Refract_DX80 {
+              "$normalmap" "o_normal" "$dudvmap" "o_dudv" "$bumpframe" "1" \(key)
+              "$normalmap2" "o_normal"
+            }
+            """)
+            var loader = SourceStudioRig.ProjectionLoader(), budget = 12
+            let mat = try loader.material(.init(doc),firstIndex:0,count:3,using:resolver,remaining:&budget)
+            let fx = try XCTUnwrap(mat.projection)
+            XCTAssertEqual(fx.images.keys.sorted(),[1,3])
+            XCTAssertEqual(fx.images[1]?.rgbaBytes.first,19)
+            XCTAssertEqual(fx.images[3]?.rgbaBytes.first,UInt8(expected))
+            XCTAssertTrue(fx.signedDuDv)
+        }
+    }
+
+    func testStudioDX80OverridesFallbackCycleAndBoundedGeneration() throws {
+        let files = [
+            "materials/root.vmt":Data(#"Core { "$dudvmap" "stock" core_dx80 { "$dudvmap" "new" } }"#.utf8),
+            "materials/sphere.vmt":Data(#"Aftershock { "<dx90" { "$fallbackmaterial" "root" } }"#.utf8),
+            "materials/cycle.vmt":Data(#"Refract { "<dx90" { "$fallbackmaterial" "cycle" } }"#.utf8),
+            "materials/o_normal.vtf":vtf([166,191]),
+            "materials/bad_dudv.vtf":Data([0])
+        ]
+        let normal = GMLuaSourceMaterialResolver { files[$0] }
+        let legacy = GMLuaSourceMaterialResolver(preferDX80Studio:true) { files[$0] }
+        XCTAssertEqual(try normal.studioMaterialDocument(named:"root")?.string(named:"$dudvmap"),"stock")
+        let overlay = try XCTUnwrap(legacy.studioMaterialDocument(named:"sphere"))
+        XCTAssertEqual(overlay.shader,"Core_DX80")
+        XCTAssertEqual(try overlay.string(named:"$dudvmap"),"new")
+        XCTAssertNil(try legacy.studioMaterialDocument(named:"cycle"))
+        let result = try XCTUnwrap(legacy.resolveStudioDuDvTexture(named:"o_dudv",frame:1,deriveFrom:"o_normal"))
+        XCTAssertEqual(result.imageFormat,.uv88)
+        XCTAssertEqual(result.rgbaBytes,Data([192,128,0,255]))
+        XCTAssertEqual(try legacy.resolveStudioDuDvTexture(named:"other_dudv",deriveFrom:"o_normal")?.status,.missing)
+        XCTAssertThrowsError(try legacy.resolveStudioDuDvTexture(named:"bad_dudv",deriveFrom:"bad_normal"))
+    }
+
+    func testWaterDX80UsesDerivedFlowOnlyForMatchingNormalAndOverlay() throws {
+        let files = [
+            "materials/pool.vmt":Data(#"Water_DX80 { "$bumpmap" "o_dudv" "$normalmap" "o_normal" "$underwateroverlay" "below" }"#.utf8),
+            "materials/below.vmt":Data(#"Refract_DX80 { "$dudvmap" "o_dudv" "$normalmap" "o_normal" "$bluramount" 1 }"#.utf8),
+            "materials/o_normal.vtf":vtf([166])
+        ]
+        let resolver = GMLuaSourceMaterialResolver { files[$0] }
+        let surface = try XCTUnwrap(resolver.resolveWater(named:"pool"))
+        let overlay = try XCTUnwrap(surface.underwaterOverlay)
+        XCTAssertEqual(surface.normalTexture?.rgbaBytes?.first,166)
+        XCTAssertEqual(surface.duDvTexture?.rgbaBytes,Data([167,128,0,255]))
+        XCTAssertEqual(surface.duDvTexture?.flags,[.trilinear])
+        XCTAssertEqual(surface.duDvTexture,overlay.duDvTexture)
+        XCTAssertNil(overlay.normalTexture)
+        XCTAssertEqual(overlay.blurAmount,0)
+    }
+
+    func testSharedBumpCounterUsesClockLengthAndTargetFallback() throws {
+        let doc = try SourceVMTDocument.parse(source:#"""
+        Refract_DX80 {
+          "$normalmap" "o_normal" "$dudvmap" "o_dudv"
+          Proxies {
+             AnimatedTexture { animatedTextureVar "$normalmap" animatedTextureFrameNumVar "$bumpframe" animatedTextureFrameRate "1" }
+          }
+        }
+        """#)
+        for generated in [false,true] {
+            let files = ["materials/o_normal.vtf":vtf([130,140,150]),
+                         "materials/o_dudv.vtf":vtf([2,7],signed:true)]
+            let resolver = GMLuaSourceMaterialResolver { generated && $0.hasSuffix("_dudv.vtf") ? nil : files[$0] }
+            let shader = SourceStudioMaterialBindings(doc)
+            var loader = SourceStudioRig.ProjectionLoader(), budget = 64
+            var mats = [try loader.material(shader,firstIndex:0,count:3,using:resolver,remaining:&budget)]
+            SourceStudioRig.bindAnimatedTextures([shader],to:&mats,using:resolver,maximumAdditionalBytes:budget)
+            let flow = try XCTUnwrap(mats.first?.projection?.animations[3])
+            XCTAssertEqual((0...4).map { flow.frameIndex(at:Float($0)) },generated ? [0,1,2,0,1] : [0,1,0,0,1])
+            XCTAssertEqual(flow.images[1].rgbaBytes.first,generated ? 141 : 135)
+        }
+    }
 }

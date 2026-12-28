@@ -124,6 +124,7 @@ public struct GModMetalSurfaceBitmap: Sendable, Equatable {
         result.animationFrames = frames
         // Distinguish independent proxy clocks even when two materials
         // reference the same VTF. The static identifier stays unchanged.
+        if let period = proxy.sourceFrameCount { result.cacheIdentifier += ":period:\(period)" }
         result.cacheIdentifier += ":anim:\(proxy.frameVariable):\(proxy.frameRate.bitPattern):\(proxy.noWrap):\(frames.count)"
         return result
     }

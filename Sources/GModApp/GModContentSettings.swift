@@ -1,4 +1,5 @@
 import Combine
+import GModGameSession
 import Foundation
 
 /// Garry's PAD-only preferences. They are deliberately separate from Source
@@ -14,6 +15,7 @@ final class GModContentSettingsStore: ObservableObject {
 
     static let waterFrameCopiesKey = "GarrysPAD.Graphics.WaterFrameCopies.v1"
 
+    @Published private(set) var dx80Studio: Bool
     @Published private(set) var waterFrameCopies: Bool
     @Published private(set) var automaticallyReloadsLastPack: Bool
     @Published private(set) var menuBackgroundsEnabled: Bool
@@ -22,6 +24,7 @@ final class GModContentSettingsStore: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        dx80Studio = defaults.bool(forKey:GModInstalledStudioReader.dx80StudioKey)
         waterFrameCopies = defaults.bool(forKey: Self.waterFrameCopiesKey)
         automaticallyReloadsLastPack = Self.bool(
             defaults,
@@ -39,6 +42,12 @@ final class GModContentSettingsStore: ObservableObject {
         guard enabled != automaticallyReloadsLastPack else { return }
         automaticallyReloadsLastPack = enabled
         defaults.set(enabled, forKey: Self.automaticallyReloadKey)
+    }
+
+    func setDX80Studio(_ enabled: Bool) {
+        guard enabled != dx80Studio else { return }
+        dx80Studio = enabled
+        defaults.set(enabled,forKey:GModInstalledStudioReader.dx80StudioKey)
     }
 
     func setWaterFrameCopies(_ enabled: Bool) {

@@ -628,6 +628,14 @@ final class SourceSwiftIVPTests: XCTestCase {
                         XCTAssertEqual(p.x,19.24046,accuracy:0.001)
                         XCTAssertEqual(v.x,279.9159,accuracy:0.2)
                     case (5,2,3): XCTAssertEqual(v.x,430.56894,accuracy:0.3)
+                    case (5,_,120):
+                        // systems.cpp, after both impacts have propagated.
+                        let end = [V(414.492706,-1.065857,46.934143),V(480.601929,21.355179,69.355179),
+                                   V(820.770203,-20.289326,27.710674)]
+                        let velocity = [V(221.865814,-0.630925,-0.630925),V(247.565186,12.172795,12.172795),
+                                        V(430.568939,-11.541872,-11.541872)]
+                        XCTAssertLessThan((p-end[k]).length,0.00042)
+                        XCTAssertLessThan((v-velocity[k]).length,0.00025)
                     case (5,_,4):
                         // systems.cpp: the second impact sends spin back
                         // down the chain. Compare all three angular velocities.
@@ -950,6 +958,14 @@ final class SourceSwiftIVPTests: XCTestCase {
                     let values = [p.x,p.y,p.z,v.x,v.y,v.z,w.x,w.y,w.z,q.x,q.y,q.z,q.w]
                     XCTAssertTrue(values.allSatisfy(\.isFinite))
                     switch (pass,k,tick) {
+                    case (0,_,60):
+                        // coupled.cpp, both incoming velocities have the same magnitude.
+                        let end = [V(-165.557663,-12.33516,35.664841),V(-36.832901,30.363812,78.363815),
+                                   V(202.390549,-18.028662,29.971338)]
+                        let spin = [V(0,-143.654419,143.654419),V(0,-216.596863,216.596863),
+                                    V(0,223.527756,-223.527756)]
+                        XCTAssertLessThan((p-end[k]).length,0.00025)
+                        XCTAssertLessThan((w-spin[k]).length,0.0035)
                     case (0,_,1):
                         XCTAssertEqual(v.x,[Float(-168.48135),-41.62275,210.10408][k],accuracy:0.002)
                     case (1,_,60):

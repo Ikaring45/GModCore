@@ -4709,7 +4709,7 @@ public struct GModMetalView:
                     normalRow0: SIMD4<Float>(normalUV.row0,scene.sourceFixedTime),
                     normalRow1: SIMD4<Float>(normalUV.row1,material.optics.blur ? 1 : 0),
                     reflectTint: SIMD4<Float>(material.optics.reflect,1),
-                    refractTint: SIMD4<Float>(material.optics.refract,1),
+                    refractTint: SIMD4<Float>(material.optics.refract,material.usesDX80DuDv ? 2 : 1),
                     sourceAmountsAndViewport: SIMD4<Float>(
                         material.reflectionAmount ?? 0,
                         material.refractionAmount ?? 0,
@@ -5369,7 +5369,7 @@ public struct GModMetalView:
                     normalRow0: SIMD4<Float>(normalUV.row0,scene.sourceFixedTime),
                     normalRow1: SIMD4<Float>(normalUV.row1,material.optics.blur ? 1 : 0),
                     reflectTint: SIMD4<Float>(material.optics.reflect,1),
-                    refractTint: SIMD4<Float>(material.optics.refract,1),
+                    refractTint: SIMD4<Float>(material.optics.refract,material.usesDX80DuDv ? 2 : 1),
                     sourceAmountsAndViewport: SIMD4<Float>(
                         material.reflectionAmount ?? 0,
                         material.refractionAmount ?? 0,
@@ -5576,7 +5576,7 @@ public struct GModMetalView:
                     normalRow0: SIMD4<Float>(normalUV.row0,scene.sourceFixedTime),
                     normalRow1: SIMD4<Float>(normalUV.row1,material.optics.blur ? 1 : 0),
                     reflectTint: SIMD4<Float>(material.optics.reflect,1),
-                    refractTint: SIMD4<Float>(material.optics.refract,1),
+                    refractTint: SIMD4<Float>(material.optics.refract,material.usesDX80DuDv ? 2 : 1),
                     sourceAmountsAndViewport: SIMD4<Float>(
                         reflectionAmount,
                         refractionAmount,
@@ -6957,7 +6957,7 @@ public struct GModMetalView:
                     indexType:.uint32,indexBuffer:indices,indexBufferOffset:first * MemoryLayout<UInt32>.stride)
             }
             draw(shaders.state(blend,effect,alphaTest:effects.alphaTest != nil),effect.writeDepth ? depth : noWrite)
-            if effect.isCore, environment != .zero {
+            if effect.isCore || effect.isDX80, environment != .zero {
                 draw(shaders.reflection,effect.writeDepth ? (shaders.equal ?? noWrite) : noWrite,reflection:true)
             }
         }
@@ -8640,6 +8640,18 @@ public struct GModMetalView:
             return length2 > 1.0e-20f ? v * rsqrt(length2) : float3(0.0f);
         }
 
+        // Core_vs11 interpolates the normalized chord across the triangle.
+        // Studio vertices have no lightmap, so reuse the spare varying.
+        inline float padLegacyCoreChord(float3 eye, float3 point) {
+            float3 origin = eye - float3(-12139.0f,5170.0f,-2688.0f);
+            float3 ray = point - eye;
+            float axis = dot(ray,ray);
+            if (axis <= 1.0e-12f) return 0.0f;
+            float3 perpendicular = cross(origin,ray);
+            float distance2 = dot(perpendicular,perpendicular) / axis;
+            return sqrt(saturate(1.0f - distance2 / (265.0f*265.0f)));
+        }
+
         vertex WorldVertexOutput dynamicEntityVertexMain(
             const device DynamicEntityVertex *vertices
                 [[buffer(0)]],
@@ -8675,7 +8687,7 @@ public struct GModMetalView:
                 + model.metalZAxis.xyz * sourceVertex.normalTangentZ.w);
             output.studioBinormal = padStudioUnit(cross(worldNormal, output.studioTangent)) * sourceVertex.positionSign.w;
             output.uv = sourceVertex.uvTangentXY.xy;
-            output.lightmapUV = float2(0.0);
+            output.lightmapUV = float2(padLegacyCoreChord(uniforms.fogCameraEye.xyz,output.worldPosition),0.0f);
             output.seamlessWeights = float3(0.0f);
             output.displacementAlpha = 0.0;
             return output;
@@ -8708,7 +8720,7 @@ public struct GModMetalView:
             output.studioTangent = padStudioUnit((cameraToWorld * tangent).xyz);
             output.studioBinormal = padStudioUnit(cross(output.normal, output.studioTangent)) * sourceVertex.positionSign.w;
             output.uv = sourceVertex.uvTangentXY.xy;
-            output.lightmapUV = float2(0.0);
+            output.lightmapUV = float2(padLegacyCoreChord(uniforms.fogCameraEye.xyz,output.worldPosition),0.0f);
             output.seamlessWeights = float3(0.0f);
             output.displacementAlpha = 0.0;
             return output;
@@ -9766,6 +9778,7 @@ public struct GModMetalView:
             WorldVertexOutput output = {};
             output.position = skin.position;
             output.worldPosition = skin.worldPosition;
+            output.lightmapUV.x = padLegacyCoreChord(uniforms.fogCameraEye.xyz,skin.worldPosition);
             output.normal = skin.normal;
             output.studioTangent = skin.tangent;
             output.studioBinormal = skin.binormal;
@@ -10030,6 +10043,11 @@ public struct GModMetalView:
                            padRefractTap(image,p+d.yy,rect).rgb) / 9.0f;
         }
 
+        inline float2 padDuDv(float2 value, bool signedUV) {
+            return signedUV ? max((value * 255.0f - 128.0f)/127.0f,float2(-1.0f))
+                            : value * 2.0f - 1.0f;
+        }
+
         inline float4 padProjectedFog(WorldVertexOutput input, constant WorldUniforms &uniforms,
                                       constant PADStudioRefraction &fx, float3 rgb, float alpha) {
             float4 color = gmodWorldFogOutput(input,uniforms,rgb,alpha);
@@ -10061,6 +10079,29 @@ public struct GModMetalView:
             bool foreground = fx.viewport.z > 0.5f;
             float2 projected = (input.position.xy - float2(fx.primary0.w,fx.primary1.w)) * fx.viewport.xy;
             float2 st = padStudioUV(input.uv,fx.primary0,fx.primary1);
+            if (mode == 7u || mode == 8u) {
+                // Refract_ps11 / Core_ps11 use texbem. Normal-map alpha
+                // changes the blend only, never the displacement matrix.
+                float2 delta = float2(0.0f);
+                if ((maps & 8u) != 0u) {
+                    delta = padDuDv(displacement.sample(repeatMap,st).rg,fx.viewport.w > 0.5f);
+                }
+                float4 sampleColor = padRefractTap(background,projected + delta * fx.tintAmount.w,fx.sampleRect);
+                if (mode == 7u && (maps & 32u) != 0u) {
+                    sampleColor *= 2.0f * tintMap.sample(repeatMap,st);
+                }
+                sampleColor.rgb *= fx.tintAmount.rgb;
+                if (mode == 8u && (maps & 128u) != 0u) {
+                    float2 lookup = float2(input.lightmapUV.x,saturate(fx.flowTime.w));
+                    float4 layer = coreColor.sample(repeatMap,lookup);
+                    sampleColor.rgb = mix(sampleColor.rgb,layer.rgb,layer.a);
+                } else if (mode == 7u && fx.options.z > 0.5f && (maps & 2u) != 0u) {
+                    sampleColor.a = normalMap.sample(repeatMap,st).a;
+                }
+                if (sampleColor.a < alphaTest) discard_fragment();
+                return foreground ? gmodWorldOutput(sampleColor.rgb,sampleColor.a)
+                    : padProjectedFog(input,uniforms,fx,sampleColor.rgb,sampleColor.a);
+            }
             if (mode == 6u) {
                 // MonitorScreen uses two independent model-space transforms.
                 float4 composite = padRefractTap(background,fract(st),fx.sampleRect) * fx.modulation;
@@ -10147,7 +10188,7 @@ public struct GModMetalView:
                 }
             } else if ((maps & 8u) != 0u) {
                 float2 d = displacement.sample(repeatMap,st).rg;
-                tangent.xy = fx.viewport.w > 0.5f ? max((d * 255.0f - 128.0f)/127.0f,float2(-1.0f)) : d * 2.0f - 1.0f;
+                tangent.xy = padDuDv(d,fx.viewport.w > 0.5f);
             }
             float2 offset = tangent.xy * (fx.tintAmount.w * alpha * thickness.x * fx.modulation.w);
             float2 displaced = projected + offset;
@@ -10921,6 +10962,20 @@ public struct GModMetalView:
             return gmodWorldOutput(scene.rgb, scene.a);
         }
 
+        // waterreflect_ps11: the projected normal controls the reflection
+        // blend. waterrefract_ps11 multiplies the independent refraction
+        // sample by its tint before the second pass.
+        inline float padWaterDX80Fresnel(float eyeDotNormal) {
+            float grazing = 1.0f - saturate(eyeDotNormal);
+            float squared = grazing * grazing;
+            return squared * squared * grazing;
+        }
+
+        inline float3 padWaterDX80Blend(float3 refraction, float3 tint,
+                                       float3 reflection, float eyeDotNormal) {
+            return mix(refraction*tint,reflection,padWaterDX80Fresnel(eyeDotNormal));
+        }
+
         float4 gmodWaterRenderTargetComposite(
             WorldVertexOutput input,
             constant WorldWaterUniforms &water,
@@ -10950,6 +11005,24 @@ public struct GModMetalView:
             bool hasRefraction = (targetFlags & 2u) != 0u;
             bool isAboveWater = water.fogStartEndAboveAndEnabled.z > 0.5;
             bool hasWaterFog = water.fogStartEndAboveAndEnabled.w > 0.5;
+            // DX80 texbem applies the two bump matrices directly. It does
+            // not scale the displacement by DX9's scene-depth alpha or run
+            // the ps_2_b blur kernel. The mode travels in unused tint.w.
+            if (water.refractTint.w > 1.5f && (hasRefraction || hasReflection)) {
+                float2 offset = water.cameraForwardAndDistortionEncoding.w >= 2.0f
+                              ? distortionOffset : float2(0.0f);
+                float2 r = baseUV + offset * water.sourceAmountsAndViewport.y;
+                float2 v = float2(baseUV.x,1.0f-baseUV.y) + offset * water.sourceAmountsAndViewport.x;
+                float3 transmitted = refractionColor.sample(sceneSampler,r).rgb;
+                float3 mirrored = reflectionColor.sample(sceneSampler,v).rgb * water.reflectTint.rgb;
+                float3 color = hasRefraction ? transmitted * water.refractTint.rgb : mirrored;
+                if (hasReflection && hasRefraction) {
+                    float3 eye = padStudioUnit(water.cameraEyeAndTargetFlags.xyz - input.worldPosition);
+                    float3 normal = gmodWaterWorldNormal(input,tangentNormal);
+                    color = padWaterDX80Blend(transmitted,water.refractTint.rgb,mirrored,dot(eye,normal));
+                }
+                return float4(color,1.0f);
+            }
             float waterFogDepthValue = 1.0;
             if (isAboveWater && hasRefraction && hasWaterFog)
             {

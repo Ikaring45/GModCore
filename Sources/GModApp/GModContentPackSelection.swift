@@ -397,6 +397,12 @@ struct GModPackLibrary: View {
                     get: { settings.waterFrameCopies },
                     set: { settings.setWaterFrameCopies($0) }))
             .accessibilityIdentifier("garryspad.content.water-copies")
+            Toggle(
+                language.phrase("garryspad.options.dx80-studio"),
+                isOn: Binding(
+                    get: { settings.dx80Studio },
+                    set: { settings.setDX80Studio($0) }))
+            .accessibilityIdentifier("garryspad.content.dx80-studio")
         }
         Section {
             Button(role: .destructive) {

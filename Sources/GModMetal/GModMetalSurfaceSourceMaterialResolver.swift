@@ -61,11 +61,13 @@ public final class GModMetalSurfaceSourceMaterialResolver:
         maximumCachedByteCount: Int = 32 * 1_024 * 1_024,
         contentEpochProvider: @escaping
             GMLuaSourceMaterialResolver.ContentEpochProvider = { 0 },
+        preferDX80Studio: Bool = false,
         loader: @escaping GMLuaSourceMaterialResolver.Loader
     ) {
         self.init(
             sourceMaterialResolver: GMLuaSourceMaterialResolver(
                 contentEpochProvider: contentEpochProvider,
+                preferDX80Studio: preferDX80Studio,
                 loader: loader
             ),
             maximumCachedEntryCount: maximumCachedEntryCount,
@@ -287,20 +289,23 @@ public final class GModMetalSurfaceSourceMaterialResolver:
         }
     }
 
-    /// DuDv is only used in the absence of a resident DX9 normal. Its UV88
+    /// DX8 binds DuDv independently of the normal and its alpha. Its UV88
     /// interpretation must stay distinct from a generic RGBA texture lookup.
     func studioDuDv(named name: String, document: SourceVMTDocument, frameVariable: String,
                     budget: inout GModMetalWorldBitmapRetentionBudget)
         -> (bitmap: GModMetalSurfaceBitmap, signed: Bool)? {
         let frame = document.textureFrame(named:frameVariable)
-        guard let image = try? sourceMaterialResolver.resolveStudioDuDvTexture(named:name,frame:frame),
+        let normal = document.isDX80Projection ? try? document.string(named:"$normalmap") : nil
+        guard let image = try? sourceMaterialResolver.resolveStudioDuDvTexture(named:name,frame:frame,deriveFrom:normal),
               image.flags?.contains(.environmentMap) != true, image.flags?.contains(.renderTarget) != true,
               let width = image.width, let height = image.height, let bytes = image.rgbaBytes,
               let bitmap = try? makeBitmap(resourceIdentifier:image.logicalPath.lowercased(),
                   width:width,height:height,rgbaBytes:bytes,mipImages:image.mipImages,
                   flags:image.flags,alphaRepresentation:.straight),
               budget.retain(bitmap) else { return nil }
-        let animated = animating(bitmap,proxy:document.animatedTexture(forFrame:frameVariable),waterDuDv:true)
+        let clock = document.animatedTexture(forFrame:frameVariable)
+        let proxy = document.isDX80Projection ? sourceMaterialResolver.sharedBumpClock(clock,for:name) : clock
+        let animated = animating(bitmap,proxy:proxy,waterDuDv:true,deriveFrom:normal)
         let selected = animated.animation != nil && budget.retain(animated) ? animated : bitmap
         return (selected,image.imageFormat == .uv88)
     }
@@ -319,11 +324,14 @@ public final class GModMetalSurfaceSourceMaterialResolver:
 
     func animating(_ bitmap: GModMetalSurfaceBitmap, document: SourceVMTDocument,
                    frameVariable: String) -> GModMetalSurfaceBitmap {
-        animating(bitmap,proxy:document.animatedTexture(forFrame:frameVariable))
+        let clock = document.animatedTexture(forFrame:frameVariable)
+        let proxy = document.isDX80Projection && frameVariable == "$bumpframe"
+            ? sourceMaterialResolver.sharedBumpClock(clock,for:bitmap.resourceIdentifier) : clock
+        return animating(bitmap,proxy:proxy)
     }
 
     private func animating(_ bitmap: GModMetalSurfaceBitmap, proxy: SourceTextureAnimation?,
-                           waterDuDv: Bool = false) -> GModMetalSurfaceBitmap {
+                           waterDuDv: Bool = false, deriveFrom normal: String? = nil) -> GModMetalSurfaceBitmap {
         guard let proxy, bitmap.animation == nil else { return bitmap }
         let straight = bitmap.alphaRepresentation == .straight
         let key = CacheKey(contentEpoch:contentEpochProvider(),
@@ -338,7 +346,7 @@ public final class GModMetalSurfaceSourceMaterialResolver:
         // substitute that image for a different sampler on a shared clock.
         guard let images = try? sourceMaterialResolver.animatedTextureFrames(
             named:proxy.textureName,mipPolicy:straight ? .authoredChain : .mipZeroOnly,
-            waterDuDv:waterDuDv,maximumBytes:maximumCachedByteCount),
+            waterDuDv:waterDuDv,maximumBytes:maximumCachedByteCount,deriveFrom:normal),
             images.first?.logicalPath.lowercased() == bitmap.resourceIdentifier.lowercased() else {
             store(.missing,for:key)
             return bitmap
@@ -644,7 +652,8 @@ public final class GModMetalSurfaceSourceMaterialResolver:
             func matrix(_ key: String) -> GModMetalWorldUVTransform {
                 Self.makeUVTransform(try? doc.matrix(named:key),scale:1) ?? .identity
             }
-            let tint = Self.linearTint(doc,"$refracttint") ?? .init(repeating:1)
+            let tint = doc.isDX80Projection ? GModMetalStudioRefract(doc,signedDuDv:false).tint
+                : Self.linearTint(doc,"$refracttint") ?? .init(repeating:1)
             return GModMetalWaterOverlay(
                 materialPath: value.materialPath,
                 normalBitmap: try bitmap(value.normalTexture,value.bumpAnimation),
@@ -654,7 +663,7 @@ public final class GModMetalSurfaceSourceMaterialResolver:
                 blurAmount: min(1, max(0, value.blurAmount)),
                 textureScrollRate: value.textureScroll?.rate ?? 0,
                 textureScrollAngleDegrees: value.textureScroll?.angleDegrees ?? 0,
-                secondaryNormal: auxiliary("$normalmap2","$bumpframe2"),
+                secondaryNormal: doc.isDX80Projection ? nil : auxiliary("$normalmap2","$bumpframe2"),
                 tintBitmap: auxiliary("$refracttinttexture","$refracttinttextureframe"),
                 tint: tint, normalUV: matrix("$bumptransform"), secondaryUV: matrix("$bumptransform2"),
                 scrolls: GMLuaSourceTextureScroll.bindings(in:doc)

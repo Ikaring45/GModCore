@@ -134,6 +134,7 @@ public final class GModAppRuntimeFactory: @unchecked Sendable {
             contentEpochProvider: {
                 processMountedContentSource.contentEpoch()
             },
+            preferDX80Studio: GModInstalledStudioReader.usesDX80Studio,
             loader: { logicalPath in
                 if let mounted = try processMountedContentSource.data(
                     for: logicalPath

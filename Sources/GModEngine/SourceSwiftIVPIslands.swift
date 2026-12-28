@@ -428,7 +428,7 @@ extension SourceSwiftDynamics {
         let material: SourcePhysicsContactMaterialCoefficients
         var elapsed: Float?
 
-        func contact(_ bodies: [ImpactCore], _ positions: [V], recheck: Bool = true) -> FacePoint? {
+        func contact(_ bodies: [ImpactCore], _ positions: [V], recheck: Bool = true, propagated: Bool = false) -> FacePoint? {
             if let f = floor {
                 let p = positions[j] + bodies[j].frame.rotate(f.arm)
                 return FacePoint(position:p,normal:f.normal,distance:p.dot(f.normal)-f.distance)
@@ -444,6 +444,30 @@ extension SourceSwiftDynamics {
                                     recheck:recheck && f.needsRecheck && elapsed == nil)
             }
             if let v = f.oppositeVertex {
+                // IVP_Contact_Point::p_calc_friction_s_PP recomputes the
+                // separation of two IVP_U_Points when a previous contact is
+                // pushed again. Cancel translations in Double before reducing
+                // the unit normal to the Float impact basis.
+                if propagated {
+                    func rotate(_ q: Q,_ v: V) -> SIMD3<Double> {
+                        let x = Double(q.x), y = Double(q.y), z = Double(q.z), w = Double(q.w)
+                        let a = Double(v.x), b = Double(v.y), c = Double(v.z)
+                        let i = 2.0 * (y*c-z*b), j = 2.0*(z*a-x*c), k = 2.0*(x*b-y*a)
+                        let e = a+i*w+(y*k-z*j)
+                        let f = b+j*w+(z*i-x*k)
+                        let g = c+k*w+(x*j-y*i)
+                        return .init(e,f,g)
+                    }
+                    func dv(_ v: V) -> SIMD3<Double> { return SIMD3<Double>(Double(v.x),Double(v.y),Double(v.z)) }
+                    func sv(_ v: SIMD3<Double>) -> V { V(Float(v.x),Float(v.y),Float(v.z)) }
+                    let dvA = dv(positions[k]*inch), dvB = dv(positions[other]*inch)
+                    let armA = rotate(bodies[k].frame,f.local)
+                    let armB = rotate(bodies[other].frame,v)
+                    let gap = (dvA-dvB)/Double(inch) + (armA-armB)
+                    let d = (gap.x*gap.x + gap.y*gap.y + gap.z*gap.z).squareRoot()
+                    guard d > 1e-6 else { return nil }
+                    return FacePoint(position:p,normal:sv(gap*(onB ? 1/d : -1/d)),distance:Float(d))
+                }
                 let separation = r-bodies[other].frame.rotate(v)
                 let d = separation.length
                 guard d > 1e-6 else { return nil }
@@ -589,7 +613,10 @@ extension SourceSwiftDynamics {
                 // IVP_CPBS_NEEDS_RECHECK is cleared when a friction point
                 // is admitted. Its supporting lines can still transmit
                 // impulses during this solve; recheck at the next PSI.
-                if info[k] == nil, let point = f.contact(cores,positions,recheck:false) {
+                // A negative priority denotes a link created in this PSI.
+                // Retained, pressure-solved anchors keep their existing basis.
+                let fresh = pass > 0 && f.order < 0
+                if info[k] == nil, let point = f.contact(cores,positions,recheck:false,propagated:fresh) {
                     // Newly reached cores still use the preceding PSI frame
                     // to express the lever arm until synchronized.
                     func local(_ i: Int) -> V {

@@ -25,7 +25,11 @@ public final class SourceStudioRig: Sendable, Equatable {
         public let animations: [Int:AnimatedTexture]
 
         public static func supports(_ shader: SourceStudioMaterialBindings) -> Bool {
-            switch shader.document.shader.lowercased() {
+            supports(shader.document.shader)
+        }
+        public static func supports(_ name: String) -> Bool {
+            switch name.lowercased() {
+            case "refract_dx80", "refract_dx8", "core_dx80", "core_dx8": return true
             case "refract", "refract_dx9", "refract_dx90", "core", "core_dx9", "core_dx90", "rift_dx6", "rift_dx8",
                  "aftershock", "aftershock_dx9", "aftershock_dx90",
                  "monitorscreen", "monitorscreen_dx9", "monitorscreen_dx90": return true
@@ -52,13 +56,13 @@ public final class SourceStudioRig: Sendable, Equatable {
             if shader.hasPrefix("rift_") {
                 add(5,"$texture2","$frame2")
             } else if shader.hasPrefix("core") {
-                add(6,"$flowmap","$flowmapframe")
+                if !doc.isDX80Projection { add(6,"$flowmap","$flowmapframe") }
                 add(7,"$corecolortexture","$corecolortextureframe")
             } else {
-                add(2,"$normalmap2","$bumpframe2")
+                if !doc.isDX80Projection { add(2,"$normalmap2","$bumpframe2") }
                 add(5,"$refracttinttexture","$refracttinttextureframe")
             }
-            add(3,"$dudvmap","$dudvframe")
+            add(3,"$dudvmap",doc.studioDuDvFrameVariable)
             if !maps.contains(where:{ $0.0 == 3 }) { add(3,"$normalmap","$bumpframe") }
             return maps
         }
@@ -123,15 +127,19 @@ public final class SourceStudioRig: Sendable, Equatable {
             let m = materials[index]
             func sequence(_ variable: String, _ path: String?, _ image: SourceVTFDecodedImage?,
                           duDv: Bool = false) -> AnimatedTexture? {
-                guard let path, let image, let proxy = shader.animation(for: variable),
+                guard let path, let image else { return nil }
+                let clock = shader.animation(for:variable)
+                let dx80 = shader.document.isDX80Projection
+                guard let proxy = dx80 ? resolver.sharedBumpClock(clock,for:path) : clock,
                       path.caseInsensitiveCompare(proxy.textureName) == .orderedSame else { return nil }
-                let key = (duDv ? "dudv:" : "rgba:") + path.replacingOccurrences(of:"\\",with:"/").lowercased()
+                let normal = dx80 && duDv ? try? shader.document.string(named:"$normalmap") : nil
+                let key = (duDv ? "dudv:" + (normal ?? "") + ":" : "rgba:") + path.replacingOccurrences(of:"\\",with:"/").lowercased()
                 if framesByPath[key] == nil {
                     let available = min(remaining, 32 * 1_024 * 1_024)
                     guard available > 0,
                           let decoded = try? resolver.animatedTextureFrames(
                               named: path, mipPolicy: .mipZeroOnly, waterDuDv: duDv,
-                              maximumBytes: available + image.rgbaBytes.count),
+                              maximumBytes: available + image.rgbaBytes.count, deriveFrom:normal),
                           decoded.count > 1, decoded.allSatisfy({
                               $0.width == image.width && $0.height == image.height &&
                               $0.flags?.contains(.renderTarget) != true && $0.mipImages.count == 1
@@ -302,13 +310,13 @@ extension SourceStudioRig {
 
         public init() {}
 
-        private mutating func load(_ path: String, frame: Int, duDv: Bool,
+        private mutating func load(_ path: String, frame: Int, duDv: Bool, normal: String? = nil,
                                    resolver: GMLuaSourceMaterialResolver, remaining: inout Int) -> Map? {
             let name = path.lowercased().replacingOccurrences(of:"\\",with:"/")
-            let key = "\(duDv):\(frame):\(name)"
+            let key = "\(duDv):\(frame):\(normal ?? ""):\(name)"
             if let prior = retained[key] { return prior }
             guard remaining >= 4 else { return nil }
-            let source = duDv ? try? resolver.resolveStudioDuDvTexture(named:name,frame:frame)
+            let source = duDv ? try? resolver.resolveStudioDuDvTexture(named:name,frame:frame,deriveFrom:normal,mipPolicy:.mipZeroOnly)
                               : try? resolver.resolveTexture(named:name,frame:frame)
             guard let source, let image = source.mipImages.first,
                   image.width <= 4096, image.height <= 4096, image.rgbaBytes.count <= remaining,
@@ -344,8 +352,9 @@ extension SourceStudioRig {
             }
             var maps = [Int:Map]()
             for (slot,path,variable) in Projection.samplers(doc) {
-                if slot == 3 && variable == "$bumpframe" && maps[1] != nil { continue }
-                maps[slot] = load(path,frame:shader.textureFrame(variable),duDv:slot == 3,
+                if slot == 3 && maps[1] != nil && (try? doc.string(named:"$dudvmap")) == nil { continue }
+                let normal = slot == 3 && doc.isDX80Projection ? try? doc.string(named:"$normalmap") : nil
+                maps[slot] = load(path,frame:shader.textureFrame(variable),duDv:slot == 3,normal:normal,
                                   resolver:resolver,remaining:&remaining)
             }
             let projection = Projection(document:doc,signedDuDv:maps[3]?.signed == true,
@@ -357,7 +366,7 @@ extension SourceStudioRig {
                 guard let flags = maps[slot]?.flags else { return false }
                 return !flags.intersection([.oneBitAlpha,.eightBitAlpha]).isEmpty
             }
-            let masked = !kind.hasPrefix("core") && !monitor && ((try? doc.vector(named:"$masked"))?.first ?? 0) != 0
+            let masked = (doc.isDX80Projection || !kind.hasPrefix("core")) && !monitor && ((try? doc.vector(named:"$masked"))?.first ?? 0) != 0
             let baseAlpha = !base.flags.intersection([.oneBitAlpha,.eightBitAlpha]).isEmpty
             let translucent = shock || shader.translucent || masked || (kind.hasPrefix("rift_") && alpha(5))
                 || (monitor && (baseAlpha || alpha(5))) || (env == .zero && alpha(1))

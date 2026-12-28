@@ -928,6 +928,11 @@ extension SourceSwiftDynamics {
         let shapeA = a.creation.shape.parts.map { Ledge($0,pivot:a.massProperties.massCenterLocal) }
         let shapeB = b.creation.shape.parts.map { Ledge($0,pivot:b.massProperties.massCenterLocal) }
         let ia = a.massProperties.principalInertia, ib = b.massProperties.principalInertia
+        // Keep the post-impulse SI velocities separate from the flight
+        // velocities. A delayed core moves on the incoming trajectory but
+        // contributes its pending impulse at the next impact. Reconstructing
+        // spin from the public degrees/s on every hit loses low bits.
+        var pendingA: ImpactCore?, pendingB: ImpactCore?
         var left = dt
         var anchors = [PairAnchor]()
         var result = [PairFeature]()
@@ -970,8 +975,10 @@ extension SourceSwiftDynamics {
         let radiusA = (shapeA.map { $0.radius }.max() ?? 0) * inch
         let radiusB = (shapeB.map { $0.radius }.max() ?? 0) * inch
         func uncertainty(_ a: ImpactCore, _ b: ImpactCore) -> Float {
-            let ta = min(0.5,a.spin.length * 0.005), tb = min(0.5,b.spin.length * 0.005)
-            return (1 - cos(ta)) * radiusA + (1 - cos(tb)) * radiusB
+            // Preserve the small angular clearance when cos(theta) is near one.
+            let ta = min(0.5,Double(a.spin.lengthSquared).squareRoot() * 0.005)
+            let tb = min(0.5,Double(b.spin.lengthSquared).squareRoot() * 0.005)
+            return Float((1-cos(ta))*Double(radiusA) + (1-cos(tb))*Double(radiusB))
         }
         func clip(_ v: inout ImpactCore) {
             let high = (Float.pi/2) / dt
@@ -989,11 +996,25 @@ extension SourceSwiftDynamics {
                 }
             }
             guard let (u,hit) = event, left * (1-u) >= dt*(1-sample) else { break }
-            let p = fa.center + fa.delta*u, q = fb.center + fb.delta*u
+            func center(_ path: Trajectory) -> V {
+                func component(_ x: Float, _ delta: Float) -> Float {
+                    Float(Double(x) + Double(delta)*Double(u))
+                }
+                return V(component(path.center.x,path.delta.x),
+                         component(path.center.y,path.delta.y),
+                         component(path.center.z,path.delta.z))
+            }
+            let p = center(fa), q = center(fb)
             let pa = fa.orientation(u), pb = fb.orientation(u)
             let armA = pa.inverse.rotate(hit.point-p), armB = pb.inverse.rotate(hit.point-q)
             let primary = Impact(ra:armA*inch,rb:armB*inch,n:hit.n,material:material)
             var first = ImpactCore(a,orientation:pa), second = ImpactCore(b,orientation:pb)
+            if let pendingA, let pendingB {
+                first.velocity = pendingA.velocity
+                first.spin = pendingA.spin
+                second.velocity = pendingB.velocity
+                second.spin = pendingB.spin
+            }
             let rescue = 2 * (uncertainty(first,second) + max(0,tolerance-hit.gap) * inch) / dt
             guard primary.collide(&first,&second,rescue:rescue) else { break }
             clip(&first)
@@ -1087,6 +1108,8 @@ extension SourceSwiftDynamics {
             let delayB = delay && massA >= massB && primary.velocity(first,vb).dot(primary.n) > minimum
             try first.store(&a)
             try second.store(&b)
+            pendingA = first
+            pendingB = second
             // Even a deferred core has already travelled to the impact
             // pose. Reuse its incoming velocities in the new local frame.
             if delayA {
