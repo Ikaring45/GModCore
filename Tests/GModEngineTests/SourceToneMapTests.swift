@@ -42,4 +42,42 @@ final class SourceToneMapTests: XCTestCase {
         XCTAssertEqual(actual.rate, 0)
         XCTAssertEqual(actual.fixedScale, 1.25)
     }
+    func testFloatCombineReadAtHDRMapLoadWithoutController() throws {
+        let vmt = try SourceVMTDocument.parse(source: """
+        "FloatCombine" {
+            "$sharpness" "1.2" "$WoodCut" "0.4" "$alphasharpenfactor" "0.5"
+            "$bloomamount" "6" "$bloomexponent" "3" "$vignette_min_bright" "0.75"
+            "$vignette_power" "1" "$edge_softness" "0.25"
+        }
+        """)
+        let map = SourceToneMap(hdrEntities: [], combineMaterial: vmt)
+        XCTAssertEqual(map.bloom, 1) // controlled by viewpostprocess, not VMT
+        XCTAssertEqual(map.combine.sharpness, 1.2)
+        XCTAssertEqual(map.combine.woodcut, 0.4)
+        XCTAssertEqual(map.combine.alphaSharpenFactor, 0.5)
+        XCTAssertEqual(map.combine.bloomExponent, 3)
+        XCTAssertEqual(map.combine.vignetteMinBright, 0.75)
+        XCTAssertEqual(map.combine.vignettePower, 1)
+        XCTAssertEqual(map.combine.edgeSoftness, 0.25)
+    }
+
+    func testFloatCombineFallbackAndZeroExposureBounds() throws {
+        let defaults = SourceToneMap.FloatCombine()
+        XCTAssertEqual(defaults.bloomExponent, 2)
+        XCTAssertEqual(defaults.vignettePower, 4)
+        let malformed = try SourceVMTDocument.parse(source: """
+        "floatcombine" {
+            "$woodcut" "nan" "$bloomexponent" "-1" "$vignette_power" "1e120"
+            "$sharpness" { "subkey" "4" }
+        }
+        """)
+        XCTAssertEqual(SourceToneMap.FloatCombine(material: malformed), defaults)
+        let other = try SourceVMTDocument.parse(source: #"UnlitGeneric { "$sharpness" "0.2" }"#)
+        XCTAssertEqual(SourceToneMap.FloatCombine(material: other), defaults)
+        let actual = try XCTUnwrap(controls([
+            "MapHDR,SetAutoExposureMin,0,0,-1", "MapHDR,SetAutoExposureMax,0,0,-1"
+        ]))
+        XCTAssertEqual(actual.minimum, 0.5)
+        XCTAssertEqual(actual.maximum, 2)
+    }
 }

@@ -1,5 +1,83 @@
 import Foundation
 
+/// The two networked inputs of CVortEmissiveProxy. Only a live NPC can
+/// drive this proxy. Sharing its material with a ragdoll must leave it green.
+public struct SourceVortFade: Equatable, Sendable {
+    public let blue: Bool
+    public let endTime: Float
+
+    public init?(className: String, variables: SourceEntityNetworkVariables) {
+        guard className == "npc_vortigaunt" else { return nil }
+        blue = variables.int(forKey: .init("m_bIsBlue"))?.luaNumber == 1
+        let end = Float(variables.int(forKey: .init("m_flBlueEndFadeTime"))?.luaNumber ?? 0)
+        endTime = end.isFinite ? end : 0
+    }
+
+    public func blend(at time: Float) -> Float {
+        let remaining = min(1, max(0, (endTime - time) / 2.25))
+        return blue ? 1 - remaining : remaining
+    }
+}
+
+/// VertexLitGeneric draws a second, additive emissive_scroll_blended_pass.
+/// It has its own base texture, independent of $selfillum and $detail.
+public struct SourceStudioEmissiveBlend: Sendable, Equatable {
+    public let base, flow, texture: String
+    public let tint: SIMD3<Float>
+    public let velocity: SIMD2<Float>
+    public let strength, fixedTime: Float
+    public let usesVortProxy: Bool
+
+    init?(_ doc: SourceVMTDocument) {
+        guard ["vertexlitgeneric", "vertexlitgeneric_dx9"].contains(doc.shader.lowercased()),
+              (try? doc.boolean(named:"$emissiveblendenabled")) == true else { return nil }
+        func path(_ name: String) -> String? {
+            guard let text = try? doc.string(named:name) else { return nil }
+            let value = text.trimmingCharacters(in:.whitespacesAndNewlines)
+            return value.isEmpty || value == "0" ? nil : value
+        }
+        guard let base = path("$emissiveblendbasetexture"), let flow = path("$emissiveblendflowtexture"),
+              let texture = path("$emissiveblendtexture") else { return nil }
+        self.base = base
+        self.flow = flow
+        self.texture = texture
+        func value(_ name: String) -> Float {
+            guard let x = try? doc.number(named:name), Float(x).isFinite else { return 0 }
+            return Float(x)
+        }
+        let proxies = doc.proxies
+        usesVortProxy = proxies.contains { $0.name.lowercased() == "vortemissive" }
+        let live = proxies.contains { proxy in
+            proxy.name.lowercased() == "currenttime" && proxy.parameters.contains {
+                guard $0.key.lowercased() == "resultvar", case let .string(key) = $0.value else { return false }
+                return key.lowercased() == "$time"
+            }
+        }
+        fixedTime = live ? 0 : value("$time")
+        strength = min(1,max(0,value("$emissiveblendstrength")))
+        if let v = try? doc.vector(named:"$emissiveblendscrollvector",componentCount:2...4),
+           v.prefix(2).allSatisfy({ Float($0).isFinite }) {
+            velocity = .init(Float(v[0]),Float(v[1]))
+        } else { velocity = .init(0.11,0.124) }
+        if let c = try? doc.vector(named:"$emissiveblendtint",componentCount:3...4),
+           c.prefix(3).allSatisfy({ Float($0).isFinite }) {
+            let bytes = path("$emissiveblendtint")?.hasPrefix("{") == true
+            tint = SIMD3<Float>(Float(c[0]),Float(c[1]),Float(c[2])) / (bytes ? 255 : 1)
+        } else { tint = .init(repeating:1) }
+    }
+
+    public func scroll(at time: Float) -> SIMD2<Float> {
+        let clock = fixedTime > 0 ? fixedTime : time
+        guard clock.isFinite else { return .zero }
+        let offset = velocity * clock.truncatingRemainder(dividingBy:1000)
+        return offset.x.isFinite && offset.y.isFinite ? offset : .zero
+    }
+
+    public func weight(at time: Float, actor: SourceVortFade?) -> Float {
+        usesVortProxy ? actor?.blend(at: time) ?? 0 : strength
+    }
+}
+
 /// Constant and texture inputs for the DX9 generic and skin shader branches.
 public struct SourceStudioEffects: Sendable, Equatable {
     public let alphaTest: Float?
@@ -115,6 +193,7 @@ public struct SourceStudioEffects: Sendable, Equatable {
 public struct SourceStudioMaterialBindings: Sendable {
     let document: SourceVMTDocument
     private let flags: [String: String]
+    public let emissiveBlend: SourceStudioEmissiveBlend?
     public let detailFrameVariable: String
     /// Literal VTF, distinct from the runtime env_cubemap lookup.
     public let authoredEnvironment: String?
@@ -125,6 +204,7 @@ public struct SourceStudioMaterialBindings: Sendable {
 
     public init(_ document: SourceVMTDocument) {
         self.document = document
+        emissiveBlend = .init(document)
         var vars = [String: String]()
         for entry in document.entries {
             guard case let .string(value) = entry.value else { continue }

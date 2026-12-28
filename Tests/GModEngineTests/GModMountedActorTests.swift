@@ -156,6 +156,46 @@ final class GModMountedActorTests: XCTestCase {
         XCTAssertFalse(remaining.contains(dolls[1]))
     }
 
+    func testTurnBlueReplicatesOnlyWhenNPCChangesState() throws {
+        let session = try open()
+        defer { _ = try? session.close() }
+        func tick() throws {
+            let step = try session.runFixedTick(movementInput:.init(viewAngles:.init(pitch:24,yaw:0)))
+            XCTAssertTrue(step.actionFailures.isEmpty)
+        }
+        try tick()
+        try session.serverRuntime.execute("""
+            local v = ents.Create("npc_vortigaunt")
+            assert(IsValid(v))
+            v:SetPos(Vector(0,0,32))
+            v:Spawn()
+            v:Fire("TurnBlue","1",0)
+            local finish=v:GetNWInt("m_flBlueEndFadeTime",0)
+            assert(math.abs(finish-CurTime()-2.25)<0.001)
+            assert(v:GetNWInt("m_bIsBlue",0)==1)
+            _G.padVortCheck=v
+            """,sourceName:"=(TurnBlue input)")
+        func snapshot() throws -> SourceVortFade {
+            let ent = try XCTUnwrap(session.sourceAdapter.canonicalEntitySnapshots.first { $0.className == "npc_vortigaunt" })
+            XCTAssertNil(SourceVortFade(className:"prop_ragdoll",variables:ent.networkVariables))
+            return try XCTUnwrap(SourceVortFade(className:ent.className,variables:ent.networkVariables))
+        }
+        let start = try snapshot()
+        XCTAssertTrue(start.blue)
+        XCTAssertEqual(start.blend(at:start.endTime-1.125),0.5,accuracy:0.00001)
+        try tick()
+        try session.serverRuntime.execute("assert(padVortCheck:Input('TurnBlue',nil,nil,'1'))",sourceName:"=(same input)")
+        XCTAssertEqual(try snapshot(),start)
+        try session.serverRuntime.execute("padVortCheck:Fire('TurnBlue','0',0.02)",sourceName:"=(delayed input)")
+        XCTAssertTrue(try snapshot().blue)
+        for _ in 0..<5 { try tick() }
+        let end = try snapshot()
+        XCTAssertFalse(end.blue)
+        XCTAssertGreaterThan(end.endTime,start.endTime)
+        XCTAssertEqual(end.blend(at:end.endTime-2.25),1,accuracy:0.00001)
+        XCTAssertEqual(end.blend(at:end.endTime),0)
+    }
+
     func testMountedNextBotRunsLuaMovementCoroutine() throws {
         let session = try open()
         defer { _ = try? session.close() }

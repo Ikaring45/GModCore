@@ -1924,7 +1924,10 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             sky3DVisibility: sky3DVisibility,
             lightmapAtlas: lightmapAtlas,
             shadowControl: .init(map: bsp),
-            toneMap: bsp.facesHDR.isEmpty || bsp.lightingHDR.isEmpty ? nil : SourceToneMap(entities: mapEntities),
+            toneMap: bsp.facesHDR.isEmpty || bsp.lightingHDR.isEmpty ? nil : SourceToneMap(
+                hdrEntities: mapEntities, combineMaterial: try? materialResolver?
+                    .studioMaterialDocument(named: "dev/floattoscreen_combine")
+            ),
             environmentLighting: environmentLightingResult.lighting,
             sunSprites: sunSpriteResult.sprites,
             diagnostics: GModWorldRenderMeshDiagnostics(

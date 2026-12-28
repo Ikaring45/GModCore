@@ -357,6 +357,7 @@ public struct GModMetalDynamicEntityInstanceInput: Sendable, Equatable {
     public let colorModulation: SourceEntityRenderColor
     public let renderMode: SourceEntityRenderMode
     public let renderFX: SourceEntityRenderFX
+    public let vortFade: SourceVortFade?
 
     public init(
         identity: SourceCanonicalEntityIdentity,
@@ -367,7 +368,8 @@ public struct GModMetalDynamicEntityInstanceInput: Sendable, Equatable {
         reflection: SourceStudioCube? = nil,
         colorModulation: SourceEntityRenderColor = .white,
         renderMode: SourceEntityRenderMode = .normal,
-        renderFX: SourceEntityRenderFX = .none
+        renderFX: SourceEntityRenderFX = .none,
+        vortFade: SourceVortFade? = nil
     ) {
         self.identity = identity
         self.sourceEntityRevision = sourceEntityRevision
@@ -378,6 +380,7 @@ public struct GModMetalDynamicEntityInstanceInput: Sendable, Equatable {
         self.colorModulation = colorModulation
         self.renderMode = renderMode
         self.renderFX = renderFX
+        self.vortFade = vortFade
     }
 }
 
@@ -547,6 +550,7 @@ public struct GModMetalDynamicEntityInstance: Sendable, Equatable {
     /// Retained exactly. Time-varying RenderFX evaluation is intentionally not
     /// approximated by this renderer slice.
     public let renderFX: SourceEntityRenderFX
+    public let vortFade: SourceVortFade?
 }
 
 /// Complete publication identity. Source connection generations restart in a
@@ -1154,7 +1158,7 @@ private extension GModMetalDynamicEntityScene {
                 reflection: source.reflection,
                 colorModulation: source.colorModulation,
                 renderMode: source.renderMode,
-                renderFX: source.renderFX
+                renderFX: source.renderFX, vortFade: source.vortFade
             ))
         }
         return converted

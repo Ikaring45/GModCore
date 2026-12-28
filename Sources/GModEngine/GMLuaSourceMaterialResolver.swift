@@ -460,11 +460,19 @@ public struct GMLuaResolvedSourceUnderwaterOverlay: Sendable, Equatable {
     public let textureScroll: GMLuaSourceTextureScroll?
 }
 
-/// DX9 Water constants in linear space. The app renders reflections
-/// into a floating-point target, so there is no integer HDR x4 correction.
+/// Source Water constants. DX8 shaders use raw tint constants, DX9's
+/// projected pass uses linear tints in a floating-point render target.
 public struct SourceWaterOptics: Equatable, Sendable {
-    /// The DX9 second pass is eligible only when real-time reflection is off.
-    /// Its tint is sent as a raw constant, unlike the full water pass.
+    /// Water_DX80 and Water_DX81 select passes by texture presence.
+    /// A selected pass with a missing amount uses zero displacement.
+    public struct Legacy: Equatable, Sendable {
+        public let usesNormalAlpha: Bool
+        public let reflect: Bool
+        public let refract: Bool
+    }
+    public let legacy: Legacy?
+
+    /// A cube is eligible only when real-time reflection is off.
     public struct Environment: Equatable, Sendable {
         public let name: String
         public let standalone: Bool
@@ -481,6 +489,7 @@ public struct SourceWaterOptics: Equatable, Sendable {
     public let scroll: GMLuaSourceTextureScroll?
 
     public init() {
+        legacy = nil
         environment = nil
         reflect = .init(repeating: 1)
         refract = .init(repeating: 1)
@@ -506,13 +515,26 @@ public struct SourceWaterOptics: Equatable, Sendable {
             return Float(number)
         }
         let forced = (try? document.boolean(named: "$forcecheap")) == true
-        let expensive = (try? document.boolean(named: "$forceexpensive")) ?? true
-        if (forced || !expensive), (try? document.boolean(named: "$decal")) != true,
-           document.shader.lowercased() != "water_dx80" {
-            let fixed = (try? document.boolean(named: "$nofresnel")) == true
+        let shader = document.shader.lowercased()
+        let dx80 = shader == "water_dx80"
+        let dx81 = shader == "water_dx81"
+        let dx8 = dx80 || dx81
+        let expensive = !forced && ((try? document.boolean(named: "$forceexpensive")) ?? !dx8)
+        func texture(_ name: String, fallback: String = "") -> String {
+            ((try? document.string(named:name)) ?? fallback).trimmingCharacters(in:.whitespacesAndNewlines)
+        }
+        let reflection = expensive && (!dx8 || !texture("$reflecttexture",
+            fallback: SourceWaterShaderContract.reflectionRenderTargetName).isEmpty)
+        let refraction = !forced && !texture("$refracttexture").isEmpty
+        legacy = dx8 ? Legacy(usesNormalAlpha:dx81,reflect:reflection,refract:refraction) : nil
+        let cube = texture("$envmap", fallback:"env_cubemap")
+        if !reflection, (try? document.boolean(named: "$decal")) != true, !cube.isEmpty {
+            let standalone = forced || (dx8 && !refraction)
+            // ps_1_1 disables Fresnel on a standalone cube. ps_1_4 also
+            // has an opaque Fresnel variant, including on forced cheap water.
+            let fixed = (try? document.boolean(named: "$nofresnel")) == true || (dx80 && standalone)
             environment = Environment(
-                name: (try? document.string(named: "$envmap")) ?? "env_cubemap",
-                standalone: forced, frame: document.textureFrame(named:"$envmapframe"),
+                name: cube, standalone: standalone, frame: document.textureFrame(named:"$envmapframe"),
                 start: scalar("$cheapwaterstartdistance",500),
                 end: scalar("$cheapwaterenddistance",1000),
                 fixedFresnel: fixed ? min(1,max(0,scalar("$reflectblendfactor",1))) : nil,
@@ -521,9 +543,9 @@ public struct SourceWaterOptics: Equatable, Sendable {
         } else {
             environment = nil
         }
-        reflect = tint("$reflecttint")
-        refract = tint("$refracttint")
-        blur = (try? document.boolean(named:"$blurrefract")) == true
+        reflect = tint("$reflecttint", gamma:!dx8)
+        refract = tint("$refracttint", gamma:!dx8)
+        blur = !dx8 && (try? document.boolean(named:"$blurrefract")) == true
         normalTransform = try? document.matrix(named:"$bumptransform")
         scroll = GMLuaSourceTextureScroll.bindings(in: document).last {
             $0.targetVariable == "$bumptransform" || $0.targetVariable == "$dudvmaptransform"

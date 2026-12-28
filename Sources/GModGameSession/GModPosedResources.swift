@@ -42,7 +42,8 @@ final class GModPosedResources {
             resources[key] = resource
             return .init(identity:instance.identity,sourceEntityRevision:instance.sourceEntityRevision,
                          transform:instance.transform,resourceID:key,colorModulation:instance.colorModulation,
-                         renderMode:instance.renderMode,renderFX:instance.renderFX,materialOverride:instance.materialOverride)
+                         renderMode:instance.renderMode,renderFX:instance.renderFX,vortFade:instance.vortFade,
+                         materialOverride:instance.materialOverride)
         }
         cache = live
         let used = Set(instances.map(\.resourceID))

@@ -428,7 +428,8 @@ extension SourceSwiftDynamics {
         let material: SourcePhysicsContactMaterialCoefficients
         var elapsed: Float?
 
-        func contact(_ bodies: [ImpactCore], _ positions: [V], recheck: Bool = true, propagated: Bool = false) -> FacePoint? {
+        func contact(_ bodies: [ImpactCore], _ positions: [V],
+                     recheck: Bool = true, metricCenters: [SIMD3<Double>]? = nil) -> FacePoint? {
             if let f = floor {
                 let p = positions[j] + bodies[j].frame.rotate(f.arm)
                 return FacePoint(position:p,normal:f.normal,distance:p.dot(f.normal)-f.distance)
@@ -448,7 +449,7 @@ extension SourceSwiftDynamics {
                 // separation of two IVP_U_Points when a previous contact is
                 // pushed again. Cancel translations in Double before reducing
                 // the unit normal to the Float impact basis.
-                if propagated {
+                if let metricCenters {
                     func rotate(_ q: Q,_ v: V) -> SIMD3<Double> {
                         let x = Double(q.x), y = Double(q.y), z = Double(q.z), w = Double(q.w)
                         let a = Double(v.x), b = Double(v.y), c = Double(v.z)
@@ -458,9 +459,8 @@ extension SourceSwiftDynamics {
                         let g = c+k*w+(x*j-y*i)
                         return .init(e,f,g)
                     }
-                    func dv(_ v: V) -> SIMD3<Double> { return SIMD3<Double>(Double(v.x),Double(v.y),Double(v.z)) }
                     func sv(_ v: SIMD3<Double>) -> V { V(Float(v.x),Float(v.y),Float(v.z)) }
-                    let dvA = dv(positions[k]*inch), dvB = dv(positions[other]*inch)
+                    let dvA = metricCenters[k], dvB = metricCenters[other]
                     let armA = rotate(bodies[k].frame,f.local)
                     let armB = rotate(bodies[other].frame,v)
                     let gap = (dvA-dvB)/Double(inch) + (armA-armB)
@@ -575,7 +575,8 @@ extension SourceSwiftDynamics {
     // IVP_Impact_System::test_loop_all_pairs. After each push, search all
     // contacts reachable from a pushed core for the least predicted gap.
     private static func propagate(_ contacts: inout [Support], remaining: Float, cores: inout [ImpactCore],
-                                  positions: [V], radii: [Float], original: inout [ImpactCore],
+                                  positions: [V], metricCenters: [SIMD3<Double>], radii: [Float],
+                                  original: inout [ImpactCore],
                                   centers: inout [V], delayed: inout [Int:ImpactCore], dt: Float) -> Bool {
         guard let first = contacts.first else { return false }
         var touched = Set<Int>([first.i,first.j])
@@ -615,8 +616,9 @@ extension SourceSwiftDynamics {
                 // impulses during this solve; recheck at the next PSI.
                 // A negative priority denotes a link created in this PSI.
                 // Retained, pressure-solved anchors keep their existing basis.
-                let fresh = pass > 0 && f.order < 0
-                if info[k] == nil, let point = f.contact(cores,positions,recheck:false,propagated:fresh) {
+                let fresh = pass > 0 && f.order < 0 && !metricCenters.isEmpty
+                if info[k] == nil, let point = f.contact(cores,positions,recheck:false,
+                                                         metricCenters:fresh ? metricCenters : nil) {
                     // Newly reached cores still use the preceding PSI frame
                     // to express the lever arm until synchronized.
                     func local(_ i: Int) -> V {
@@ -922,6 +924,11 @@ extension SourceSwiftDynamics {
         }
         let budget = cores.reduce(0.0) { $0 + ($1.invMass > 0 ? 0.981 / Double($1.invMass) : 0) }
         let ceiling = kinetic(cores) + budget
+        // A point-point impact can be visited again after other cores have
+        // moved. Carry the SI coordinates across that sequence of events.
+        // The Float snapshots are still used by the broad phase and SAT.
+        func wide(_ v: V) -> SIMD3<Double> { SIMD3(Double(v.x),Double(v.y),Double(v.z)) }
+        var metricCenters = [SIMD3<Double>]()
         var left = dt
         var paths = try flight(left)
         let originalPaths = paths
@@ -990,7 +997,16 @@ extension SourceSwiftDynamics {
                         let remaining = left*(1-t)
                         if let old = pending[key], old.remaining >= remaining { continue }
                         let ca = centers[i]+paths[i].delta*t, cb = centers[j]+paths[j].delta*t
-                        let hit = Self.pairSupport(i,j,p,ca,cb,paths[i].orientation(t),paths[j].orientation(t),[a],[b],mat)
+                        var hit = Self.pairSupport(i,j,p,ca,cb,paths[i].orientation(t),paths[j].orientation(t),[a],[b],mat)
+                        // IVP keeps the original ledge vertex through a PP walk.
+                        // Avoid feeding the rounded world -> local transform back
+                        // into its normal when another impact revisits the point.
+                        if let anchor = hit.pair, p.edge == nil,
+                           anchor.oppositeVertex != nil || !metricCenters.isEmpty,
+                           let vertex = (p.owner == 1 ? b : a).points.first(where:{ ($0-anchor.local).lengthSquared < 1e-8 }) {
+                            hit.pair = PairAnchor(local:vertex,plane:anchor.plane,normal:anchor.normal,owner:anchor.owner,
+                                                  oppositeVertex:anchor.oppositeVertex,gap:anchor.gap)
+                        }
                         pending[key] = (remaining,hit)
                         if t < (event?.fraction ?? 1) { event = Event(fraction:t,hit:hit) }
                     }
@@ -1003,9 +1019,19 @@ extension SourceSwiftDynamics {
                 sampleContacts = contacts
                 sampleLeft = left
             }
+            if metricCenters.isEmpty && event.hit.pair?.oppositeVertex != nil {
+                metricCenters = centers.map { wide($0*Self.inch) }
+            }
+            let elapsed = Double(left*event.fraction)
             left *= 1-event.fraction
             for i in 1..<count {
-                centers[i] += paths[i].delta*event.fraction
+                if metricCenters.isEmpty {
+                    centers[i] += paths[i].delta*event.fraction
+                } else {
+                    metricCenters[i] += wide(cores[i].velocity)*elapsed
+                    let p = metricCenters[i]/Double(Self.inch)
+                    centers[i] = V(Float(p.x),Float(p.y),Float(p.z))
+                }
                 let old = cores[i]
                 cores[i] = ImpactCore(bodies[ids[i-1]],orientation:paths[i].orientation(event.fraction))
                 cores[i].spin = old.spin
@@ -1037,7 +1063,8 @@ extension SourceSwiftDynamics {
             contacts.insert(hit,at:0)
             let incoming = cores
             let prior = velocitySnapshot()
-            let pushed = Self.propagate(&contacts,remaining:left,cores:&cores,positions:centers,radii:radii,
+            let pushed = Self.propagate(&contacts,remaining:left,cores:&cores,positions:centers,
+                                        metricCenters:metricCenters,radii:radii,
                                         original:&synchronized,centers:&origins,delayed:&delayed,dt:dt)
             if !(kinetic(velocitySnapshot()) <= ceiling) {
                 // Reject this unstable push and solve closing velocities at

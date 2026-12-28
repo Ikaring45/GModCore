@@ -162,6 +162,8 @@ public struct GModMetalStudioSurface: Sendable, Equatable {
     enum Slot: Int, CaseIterable, Sendable {
         case normal = 1, exponent = 2, environmentMask = 3, emission = 5
         case detail = 6, diffuseRamp = 7, specularRamp = 16
+        // Additional resources are bound only during the additive pass.
+        case blendBase = 17, blendFlow = 18, blendLight = 19
     }
     struct Map: Sendable, Equatable {
         let slot: Slot
@@ -197,6 +199,7 @@ public struct GModMetalStudioSurface: Sendable, Equatable {
     let colorProxies: [ColorProxy]
     let maps: [Map]
     let effects: SourceStudioEffects
+    let emissiveBlend: SourceStudioEmissiveBlend?
     let legacySphere: Bool
     let refract: GModMetalStudioRefract?
     let fresnel, tint, environmentTint: SourceVector3
@@ -273,6 +276,7 @@ public struct GModMetalStudioSurface: Sendable, Equatable {
             }
             let optics = GModMetalStudioRefract(doc,signedDuDv:signed)
             refract = optics
+            emissiveBlend = nil
             legacySphere = false
             let tint = optics.probeTint
             environmentTint = env == .zero ? .zero : .init(tint.x,tint.y,tint.z)
@@ -309,6 +313,18 @@ public struct GModMetalStudioSurface: Sendable, Equatable {
         attach(.detail, shader.detail, srgb: e.detailIsSRGB, frameVariable:shader.detailFrameVariable)
         attach(.diffuseRamp, shader.lightWarp)
         attach(.specularRamp, shader.phongWarp)
+        emissiveBlend = shader.emissiveBlend
+        if let fx = emissiveBlend, fx.usesVortProxy || fx.strength > 0 {
+            let checkpoint = budget
+            let start = bindings.count
+            attach(.blendBase,fx.base,srgb:true)
+            attach(.blendFlow,fx.flow)
+            attach(.blendLight,fx.texture,srgb:true)
+            if bindings.count != start + 3 {
+                bindings.removeSubrange(start...)
+                budget = checkpoint
+            }
+        }
         maps = bindings
     }
 

@@ -16,6 +16,7 @@ public struct GModDynamicEntityRenderInstanceSnapshot: Sendable, Equatable {
     /// Authored Source RenderFX value. No time-varying effect is fabricated by
     /// this renderer-neutral projection.
     public let renderFX: SourceEntityRenderFX
+    public let vortFade: SourceVortFade?
     /// Optional VMT override validated through the Source GAME resolver before
     /// it entered the replicated canonical Entity snapshot.
     public let materialOverride: SourceEntityMaterialOverride?
@@ -28,6 +29,7 @@ public struct GModDynamicEntityRenderInstanceSnapshot: Sendable, Equatable {
         colorModulation: SourceEntityRenderColor = .white,
         renderMode: SourceEntityRenderMode = .normal,
         renderFX: SourceEntityRenderFX = .none,
+        vortFade: SourceVortFade? = nil,
         materialOverride: SourceEntityMaterialOverride? = nil
     ) {
         self.identity = identity
@@ -37,6 +39,7 @@ public struct GModDynamicEntityRenderInstanceSnapshot: Sendable, Equatable {
         self.colorModulation = colorModulation
         self.renderMode = renderMode
         self.renderFX = renderFX
+        self.vortFade = vortFade
         self.materialOverride = materialOverride
     }
 }
@@ -294,6 +297,7 @@ public final class GModDynamicEntityRenderSceneProjector: @unchecked Sendable {
                     colorModulation: entity.renderState.color,
                     renderMode: entity.renderState.mode,
                     renderFX: entity.renderState.fx,
+                    vortFade: .init(className:entity.className, variables:entity.networkVariables),
                     materialOverride: entity.materialOverride
                 ))
             }

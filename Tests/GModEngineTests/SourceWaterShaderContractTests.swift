@@ -224,6 +224,57 @@ final class SourceWaterShaderContractTests: XCTestCase {
         XCTAssertNil(defaults.scroll2)
     }
 
+    func testLegacyWaterSelectsTexturePassesAndUsesRawTints() throws {
+        func resolve(_ shader: String, _ flags: String) throws -> GMLuaResolvedSourceWaterMaterial {
+            let data = Data("""
+                \(shader) {
+                    "$reflecttint" "[.5 .25 1]" "$refracttint" "{255 0 51}"
+                    "$reflectblendfactor" ".4" "$blurrefract" 1
+                    \(flags)
+                }
+                """.utf8)
+            let resolver = GMLuaSourceMaterialResolver { $0 == "materials/pool.vmt" ? data : nil }
+            return try XCTUnwrap(resolver.resolveWater(named:"pool"))
+        }
+        let refract = #""$refracttexture" "_rt_WaterRefraction""#
+        for shader in ["Water_DX80","Water_DX81"] {
+            let material = try resolve(shader,refract)
+            let optics = material.optics
+            XCTAssertEqual(optics.legacy?.usesNormalAlpha,shader == "Water_DX81")
+            XCTAssertEqual(optics.legacy?.reflect,false)
+            XCTAssertEqual(optics.legacy?.refract,true)
+            XCTAssertEqual(optics.reflect,SIMD3<Float>(0.5,0.25,1))
+            XCTAssertEqual(optics.refract,SIMD3<Float>(1,0,0.2))
+            XCTAssertFalse(optics.blur)
+            XCTAssertNil(material.refractionAmount)
+            let cube = try XCTUnwrap(optics.environment)
+            XCTAssertEqual(cube.name,"env_cubemap")
+            XCTAssertFalse(cube.standalone)
+            XCTAssertNil(cube.fixedFresnel)
+            XCTAssertEqual(cube.start,500)
+            XCTAssertEqual(cube.end,1000)
+            let fixed = try resolve(shader,refract + #" "$nofresnel" 1"#).optics
+            XCTAssertEqual(fixed.environment?.fixedFresnel,0.4)
+            let standalone = try resolve(shader,#""$refractamount" 1"#).optics
+            XCTAssertEqual(standalone.environment?.standalone,true)
+            XCTAssertEqual(standalone.environment?.fixedFresnel,shader == "Water_DX80" ? 0.4 : nil)
+            let forced = try resolve(shader,refract + #" "$forcecheap" 1 "$forceexpensive" 1"#).optics
+            XCTAssertEqual(forced.legacy?.reflect,false)
+            XCTAssertEqual(forced.legacy?.refract,false)
+            XCTAssertEqual(forced.environment?.standalone,true)
+            let expensive = try resolve(shader,refract + #" "$forceexpensive" 1"#).optics
+            XCTAssertEqual(expensive.legacy?.reflect,true)
+            XCTAssertEqual(expensive.legacy?.refract,true)
+            XCTAssertNil(expensive.environment)
+            XCTAssertNil(try resolve(shader,refract + #" "$decal" 1"#).optics.environment)
+        }
+        let modern = try resolve("Water",refract).optics
+        XCTAssertNil(modern.legacy)
+        XCTAssertNil(modern.environment)
+        XCTAssertTrue(modern.blur)
+        XCTAssertEqual(modern.reflect.x,pow(0.5,2.2),accuracy:1e-6)
+    }
+
     func testWaterBumpUV88ResolvesAuthoredMipsAndPreservesShaderSelection() throws {
         // VTF stores smallest mip first. Here the top image is 2x1.
         var texture = makeUV88VTF(u: 240, v: 16)

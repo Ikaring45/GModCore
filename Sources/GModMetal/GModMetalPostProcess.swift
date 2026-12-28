@@ -10,10 +10,23 @@ final class GModMetalPostProcess {
         let bloom: MTLTexture
     }
 
+    // First two PS constants from floatcombine.cpp. Bloom amount is
+    // supplied by the exposure pass so c0.z is overwritten in the fragment.
+    struct FloatCombine {
+        var c0 = SIMD4<Float>(1,0,0,0)
+        var c1 = SIMD4<Float>(2,1,4,0)
+
+        func bind(to encoder: MTLRenderCommandEncoder) {
+            var constants = self
+            encoder.setFragmentBytes(&constants, length: MemoryLayout<Self>.stride, index: 4)
+        }
+    }
+
     private let meter, downsample, blur: MTLComputePipelineState
     private var state: MTLBuffer?
     private var map: String?
     private var lastTime: Float = 0
+    private var bloomAmount: Float = 1
     private var pair: (MTLTexture, MTLTexture)?
 
     init?(device: MTLDevice, library: MTLLibrary) {
@@ -48,19 +61,26 @@ final class GModMetalPostProcess {
     }
 
     func encode(_ command: MTLCommandBuffer, source: MTLTexture, mapID: String,
-                time: Float, limits: SIMD4<Float>, fixed: Float = 0) -> Result? {
+                time: Float, limits: SIMD4<Float>, fixed: Float = 0,
+                bloomRate: Float = 0.05) -> Result? {
         guard time.isFinite else { return nil }
         if mapID != map || time < lastTime {
-            var initial = SIMD4<Float>(1, 0, 0, 0)
-            state = command.device.makeBuffer(bytes: &initial, length: MemoryLayout<SIMD4<Float>>.stride,
+            // PADExposureState stores the current float4, ten past targets
+            // and their count in a 16-byte aligned allocation.
+            var initial = SIMD16<Float>(repeating: 0)
+            initial[0] = 1
+            state = command.device.makeBuffer(bytes: &initial, length: MemoryLayout<SIMD16<Float>>.stride,
                                               options: .storageModeShared)
+            bloomAmount = 1
             lastTime = time
             map = mapID
         }
         guard let state else { return nil }
-        let bloom = limits.w > 0 ? targets(command.device, source) : nil
+        // viewpostprocess updates mat_bloomamount_rate per rendered frame.
+        let nextBloom = limits.w * bloomRate + (1 - bloomRate) * bloomAmount
+        let bloom = nextBloom > 0 ? targets(command.device, source) : nil
         var parameters = limits
-        if bloom == nil { parameters.w = 0 }
+        parameters.w = bloom == nil ? 0 : nextBloom
         var clock = SIMD2<Float>(max(0, time - lastTime), fixed)
         guard let meterPass = command.makeComputeCommandEncoder() else { return nil }
         meterPass.label = "HDR exposure"
@@ -73,6 +93,7 @@ final class GModMetalPostProcess {
                                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         meterPass.endEncoding()
         lastTime = time
+        bloomAmount = nextBloom
 
         if let (a,b) = bloom {
             func filter(_ pipeline: MTLComputePipelineState, _ input: MTLTexture,
@@ -88,9 +109,12 @@ final class GModMetalPostProcess {
                 pass.endEncoding()
                 return true
             }
+            // BlurFilterY.cpp uses the source width for dY
+            // as well. The difference is visible on a non-square target.
+            let texel = 1 / Float(a.width)
             guard filter(downsample, source, a),
-                  filter(blur, a, b, SIMD2(1 / Float(a.width), 0)),
-                  filter(blur, b, a, SIMD2(0, 1 / Float(a.height))) else { return nil }
+                  filter(blur, a, b, SIMD2(texel, 0)),
+                  filter(blur, b, a, SIMD2(0, texel)) else { return nil }
         }
         return Result(exposure: state, bloom: bloom?.0 ?? source)
     }

@@ -142,7 +142,7 @@ extension GModMetalStudioRig {
         /// resource is resident. Base color is never sampled as a normal map.
         init(range: GModMetalDynamicEntityDrawRange, resident: UInt32,
              eye: SIMD3<Float>, modulation: SIMD3<Float>, alpha: Float, time: Float = 0,
-             playerColor: SourceVector3? = nil) {
+             playerColor: SourceVector3? = nil, actor: SourceVortFade? = nil) {
             let s = range.studioSurface
             let e = s?.effects
             coordinates = .init(e, time: time)
@@ -186,7 +186,8 @@ extension GModMetalStudioRig {
             warps = .init(has(.diffuseRamp) ? 1 : 0,has(.specularRamp) ? 1 : 0,e?.envMapFresnel ?? 0,
                           e?.phong == true ? 1 : 0)
             detailParams = .init(e?.detailScale ?? 4,Float(e?.detailMode ?? 0),
-                                 e?.detailFactor ?? 1,has(.detail) ? 1 : 0)
+                                 s?.emissiveBlend?.usesVortProxy == true ? actor?.blend(at:time) ?? 0 : e?.detailFactor ?? 1,
+                                 has(.detail) ? 1 : 0)
         }
 
         init(_ m: SourceStudioRig.Material, eye: SIMD3<Float>, time: Float = 0) {

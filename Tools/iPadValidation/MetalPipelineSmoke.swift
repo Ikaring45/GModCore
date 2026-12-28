@@ -71,6 +71,16 @@ enum MetalPipelineSmoke {
                                    padTransitionWeight(0.4f,0.5f,0.0f,false));
                 pixels[7] = float4(padWaterDX80Blend(float3(0.5f),float3(0.5f,1,0),float3(1),0.5f),
                                    padWaterDX80Fresnel(-0.25f));
+                float ramp = padWaterDX8Distance(750.0f,500.0f,1000.0f);
+                float before = padWaterDX8Distance(450.0f,500.0f,1000.0f);
+                pixels[8] = float4(padWaterDX8CubeWeight(0.5f,ramp,-1.0f,true,false),
+                                   padWaterDX8CubeWeight(0.5f,ramp,0.25f,true,false),
+                                   padWaterDX8CubeWeight(0.5f,ramp,0.25f,false,false),
+                                   padWaterDX8CubeWeight(0.5f,ramp,-1.0f,false,true));
+                pixels[9] = float4(padWaterDX8CubeWeight(0.5f,before,-1.0f,true,false),
+                                   padWaterDX8CubeWeight(0.5f,before,-1.0f,true,true),
+                                   padWaterDX8CubeWeight(0.5f,before,0.25f,true,false),
+                                   padWaterDX8CubeWeight(0.0f,ramp,-1.0f,true,true));
             }
             """
             let library = try device.makeLibrary(source: shaderSource + "\n" + probeVertex, options: nil)
@@ -94,6 +104,13 @@ enum MetalPipelineSmoke {
                              blendMode:.straightAlpha,colorPixelFormat:.rgba16Float)
             let rigVertex = try function(named: "padStudioVertexMain", in: library)
             let rigFragment = try function(named: "padStudioFragmentMain", in: library)
+            let rigidGlow = try function(named:"padRigidEmissiveMain",in:library)
+            let rigGlow = try function(named:"padRigEmissiveMain",in:library)
+            try makePipeline(device:device,vertex:dynamicEntityVertex,fragment:rigidGlow,
+                             blendMode:.straightAdditive,colorPixelFormat:.rgba16Float)
+            try makePipeline(device:device,vertex:firstPersonVertex,fragment:rigidGlow,blendMode:.straightAdditive)
+            try makePipeline(device:device,vertex:rigVertex,fragment:rigGlow,
+                             blendMode:.straightAdditive,colorPixelFormat:.rgba16Float)
             for blend in [BlendMode.none, .straightAlpha, .straightAdditive] {
                 try makePipeline(device: device, vertex: firstPersonVertex, fragment: firstPersonFragment,
                                  blendMode: blend)
@@ -167,6 +184,7 @@ enum MetalPipelineSmoke {
                 named: "worldSunSpriteFragmentMain",
                 in: library
             )
+            let worldWaterVertex = try function(named:"worldWaterVertexMain",in:library)
             let worldWaterSolid = try function(
                 named: "worldWaterSolidFragmentMain",
                 in: library
@@ -288,25 +306,25 @@ enum MetalPipelineSmoke {
             )
             try makePipeline(
                 device: device,
-                vertex: worldVertex,
+                vertex: worldWaterVertex,
                 fragment: worldWaterSolid,
                 blendMode: .premultiplied
             )
             try makePipeline(
                 device: device,
-                vertex: worldVertex,
+                vertex: worldWaterVertex,
                 fragment: worldWaterNormal,
                 blendMode: .premultiplied
             )
             try makePipeline(
                 device: device,
-                vertex: worldVertex,
+                vertex: worldWaterVertex,
                 fragment: worldWaterCompositeSolid,
                 blendMode: .premultiplied
             )
             try makePipeline(
                 device: device,
-                vertex: worldVertex,
+                vertex: worldWaterVertex,
                 fragment: worldWaterCompositeNormal,
                 blendMode: .premultiplied
             )
@@ -494,7 +512,8 @@ enum MetalPipelineSmoke {
             .init(0.7,0.4,0.2,0.125), .init(0.686887,0.156557,0.156557,1),
             .init(0.905882,0.047059,0.047059,0),
             .init(0.1875,0.75,0.15625,0.75), .init(0.15625,0.84375,1,0),
-            .init(0.2734375,0.515625,0.03125,1)
+            .init(0.2734375,0.515625,0.03125,1),
+            .init(0.53125,0.75,0.25,0.03125), .init(0,0.03125,0.25,1)
         ]
         let kernel = try function(named:"probeWorldMath",in:library)
         let pipeline = try device.makeComputePipelineState(function:kernel)
@@ -651,7 +670,129 @@ enum MetalPipelineSmoke {
         guard abs(skinnedRed-160) <= 2, clipped == 0, abs(retained-144) <= 2 else {
             throw SmokeError.studioRefraction
         }
-        print("Studio projected materials, subviews and skinned readback passed")
+        // Use the real shader on an unsigned flow read. Sample the stripe at
+        // x=0.25 + 0.28125, close to its ninth texel centre (128). At half
+        // strength, adding it to red 32 should produce 96 and preserve alpha.
+        let glow = MTLRenderPipelineDescriptor()
+        glow.vertexFunction = try function(named:"probeSkyVertex",in:library)
+        glow.fragmentFunction = try function(named:"padRigidEmissiveMain",in:library)
+        let attachment = glow.colorAttachments[0]!
+        attachment.pixelFormat = .rgba8Unorm
+        attachment.isBlendingEnabled = true
+        attachment.sourceRGBBlendFactor = .one
+        attachment.destinationRGBBlendFactor = .one
+        attachment.writeMask = [.red,.green,.blue]
+        let glowPipeline = try device.makeRenderPipelineState(descriptor:glow)
+        let glowPass = MTLRenderPassDescriptor()
+        glowPass.colorAttachments[0].texture = target
+        glowPass.colorAttachments[0].loadAction = .clear
+        glowPass.colorAttachments[0].storeAction = .store
+        glowPass.colorAttachments[0].clearColor = MTLClearColorMake(32.0/255.0,0,0,0.25)
+        guard let buffer = queue.makeCommandBuffer(), let encoder = buffer.makeRenderCommandEncoder(descriptor:glowPass)
+        else { throw SmokeError.studioRefraction }
+        encoder.setRenderPipelineState(glowPipeline)
+        var ray = SIMD4<Float>(0,0,1,0)
+        encoder.setVertexBytes(&ray,length:16,index:0)
+        let effect: [SIMD4<Float>] = [.init(1,1,1,0.5),.init(0.28125,0,0,0)]
+        effect.withUnsafeBytes { encoder.setFragmentBytes($0.baseAddress!,length:$0.count,index:3) }
+        encoder.setFragmentTexture(normal,index:0)
+        encoder.setFragmentTexture(tint,index:1)
+        encoder.setFragmentTexture(scene,index:2)
+        encoder.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:3)
+        encoder.endEncoding()
+        if storage == .managed {
+            guard let sync = buffer.makeBlitCommandEncoder() else { throw SmokeError.studioRefraction }
+            sync.synchronize(resource:target)
+            sync.endEncoding()
+        }
+        buffer.commit()
+        buffer.waitUntilCompleted()
+        guard buffer.status == .completed else { throw SmokeError.studioRefraction }
+        var result = [UInt8](repeating:0,count:64)
+        result.withUnsafeMutableBytes {
+            target.getBytes($0.baseAddress!,bytesPerRow:64,from:MTLRegionMake2D(0,0,16,1),mipmapLevel:0)
+        }
+        guard abs(Int(result[32])-96) <= 2, abs(Int(result[35])-64) <= 1 else {
+            throw SmokeError.studioRefraction
+        }
+        print("Studio projected materials, emissive blend, subviews and skinned readback passed")
+        try checkLegacyWater(device:device,queue:queue,library:library,scene:scene,target:target,
+                             normal:halfNormal,duDv:normal,cube:cube)
+    }
+
+    // Reuse the 16-pixel red gradient and the constant cube from the Studio
+    // probe. This path draws the production water vertex and fragment pair.
+    private static func checkLegacyWater(device: MTLDevice, queue: MTLCommandQueue,
+        library: MTLLibrary, scene: MTLTexture, target: MTLTexture,
+        normal: MTLTexture, duDv: MTLTexture, cube: MTLTexture) throws {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = try function(named:"worldWaterVertexMain",in:library)
+        descriptor.fragmentFunction = try function(named:"worldWaterCompositeNormalFragmentMain",in:library)
+        descriptor.colorAttachments[0].pixelFormat = target.pixelFormat
+        let pipeline = try device.makeRenderPipelineState(descriptor:descriptor)
+        guard let sampler = device.makeSamplerState(descriptor:MTLSamplerDescriptor())
+        else { throw SmokeError.waterPixels }
+        typealias V = SIMD4<Float>
+        let brush = [V(1,0,0,0),V(0,1,0,0),V(0,0,1,0)]
+        var world = [V](repeating:.zero,count:16)
+        for i in 0..<4 { world[i][i] = 1 }
+        var vertices = [V]()
+        for point in [V(-1,-1,0.5,1),V(3,-1,0.5,1),V(-1,3,0.5,1)] {
+            vertices += [point,V(0,0,1,0),V(point.x,point.y,0,0),.zero]
+        }
+        // $refractamount=1/4. PS 1.1 displaces by four texels from UV88.
+        // PS 1.4 uses the half-alpha normal to displace by two texels.
+        // At 750 units, the cube weight is 0.5 in distance plus 0.25 fixed.
+        let cases: [(Float,Float,Int)] = [(2,0,192),(3,0,160),(2,2,96),(3,2,88)]
+        for (mode,environment,expected) in cases {
+            let water: [V] = [
+                V(0,0,0,1),V(1,0,0,0),V(0,1,0,0),V(repeating:1),V(1,1,1,mode),
+                V(0,0.25,16,1),V(0,0,750.5,2),V(0,0,1,1),.zero,
+                V(0,0,-1,mode == 2 ? 5 : 1),V(500,1000,0.25,environment),V(repeating:1)
+            ]
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = target
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].storeAction = .store
+            guard let command = queue.makeCommandBuffer(),
+                  let encoder = command.makeRenderCommandEncoder(descriptor:pass)
+            else { throw SmokeError.waterPixels }
+            encoder.setRenderPipelineState(pipeline)
+            vertices.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!,length:$0.count,index:0) }
+            brush.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!,length:$0.count,index:5) }
+            for (slot,rows) in [(1,world),(2,water)] {
+                rows.withUnsafeBytes {
+                    encoder.setVertexBytes($0.baseAddress!,length:$0.count,index:slot)
+                    encoder.setFragmentBytes($0.baseAddress!,length:$0.count,index:slot)
+                }
+            }
+            encoder.setFragmentTexture(normal,index:0)
+            encoder.setFragmentTexture(scene,index:2)
+            encoder.setFragmentTexture(scene,index:3)
+            encoder.setFragmentTexture(duDv,index:4)
+            encoder.setFragmentTexture(cube,index:7)
+            encoder.setFragmentSamplerState(sampler,index:0)
+            encoder.setFragmentSamplerState(sampler,index:1)
+            encoder.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:3)
+            encoder.endEncoding()
+            if target.storageMode == .managed {
+                guard let sync = command.makeBlitCommandEncoder() else { throw SmokeError.waterPixels }
+                sync.synchronize(resource:target)
+                sync.endEncoding()
+            }
+            command.commit()
+            command.waitUntilCompleted()
+            guard command.status == .completed else { throw SmokeError.waterPixels }
+            var bytes = [UInt8](repeating:0,count:64)
+            bytes.withUnsafeMutableBytes {
+                target.getBytes($0.baseAddress!,bytesPerRow:64,from:MTLRegionMake2D(0,0,16,1),mipmapLevel:0)
+            }
+            guard abs(Int(bytes[32])-expected) <= 2 else {
+                print("Water DX8 readback mismatch",mode,environment,bytes[32],expected)
+                throw SmokeError.waterPixels
+            }
+        }
+        print("Water DX80 DuDv, DX81 mip alpha and distance blending passed")
     }
 
     private static func checkWaterPixels(
@@ -682,10 +823,13 @@ enum MetalPipelineSmoke {
         guard let post = GModMetalPostProcess(device: device, library: library) else {
             throw SmokeError.waterPixels
         }
+        typealias Combine = GModMetalPostProcess.FloatCombine
+        var measured = SIMD4<Float>.zero
         func render(_ u: UInt8, _ mode: Float, scale: Float = 1, bloom: Float = 0,
                     bounds: SIMD2<Float> = SIMD2(0.3,6), time: Float = 0,
                     rate: Float = 0, tint: Float = 1, map: Bool = false,
-                    secondary: Bool = false, alpha: UInt8 = 255) throws -> [Int] {
+                    secondary: Bool = false, alpha: UInt8 = 255,
+                    combine: Combine = .init(), bloomRate: Float = 1) throws -> [Int] {
             let pixel: [UInt8] = [u, 128, 0, alpha]
             let offsets = Array(repeating: pixel, count: 64).flatMap { $0 }
             offsets.withUnsafeBytes {
@@ -697,7 +841,8 @@ enum MetalPipelineSmoke {
             pass.colorAttachments[0].storeAction = .store
             guard let command = queue.makeCommandBuffer(),
                   let result = post.encode(command, source: color, mapID: "test", time: time,
-                                           limits: SIMD4(bounds.x, bounds.y, rate, bloom), fixed: scale),
+                                           limits: SIMD4(bounds.x, bounds.y, rate, bloom), fixed: scale,
+                                           bloomRate: bloomRate),
                   let encoder = command.makeRenderCommandEncoder(descriptor: pass) else {
                 throw SmokeError.waterPixels
             }
@@ -712,6 +857,7 @@ enum MetalPipelineSmoke {
             encoder.setFragmentTexture(color, index: 2)
             encoder.setFragmentTexture(normal, index: 4)
             encoder.setFragmentBuffer(result.exposure, offset: 0, index: 3)
+            combine.bind(to: encoder)
             encoder.setFragmentTexture(result.bloom, index: 5)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             encoder.endEncoding()
@@ -723,6 +869,7 @@ enum MetalPipelineSmoke {
             command.commit()
             command.waitUntilCompleted()
             guard command.status == .completed else { throw SmokeError.waterPixels }
+            measured = result.exposure.contents().load(as: SIMD4<Float>.self)
             var bytes = [UInt8](repeating: 0, count: 256)
             bytes.withUnsafeMutableBytes {
                 target.getBytes($0.baseAddress!, bytesPerRow: 64, from: area, mipmapLevel: 0)
@@ -754,7 +901,34 @@ enum MetalPipelineSmoke {
               clamped[6] > reference[6], glow[0] > reference[0], glow[4] > reference[4] else {
             throw SmokeError.waterPixels
         }
-        print("HDR pixel readback passed: gain, 16-bin metering, limits, pause, downsample and two-axis bloom")
+        let cubic = try render(128, 0, bloom: 1, combine: Combine(c1: SIMD4(3,1,1,0)))
+        let soft = try render(128, 0, bloom: 1, combine: Combine(c0: SIMD4(0,0,0,0)))
+        let wood = try render(128, 0, bloom: 1, combine: Combine(c0: SIMD4(1,1,0,0)))
+        let lens = Combine(c1: SIMD4(2,0.1,4,0))
+        let vignette = try render(128, 0, bloom: 1, combine: lens)
+        let edge = SIMD4<Float>(2,1,4,0.5)
+        let feather = try render(128, 0, bloom: 1, combine: Combine(c1: edge))
+        let sharpen = try render(128, 0, bloom: 1, combine: Combine(c0: SIMD4(1,0,0,1), c1: edge))
+        // The 16x4 red ramp resolves to a 4x1 bloom texture. FloatCombine's
+        // one-texel offset puts a nonzero bloom sample at the black edge.
+        guard abs(glow[0] - 14) <= 2, abs(cubic[0] - 2) <= 2,
+              abs(soft[0] - 165) <= 2, wood[15] > glow[15],
+              abs(vignette[15] - 88) <= 2, feather[0] > sharpen[0],
+              sharpen[0] > glow[0], try render(128, 0, combine: lens) == reference else {
+            throw SmokeError.waterPixels
+        }
+        // Lock the first nine goals to 0.5. The tenth sample is 1.8, at
+        // weight 0.8 of 5; on the eleventh the preceding weight is 0.6.
+        post.reset()
+        for _ in 0..<9 { _ = try render(128, 0, scale: 0, bounds: SIMD2(0.5,0.5)) }
+        _ = try render(128, 0, scale: 0, bounds: SIMD2(0.3,1.8))
+        guard abs(measured.x - 0.708) < 0.001 else { throw SmokeError.waterPixels }
+        _ = try render(128, 0, scale: 0, bounds: SIMD2(0.3,1.8))
+        guard abs(measured.x - 0.864) < 0.001 else { throw SmokeError.waterPixels }
+        post.reset()
+        _ = try render(128, 0, bloom: 0.2, bloomRate: 0.05)
+        guard abs(measured.y - 0.96) < 0.001 else { throw SmokeError.waterPixels }
+        print("HDR pixel readback passed for exposure history, bloom filtering, FloatCombine and lens effects")
     }
 
     private static func writeStandardError(_ message: String) {

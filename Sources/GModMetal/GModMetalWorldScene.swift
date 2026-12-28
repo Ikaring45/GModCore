@@ -683,9 +683,16 @@ public struct GModMetalWorldWaterMaterial: Sendable, Equatable {
 
     public var distortionEncoding: GModMetalWaterDistortionEncoding {
         if normalBitmap != nil { return .tangentSpaceNormal }
-        return duDvBitmap == nil ? .none : .duDvRG
+        return duDvBitmap == nil || optics.legacy?.usesNormalAlpha == true ? .none : .duDvRG
     }
-    var primaryBitmap: GModMetalSurfaceBitmap? { normalBitmap ?? duDvBitmap }
+    var primaryBitmap: GModMetalSurfaceBitmap? {
+        distortionEncoding == .duDvRG ? duDvBitmap : normalBitmap
+    }
+    // Packed in the otherwise unused alpha of the refraction tint.
+    var shaderWaterMode: Float {
+        if usesDX80DuDv { return 2 }
+        return optics.legacy?.usesNormalAlpha == true ? 3 : 1
+    }
     // Water_DX80 samples the signed displacement for texbem and the
     // separate normal for Fresnel. DX9 derives both from the normal.
     var secondSamplerBitmap: GModMetalSurfaceBitmap? {
@@ -700,7 +707,7 @@ public struct GModMetalWorldWaterMaterial: Sendable, Equatable {
         }
     }
     var extraNormalScrollRates: SIMD4<Float> {
-        guard !usesDX80DuDv, let first = scroll1, abs(first.x) > 0,
+        guard shaderWaterMode == 1, let first = scroll1, abs(first.x) > 0,
               normalBitmap != nil else { return .zero }
         let second = scroll2 ?? .zero
         return SIMD4(first.x, first.y, second.x, second.y)

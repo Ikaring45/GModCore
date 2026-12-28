@@ -149,6 +149,7 @@ for host_file, host_name, gpu_name, expected in [
 
 expected_functions = {
     "worldVertexMain",
+    "worldWaterVertexMain",
     "padStudioVertexMain",
     "padStudioFragmentMain",
     "padStudioRefractVertexMain",
@@ -200,6 +201,18 @@ if missing_functions:
         "Embedded Metal source is missing functions: "
         + ", ".join(missing_functions)
     )
+
+# The compute pass writes a 16-byte aligned block and the final fragment
+# aliases its first float4. Verify both its storage and the PS constant slots.
+post = (source_path.parent / "GModMetalPostProcess.swift").read_text(encoding="utf-8")
+state = re.search(r"struct PADExposureState\s*\{([^}]+)\}", metal)
+if not state or re.sub(r"\s+", "", state[1]) != "float4output;floattargets[10];uintcount;":
+    raise SystemExit("Unexpected HDR exposure state layout")
+if "length: MemoryLayout<SIMD16<Float>>.stride" not in post:
+    raise SystemExit("HDR exposure state requires a 64-byte allocation")
+if not re.search(r"setFragmentBytes\(&constants,\s*length: MemoryLayout<Self>.stride,\s*index: 4\)", post):
+    raise SystemExit("Missing FloatCombine constants at fragment slot 4")
+print("HDR exposure state: 64 bytes, FloatCombine fragment constants at slot 4")
 
 normalized_swift = re.sub(r"\s+", " ", swift_source)
 required_pipeline_contract = {
@@ -253,8 +266,13 @@ required_pipeline_contract = {
     "float2 reflectionBase = float2(baseUV.x, 1.0 - baseUV.y)",
     "float2 reflectionUV = reflectionBase + normalOffset * amounts.x",
     "float2 refractionUV = baseUV + normalOffset * amounts.y",
+    "fragment float4 padRigidEmissiveMain(",
+    "fragment float4 padRigEmissiveMain(",
+    "float2 coord = flow.sample(tile,uv).xy + fx.scroll.xy;",
     "bool onlyDuDv = mode == 2u || mode == 3u",
     "inline float3 padWaterDX80Blend(",
+    "inline float padWaterDX8CubeWeight(",
+    "inline float padWaterDX8Distance(",
     "inline float padLegacyCoreChord(",
     "mode == 7u || mode == 8u",
     "max((rg * 255.0 - 128.0) / 127.0, float2(-1.0))",
@@ -263,6 +281,9 @@ required_pipeline_contract = {
     "scene.underwaterOverlay(at: scene.cameraEye)",
     "postProcess?.encode(commandBuffer, source: linearScene, mapID: scene.meshIdentifier,",
     "foregroundEncoder.setFragmentBuffer(hdr.exposure, offset: 0, index: 3)",
+    "combine.bind(to: foregroundEncoder)",
+    "constant float4 *combine [[buffer(4)]]",
+    "scene = padFloatCombine(scene, glow.sample(sceneSampler, bloomUV), uv,",
     "foregroundEncoder.setFragmentTexture(hdr?.bloom ?? linearScene, index: 5)",
     "float2 d = float2(-0.5, 1.0) / 512.0",
     "usesWorldVisibility: true",

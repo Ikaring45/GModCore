@@ -760,7 +760,7 @@ private extension GModDynamicEntityMetalSceneBuilder {
             reflection: source.reflection,
             colorModulation: source.colorModulation,
             renderMode: source.renderMode,
-            renderFX: source.renderFX
+            renderFX: source.renderFX, vortFade: source.vortFade
         )
     }
 
@@ -782,7 +782,7 @@ private extension GModDynamicEntityMetalSceneBuilder {
                 old.ambient == new.ambient && old.reflection == new.reflection &&
                 old.colorModulation == new.colorModulation &&
                 old.renderMode == new.renderMode &&
-                old.renderFX == new.renderFX
+                old.renderFX == new.renderFX && old.vortFade == new.vortFade
         }
     }
 

@@ -276,6 +276,31 @@ return function(create,sequence)
         end
         ent.SandboxKeys={}
         if name=="hunter_flechette" then setupDart(ent) end
+        if name=="npc_vortigaunt" then
+            local function turnBlue(s,v)
+                if not IsValid(s) then return end
+                local blue=(v==true or string.lower(tostring(v))=="true" or (tonumber(v) or 0)~=0) and 1 or 0
+                if s:GetNWInt("m_bIsBlue",0)==blue then return end
+                s:SetNWInt("m_flBlueEndFadeTime",CurTime()+2.25)
+                s:SetNWInt("m_bIsBlue",blue)
+            end
+            local oldFire=ent.Fire
+            ent.Fire=function(s,input,v,delay,...)
+                if string.lower(tostring(input))~="turnblue" then
+                    if oldFire then return oldFire(s,input,v,delay,...) end
+                    return
+                end
+                if (tonumber(delay) or 0)>0 then
+                    timer.Simple(tonumber(delay),function() turnBlue(s,v) end)
+                else turnBlue(s,v) end
+            end
+            local oldInput=ent.Input
+            ent.Input=function(s,input,activator,caller,v)
+                if string.lower(tostring(input))=="turnblue" then turnBlue(s,v) return true end
+                if oldInput then return oldInput(s,input,activator,caller,v) end
+                return false
+            end
+        end
         ent.SandboxFlying=name=="npc_barnacle" or name=="npc_turret_ceiling" or name=="npc_combine_camera" or
             name=="npc_manhack" or name=="npc_cscanner" or name=="npc_clawscanner" or
             name=="npc_combinegunship" or name=="npc_combinedropship" or name=="npc_helicopter"

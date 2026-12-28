@@ -21,6 +21,41 @@ final class SourceStudioProjectionTests: XCTestCase {
         return data
     }
 
+    func testEmissivePassTimeAndProxyBindings() throws {
+        func effect(_ extra: String, kind: String = "VertexLitGeneric") throws -> SourceStudioEmissiveBlend? {
+            let doc = try SourceVMTDocument.parse(source:"""
+                \(kind) {
+                    "$emissiveblendenabled" "1"
+                    "$emissiveblendbasetexture" "models/a"
+                    "$emissiveblendflowtexture" "models/b"
+                    "$emissiveblendtexture" "models/c"
+                    "$emissiveblendstrength" "2"
+                    "$emissiveblendtint" "{255 0 255}"
+                    "$emissiveblendscrollvector" "[0.25 -0.5]"
+                    "$time" "1002"
+                    \(extra)
+                }
+                """)
+            return SourceStudioMaterialBindings(doc).emissiveBlend
+        }
+        let fixed = try XCTUnwrap(effect(""))
+        XCTAssertEqual(fixed.tint,.init(1,0,1))
+        XCTAssertEqual(fixed.scroll(at:1),.init(0.5,-1))
+        XCTAssertEqual(fixed.weight(at:0,actor:nil),1)
+        XCTAssertNil(try effect("",kind:"UnlitGeneric"))
+        let live = try XCTUnwrap(effect(#"Proxies { CurrentTime { "resultVar" "$time" } VortEmissive {} }"#))
+        XCTAssertEqual(live.scroll(at:1001),.init(0.25,-0.5))
+        XCTAssertEqual(live.weight(at:1,actor:nil),0)
+        XCTAssertEqual(live.scroll(at:.infinity),.zero)
+        var vars = SourceEntityNetworkVariables()
+        _ = vars.setInt(.init(luaNumber:1),forKey:.init("m_bIsBlue"))
+        _ = vars.setInt(.init(luaNumber:3),forKey:.init("m_flBlueEndFadeTime"))
+        let actor = SourceVortFade(className:"npc_vortigaunt",variables:vars)
+        XCTAssertEqual(live.weight(at:1.875,actor:actor),0.5)
+        XCTAssertEqual(live.weight(at:3,actor:actor),1)
+        XCTAssertNil(SourceStudioRig.EmissiveLayer(effect:live) { _ in XCTFail(); throw NSError(domain:"",code:1) })
+    }
+
     func testRefractRigReservesStaticMapsAndSharesFramesAcrossIndependentSamplers() throws {
         let doc = try SourceVMTDocument.parse(source:#"""
         Refract {

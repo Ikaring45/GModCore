@@ -68,7 +68,23 @@ public final class SourceStudioRig: Sendable, Equatable {
         }
     }
 
+    public struct EmissiveLayer: Sendable {
+        public let effect: SourceStudioEmissiveBlend
+        public let base, flow, texture: SourceVTFDecodedImage
+
+        public init?(effect: SourceStudioEmissiveBlend?, load: (String) throws -> SourceVTFDecodedImage) {
+            guard let effect, !effect.usesVortProxy, effect.strength > 0,
+                  let base = try? load(effect.base), let flow = try? load(effect.flow),
+                  let texture = try? load(effect.texture) else { return nil }
+            self.effect = effect
+            self.base = base
+            self.flow = flow
+            self.texture = texture
+        }
+    }
+
     public struct Material: Sendable {
+        public let emissiveLayer: EmissiveLayer?
         public var projection: Projection?
         public fileprivate(set) var animations: [AnimatedTexture.Slot:AnimatedTexture] = [:]
         public let effects: SourceStudioEffects
@@ -89,7 +105,8 @@ public final class SourceStudioRig: Sendable, Equatable {
                     tint: SourceVector3, environmentTint: SourceVector3, environmentMask: SourceVTFDecodedImage?,
                     environmentNormalAlpha: Bool, baseAlphaPhong: Bool, rimMask: Bool, rimPower: Float, rimBoost: Float,
                     effects: SourceStudioEffects = .init(), environmentSphere: SourceVTFDecodedImage? = nil,
-                    projection: Projection? = nil) {
+                    projection: Projection? = nil, emissiveLayer: EmissiveLayer? = nil) {
+            self.emissiveLayer = emissiveLayer
             self.projection = projection
             self.environmentSphere = environmentSphere
             self.effects = effects

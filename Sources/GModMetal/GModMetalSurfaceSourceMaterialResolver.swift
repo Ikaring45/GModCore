@@ -567,11 +567,20 @@ public final class GModMetalSurfaceSourceMaterialResolver:
            rawFogColor.count == 3,
            rawFogColor.allSatisfy(\.isFinite),
            material.reflectionAmount?.isFinite ?? true,
-           material.refractionAmount?.isFinite ?? true,
-           material.reflectionAmount != nil ||
-            material.refractionAmount != nil || material.optics.environment != nil else {
-            return nil
+           material.refractionAmount?.isFinite ?? true else { return nil }
+        // Keep the authored values in the resolver. Only the DX8 render
+        // adapter activates zero-offset passes based on bound textures.
+        let reflectionAmount: Float?
+        let refractionAmount: Float?
+        if let legacy = material.optics.legacy {
+            reflectionAmount = legacy.reflect ? (material.reflectionAmount ?? 0) : nil
+            refractionAmount = legacy.refract ? (material.refractionAmount ?? 0) : nil
+        } else {
+            reflectionAmount = material.reflectionAmount
+            refractionAmount = material.refractionAmount
         }
+        guard reflectionAmount != nil || refractionAmount != nil ||
+                material.optics.environment != nil else { return nil }
 
         func bitmap(
             _ texture: GMLuaResolvedSourceTexture?, _ proxy: SourceTextureAnimation?, duDv: Bool = false
@@ -680,8 +689,8 @@ public final class GModMetalSurfaceSourceMaterialResolver:
             fogEnabled: material.fogEnabled,
             fogStart: material.fogStart,
             fogEnd: material.fogEnd,
-            reflectionAmount: material.reflectionAmount,
-            refractionAmount: material.refractionAmount,
+            reflectionAmount: reflectionAmount,
+            refractionAmount: refractionAmount,
             normalBitmap: decodedNormalBitmap,
             textureScrollRate: textureScroll?.rate,
             textureScrollAngleDegrees: textureScroll?.angleDegrees,

@@ -218,7 +218,8 @@ extension GModStudioModelRepository {
                 rimPower: m.rimPower, rimBoost: m.rimBoost,
                 effects: m.effects(emissionMask: optionalMap(m.emissionMask), detail: optionalMap(m.detail,m.detailFrameVariable),
                                    lightWarp: optionalMap(m.lightWarp), phongWarp: optionalMap(m.phongWarp),
-                                   baseFlags:albedo.flags, environmentProbe: environment), environmentSphere:legacy))
+                                   baseFlags:albedo.flags, environmentProbe: environment), environmentSphere:legacy,
+                emissiveLayer: .init(effect:m.emissiveBlend) { try texture($0).image }))
         }
         SourceStudioRig.bindAnimatedTextures(bindings, to:&materials, using:resolver, maximumAdditionalBytes:remaining)
         return try SourceStudioRig(kind: kind, path: path, asset: asset, vertices: vertices,

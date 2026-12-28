@@ -686,8 +686,11 @@ final class SourceSwiftIVPTests: XCTestCase {
                                    V(820.967407,76.645660,124.64566), V(1250.41504,-59.395889,-11.395888)]
                         let speed = [V(400.011963,-20.69447,-20.69447), V(401.00705,10.95167,10.95167),
                                      V(434.305695,42.9067,42.9067), V(664.675537,-33.16388,-33.16388)]
-                        XCTAssertLessThan((p-end[k]).length,0.0028)
-                        XCTAssertLessThan((v-speed[k]).length,0.0018)
+                        let spin = [V(0,-99.474075,99.474075), V(0,-97.903084,97.903084),
+                                    V(0,-287.18042,287.18042), V(0,420.75107,-420.75107)]
+                        XCTAssertLessThan((p-end[k]).length,0.0023)
+                        XCTAssertLessThan((v-speed[k]).length,0.0015)
+                        XCTAssertLessThan((w-spin[k]).length,0.022)
                     case (12,0,1): XCTAssertEqual(v.x,12.524318,accuracy:0.001)
                     case (8,0,_): XCTAssertEqual(p,V(0,0,48))
                     case (8,1,120), (8,2,120):
@@ -974,7 +977,25 @@ final class SourceSwiftIVPTests: XCTestCase {
                         // incident vertex when a third box joins the impact.
                         let end = [V(165.53235,-12.69154,35.30846),V(36.86175,30.80639,78.80639),
                                    V(-202.39414,-18.11481,29.88519)]
-                        XCTAssertLessThan((p-end[k]).length,0.005)
+                        let speed = [V(168.453018,-14.312684,-14.312684),V(41.655502,34.742699,34.742699),
+                                     V(-210.108566,-20.429968,-20.429968)]
+                        let spin = [V(0,141.071854,-141.071854),V(0,210.804214,-210.804214),
+                                    V(0,-221.927078,221.927078)]
+                        XCTAssertLessThan((p-end[k]).length,0.00017)
+                        XCTAssertLessThan((v-speed[k]).length,0.00018)
+                        XCTAssertLessThan((w-spin[k]).length,0.002)
+                    case (3,_,60):
+                        // coupled.cpp, right impactor 0.001 inch nearer. The
+                        // first witness changes but the impulses still overlap.
+                        let end = [V(-202.394577,-18.115816,29.884184),V(36.862099,30.808058,78.80806),
+                                   V(165.531494,-12.69221,35.307789)]
+                        let speed = [V(-210.108444,-20.431089,-20.431089),V(41.656326,34.744556,34.744556),
+                                     V(168.452133,-14.31343,-14.31343)]
+                        let spin = [V(0,-221.92514,221.92514),V(0,210.810593,-210.810593),
+                                    V(0,141.071198,-141.071198)]
+                        XCTAssertLessThan((p-end[k]).length,0.00022)
+                        XCTAssertLessThan((v-speed[k]).length,0.00022)
+                        XCTAssertLessThan((w-spin[k]).length,0.0025)
                     case (2,0,1): XCTAssertEqual(v.x,-168.4804,accuracy:0.002)
                     case (3,0,1): XCTAssertEqual(v.x,-210.1084,accuracy:0.01)
                     case (4,_,1):
@@ -987,12 +1008,16 @@ final class SourceSwiftIVPTests: XCTestCase {
                         let spin = [V(95.265465,888.657410,-346.042450),V(-308.735687,-242.444199,-51.701897),
                                     V(988.898743,-79.704933,863.535278),V(255.807144,-136.612213,-132.393951),
                                     V(-381.563293,-19.766870,-3.773369)]
-                        XCTAssertLessThan((w-spin[k]).length,0.1)
+                        let speed = [V(-218.466019,-21.532164,-10.144243),V(0.16479,-76.285103,3.437018),
+                                     V(303.53421,286.991058,8.771769),V(-204.223145,-182.789322,13.988573),
+                                     V(118.990234,-6.384506,-16.053127)]
+                        XCTAssertLessThan((v-speed[k]).length,0.0009)
+                        XCTAssertLessThan((w-spin[k]).length,0.016)
                     case (4,_,60):
                         let end = [V(-209.860413,-19.125595,39.004208),V(0.244215,-67.653465,51.041092),
                                    V(285.248291,254.519440,55.777389),V(-181.157379,-178.137634,60.401962),
                                    V(105.525375,10.401425,33.775337)]
-                        XCTAssertLessThan((p-end[k]).length,0.01)
+                        XCTAssertLessThan((p-end[k]).length,0.00085)
                         guard k == 3 else { break }
                         // Native coupled.cpp case 43. Choosing the face over
                         // the tied edge at the first PSI drifts by 2.23 inches.

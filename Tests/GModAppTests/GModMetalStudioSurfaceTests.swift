@@ -55,6 +55,44 @@ final class GModMetalStudioSurfaceTests: XCTestCase {
         ).attachingStudioSurfaces(from: reader, budget: &budget)
     }
 
+    func testEmissivePassKeepsLinearFlowSeparateAndUsesEntityDetailWeight() throws {
+        let data: [String:Data] = [
+            "materials/models/light.vmt": Data(#"""
+                VertexLitGeneric {
+                    "$basetexture" "models/base"
+                    "$detail" "models/a"
+                    "$detailblendmode" "3"
+                    "$emissiveblendenabled" "1"
+                    "$emissiveblendbasetexture" "models/a"
+                    "$emissiveblendflowtexture" "models/b"
+                    "$emissiveblendtexture" "models/c"
+                    "Proxies" { "VortEmissive" {} }
+                }
+                """#.utf8),
+            "materials/models/base.vtf":texture(0), "materials/models/a.vtf":texture(1),
+            "materials/models/b.vtf":texture(2), "materials/models/c.vtf":texture(3)
+        ]
+        for complete in [true,false] {
+            let reader = GModMetalSurfaceSourceMaterialResolver { key in
+                !complete && key == "materials/models/c.vtf" ? nil : data[key]
+            }
+            var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount:4096)
+            let model = try resource(reader,candidate:"materials/models/light.vmt",budget:&budget)
+            let range = model.drawRanges[0]
+            let surface = try XCTUnwrap(range.studioSurface)
+            let maps = surface.maps.filter { $0.slot.rawValue >= 17 }
+            XCTAssertEqual(maps.map(\.isSRGB),complete ? [true,false,true] : [])
+            XCTAssertEqual(maps.compactMap { $0.bitmap.premultipliedRGBA8.first }, complete ? [1,2,3] : [])
+            var vars = SourceEntityNetworkVariables()
+            _ = vars.setInt(.init(luaNumber:1),forKey:.init("m_bIsBlue"))
+            _ = vars.setInt(.init(luaNumber:2.25),forKey:.init("m_flBlueEndFadeTime"))
+            let state = SourceVortFade(className:"npc_vortigaunt",variables:vars)
+            let block = GModMetalStudioRig.Parameters(range:range,resident:64,eye:.zero,
+                modulation:.init(repeating:1),alpha:1,time:1.125,actor:state)
+            XCTAssertEqual(block.detailParams.z,0.5)
+        }
+    }
+
     func testSkinPatchKeepsMaterialVariablesSeparateFromSharedAlbedo() throws {
         let data: [String: Data] = [
             "materials/models/primary.vmt": Data("""

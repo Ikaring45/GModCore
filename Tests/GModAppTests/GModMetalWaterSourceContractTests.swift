@@ -65,6 +65,66 @@ final class GModMetalWaterSourceContractTests: XCTestCase {
         XCTAssertFalse(retains(sourceZ: 130.01, plane: belowReflection))
     }
 
+    func testLegacyWaterBindsOnlySelectedPassesAndSeparatesNormalAndDuDv() throws {
+        var normal = makeWaterUV88VTF(u:128,v:160)
+        normal[52] = UInt8(SourceVTFImageFormat.rgba8888.rawValue)
+        normal.append(contentsOf:[255,80])
+        var cubeBytes = normal
+        cubeBytes[21] = 0x40 // TEXTUREFLAGS_ENVMAP
+        cubeBytes[26] = 255
+        cubeBytes[27] = 255
+        cubeBytes.append(Data(repeating:128,count:5 * 4))
+        let cubeData = cubeBytes
+        let normalData = normal
+        let samples = GMLuaSourceMaterialResolver { path in
+            path == "materials/test/cube.vtf" ? cubeData : nil
+        }
+        let cube = try XCTUnwrap(samples.worldProbe(path:"test/cube"))
+        for shader in ["Water_DX80","Water_DX81"] {
+            func make(_ options: String) throws -> GModMetalWorldWaterMaterial {
+                let files = [
+                    "materials/test/water.vmt":Data("""
+                    \(shader) {
+                        "$abovewater" 1 "$fogcolor" "[0 0 .5]"
+                        "$normalmap" "test/normal" "$bumpmap" "test/flow"
+                        "$envmap" "test/cube" "$refracttexture" "_rt_WaterRefraction"
+                        "$scroll1" "[.02 .1 .5]"
+                        \(options)
+                    }
+                    """.utf8),
+                    "materials/test/flow.vtf":makeWaterUV88VTF(u:32,v:225),
+                    "materials/test/normal.vtf":normalData
+                ]
+                let resolver = GModMetalSurfaceSourceMaterialResolver { files[$0] }
+                return try XCTUnwrap(resolver.resolveWaterMaterial(named:"test/water"))
+                    .bindingEnvironment(cube)
+            }
+            let mixed = try make("")
+            XCTAssertEqual(mixed.shaderWaterMode,shader == "Water_DX80" ? 2 : 3)
+            XCTAssertEqual(mixed.extraNormalScrollRates,.zero)
+            XCTAssertEqual(mixed.shaderDistortionMode,shader == "Water_DX80" ? 5 : 1)
+            XCTAssertEqual(mixed.secondSamplerBitmap != nil,shader == "Water_DX80")
+            XCTAssertEqual(mixed.primaryBitmap?.premultipliedRGBA8,Data([128,160,255,80]))
+            XCTAssertTrue(mixed.usesCube)
+            XCTAssertFalse(mixed.cubeOnly)
+            XCTAssertNil(mixed.reflectionAmount)
+            XCTAssertEqual(mixed.refractionAmount,0)
+            let cheap = try make(#""$forcecheap" 1 "$reflectamount" 1 "$refractamount" 1"#)
+            XCTAssertTrue(cheap.cubeOnly)
+            XCTAssertFalse(cheap.requestsReflection || cheap.requestsRefraction)
+            let expensive = try make(#""$forceexpensive" 1 "$refractamount" -0.25"#)
+            XCTAssertFalse(expensive.usesCube)
+            XCTAssertEqual(expensive.reflectionAmount,0)
+            XCTAssertEqual(expensive.refractionAmount,-0.25)
+            let plan = try XCTUnwrap(GModMetalWaterRenderTargetContract.plan(
+                materialRanges:[range(material:cheap),range(material:mixed),range(material:expensive)],
+                cameraZ:256))
+            XCTAssertEqual(plan.targetFlags(for:cheap),0)
+            XCTAssertEqual(plan.targetFlags(for:mixed),2)
+            XCTAssertEqual(plan.targetFlags(for:expensive),3)
+        }
+    }
+
     func testRenderTargetPresenceUsesOptionalAmountKeysNotTheirSign() throws {
         let signedAmounts = material(
             reflectionAmount: -0.4,
