@@ -566,10 +566,6 @@ public enum SourceCanonicalWeaponCombatBridge {
             }
         )
 
-        try setMethod("Entity:IsNPC", on: entityMetatable) { args in
-            let entity = try snapshot(args.first, function:"Entity:IsNPC")
-            return [.boolean(SandboxActorClass.isNPC(entity.className))]
-        }
         for (name, component) in [
             ("GetForward", 0), ("GetRight", 1), ("GetUp", 2),
         ] {

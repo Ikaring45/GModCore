@@ -117,6 +117,7 @@ final class SourceCanonicalStockWeaponCombatTests: XCTestCase {
         )
         defer { _ = try? session.close() }
 
+        try session.serverRuntime.execute("assert(not NULL:IsPlayer() and not NULL:IsNPC())")
         let owner = try canonicalPlayer(in: session)
         // Keep this combat fixture independent from BSP ground correction.
         // The synthetic hitboxes below are authored at the canonical eye

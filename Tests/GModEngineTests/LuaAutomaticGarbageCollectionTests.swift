@@ -2,6 +2,39 @@ import XCTest
 import GModLua
 
 final class LuaAutomaticGarbageCollectionTests: XCTestCase {
+    func testTraceTableComputedKeysAndEarlierArgumentsSurviveNestedCollection() throws {
+        let state = LuaState(output: { _ in })
+        try state.execute("""
+            local function collect()
+                collectgarbage("collect")
+                return { x = 640 }
+            end
+            local function trace(t, last)
+                assert(t.start.x == 704 and t.endpos.x == 640 and last.x == 640)
+            end
+            trace({start={x=704}, endpos=collect()}, collect())
+            local t = { [{tag="origin"}] = collect(), 18, collect() }
+            assert(t[1]==18 and t[2].x==640)
+            local found=false
+            for k,v in pairs(t) do
+                if type(k)=="table" then
+                    assert(k.tag=="origin" and v.x==640)
+                    found=true
+                end
+            end
+            assert(found)
+            local weak = setmetatable({}, {__mode="v"})
+            local function fail()
+                local item = {x=2}
+                weak[1] = item
+                return { start=item, finish=error("stop") }
+            end
+            assert(not pcall(fail))
+            collectgarbage("collect")
+            assert(weak[1]==nil)
+            """)
+    }
+
     func testGenericForRootsEphemeralIteratorStateAcrossBodyCollections() throws {
         let state = LuaState(output: { _ in })
 

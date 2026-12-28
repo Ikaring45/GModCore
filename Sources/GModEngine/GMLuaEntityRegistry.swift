@@ -1230,13 +1230,14 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
                 )
             )
         }
-        for methodName in ["EntIndex", "GetClass", "IsPlayer", "IsWeapon", "IsVehicle"] {
+        for methodName in ["EntIndex", "GetClass", "IsPlayer", "IsNPC", "IsWeapon", "IsVehicle"] {
             let function = entityNativeFunction("Entity:\(methodName)") { arguments in
                         let descriptor = try descriptor(arguments.first, method: methodName)
                         switch methodName {
                         case "EntIndex": return [.number(Double(descriptor?.index ?? 0))]
                         case "GetClass": return [.string(LuaString(descriptor?.className ?? "NULL"))]
                         case "IsPlayer": return [.boolean(descriptor?.kind == .player)]
+                        case "IsNPC": return [.boolean(descriptor.map { SandboxActorClass.isNPC($0.className) } ?? false)]
                         case "IsWeapon": return [.boolean(descriptor?.kind == .weapon)]
                         case "IsVehicle": return [.boolean(descriptor?.kind == .vehicle || descriptor?.className.hasPrefix("prop_vehicle_") == true)]
                         default: return []

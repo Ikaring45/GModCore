@@ -957,12 +957,22 @@ public final class LuaState {
     // and varargs are evaluated once, left-to-right, without array joins.
     private func evaluateExpressionList(_ expressions: [LuaExpression], environment: LuaEnvironment,
                                         receiver: LuaValue? = nil) throws -> [LuaValue] {
+        if expressions.isEmpty { return receiver.map { [$0] } ?? [] }
         if receiver == nil && expressions.count == 1 {
             return try evaluateMulti(expressions[0], environment: environment)
         }
         var values: [LuaValue] = []
         values.reserveCapacity(expressions.count + (receiver == nil ? 0 : 1))
-        if let receiver { values.append(receiver) }
+        // Earlier argument values also span arbitrary Lua calls in later
+        // arguments. Swift locals alone are invisible to the Lua collector.
+        let stack = currentCallStack()
+        let frame = stack.frames.count - 1
+        let base = stack.frames[frame].temporaries.count
+        defer { stack.frames[frame].temporaries.removeSubrange(base...) }
+        if let receiver {
+            values.append(receiver)
+            stack.frames[frame].temporaries.append(receiver)
+        }
         for i in expressions.indices {
             switch expressions[i] {
             case .vararg, .call, .methodCall:
@@ -972,7 +982,9 @@ public final class LuaState {
                 }
             default: break
             }
-            values.append(try evaluateSingle(expressions[i], environment: environment))
+            let value = try evaluateSingle(expressions[i], environment: environment)
+            values.append(value)
+            if i + 1 < expressions.count { stack.frames[frame].temporaries.append(value) }
         }
         return values
     }
@@ -1099,6 +1111,14 @@ public final class LuaState {
         case let .table(fields):
             let table = LuaTable()
             garbageCollector.adopt(.table(table))
+            // A table under construction is still a VM register. A nested
+            // function or metamethod in a later field can run the collector
+            // before the table is assigned to a local or passed to a call.
+            let stack = currentCallStack()
+            let frame = stack.frames.count - 1
+            let base = stack.frames[frame].temporaries.count
+            stack.frames[frame].temporaries.append(.table(table))
+            defer { stack.frames[frame].temporaries.removeSubrange(base...) }
             var arrayIndex = 1.0
             for (fieldIndex, field) in fields.enumerated() {
                 switch field {
@@ -1106,8 +1126,10 @@ public final class LuaState {
                     table.rawSetValue(try evaluateSingle(valueExpression, environment: environment), forString: name)
                 case let .indexed(keyExpression, valueExpression):
                     let key = try evaluateSingle(keyExpression, environment: environment)
+                    stack.frames[frame].temporaries.append(key)
                     let value = try evaluateSingle(valueExpression, environment: environment)
                     try table.rawSetValue(value, for: key)
+                    stack.frames[frame].temporaries.removeLast()
                 case let .array(valueExpression):
                     let isLast = fieldIndex == fields.count - 1
                     let fieldValues = isLast
