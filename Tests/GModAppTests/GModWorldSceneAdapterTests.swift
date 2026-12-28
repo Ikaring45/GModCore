@@ -24,12 +24,18 @@ final class GModWorldSceneAdapterTests: XCTestCase {
                 return try content.data(for: key)
             }
             let scene = try GModGameSessionModel.makeWorldScene(
-                map: map, sessionGeneration: 1, mesh: try GModWorldRenderMesh.build(from: bsp),
+                map: map, sessionGeneration: 1, mesh: try GModWorldRenderMesh.build(
+                    from: bsp, studioRepository: GModStudioModelRepository(reader: content)
+                ),
                 playerOrigin: .zero, viewAngles: .zero, textureResolver: resolver
             )
             XCTAssertEqual(scene.materialDiagnostics.missingWorldMaterialRangeCount, 0)
             XCTAssertEqual(scene.materialDiagnostics.resolvedSkyboxFaceCount, 6)
             XCTAssertTrue(scene.materialDiagnostics.retentionCapacityExceededMaterialNames.isEmpty)
+            XCTAssertEqual(scene.skyPaint?.starTexture?.resourceIdentifier, "materials/skybox/clouds.vtf")
+            let props = scene.materialRanges.filter(\.isSkyStaticProp)
+            XCTAssertEqual(props.count, map == .construct ? 13 : 0)
+            XCTAssertTrue(props.allSatisfy { $0.bitmap != nil })
             let grass = try XCTUnwrap(scene.materialRanges.first { $0.materialName == "gm_construct/flatgrass" })
             XCTAssertEqual(grass.bitmap?.resourceIdentifier, "materials/gm_construct/grass1.vtf")
             XCTAssertEqual(grass.bitmap?.mipLevels.count, 12)
@@ -124,6 +130,8 @@ final class GModWorldSceneAdapterTests: XCTestCase {
         XCTAssertEqual(first.bitmap?.resourceIdentifier, "materials/terrain/base.vtf")
         XCTAssertNil(first.terrainMaterial?.detail?.bitmap)
         XCTAssertNil(first.terrainMaterial?.vertexTransition?.baseTexture2Bitmap)
+        XCTAssertEqual(limited.materialDiagnostics.retentionCapacityExceededMaterialNames, ["terrain/blended"])
+        XCTAssertTrue(scene.materialDiagnostics.retentionCapacityExceededMaterialNames.isEmpty)
 
         XCTAssertEqual(scene.sourceDisplacementAlphas, [0, 127.5, 255])
         let terrain = try XCTUnwrap(scene.materialRanges.first?.terrainMaterial)

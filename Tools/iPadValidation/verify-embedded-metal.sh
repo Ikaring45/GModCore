@@ -171,7 +171,11 @@ required_pipeline_contract = {
     "constant DynamicEntityAppearance &appearance [[buffer(2)]]",
     "var worldUploadBudget = WorldUploadBudget()",
     "clipPlane: GModMetalWaterClipPlaneContract.disabled",
-    "draws3DSky: false",
+    "metalCameraForward: reflected.forward, metalCameraUp: reflected.up, "
+    "draws2DSky: true, draws3DSky: true, rendersWater: false,",
+    "draws2DSky: !eyeIsBelowPlannedWater, draws3DSky: !eyeIsBelowPlannedWater,",
+    "constant PADSkyPaint &paint [[buffer(2)]]",
+    "encoder.setFragmentBytes(&skyUniforms, length: MemoryLayout<GModMetalSkyPaintUniforms>.stride, index: 2)",
     "compositeDescriptor.colorAttachments[0].loadAction = .load",
     "float fresnel = pow(1.0 - normalDotEye, 5.0)",
     "amounts *= waterFogDepthValue",

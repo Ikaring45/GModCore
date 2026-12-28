@@ -3803,11 +3803,11 @@ public struct GModMetalView:
                         mesh: pair.mesh,
                         viewport: drawableViewport,
                         metalCameraEye: reflected.eye,
+                        // Draw the miniature world from the mirrored eye too.
+                        // Do not recurse into a second water pass.
                         metalCameraForward: reflected.forward,
                         metalCameraUp: reflected.up,
                         draws2DSky: true,
-                        // Draw the miniature world from the mirrored eye too.
-                        // Do not recurse into a second water pass.
                         draws3DSky: true,
                         rendersWater: false,
                         device: device,

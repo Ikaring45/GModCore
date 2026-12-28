@@ -354,9 +354,9 @@ public struct GModMetalWorldSamplerConfiguration: Sendable, Equatable, Hashable 
 /// can reference the same decoded bitmap in multiple Source render layers; the
 /// bytes are charged once by cache identity while every range keeps the value.
 public struct GModMetalWorldBitmapRetentionBudget: Sendable, Equatable {
-    // The two stock terrains together with the rest of gm_construct's
-    // base, blend, normal and detail mip chains need about 148 MiB.
-    public static let defaultMaximumByteCount = 160 * 1_024 * 1_024
+    // Construct needs 168.84 MiB with its two ground layers, mip chains,
+    // 13 distant Studio materials and SkyPaint overlay all resident.
+    public static let defaultMaximumByteCount = 176 * 1_024 * 1_024
 
     public let maximumByteCount: Int
     public private(set) var retainedByteCount = 0
@@ -749,6 +749,9 @@ enum GModMetalWorldTextureCacheContract {
 
     static func retainedKeys(for scene: GModMetalWorldScene) -> Set<String> {
         var keys = Set<String>()
+        if let overlay = scene.skyPaint?.starTexture {
+            keys.insert(key(for: overlay, isSRGB: false))
+        }
         for range in scene.materialRanges {
             if let bitmap = range.bitmap {
                 keys.insert(key(for: bitmap, isSRGB: true))
@@ -1115,6 +1118,11 @@ public enum GModMetalWorldMaterialResolution: Sendable, Equatable {
         maximumByteCount: Int
     )
 
+    fileprivate var exceededRetentionBudget: Bool {
+        if case .retentionCapacityExceeded = self { return true }
+        return false
+    }
+
     public var bitmap: GModMetalSurfaceBitmap? {
         guard case let .resolved(bitmap) = self else { return nil }
         return bitmap
@@ -1234,6 +1242,16 @@ public struct GModMetalWorldTerrainMaterial: Sendable, Equatable {
     public let baseUV, secondUV, bumpUV, auxiliaryUV: GModMetalWorldUVTransform
     public let detail: GModMetalWorldDetailMaterial?
     public let vertexTransition: GModMetalWorldVertexTransitionMaterial?
+
+    fileprivate var exceededRetentionBudget: Bool {
+        if detail?.textureResolution.exceededRetentionBudget == true ||
+            vertexTransition?.baseTexture2Resolution.exceededRetentionBudget == true ||
+            vertexTransition?.blendModulateResolution?.exceededRetentionBudget == true {
+            return true
+        }
+        return bump?.exceededRetentionBudget == true || bump2?.exceededRetentionBudget == true ||
+            mask?.exceededRetentionBudget == true || bumpMaskOrWarp?.exceededRetentionBudget == true
+    }
 
     // Upload and cache retention must agree when only the camera changes.
     func forEachLinearAuxiliaryBitmap(_ visit: (GModMetalSurfaceBitmap) -> Void) {
@@ -2463,8 +2481,8 @@ public struct GModMetalWorldScene: Sendable, Equatable {
                 return range.materialName
             }.sorted(),
             retentionCapacityExceededMaterialNames: ranges.compactMap { range in
-                guard case .retentionCapacityExceeded =
-                    range.materialResolution else { return nil }
+                guard range.materialResolution.exceededRetentionBudget ||
+                      range.terrainMaterial?.exceededRetentionBudget == true else { return nil }
                 return range.materialName
             }.sorted()
         )
