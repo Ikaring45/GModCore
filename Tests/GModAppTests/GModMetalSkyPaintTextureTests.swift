@@ -43,7 +43,7 @@ final class GModMetalSkyPaintTextureTests: XCTestCase {
                 }
                 """.utf8)
             case "materials/probe/plain.vmt":
-                return Data(#"LightmappedGeneric { "$basetexture" "probe/a" "$detail" "probe/ss" "$detailblendmode" "1" }"#.utf8)
+                return Data(#"LightmappedGeneric { "$basetexture" "probe/a" "$detail" "probe/ss" "$detailblendmode" "0" }"#.utf8)
             case "materials/probe/ss.vtf": return detail
             case "materials/probe/a.vtf", "materials/probe/b.vtf", "materials/probe/n.vtf": return base
             default: return nil
@@ -54,6 +54,11 @@ final class GModMetalSkyPaintTextureTests: XCTestCase {
         XCTAssertEqual(bumped.detail?.blendMode, 10)
         XCTAssertEqual(plain.detail?.blendMode, 11)
         XCTAssertEqual(bumped.detail?.samplesAsSRGB, false)
+        XCTAssertEqual(bumped.detail?.flashlightBlendMode, 1)
+        XCTAssertEqual(plain.detail?.flashlightBlendMode, 0)
+        XCTAssertEqual(bumped.detail?.flashlightScale, 3)
+        XCTAssertEqual(plain.detail?.flashlightScale, 4)
+        XCTAssertEqual(plain.detail?.replacingTextureResolution(.sourceMissing).flashlightBlendMode, 0)
         XCTAssertNotNil(bumped.vertexTransition?.baseTexture2Bitmap)
         let a = bumped.coordinates(at: 0.5)
         XCTAssertEqual(a.base.row0, SIMD3<Float>(2,0,0.75))

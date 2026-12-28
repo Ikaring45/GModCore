@@ -53,6 +53,50 @@ struct StudioFace {
         return nil
     }
 
+    /// Two planar texture axes from R_StudioEyeballPosition. Evaluating
+    /// the affine projection in bind space also works after rigid bone motion.
+    struct IrisProjection {
+        let origin, u, v: SourceVector3
+        init?(origin: SourceVector3, direction: SourceVector3, up: SourceVector3,
+              offset: Float, scale: Float) {
+            func unit(_ x: SourceVector3) -> SourceVector3? {
+                let length = x.length
+                return length > 0.000001 && length.isFinite ? x / length : nil
+            }
+            func cross(_ a: SourceVector3, _ b: SourceVector3) -> SourceVector3 {
+                .init(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x)
+            }
+            guard scale > 0, scale.isFinite, origin.lengthSquared.isFinite,
+                  let aim = unit(direction), let side = unit(cross(aim,up)),
+                  let forward = unit(aim + side * (offset + offset)),
+                  let right = unit(cross(forward,up)), let vertical = unit(cross(right,forward)) else { return nil }
+            self.origin = origin
+            u = right * -scale
+            v = vertical * -scale
+        }
+
+        func project(_ p: SourceVector3) -> SIMD2<Float>? {
+            let value = SIMD2<Float>(p.dot(u) + (0.5 - origin.dot(u)),p.dot(v) + (0.5 - origin.dot(v)))
+            return value.x.isFinite && value.y.isFinite ? value : nil
+        }
+    }
+
+    func iris(model base: Int, index: Int, bind: [SourceStudioMatrix3x4],
+              target: SourceVector3? = nil) -> IrisProjection? {
+        let offset = i(base + 104)
+        guard offset > 0, range(base + offset,i(base+100),172,32).contains(index) else { return nil }
+        let record = base + offset + 172 * index, bone = i(record+4)
+        guard bind.indices.contains(bone), f(record+24) > 0 else { return nil }
+        func vec(_ j: Int) -> SourceVector3 { .init(f(record+j),f(record+j+4),f(record+j+8)) }
+        let matrix = bind[bone]
+        let origin = matrix.transformPoint(vec(8))
+        let up = matrix.transformPoint(vec(28)) - matrix.position
+        // The neutral gaze is parallel to the model's forward axis. The
+        // authored zoffset supplies convergence independently for each eye.
+        return .init(origin:origin,direction:target.map { $0-origin } ?? .init(1,0,0),
+                     up:up,offset:f(record+20),scale:f(record+60))
+    }
+
     func descriptors(_ state: State) -> [Float] {
         let inputs: [Float] = controllers.map {
             let (_,lo,hi) = controller($0)
@@ -99,6 +143,7 @@ struct StudioFace {
                   body: Int, studio: SourceStudioModel, state: State) -> [SourceStudioMeshVertexSnapshot] {
         let weights = descriptors(state)
         let bind = studio.defaultBoneToWorld()
+        let eyeTarget = state.eyes == .zero ? nil : (eyes(studio) ?? .zero) + state.eyes
         var out = vertices, cursor = 0, budget = 524288
         let scaled = i(152) & 0x00200000 != 0
         let fixedScale: Float = f(392) > 0 ? min(1,f(392)) : 1/4096
@@ -143,30 +188,23 @@ struct StudioFace {
                         dn[key,default:.zero] += v(q+10)*w
                     }
                 }
-                var eye: SourceVector3?
-                if state.eyes != .zero, i(p+24) == 1, range(base+i(base+104),i(base+100),172,32).contains(i(p+28)) {
-                    let e = base+i(base+104)+172*i(p+28), bone = i(e+4)
-                    if bind.indices.contains(bone) {
-                        eye = bind[bone].transformPoint(.init(f(e+8),f(e+12),f(e+16)))
-                    }
-                }
-                let gaze = state.eyes
-                let yaw = min(0.55,max(-0.55,atan2(gaze.y,gaze.x)))
-                let pitch = min(0.55,max(-0.55,atan2(-gaze.z,hypot(gaze.x,gaze.y))))
-                let basis = SourceQAngle(pitch:pitch*180 / .pi,yaw:yaw*180 / .pi).sourceBasis
-                func turn(_ x:SourceVector3) -> SourceVector3 { basis.forward*x.x - basis.right*x.y + basis.up*x.z }
+                let projection = i(p+24) == 1
+                    ? iris(model:base,index:i(p+28),bind:bind,target:eyeTarget) : nil
+                // Source moves the projection over the socket. Rotating this
+                // mesh as well would cancel the eye movement in texture space
+                // and change the animated silhouette and AO coordinates.
                 for group in m.stripGroups {
                     for src in group.vertices {
                         guard cursor < out.count else { return vertices }
                         defer { cursor += 1 }
                         let k = src.originalMeshVertexIndex
-                        if dp[k] == nil && eye == nil { continue }
-                        var pos = src.position + (dp[k] ?? .zero), normal = src.normal + (dn[k] ?? .zero)
-                        if let eye { pos = eye+turn(pos-eye); normal = turn(normal) }
+                        if dp[k] == nil && (eyeTarget == nil || projection == nil) { continue }
+                        let pos = src.position + (dp[k] ?? .zero), normal = src.normal + (dn[k] ?? .zero)
                         out[cursor] = .init(stripGroupVertexIndex:src.stripGroupVertexIndex,
                             originalMeshVertexIndex:k,rootLODVertexIndex:src.rootLODVertexIndex,
                             sourceVVDVertexIndex:src.sourceVVDVertexIndex,position:pos,normal:normal,
-                            textureCoordinate:src.textureCoordinate,tangent:src.tangent,
+                            textureCoordinate:.init(u:src.textureCoordinate.u,v:src.textureCoordinate.v,
+                                iris:projection?.project(pos) ?? src.textureCoordinate.iris),tangent:src.tangent,
                             boneInfluences:src.boneInfluences,optimizedBoneReferences:src.optimizedBoneReferences)
                     }
                 }

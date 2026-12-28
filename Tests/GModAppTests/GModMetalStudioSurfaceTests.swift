@@ -55,6 +55,42 @@ final class GModMetalStudioSurfaceTests: XCTestCase {
         ).attachingStudioSurfaces(from: reader, budget: &budget)
     }
 
+    func testEyesAndCorneaSamplersUseDifferentUVsAndKeepTheNonEyeABI() throws {
+        let data: [String:Data] = [
+            "materials/models/eye.vmt":Data(#"""
+                Eyes { "$basetexture" "models/lens" "$iris" "models/iris" }
+                """#.utf8),
+            "materials/models/refractive.vmt":Data(#"""
+                EyeRefract {
+                    "$iris" "models/iris" "$corneatexture" "engine/eye-cornea"
+                    "$ambientoccltexture" "engine/eye-extra" "$dilation" ".75" "$glossiness" "2"
+                    "$parallaxstrength" ".125" "$corneabumpstrength" ".5"
+                }
+                """#.utf8),
+            "materials/models/lens.vtf":texture(35), "materials/models/iris.vtf":texture(63),
+            "materials/engine/eye-cornea.vtf":texture(128), "materials/engine/eye-extra.vtf":texture(97)
+        ]
+        let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount:4096)
+        let simple = try resource(reader,candidate:"materials/models/eye.vmt",budget:&budget).drawRanges[0]
+        XCTAssertEqual(simple.studioSurface?.maps.map(\.slot),[.detail])
+        let layers = try resource(reader,candidate:"materials/models/refractive.vmt",budget:&budget).drawRanges[0]
+        guard case let .resolved(_,image) = layers.materialResolution else { return XCTFail("missing iris") }
+        XCTAssertEqual(image.premultipliedRGBA8.first,63)
+        XCTAssertEqual(layers.studioSurface?.maps.map(\.slot),[.normal,.detail])
+        XCTAssertEqual(layers.studioSurface?.maps.map(\.isSRGB),[false,true])
+        func block(_ range: GModMetalDynamicEntityDrawRange,_ resident: UInt32) -> GModMetalStudioRig.Parameters {
+            .init(range:range,resident:resident,eye:.zero,modulation:.init(repeating:1),alpha:1)
+        }
+        XCTAssertEqual(block(simple,64).detailTint.w,1)
+        XCTAssertEqual(block(layers,0).detailTint.w,0)
+        XCTAssertEqual(block(layers,2).detailTint.w,2)
+        XCTAssertEqual(block(layers,66).detailTint.w,3)
+        XCTAssertEqual(block(layers,66).detailParams,.init(0.125,0.5,0.75,2))
+        XCTAssertEqual(MemoryLayout<GModMetalStudioRig.Parameters>.stride,288)
+        XCTAssertEqual(MemoryLayout<GModMetalDynamicEntityVertex>.stride,48)
+    }
+
     func testEmissivePassKeepsLinearFlowSeparateAndUsesEntityDetailWeight() throws {
         let data: [String:Data] = [
             "materials/models/light.vmt": Data(#"""

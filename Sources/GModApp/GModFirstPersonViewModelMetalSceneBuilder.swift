@@ -569,7 +569,7 @@ private extension GModFirstPersonViewModelMetalSceneBuilder {
                     $0.textureCoordinate.u,
                     $0.textureCoordinate.v
                 ),
-                tangent: $0.tangent
+                tangent: $0.tangent, iris: $0.textureCoordinate.iris
             )
         }
         let ranges = source.model.drawRanges.map { range in

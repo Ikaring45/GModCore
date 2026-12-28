@@ -7826,8 +7826,10 @@ public struct GModMetalView:
             let detailTransform = uv?.detail ?? .identity
             let blendTransform = uv?.blend ?? .identity
             var uniforms = WorldTerrainUniforms(
-                detailRow0: SIMD4<Float>(detailTransform.row0, 0),
-                detailRow1: SIMD4<Float>(detailTransform.row1, 0),
+                // UV transforms consume xyz. Keep the projected detail mode
+                // independent of the baked pass's automatic SSBump override.
+                detailRow0: SIMD4<Float>(detailTransform.row0, Float(layer?.detail?.flashlightBlendMode ?? 0)),
+                detailRow1: SIMD4<Float>(detailTransform.row1, layer?.detail?.flashlightScale ?? 1),
                 blendMaskRow0: SIMD4<Float>(blendTransform.row0, 0),
                 blendMaskRow1: SIMD4<Float>(blendTransform.row1, 0),
                 controls: SIMD4<Float>(
@@ -8824,9 +8826,12 @@ public struct GModMetalView:
                 + model.metalZAxis.xyz * sourceVertex.normalTangentZ.w);
             output.studioBinormal = padStudioUnit(cross(worldNormal, output.studioTangent)) * sourceVertex.positionSign.w;
             output.uv = sourceVertex.uvTangentXY.xy;
-            output.lightmapUV = float2(padLegacyCoreChord(uniforms.fogCameraEye.xyz,output.worldPosition),0.0f);
+            bool ocular = sourceVertex.positionSign.w > 1.5f;
+            output.lightmapUV = ocular ? sourceVertex.uvTangentXY.zw :
+                float2(padLegacyCoreChord(uniforms.fogCameraEye.xyz,output.worldPosition),0.0f);
+            if (ocular) { output.studioTangent = float3(0); output.studioBinormal = float3(0); }
             output.seamlessWeights = float3(0.0f);
-            output.displacementAlpha = 0.0;
+            output.displacementAlpha = ocular ? 1.0f : 0.0f;
             return output;
         }
 
@@ -8857,9 +8862,12 @@ public struct GModMetalView:
             output.studioTangent = padStudioUnit((cameraToWorld * tangent).xyz);
             output.studioBinormal = padStudioUnit(cross(output.normal, output.studioTangent)) * sourceVertex.positionSign.w;
             output.uv = sourceVertex.uvTangentXY.xy;
-            output.lightmapUV = float2(padLegacyCoreChord(uniforms.fogCameraEye.xyz,output.worldPosition),0.0f);
+            bool ocular = sourceVertex.positionSign.w > 1.5f;
+            output.lightmapUV = ocular ? sourceVertex.uvTangentXY.zw :
+                float2(padLegacyCoreChord(uniforms.fogCameraEye.xyz,output.worldPosition),0.0f);
+            if (ocular) { output.studioTangent = float3(0); output.studioBinormal = float3(0); }
             output.seamlessWeights = float3(0.0f);
-            output.displacementAlpha = 0.0;
+            output.displacementAlpha = ocular ? 1.0f : 0.0f;
             return output;
         }
 
@@ -9136,6 +9144,20 @@ public struct GModMetalView:
             return smoothstep(lo,hi,weight);
         }
 
+        // PC flashlight_ps2x gets the vertex alpha directly. The blend-mask
+        // smoothstep and the modulation/illumination of the baked pass must
+        // not be applied to its additive contribution.
+        inline float3 padFlashAlbedo(float3 first, float3 second, float vertexAlpha)
+        {
+            return mix(second,first,1.0f - vertexAlpha);
+        }
+
+        inline float3 padFlashDetail(float3 base, float3 detail, float factor, bool additive)
+        {
+            if (additive) return base + factor * detail;
+            return base * mix(float3(1.0f),2.0f * detail,factor);
+        }
+
         float4 gmodSampleTerrainBase(
             WorldVertexOutput input,
             bool heightFog,
@@ -9149,13 +9171,16 @@ public struct GModMetalView:
             sampler detailSampler,
             sampler blendModulateSampler,
             thread float &blendFactor,
-            thread float &reflectionAlpha
+            thread float &reflectionAlpha,
+            bool projectedPass,
+            thread float3 &projectedAlbedo
         )
         {
             blendFactor = 0.0f;
             bool usesDisplacementLOD = terrain.flags.y > 0.5;
             float4 baseColor = padMappedTexture(input,terrain.mapping.x,terrain.base0,terrain.base1,
                                                   baseTexture,baseSampler,usesDisplacementLOD);
+            projectedAlbedo = baseColor.rgb;
             #ifdef PAD_SOURCE_COMMON
             baseColor = PADLMEdge(baseColor,terrain.outlineLimits,terrain.outlineColor,terrain.edge);
             #endif
@@ -9193,6 +9218,15 @@ public struct GModMetalView:
                 }
                 float4 secondColor = padMappedTexture(input,terrain.mapping.x,terrain.second0,terrain.second1,
                                                         baseTexture2,baseSampler2,usesDisplacementLOD);
+                if (projectedPass) {
+                    // In the PC projector shader both base layers use TEXCOORD1.
+                    // Reuse the second read unless it has a distinct transform.
+                    float3 flashSecond = secondColor.rgb;
+                    if (any(terrain.base0.xyz != terrain.second0.xyz) || any(terrain.base1.xyz != terrain.second1.xyz))
+                        flashSecond = padMappedTexture(input,terrain.mapping.x,terrain.base0,terrain.base1,
+                                                       baseTexture2,baseSampler2,usesDisplacementLOD).rgb;
+                    projectedAlbedo = padFlashAlbedo(projectedAlbedo,flashSecond,input.displacementAlpha);
+                }
                 baseColor.rgb = mix(baseColor.rgb,secondColor.rgb,blendFactor);
                 reflectionAlpha = mix(baseAlpha,secondColor.a,blendFactor);
             }
@@ -9209,8 +9243,28 @@ public struct GModMetalView:
                     detailUV,
                     usesDisplacementLOD
                 );
-                        if (layerShader >= 2)
+                if (layerShader >= 2)
                     return float4(padLayerAlbedo(baseColor.rgb,detailColor,layerShader),baseAlpha);
+                if (projectedPass) {
+                    bool addDetail = terrain.detailRow0.w > 0.5f;
+                    float3 flashDetail = detailColor.rgb;
+                    // SetFlashlightVertexShaderConstants sets c8/c9 from
+                    // BASETEXTURETRANSFORM scaled by DETAILSCALE. A custom
+                    // detail matrix or proxy can make this a separate read.
+                    float scale = terrain.detailRow1.w;
+                    if (any(terrain.detailRow0.xyz != terrain.base0.xyz * scale) ||
+                        any(terrain.detailRow1.xyz != terrain.base1.xyz * scale)) {
+                        float2 uv = gmodTerrainUV(input.uv,terrain.base0,terrain.base1) * scale;
+                        flashDetail = gmodSampleTerrainTexture(detailTexture,detailSampler,uv,
+                                                               usesDisplacementLOD).rgb;
+                    }
+                    // Mode 1 already has hardware sRGB decode. Higher baked
+                    // combos share linear samples but clamp to 1 here.
+                    if (addDetail && int(terrain.controls.y) != 1)
+                        flashDetail = gmodDecodeDisplaySRGB(flashDetail);
+                    projectedAlbedo = padFlashDetail(projectedAlbedo,flashDetail * terrain.detailTint.rgb,
+                                                     terrain.controls.x,addDetail);
+                }
         #ifdef PAD_SOURCE_COMMON
                 detailColor = PADLMTint(detailColor,float4(terrain.detailTint.rgb,1.0f));
                 #endif
@@ -9298,8 +9352,24 @@ public struct GModMetalView:
         };
         struct PADProjectors { PADFlashlight lights[4]; };
 
-        inline float3 padProjectedLight(float3 position, float3 normal, float ssLambert,
-            constant PADFlashlight &light, texture2d<float> cookie, depth2d<float> depth)
+        // BaseVSShader::DrawFlashlight_dx90 binds the camera to the pixel
+        // shader's eye constant and the projector origin to the vertex shader.
+        // flashlight_ps2x places the range fade inside the attenuation clamp.
+        inline float padWorldFlashAttenuation(float3 eyeDelta, float farZ, float3 attenuation,
+                                               float visibility, float shadowAttenuation)
+        {
+            if (farZ <= 0.0f) return 0.0f;
+            float d2 = max(dot(eyeDelta,eyeDelta),1.0e-12f);
+            float d = sqrt(d2);
+            float fade = saturate((d - farZ) / (0.6f * farZ - farZ));
+            float a = saturate(fade * dot(attenuation,float3(1.0f,1.0f/d,1.0f/d2)));
+            float soft = mix(visibility,1.0f,shadowAttenuation);
+            return a * saturate(mix(soft,visibility,a));
+        }
+
+        inline float3 padEvaluateProjector(float3 position, float3 normal, float ssLambert,
+            constant PADFlashlight &light, texture2d<float> cookie, depth2d<float> depth,
+            bool worldPass, float3 eye)
         {
             #ifdef PAD_SOURCE_COMMON
             if (light.options.x == 0.0f) return float3(0.0f);
@@ -9322,12 +9392,26 @@ public struct GModMetalView:
                     visibility += tap.z * depth.sample_compare(pcf,uv+tap.xy*light.options.w,z-0.0005f);
                 }
             }
+            if (worldPass) {
+                float3 delta = light.originAndFar.xyz - position;
+                float cosine = ssLambert >= 0.0f ? ssLambert :
+                    saturate(dot(delta,normal) * rsqrt(max(1.0e-12f,dot(delta,delta))));
+                float attenuation = padWorldFlashAttenuation(eye-position,light.originAndFar.w,
+                    light.attenuation.xyz,visibility,light.attenuation.w);
+                return color * light.tintAndWorld.rgb * (cosine * attenuation);
+            }
             if (ssLambert >= 0.0f) color *= ssLambert;
             return PADFlashlightLighting(light.originAndFar.xyz,position,normal,ssLambert < 0.0f,
                 light.originAndFar.w,light.attenuation.xyz,color*light.tintAndWorld.xyz,visibility,light.attenuation.w);
             #else
             return float3(0.0f);
             #endif
+        }
+
+        inline float3 padProjectedLight(float3 position, float3 normal, float ssLambert,
+            constant PADFlashlight &light, texture2d<float> cookie, depth2d<float> depth)
+        {
+            return padEvaluateProjector(position,normal,ssLambert,light,cookie,depth,false,float3(0.0f));
         }
 
         inline bool padTangentFrame(WorldVertexOutput input, float3 n, thread float3 &t, thread float3 &b)
@@ -9403,9 +9487,31 @@ public struct GModMetalView:
             #endif
         }
 
+        inline float3 padFlashNormal(WorldVertexOutput input, constant WorldTerrainUniforms &terrain,
+            float3 baked, texture2d<float> bumpMap, texture2d<float> bumpMap2,
+            sampler s1, sampler s2)
+        {
+            // flashlight_ps2x samples the primary bump at base UV and
+            // enables its second normal only with a second albedo.
+            bool pair = terrain.bump.y > 0.5f;
+            bool second = pair && terrain.controls.w > 0.5f;
+            bool shareUV = all(terrain.base0.xyz == terrain.normal0.xyz) &&
+                           all(terrain.base1.xyz == terrain.normal1.xyz);
+            bool simpleBlend = terrain.flags.x < 0.5f && terrain.alphaOptions.z < 0.5f;
+            if (shareUV && (!pair || (second && simpleBlend))) return baked;
+            bool lod = terrain.flags.y > 0.5f;
+            float3 primary = padMappedTexture(input,terrain.mapping.x,terrain.base0,terrain.base1,
+                                              bumpMap,s1,lod).rgb;
+            if (!second) return primary;
+            float3 other = padMappedTexture(input,terrain.mapping.x,terrain.normal0,terrain.normal1,
+                                            bumpMap2,s2,lod).rgb;
+            return padFlashAlbedo(primary,other,input.displacementAlpha);
+        }
+
         // Compute the world tangent frame from the original BSP UVs.
         // Degenerate axes retain the authored face normal.
         inline float3 padTerrainFlashlight(WorldVertexOutput input, float3 raw, bool hasBump, bool ssbump,
+            bool worldPass, float3 eye,
             constant PADFlashlight &light, texture2d<float> cookie, depth2d<float> depth)
         {
             float3 n = normalize(input.normal);
@@ -9424,7 +9530,7 @@ public struct GModMetalView:
                 }
             }
             #endif
-            return padProjectedLight(input.worldPosition,n,weighted,light,cookie,depth);
+            return padEvaluateProjector(input.worldPosition,n,weighted,light,cookie,depth,worldPass,eye);
         }
 
         inline float3 padProjectors(float3 position, float3 normal, bool world,
@@ -9463,6 +9569,7 @@ public struct GModMetalView:
         )
         {
             float blendFactor, reflectionAlpha;
+            float3 ignored;
             float4 sample = gmodSampleTerrainBase(
                 input,
                 false,
@@ -9474,7 +9581,7 @@ public struct GModMetalView:
                 baseSampler,
                 baseSampler2,
                 detailSampler,
-                blendModulateSampler, blendFactor, reflectionAlpha
+                blendModulateSampler, blendFactor, reflectionAlpha, false, ignored
             );
             if (padWorldOpacity(sample.a,terrain) < terrain.flags.z) discard_fragment();
         }
@@ -9606,6 +9713,9 @@ public struct GModMetalView:
         {
             gmodApplyWorldClip(input, uniforms);
             float blendFactor, reflectionAlpha;
+            bool worldPass = projector.lights[0].options.x > 0.5f &&
+                             terrain.flags.w < 0.5f && terrain.alphaOptions.w == 0.0f;
+            float3 projectedAlbedo;
             float4 sample = gmodSampleTerrainBase(
                 input,
                 uniforms.waterFogSurfaceInverseRangeAndEnabled.z > 0.5f,
@@ -9617,7 +9727,7 @@ public struct GModMetalView:
                 baseSampler,
                 baseSampler2,
                 detailSampler,
-                blendModulateSampler, blendFactor, reflectionAlpha
+                blendModulateSampler, blendFactor, reflectionAlpha, worldPass, projectedAlbedo
             );
             if (padWorldOpacity(sample.a,terrain) < terrain.flags.z) discard_fragment();
             bool hasBump = terrain.bump.x > 0.5f;
@@ -9626,14 +9736,19 @@ public struct GModMetalView:
             if (hasBump && (terrain.envTint.w > 0.5f || projector.lights[0].options.x > 0.5f))
                 normalSample = padWorldNormalSample(input,terrain,blendFactor,bumpMap,bumpMap2,normalSampler,
                                                     normalSampler2,detailTexture,detailSampler);
+            float3 flashNormal = normalSample.rgb;
+            if (worldPass && hasBump)
+                flashNormal = padFlashNormal(input,terrain,flashNormal,bumpMap,bumpMap2,
+                                             normalSampler,normalSampler2);
             float3 projected = float3(0.0f);
             for (int i=0; i<4; ++i) {
                 if (projector.lights[i].options.x == 0.0f) break;
                 if (projector.lights[i].tintAndWorld.w > 0.5f)
-                    projected += padTerrainFlashlight(input,normalSample.rgb,hasBump,ssbump,projector.lights[i],flashCookie[i],flashDepth[i]);
+                    projected += padTerrainFlashlight(input,flashNormal,hasBump,ssbump,worldPass,
+                        uniforms.fogCameraEye.xyz,projector.lights[i],flashCookie[i],flashDepth[i]);
             }
             float3 irradiance = terrain.flags.w > 0.5f ? float3(1.0f) :
-                gmodWorldEnvironmentLight(input.normal, uniforms) + projected;
+                gmodWorldEnvironmentLight(input.normal, uniforms) + (worldPass ? float3(0.0f) : projected);
             float3 litColor = sample.rgb * terrain.modulation.rgb * irradiance;
             if (terrain.emission.w > 0.5f)
                 litColor = mix(litColor,terrain.emission.rgb * sample.rgb *
@@ -9647,6 +9762,9 @@ public struct GModMetalView:
                 detailSampler,
                 litColor
             );
+            // Fold ONE + ONE into the same pass, after the base material's
+            // self illumination and post-light detail and before common fog.
+            if (worldPass) litColor += projectedAlbedo * projected;
             float opacity = terrain.detailTint.w > 0.5f ? padWorldOpacity(sample.a,terrain) : 1.0f;
             return padWorldSurfaceOutput(input,uniforms,terrain,litColor,opacity);
         }
@@ -9721,6 +9839,9 @@ public struct GModMetalView:
         {
             gmodApplyWorldClip(input, uniforms);
             float blendFactor, reflectionAlpha;
+            bool worldPass = projector.lights[0].options.x > 0.5f &&
+                             terrain.flags.w < 0.5f && terrain.alphaOptions.w == 0.0f;
+            float3 projectedAlbedo;
             float4 base = gmodSampleTerrainBase(
                 input,
                 uniforms.waterFogSurfaceInverseRangeAndEnabled.z > 0.5f,
@@ -9732,7 +9853,7 @@ public struct GModMetalView:
                 baseSampler,
                 baseSampler2,
                 detailSampler,
-                blendModulateSampler, blendFactor, reflectionAlpha
+                blendModulateSampler, blendFactor, reflectionAlpha, worldPass, projectedAlbedo
             );
             if (padWorldOpacity(base.a,terrain) < terrain.flags.z) discard_fragment();
             float4 atlas = lightmapTexture.sample(lightmapSampler,input.lightmapUV);
@@ -9769,13 +9890,19 @@ public struct GModMetalView:
                 bakedLight *= 2.0f * detailTexture.sample(detailSampler,float2(coordinate,0.0f)).rgb;
             }
             #endif
+            float3 flashNormal = normalSample.rgb;
+            if (worldPass && hasBump)
+                flashNormal = padFlashNormal(input,terrain,flashNormal,bumpMap,bumpMap2,
+                                             normalSampler,normalSampler2);
             float3 projected = float3(0.0f);
             for (int i=0; i<4; ++i) {
                 if (projector.lights[i].options.x == 0.0f) break;
                 if (projector.lights[i].tintAndWorld.w > 0.5f)
-                    projected += padTerrainFlashlight(input,raw,hasBump,ssbump,projector.lights[i],flashCookie[i],flashDepth[i]);
+                    projected += padTerrainFlashlight(input,flashNormal,hasBump,ssbump,worldPass,
+                        uniforms.fogCameraEye.xyz,projector.lights[i],flashCookie[i],flashDepth[i]);
             }
-            float3 irradiance = terrain.flags.w > 0.5f ? float3(1.0f) : bakedLight + projected;
+            float3 irradiance = terrain.flags.w > 0.5f ? float3(1.0f) :
+                bakedLight + (worldPass ? float3(0.0f) : projected);
             float3 litColor = base.rgb * terrain.modulation.rgb * irradiance;
             if (terrain.emission.w > 0.5f)
                 litColor = mix(litColor,terrain.emission.rgb * base.rgb *
@@ -9789,6 +9916,9 @@ public struct GModMetalView:
                 detailSampler,
                 litColor
             );
+            // Fold ONE + ONE into the same pass, after the base material's
+            // self illumination and post-light detail and before common fog.
+            if (worldPass) litColor += projectedAlbedo * projected;
             float opacity = terrain.detailTint.w > 0.5f ? padWorldOpacity(base.a,terrain) : 1.0f;
             return padWorldSurfaceOutput(input,uniforms,terrain,litColor,opacity);
         }
@@ -9850,7 +9980,7 @@ public struct GModMetalView:
             float3 worldPosition;
             float3 normal;
             float3 tangent, binormal;
-            float2 uv;
+            float2 uv, iris;
         };
         struct PADStudioCoordinates {
             float4 base0, base1, detail0, detail1;
@@ -9894,6 +10024,8 @@ public struct GModMetalView:
             o.tangent = padStudioUnit(padStudioTransform(r[0],r[1],r[2],float4(v.tangent.xyz,0)));
             o.binormal = padStudioUnit(cross(o.normal,o.tangent)) * v.tangent.w;
             o.uv = v.uv;
+            o.iris = v.tangent.w > 1.5f ? v.tangent.xy : v.uv;
+            if (v.tangent.w > 1.5f) { o.tangent = float3(0); o.binormal = float3(0); }
             return o;
         }
 
@@ -9922,6 +10054,23 @@ public struct GModMetalView:
             output.uv = skin.uv;
             return output;
         }
+        // eye_refract_ps2x: the cornea map occupies twice the width of
+        // the iris UVs. The blue channel drives the signed parallax offset.
+        inline float2 padEyeParallax(float3 ray, float depth, float strength) {
+            float2 shift = ray.xy * (depth * strength) / max(1.0f-ray.z,1.0e-6f);
+            return float2(-shift.x, shift.y);
+        }
+        inline float2 padPupilUV(float2 uv, float dilation) {
+            float2 d = uv - 0.5f;
+            float border = saturate(length(d) / 0.2f);
+            return 0.5f + d * mix(1.0f,border,saturate(dilation)*2.5f-1.25f);
+        }
+        inline float padIrisResponse(float3 irisN, float3 light) {
+            float3 l = normalize(float3(light.xy*0.5f,max(-light.z,0.5f)));
+            float cone = 1.0f - saturate((-light.z-0.25f)/0.75f);
+            return 0.5f * pow(abs(dot(irisN,l)),6.0f) * pow(cone,4.0f);
+        }
+
         inline float4 padShadeStudio(sampler surface,
             constant PADProjectors &projector,
             array<texture2d<float>,4> flashCookie,
@@ -9954,7 +10103,8 @@ public struct GModMetalView:
             // diffuse modulation. Its output alpha is one on DX9.
             bool twoTexture = params.coordinates.detail1.w > 0.5f;
             float4 detailColor = float4(1);
-            if (params.detailParams.w > 0.5f) {
+            bool eye = params.detailTint.w > 0.5f;
+            if (!eye && params.detailParams.w > 0.5f) {
                 float2 uv = padStudioUV(studio.uv, params.coordinates.detail0, params.coordinates.detail1);
                 detailColor = detailMap.sample(surface,uv * params.detailParams.x);
                 if (twoTexture) {
@@ -9970,7 +10120,7 @@ public struct GModMetalView:
             if (base.a < params.surfaceFlags.x) discard_fragment();
             float3 n = padStudioUnit(studio.normal);
             float mask = 1.0f;
-            if (params.phong.z > 0.5f && (params.warps.w < 0.5f || params.fresnel.w < 0.5f)) {
+            if (!eye && params.phong.z > 0.5f && (params.warps.w < 0.5f || params.fresnel.w < 0.5f)) {
                 float4 texel = bump.sample(surface,baseUV);
                 mask = texel.a;
                 float3 ts = 2.0f*texel.rgb-1.0f;
@@ -9995,6 +10145,67 @@ public struct GModMetalView:
                 projected += perLight[i];
             }
             float3 lightTerm = padStudioLight(n,uniforms,appearance);
+            if (eye) {
+                constexpr sampler ocularSampler(coord::normalized,address::clamp_to_edge,filter::linear,mip_filter::linear);
+                // Static and skinned vertices share a projected coordinate.
+                // Recover the socket axes from the projected mesh instead
+                // of using the unrelated ambient occlusion texture frame.
+                float2 dx = dfdx(studio.iris), dy = dfdy(studio.iris);
+                float3 px = dfdx(studio.worldPosition), py = dfdy(studio.worldPosition);
+                float handed = dx.x*dy.y-dx.y*dy.x < 0.0f ? -1.0f : 1.0f;
+                float3 up = padStudioUnit((px*dy.x - py*dx.x)*handed);
+                float3 side = padStudioUnit((py*dx.y - px*dy.y)*handed);
+                float3 color;
+                float alpha = params.surfaceFlags.y;
+                if (params.detailTint.w < 1.5f) {
+                    float4 iris = detailMap.sample(ocularSampler,studio.iris);
+                    float3 bent = padStudioUnit(n - 0.5f*dot(n,up)*up);
+                    color = mix(base.rgb,iris.rgb,iris.a) * (padStudioLight(bent,uniforms,appearance)+projected);
+                    alpha *= base.a;
+                } else {
+                    float3 tangent = padStudioUnit(cross(up,n));
+                    float3 bitangent = padStudioUnit(cross(n,tangent));
+                    float3x3 frame = float3x3(tangent,bitangent,n);
+                    float3 ray = -view * frame;
+                    float4 cornea = bump.sample(ocularSampler,studio.iris);
+                    float2 shift = padEyeParallax(ray,cornea.b,params.detailParams.x);
+                    float2 sphere = studio.iris*0.5f + 0.25f;
+                    float noise = albedo.sample(ocularSampler,sphere + shift*0.5f).a;
+                    float2 pupil = padPupilUV(sphere-shift,params.detailParams.z);
+                    float3 iris = albedo.sample(ocularSampler,pupil).rgb + noise*0.1f;
+                    float3 localN = normalize(float3((cornea.rg-0.5f)*params.detailParams.y + noise*0.1f,1.0f));
+                    float3 irisN = float3(-2.5f*localN.xy,localN.z);
+                    float3 reflected = reflect(-view,padStudioUnit(frame * localN));
+                    float3 bent = padStudioUnit(n - 0.5f*dot(n,side)*side);
+                    float3 lighting = padStudioLight(bent,uniforms,appearance) + projected;
+                    float3 ao = params.detailTint.w > 2.5f ? detailMap.sample(ocularSampler,studio.uv).rgb : float3(1);
+                    lighting *= mix(params.detailTint.rgb,float3(1.0f),ao);
+                    float3 reflection = float3(0);
+                    if (any(params.environment.rgb > 0.0f)) {
+                        reflection = envCube.sample(ocularSampler,float3(-reflected.z,-reflected.x,reflected.y)).rgb *
+                                     params.detailParams.w;
+                    }
+                    float ambient = dot(uniforms.ambientLinearRGB.rgb,float3(1.0f/3.0f));
+                    float3 caustic = float3(0.5f*saturate(dot(irisN,-ray))*ambient);
+                    float3 highlight = float3(0);
+                    for (int k=0;k<5;k++) {
+                        float3 L, energy;
+                        if (k==0) {
+                            if (uniforms.lightDirection.w < 0.5f) continue;
+                            L = padStudioUnit(uniforms.lightDirection.xyz);
+                            energy = uniforms.directLinearRGB.rgb;
+                        } else {
+                            if (!any(perLight[k-1] > 0.0f)) continue;
+                            L = padStudioUnit(projector.lights[k-1].originAndFar.xyz-studio.worldPosition);
+                            energy = perLight[k-1];
+                        }
+                        caustic += energy * padIrisResponse(irisN,L*frame);
+                        highlight += energy * pow(saturate(dot(reflected,L)),128.0f);
+                    }
+                    color = iris*(lighting + caustic*cornea.a) + reflection*lighting + highlight;
+                }
+                return gmodWorldFogOutput(input,uniforms,color*modulation,alpha);
+            }
             #ifdef PAD_SOURCE_COMMON
             constexpr sampler ramp(coord::normalized,address::clamp_to_edge,filter::linear);
             float fresnel = PADStudioFresnel(n,view,params.fresnel.xyz);
@@ -10151,6 +10362,7 @@ public struct GModMetalView:
             studio.normal = input.normal;
             studio.position = input.position;
             studio.uv = input.uv;
+            studio.iris = input.displacementAlpha > 0.5f ? input.lightmapUV : input.uv;
             studio.tangent = input.studioTangent;
             studio.binormal = input.studioBinormal;
             return studio;

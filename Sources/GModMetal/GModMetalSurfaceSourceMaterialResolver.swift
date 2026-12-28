@@ -194,7 +194,9 @@ public final class GModMetalSurfaceSourceMaterialResolver:
                 textureResolution: resolution,
                 textureTransform: transform,
                 blendFactor: blendFactor,
-                blendMode: blendMode
+                blendMode: blendMode,
+                authoredBlendMode: parameters.blendMode ?? 0,
+                flashlightScale: scale
             )
         } else {
             detail = nil
@@ -247,6 +249,16 @@ public final class GModMetalSurfaceSourceMaterialResolver:
             named: logicalName,
             mipPolicy: .authoredChain
         )
+        // EyeRefract does not declare a conventional $basetexture. Choose
+        // the real sRGB iris, including when a VMT Patch adds an unrelated base.
+        if ["eyerefract","eyerefract_dx9"].contains(resolved.metadata.shaderName.utf8String.lowercased()),
+           let doc = try sourceMaterialResolver.studioMaterialDocument(named:logicalName) {
+            guard let iris = SourceStudioMaterialBindings(doc).base else { return .materialWithoutBaseTexture }
+            guard let map = try resolveWorldSourceTexture(named:iris,frame:0),
+                  map.sourceTextureFlags?.contains(.environmentMap) != true,
+                  map.sourceTextureFlags?.contains(.renderTarget) != true else { return .baseTextureMissing }
+            return .resolved(map)
+        }
         // A model using Refract/Core can read a runtime target instead of
         // an authored base VTF. Keep a legal sampler at index 0 while the
         // render pass binds its captured scene. An absent named VTF remains

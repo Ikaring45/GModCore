@@ -12,7 +12,9 @@ enum GModMetalStudioRig {
         init(_ v: SourceStudioMeshVertexSnapshot) {
             position = .init(v.position.x,v.position.y,v.position.z,1)
             normal = .init(v.normal.x,v.normal.y,v.normal.z,0)
-            if let t = v.tangent {
+            if let uv = v.textureCoordinate.iris {
+                tangent = .init(uv.x,uv.y,0,2)
+            } else if let t = v.tangent {
                 tangent = .init(t.x,t.y,t.z,t.w)
             } else {
                 // A degenerate UV triangle carries no tangent-space direction.

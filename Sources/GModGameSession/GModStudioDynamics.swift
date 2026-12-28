@@ -132,7 +132,7 @@ extension GModStudioModelRepository {
         var remaining = 96 * 1024 * 1024
         func texture(_ key: String, frame: Int = 0) throws -> (image:SourceVTFDecodedImage,flags:SourceVTFTextureFlags) {
             let name = key.lowercased().replacingOccurrences(of: "\\", with: "/")
-            guard (name.hasPrefix("models/") || name.hasPrefix("detail/") || name.hasPrefix("effects/") || name.hasPrefix("dev/")), !name.contains("..") else { throw SourceStudioRig.Failure.malformed(key) }
+            guard (name.hasPrefix("models/") || name.hasPrefix("detail/") || name.hasPrefix("effects/") || name.hasPrefix("dev/") || name.hasPrefix("engine/eye-")), !name.contains("..") else { throw SourceStudioRig.Failure.malformed(key) }
             let requested = "\(frame):\(name)"
             if let existing = textures[requested] { return existing }
             let file = try SourceVTFFile(data: bytes("materials/"+name+".vtf", 33_554_432))

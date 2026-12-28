@@ -10,6 +10,8 @@ import zipfile
 # Family matches identify where to review the implementation. A branch name
 # match cannot establish pixel parity or the state of every static combo.
 families = [
+    ("^flashlight_ps2x|^lightmappedgeneric_flashlight_vs20", "padWorldFlashAttenuation,padTerrainFlashlight,padFlashAlbedo"),
+    ("^eyes_(dx9|vs20|ps2x)|^eye_refract", "padShadeStudio,padPupilUV,padIrisResponse"),
     ("lightmappedgeneric|worldvertextransition|lightmappedreflective|worldtwotexture", "worldTexturedLightmappedFragmentMain"),
     ("vertexlitgeneric|skin(_|$)|phong|vertexlit_and_unlit", "padStudioFragmentMain"),
     ("^refract|^core_|^rift_|^aftershock|^monitorscreen", "padStudioRefractFragmentMain"),

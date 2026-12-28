@@ -156,6 +156,10 @@ final class GModMountedDeviceTests: XCTestCase {
             return try XCTUnwrap(scene.resources.first { $0.id.normalizedModelPath.hasSuffix("male_07.mdl") }).model.vertices
         }
         let neutral = try vertices()
+        let neutralUV = neutral.compactMap { $0.textureCoordinate.iris }
+        XCTAssertFalse(neutralUV.isEmpty)
+        XCTAssertTrue(neutralUV.allSatisfy { $0.x.isFinite && $0.y.isFinite })
+        XCTAssertGreaterThan(Set(neutralUV).count,3)
         try session.serverRuntime.execute("""
             local w=p:GetWeapon("gmod_tool")
             tr={Entity=actor,HitPos=actor:GetPos(),HitNormal=Vector(0,0,1),PhysicsBone=0,StartPos=p:EyePos()}
@@ -184,7 +188,15 @@ final class GModMountedDeviceTests: XCTestCase {
             assert(tool:LeftClick({Entity=game.GetWorld(),HitPos=eye+Vector(100,50,0)}))
             """)
         let eyes = try vertices()
-        XCTAssertTrue(zip(mouth,eyes).contains { ($0.position-$1.position).length > 0.001 })
+        let posedUV = eyes.compactMap { $0.textureCoordinate.iris }
+        XCTAssertEqual(posedUV.count,neutralUV.count)
+        let mouthUV = mouth.compactMap { $0.textureCoordinate.iris }
+        XCTAssertEqual(posedUV.count,mouthUV.count)
+        XCTAssertTrue(zip(mouthUV,posedUV).contains { abs($0.x - $1.x) > 0.02 || abs($0.y - $1.y) > 0.02 })
+        XCTAssertEqual(eyes.map { $0.textureCoordinate.u },neutral.map { $0.textureCoordinate.u })
+        XCTAssertEqual(eyes.map { $0.textureCoordinate.v },neutral.map { $0.textureCoordinate.v })
+        XCTAssertEqual(eyes.map { $0.position },mouth.map { $0.position })
+        XCTAssertEqual(eyes.map { $0.normal },mouth.map { $0.normal })
 
         try session.executeClientConsoleCommandLine("gmod_tool faceposer")
         for _ in 0..<4 { try step() }

@@ -81,6 +81,17 @@ enum MetalPipelineSmoke {
                                    padWaterDX8CubeWeight(0.5f,before,-1.0f,true,true),
                                    padWaterDX8CubeWeight(0.5f,before,0.25f,true,false),
                                    padWaterDX8CubeWeight(0.0f,ramp,-1.0f,true,true));
+                float3 flash = padFlashAlbedo(float3(0.25f,0.5f,0.75f),float3(1,0,0.25f),0.25f);
+                float3 detailSample = float3(0.5f,0.25f,1);
+                pixels[10] = float4(padFlashDetail(flash,detailSample,0.5f,false),
+                                    padWorldFlashAttenuation(float3(80,0,0),100,float3(0,200,0),0.25f,0.5f));
+                pixels[11] = float4(padFlashDetail(flash,detailSample,0.5f,true),
+                                    padWorldFlashAttenuation(float3(80,0,0),100,float3(0,80,0),0.25f,0.5f));
+                pixels[12] = float4(padEyeParallax(float3(0.5f,-0.25f,-0.5f),0.75f,0.25f),
+                                    padPupilUV(float2(0.6f,0.5f),0.75f));
+                pixels[13] = float4(padPupilUV(float2(0.4f,0.5f),0.25f),
+                                    padIrisResponse(float3(0,0,1),float3(0,0,1)),
+                                    padIrisResponse(float3(0,0,1),float3(0,0,-1)));
             }
             """
             let library = try device.makeLibrary(source: shaderSource + "\n" + probeVertex, options: nil)
@@ -513,7 +524,9 @@ enum MetalPipelineSmoke {
             .init(0.905882,0.047059,0.047059,0),
             .init(0.1875,0.75,0.15625,0.75), .init(0.15625,0.84375,1,0),
             .init(0.2734375,0.515625,0.03125,1),
-            .init(0.53125,0.75,0.25,0.03125), .init(0,0.03125,0.25,1)
+            .init(0.53125,0.75,0.25,0.03125), .init(0,0.03125,0.25,1),
+            .init(0.4375,0.28125,0.9375,0.25), .init(0.6875,0.5,1.125,0.21875),
+            .init(-0.0625,-0.03125,0.56875,0.5), .init(0.36875,0.5,0.5,0)
         ]
         let kernel = try function(named:"probeWorldMath",in:library)
         let pipeline = try device.makeComputePipelineState(function:kernel)

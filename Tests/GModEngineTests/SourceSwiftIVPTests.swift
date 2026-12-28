@@ -634,14 +634,14 @@ final class SourceSwiftIVPTests: XCTestCase {
                                    V(820.770203,-20.289326,27.710674)]
                         let velocity = [V(221.865814,-0.630925,-0.630925),V(247.565186,12.172795,12.172795),
                                         V(430.568939,-11.541872,-11.541872)]
-                        XCTAssertLessThan((p-end[k]).length,0.00042)
-                        XCTAssertLessThan((v-velocity[k]).length,0.00025)
+                        XCTAssertLessThan((p-end[k]).length,0.00022)
+                        XCTAssertLessThan((v-velocity[k]).length,0.0002)
                     case (5,_,4):
                         // systems.cpp: the second impact sends spin back
                         // down the chain. Compare all three angular velocities.
                         let spin = [V(0,-322.68042,322.68042), V(0,146.771866,-146.771866),
                                     V(0,-96.862,96.862)]
-                        XCTAssertLessThan((w-spin[k]).length,0.004)
+                        XCTAssertLessThan((w-spin[k]).length,0.002)
                     case (6,_,_):
                         XCTAssertEqual(b.isSleeping,frame.bodies.first?.isSleeping)
                         XCTAssertEqual(p.z,8.5+16.5*Float(k),accuracy:1)
@@ -667,6 +667,16 @@ final class SourceSwiftIVPTests: XCTestCase {
                     case (10,1,1):
                         XCTAssertEqual(v.x,21.25487,accuracy:0.002)
                         XCTAssertEqual(w.z,-99.24446,accuracy:0.002)
+                    case (10,2,42):
+                        // The swept bounds overlap here but the cores miss.
+                        // Integrating again with the end-of-tick angular
+                        // velocity visibly changes the offset rope by tick 120.
+                        XCTAssertEqual(env.latestContacts.count,0)
+                        XCTAssertEqual(abs(q.y),0.127826318,accuracy:0.00001)
+                    case (10,2,120):
+                        XCTAssertEqual(v.x,10.3592615,accuracy:0.004)
+                        XCTAssertEqual(w.x,29.4961414,accuracy:0.02)
+                        XCTAssertEqual(p.z,29.0843201,accuracy:0.0003)
                     case (11,2,1):
                         XCTAssertEqual(v.x,28.57143,accuracy:0.002)
                         XCTAssertEqual(w.z,64.1952,accuracy:0.002)
@@ -984,6 +994,22 @@ final class SourceSwiftIVPTests: XCTestCase {
                         XCTAssertLessThan((p-end[k]).length,0.00017)
                         XCTAssertLessThan((v-speed[k]).length,0.00018)
                         XCTAssertLessThan((w-spin[k]).length,0.002)
+                        // Native xyzw quaternions. Use the shorter chord
+                        // because q and -q encode the same rotation, and
+                        // acos of a Float dot loses these sub-degree errors.
+                        let native: [SIMD4<Double>] = [
+                            .init(0,0.706898272,-0.706898272,0.0242845789),
+                            .init(0,0.524640739,-0.524640739,-0.670450747),
+                            .init(0,-0.461613536,0.461613536,-0.757512987)
+                        ]
+                        let actual = SIMD4(Double(q.x),Double(q.y),Double(q.z),Double(q.w))
+                        let ref = native[k]
+                        func length(_ v: SIMD4<Double>) -> Double {
+                            (v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w).squareRoot()
+                        }
+                        let a = actual / length(actual), b = ref / length(ref)
+                        let chord = min(length(a-b),length(a+b))
+                        XCTAssertLessThan(4 * asin(chord/2) * 180 / Double.pi, 0.00105)
                     case (3,_,60):
                         // coupled.cpp, right impactor 0.001 inch nearer. The
                         // first witness changes but the impulses still overlap.

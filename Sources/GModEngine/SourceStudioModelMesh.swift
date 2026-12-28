@@ -146,7 +146,12 @@ public struct SourceStudioTextureCoordinate: Sendable, Equatable, Hashable {
     public let u: Float
     public let v: Float
 
-    public init(u: Float, v: Float) {
+    /// Only meshes with materialtype 1 and a valid mstudioeyeball_t
+    /// receive secondary coordinates. Keep the original VVD UV intact.
+    public let iris: SIMD2<Float>?
+
+    public init(u: Float, v: Float, iris: SIMD2<Float>? = nil) {
+        self.iris = iris
         self.u = u
         self.v = v
     }
@@ -1216,10 +1221,14 @@ private extension SourceStudioModelMeshDecoder {
             stride: Layout.vtxStripGroup,
             field: "\(prefix).vtx.stripGroups"
         )
+        let iris = materialType == 1 && !accounting.metadataOnly
+            ? StudioFace(data:payload.mdlData).iris(model:mdlModelBase,index:Int(materialParameter),
+                                                   bind:payload.model.defaultBoneToWorld()) : nil
         var groups: [SourceStudioStripGroupSnapshot] = []
         groups.reserveCapacity(stripGroupCount)
         for groupIndex in 0..<stripGroupCount {
             groups.append(try decodeStripGroup(
+                iris: iris,
                 bodyPartIndex: bodyPartIndex,
                 modelIndex: modelIndex,
                 meshIndex: meshIndex,
@@ -1248,6 +1257,7 @@ private extension SourceStudioModelMeshDecoder {
     }
 
     static func decodeStripGroup(
+        iris: StudioFace.IrisProjection?,
         bodyPartIndex: Int,
         modelIndex: Int,
         meshIndex: Int,
@@ -1450,15 +1460,13 @@ private extension SourceStudioModelMeshDecoder {
             } else {
                 tangent = nil
             }
+            let point = try vvd.vector(at:sourceVertexBase + 16,field:"VVD.vertex[\(sourceVertexIndex)].position")
             vertices.append(SourceStudioMeshVertexSnapshot(
                 stripGroupVertexIndex: vertexIndex,
                 originalMeshVertexIndex: originalMeshVertex,
                 rootLODVertexIndex: rootVertexIndex,
                 sourceVVDVertexIndex: sourceVertexIndex,
-                position: try vvd.vector(
-                    at: sourceVertexBase + 16,
-                    field: "VVD.vertex[\(sourceVertexIndex)].position"
-                ),
+                position: point,
                 normal: try vvd.vector(
                     at: sourceVertexBase + 28,
                     field: "VVD.vertex[\(sourceVertexIndex)].normal"
@@ -1471,7 +1479,7 @@ private extension SourceStudioModelMeshDecoder {
                     v: try vvd.float(
                         at: sourceVertexBase + 44,
                         field: "VVD.vertex[\(sourceVertexIndex)].texcoord.v"
-                    )
+                    ), iris: iris?.project(point)
                 ),
                 tangent: tangent,
                 boneInfluences: influences,

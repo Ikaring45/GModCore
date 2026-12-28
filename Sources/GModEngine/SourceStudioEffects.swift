@@ -78,8 +78,38 @@ public struct SourceStudioEmissiveBlend: Sendable, Equatable {
     }
 }
 
+/// EyeRefract takes its colour from the iris itself. In Eyes the iris is
+/// a separate sRGB sample over the base texture. Neither uses generic detail.
+public struct SourceStudioEye: Equatable, Sendable {
+    public let refractive: Bool
+    public let dilation, parallax, bump, gloss: Float
+    public let occlusion: SIMD3<Float>
+
+    init?(_ document: SourceVMTDocument) {
+        switch document.shader.lowercased() {
+        case "eyes","eyes_dx9": refractive = false
+        case "eyerefract","eyerefract_dx9": refractive = true
+        default: return nil
+        }
+        func number(_ name: String, _ fallback: Float) -> Float {
+            guard let value = try? document.number(named:name), Float(value).isFinite else { return fallback }
+            return Float(value)
+        }
+        dilation = min(1,max(0,number("$dilation",0.5)))
+        parallax = number("$parallaxstrength",0.25)
+        bump = number("$corneabumpstrength",1)
+        gloss = number("$glossiness",1)
+        if let v = try? document.vector(named:"$ambientocclcolor",componentCount:3...4),
+           v.prefix(3).allSatisfy({ Float($0).isFinite }) {
+            let bytes = (try? document.string(named:"$ambientocclcolor"))?.hasPrefix("{") == true
+            occlusion = SIMD3<Float>(Float(v[0]),Float(v[1]),Float(v[2])) / (bytes ? 255 : 1)
+        } else { occlusion = .init(repeating:0.33) }
+    }
+}
+
 /// Constant and texture inputs for the DX9 generic and skin shader branches.
 public struct SourceStudioEffects: Sendable, Equatable {
+    public let eye: SourceStudioEye?
     public let alphaTest: Float?
     public let opacity: Float
     public let additive, unlit, noShadow, baseAlphaEnvironment, invertPhongMask: Bool
@@ -95,7 +125,7 @@ public struct SourceStudioEffects: Sendable, Equatable {
     public let detailMode: Int
     /// UnlitTwoTexture reuses the generic detail slot, with separate UV and frame semantics.
     public let twoTexture: Bool
-    public var detailIsSRGB: Bool { twoTexture || detailMode != 0 }
+    public var detailIsSRGB: Bool { eye != nil || twoTexture || detailMode != 0 }
     fileprivate static func isTwoTexture(_ shader: String) -> Bool {
         switch shader.lowercased() {
         case "unlittwotexture", "unlittwotexture_dx9": return true
@@ -126,6 +156,7 @@ public struct SourceStudioEffects: Sendable, Equatable {
             guard f.count == 3, f.allSatisfy({ $0.isFinite }) else { return fallback }
             return SourceVector3(f[0],f[1],f[2]) / (token.contains("{") ? 255 : 1)
         }
+        eye = document.flatMap(SourceStudioEye.init)
         let one = SourceVector3(1,1,1)
         let threshold = number("$alphatestreference")
         alphaTest = flag("$alphatest") ? (threshold > 0 ? min(1,threshold) : 0.5) : nil
@@ -236,6 +267,15 @@ public struct SourceStudioMaterialBindings: Sendable {
             for key in ["$bumpmap","$envmap","$basealphaenvmapmask","$selfillum_envmapmask_alpha",
                         "$blendtintbybasealpha","$alphatest"] { vars[key] = nil }
         }
+        let eye = SourceStudioEye(document)
+        if let eye {
+            // These maps share the bump/detail sampler indices on the GPU.
+            // Overrides on the generic shader must not enable other branches.
+            for key in ["$phong","$envmapmask","$normalmapalphaenvmapmask","$basealphaenvmapmask",
+                        "$selfillum","$blendtintbybasealpha","$lightwarptexture","$detail"] { vars[key] = nil }
+            vars["$bumpmap"] = eye.refractive ? map("$corneatexture") : nil
+            if eye.refractive { vars["$basetexture"] = map("$iris") }
+        }
         let hasNormal = map("$bumpmap") != nil
         lightWarp = unlit ? nil : map("$lightwarptexture")
         // WantsSkinShader, vertexlitgeneric_dx9_helper.cpp. The $phong
@@ -248,7 +288,7 @@ public struct SourceStudioMaterialBindings: Sendable {
         bump = baseAlphaPhong ? nil : map("$bumpmap")
         exponent = skin ? map("$phongexponenttexture") : nil
         phongWarp = skin ? map("$phongwarptexture") : nil
-        detail = map(twoTexture ? "$texture2" : "$detail")
+        detail = eye.map { map($0.refractive ? "$ambientoccltexture" : "$iris") } ?? map(twoTexture ? "$texture2" : "$detail")
         detailFrameVariable = twoTexture ? "$frame2" : "$detailframe"
         let normalMask = hasNormal && !baseAlphaPhong && flag("$normalmapalphaenvmapmask")
         normalAlphaEnvironment = normalMask

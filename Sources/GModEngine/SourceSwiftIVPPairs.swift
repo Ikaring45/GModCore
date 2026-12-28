@@ -933,6 +933,13 @@ extension SourceSwiftDynamics {
         // contributes its pending impulse at the next impact. Reconstructing
         // spin from the public degrees/s on every hit loses low bits.
         var pendingA: ImpactCore?, pendingB: ImpactCore?
+        // Keep event-time translations in IVP units. The contact point
+        // exported to callers is a Float and cannot preserve small offsets
+        // between two travelling vertices.
+        typealias D = SIMD3<Double>
+        func wide(_ v: V) -> D { D(Double(v.x),Double(v.y),Double(v.z)) }
+        func narrow(_ v: D) -> V { V(Float(v.x),Float(v.y),Float(v.z)) }
+        var x = wide(ca*inch), y = wide(cb*inch)
         var left = dt
         var anchors = [PairAnchor]()
         var result = [PairFeature]()
@@ -996,17 +1003,22 @@ extension SourceSwiftDynamics {
                 }
             }
             guard let (u,hit) = event, left * (1-u) >= dt*(1-sample) else { break }
-            func center(_ path: Trajectory) -> V {
-                func component(_ x: Float, _ delta: Float) -> Float {
-                    Float(Double(x) + Double(delta)*Double(u))
-                }
-                return V(component(path.center.x,path.delta.x),
-                         component(path.center.y,path.delta.y),
-                         component(path.center.z,path.delta.z))
-            }
-            let p = center(fa), q = center(fb)
+            let elapsed = Double(left*u)
+            let nextA = x + wide(va.velocity)*elapsed
+            let nextB = y + wide(vb.velocity)*elapsed
+            let p = narrow(nextA/Double(inch)), q = narrow(nextB/Double(inch))
             let pa = fa.orientation(u), pb = fb.orientation(u)
-            let armA = pa.inverse.rotate(hit.point-p), armB = pb.inverse.rotate(hit.point-q)
+            var armA = pa.inverse.rotate(hit.point-p), armB = pb.inverse.rotate(hit.point-q)
+            // Use the exact ledge vertex for the compression impulse.
+            // Keep the unsnapped witness for friction and rechecks, where
+            // the gap and the point must describe the same configuration.
+            let witness = hit.owner == 1 ? armB : armA
+            let vertex = hit.edge == nil ? (hit.owner == 1 ? shapeB : shapeA).lazy.compactMap { hull in
+                hull.points.first(where: { ($0-witness).lengthSquared < 1e-8 })
+            }.first : nil
+            if let vertex {
+                if hit.owner == 1 { armB = vertex } else { armA = vertex }
+            }
             let primary = Impact(ra:armA*inch,rb:armB*inch,n:hit.n,material:material)
             var first = ImpactCore(a,orientation:pa), second = ImpactCore(b,orientation:pb)
             if let pendingA, let pendingB {
@@ -1016,7 +1028,9 @@ extension SourceSwiftDynamics {
                 second.spin = pendingB.spin
             }
             let rescue = 2 * (uncertainty(first,second) + max(0,tolerance-hit.gap) * inch) / dt
-            guard primary.collide(&first,&second,rescue:rescue) else { break }
+            guard primary.collide(&first,&second,rescue:rescue,probeRestitution:true) else { break }
+            x = nextA
+            y = nextB
             clip(&first)
             clip(&second)
             ca = p
@@ -1054,7 +1068,9 @@ extension SourceSwiftDynamics {
                     gap = c.distance
                     axis = c.normal
                 } else if let vertex = f.oppositeVertex {
-                    let direction = onB ? (point-ca)-qa.rotate(vertex) : (cb-point)+qb.rotate(vertex)
+                    let offsetA = qa.rotate(onB ? vertex : f.local)
+                    let offsetB = qb.rotate(onB ? f.local : vertex)
+                    let direction = narrow((y-x)/Double(inch) + (wide(offsetB)-wide(offsetA)))
                     gap = direction.length
                     guard gap.isFinite, gap > 1e-6, direction.dot(axis) > 0 else {
                         anchors.remove(at:i)
@@ -1092,7 +1108,7 @@ extension SourceSwiftDynamics {
                 }
                 guard let winner else { break }
                 counts[index] += 1
-                guard winner.collide(&first,&second,system:counts[index],rescue:addon) else { break }
+                guard winner.collide(&first,&second,system:counts[index],rescue:addon,probeRestitution:true) else { break }
                 clip(&first)
                 clip(&second)
             }
@@ -1130,19 +1146,19 @@ extension SourceSwiftDynamics {
         a.ivpPair = link
         b.ivpPair = link
         guard changed else { return result }
-        func finish(_ b: inout Body, _ path: Trajectory) {
+        func finish(_ b: inout Body, _ path: Trajectory, _ origin: D, _ velocity: V) {
             let fraction = max(0,1-dt*(1-sample)/left)
             let orientation = path.orientation(fraction)
             b.transform.angles = orientation.sourceAngles
             b.transform.origin = path.center + path.delta*fraction - orientation.rotate(b.massProperties.massCenterLocal)
-            let x = path.center + path.delta
-            b.ivpPhase = .init(sampled:b.transform,exactCenter:SIMD3(Double(x.x),Double(x.y),Double(x.z)),
+            let next = (origin+wide(velocity)*Double(left))/Double(inch)
+            b.ivpPhase = .init(sampled:b.transform,exactCenter:next,
                                orientation:path.endPose)
             b.isSleeping = false
             b.ivpCalm = nil
         }
-        finish(&a,fa)
-        finish(&b,fb)
+        finish(&a,fa,x,va.velocity)
+        finish(&b,fb,y,vb.velocity)
         // Contact rows are newest first. The broad phase orders pairs by
         // their first event, so report these in chronological order.
         return Array(result.reversed())

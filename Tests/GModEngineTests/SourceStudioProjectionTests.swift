@@ -21,6 +21,32 @@ final class SourceStudioProjectionTests: XCTestCase {
         return data
     }
 
+    func testEyesAndCorneaBindIndependentColourAndLinearInputs() throws {
+        let legacy = SourceStudioMaterialBindings(try .parse(source:#"""
+            Eyes { "$basetexture" "models/white" "$iris" "models/blue" "$phong" "1" }
+            """#))
+        XCTAssertEqual(legacy.base,"models/white")
+        XCTAssertEqual(legacy.detail,"models/blue")
+        XCTAssertTrue(legacy.effects().detailIsSRGB)
+        XCTAssertFalse(try XCTUnwrap(legacy.effects().eye).refractive)
+        let modern = SourceStudioMaterialBindings(try .parse(source:#"""
+            EyeRefract {
+                "$basetexture" "models/unused" "$iris" "models/green"
+                "$corneatexture" "engine/eye-cornea" "$ambientoccltexture" "engine/eye-extra"
+                "$ambientocclcolor" "[0.25 0.5 0.75]" "$dilation" "2" "$parallaxstrength" ".4"
+            }
+            """#))
+        XCTAssertEqual(modern.base,"models/green")
+        XCTAssertEqual(modern.detail,"engine/eye-extra")
+        XCTAssertEqual(modern.bump,"engine/eye-cornea")
+        let eye = try XCTUnwrap(modern.effects().eye)
+        XCTAssertTrue(eye.refractive)
+        XCTAssertEqual(eye.dilation,1)
+        XCTAssertEqual(eye.parallax,0.4)
+        XCTAssertEqual(eye.occlusion,.init(0.25,0.5,0.75))
+        XCTAssertNil(SourceStudioMaterialBindings(try .parse(source:#"VertexLitGeneric { "$iris" "unused" }"#)).effects().eye)
+    }
+
     func testEmissivePassTimeAndProxyBindings() throws {
         func effect(_ extra: String, kind: String = "VertexLitGeneric") throws -> SourceStudioEmissiveBlend? {
             let doc = try SourceVMTDocument.parse(source:"""

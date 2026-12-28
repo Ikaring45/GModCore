@@ -398,7 +398,7 @@ extension SourceSwiftDynamics {
         // is parallel to the normal, with no additional friction at release.
         @discardableResult
         func collide(_ a: inout ImpactCore, _ b: inout ImpactCore, system: Int = 0,
-                     rescue: Float = 0) -> Bool {
+                     rescue: Float = 0, probeRestitution: Bool = false) -> Bool {
             var speed = velocity(a,b)
             let initial = -speed.dot(n)
             guard a.invMass + b.invMass > 0 else { return false }
@@ -439,8 +439,24 @@ extension SourceSwiftDynamics {
                 speed = velocity(a,b)
                 count += 1
             }
-            let restore = target - speed.dot(n)
-            if restore > 0 && count < 100 { push(&a,&b,n * (restore / linear)) }
+            let current = speed.dot(n)
+            if target > current && count < 100 {
+                if probeRestitution {
+                    // IVP_Impact_Solver applies a unit normal impulse after
+                    // compression, measures the change at the contact, then
+                    // restores both cores before the actual return stroke.
+                    var testA = a, testB = b
+                    push(&testA,&testB,n)
+                    let gain = Double(velocity(testA,testB).dot(n)) - Double(current)
+                    if abs(gain) > 1e-4 {
+                        let magnitude = (Double(target) - Double(current)) / gain
+                        push(&a,&b,V(Float(Double(n.x)*magnitude),Float(Double(n.y)*magnitude),
+                                     Float(Double(n.z)*magnitude)))
+                    }
+                } else {
+                    push(&a,&b,n * ((target-current)/linear))
+                }
+            }
             let escape = 1.2 * (2 * tolerance * inch + rescue) - velocity(a,b).dot(n)
             if escape > 0 {
                 // do_rescue_push applies the separation impulse at the

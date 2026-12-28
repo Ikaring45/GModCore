@@ -2,6 +2,19 @@
 import Foundation
 
 extension SourceSwiftDynamics {
+    private static func metricRotation(_ q: Q, _ v: SIMD3<Double>) -> SIMD3<Double> {
+        let x = Double(q.x), y = Double(q.y), z = Double(q.z), w = Double(q.w)
+        let a = v.x, b = v.y, c = v.z
+        let i = 2.0 * (y*c-z*b), j = 2.0*(z*a-x*c), k = 2.0*(x*b-y*a)
+        let e = a+i*w+(y*k-z*j)
+        let f = b+j*w+(z*i-x*k)
+        let g = c+k*w+(x*j-y*i)
+        return .init(e,f,g)
+    }
+    private static func metricRotation(_ q: Q, _ v: V) -> SIMD3<Double> {
+        metricRotation(q, SIMD3(Double(v.x), Double(v.y), Double(v.z)))
+    }
+
     // A feature pair belongs to its two bodies, including their complete
     // entity serials. A box in the middle of a pile can have several peers.
     struct ContactMemory: Equatable {
@@ -450,19 +463,10 @@ extension SourceSwiftDynamics {
                 // pushed again. Cancel translations in Double before reducing
                 // the unit normal to the Float impact basis.
                 if let metricCenters {
-                    func rotate(_ q: Q,_ v: V) -> SIMD3<Double> {
-                        let x = Double(q.x), y = Double(q.y), z = Double(q.z), w = Double(q.w)
-                        let a = Double(v.x), b = Double(v.y), c = Double(v.z)
-                        let i = 2.0 * (y*c-z*b), j = 2.0*(z*a-x*c), k = 2.0*(x*b-y*a)
-                        let e = a+i*w+(y*k-z*j)
-                        let f = b+j*w+(z*i-x*k)
-                        let g = c+k*w+(x*j-y*i)
-                        return .init(e,f,g)
-                    }
                     func sv(_ v: SIMD3<Double>) -> V { V(Float(v.x),Float(v.y),Float(v.z)) }
                     let dvA = metricCenters[k], dvB = metricCenters[other]
-                    let armA = rotate(bodies[k].frame,f.local)
-                    let armB = rotate(bodies[other].frame,v)
+                    let armA = metricRotation(bodies[k].frame,f.local)
+                    let armB = metricRotation(bodies[other].frame,v)
                     let gap = (dvA-dvB)/Double(inch) + (armA-armB)
                     let d = (gap.x*gap.x + gap.y*gap.y + gap.z*gap.z).squareRoot()
                     guard d > 1e-6 else { return nil }
@@ -624,6 +628,21 @@ extension SourceSwiftDynamics {
                     func local(_ i: Int) -> V {
                         if i == 0 { return .zero }
                         let pose = touched.contains(i) ? cores[i].frame : original[i].frame
+                        // A propagated vertex pair may be owned by a core still on
+                        // its incoming trajectory. For the synchronized peer,
+                        // cancel the two event-time translations in SI before
+                        // transforming the vertex to its local impulse arm.
+                        // The owner itself still needs its preceding PSI basis.
+                        if fresh, touched.contains(i), let pair = f.pair,
+                           pair.edge == nil, pair.oppositeVertex != nil {
+                            let owner = pair.owner == 1 ? f.j : f.i
+                            if !touched.contains(owner) {
+                                let arm = metricRotation(cores[owner].frame, pair.local)
+                                let offset = (metricCenters[owner]-metricCenters[i]) + arm*Double(inch)
+                                let local = metricRotation(pose.inverse, offset)
+                                return V(Float(local.x), Float(local.y), Float(local.z))
+                            }
+                        }
                         return pose.inverse.rotate(point.position-(touched.contains(i) ? positions[i] : centers[i]))*inch
                     }
                     let r = Impact(ra:local(f.i),rb:local(f.j),n:point.normal,material:f.material)
@@ -1012,7 +1031,17 @@ extension SourceSwiftDynamics {
                     }
                 }
             }
-            guard let event, left > 0 else { break }
+            guard let event, left > 0 else {
+                // Broad-phase candidates may separate without generating an
+                // impact. Keep advanceCore's trajectory and double-precision
+                // position. Rebuilding the path here would rotate asymmetric
+                // bodies with the angular velocity at the *end* of the PSI.
+                if pass == 0 && contacts.isEmpty {
+                    for id in ids { bodies[id]?.ivpAnchors = [] }
+                    return
+                }
+                break
+            }
             if samplePaths == nil && left*(1-event.fraction) < tail {
                 samplePaths = paths
                 sampleCores = velocitySnapshot()

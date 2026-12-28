@@ -208,17 +208,19 @@ public struct GModMetalDynamicEntitySourceVertex: Sendable, Equatable {
     public let normal: SourceVector3
     public let textureCoordinate: SIMD2<Float>
     public let tangent: SourceStudioTangent?
+    public let iris: SIMD2<Float>?
 
     public init(
         position: SourceVector3,
         normal: SourceVector3,
         textureCoordinate: SIMD2<Float>,
-        tangent: SourceStudioTangent? = nil
+        tangent: SourceStudioTangent? = nil, iris: SIMD2<Float>? = nil
     ) {
         self.position = position
         self.normal = normal
         self.textureCoordinate = textureCoordinate
         self.tangent = tangent
+        self.iris = iris
     }
 }
 
@@ -976,7 +978,12 @@ private extension GModMetalDynamicEntityScene {
                 metalLocalPosition: GModMetalWorldScene.convertSourceVector(position),
                 metalLocalNormal: GModMetalWorldScene.convertSourceVector(normal),
                 textureCoordinate: vertex.textureCoordinate,
-                metalLocalTangent: tangent
+                // An eye has no VVD normal-map frame. Reserve w=2 (outside
+                // the usual -1,0,+1 signs) to carry the projected iris.
+                metalLocalTangent: vertex.iris.flatMap { iris -> SIMD4<Float>? in
+                    guard iris.x.isFinite, iris.y.isFinite else { return nil }
+                    return .init(iris.x,iris.y,0,2)
+                } ?? tangent
             ))
         }
 

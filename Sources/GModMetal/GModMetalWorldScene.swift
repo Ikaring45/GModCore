@@ -1301,6 +1301,10 @@ public struct GModMetalWorldDetailMaterial: Sendable, Equatable {
     public let textureTransform: GModMetalWorldUVTransform
     public let blendFactor: Float
     public let blendMode: Int
+    /// DrawFlashlight_dx90 uses the VMT mode, even when the baked pass
+    /// promotes the detail texture to a self-shadowed bump combo.
+    public let flashlightBlendMode: Int
+    public let flashlightScale: Float
     /// For the supported non-SSBump modes, Source LightmappedGeneric enables
     /// sRGB read for effective detail mode 1 only. The default mode used by
     /// gm_construct terrain is sampled as linear data.
@@ -1311,13 +1315,17 @@ public struct GModMetalWorldDetailMaterial: Sendable, Equatable {
         textureResolution: GModMetalWorldMaterialResolution,
         textureTransform: GModMetalWorldUVTransform,
         blendFactor: Float,
-        blendMode: Int
+        blendMode: Int,
+        authoredBlendMode: Int? = nil,
+        flashlightScale: Float = 1
     ) {
         self.textureName = textureName
         self.textureResolution = textureResolution
         self.textureTransform = textureTransform
         self.blendFactor = blendFactor
         self.blendMode = blendMode
+        self.flashlightScale = flashlightScale
+        flashlightBlendMode = (authoredBlendMode ?? blendMode) > 0 ? 1 : 0
     }
 
     public func replacingTextureResolution(
@@ -1328,7 +1336,9 @@ public struct GModMetalWorldDetailMaterial: Sendable, Equatable {
             textureResolution: resolution,
             textureTransform: textureTransform,
             blendFactor: blendFactor,
-            blendMode: blendMode
+            blendMode: blendMode,
+            authoredBlendMode: flashlightBlendMode,
+            flashlightScale: flashlightScale
         )
     }
 }

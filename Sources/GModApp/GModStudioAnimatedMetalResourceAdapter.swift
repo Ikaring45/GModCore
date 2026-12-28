@@ -124,7 +124,7 @@ enum GModStudioAnimatedMetalResourceAdapter {
                     $0.textureCoordinate.u,
                     $0.textureCoordinate.v
                 ),
-                tangent: $0.tangent
+                tangent: $0.tangent, iris: $0.textureCoordinate.iris
             )
         }
         let drawRanges = zip(
