@@ -144,7 +144,7 @@ final class GModMetalSkyPaintTextureTests: XCTestCase {
         XCTAssertEqual(uniforms.normal0,SIMD4(3,0,0.25,0))
         XCTAssertEqual(uniforms.normal1,SIMD4(0,2,0.5,0))
         XCTAssertEqual(uniforms.secondary0,SIMD4(2,0,0.75,0))
-        XCTAssertEqual(uniforms.parameters,SIMD4(1,0,2,5))
+        XCTAssertEqual(uniforms.parameters,SIMD4(1,0,2,1)) // InitParamsRefract_DX9 defaults BLUR to zero.
         XCTAssertEqual(uniforms.tint.x,0.21951972,accuracy:1e-6)
         XCTAssertEqual(uniforms.tint.z,0)
         XCTAssertEqual(uniforms.tint.w,1)

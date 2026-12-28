@@ -245,6 +245,18 @@ public final class GModMetalSurfaceSourceMaterialResolver:
             named: logicalName,
             mipPolicy: .authoredChain
         )
+        // A model using Refract/Core can read a runtime target instead of
+        // an authored base VTF. Keep a legal sampler at index 0 while the
+        // render pass binds its captured scene. An absent named VTF remains
+        // a lookup failure, just like other Studio materials.
+        if GModMetalStudioRefract.supports(resolved.metadata.shaderName.utf8String),
+           let doc = try sourceMaterialResolver.studioMaterialDocument(named:logicalName),
+           GModMetalStudioRefract.readsScene(doc) {
+            return .resolved(try GModMetalSurfaceBitmap(
+                resourceIdentifier:"studio:refract:scene", width:1, height:1,
+                premultipliedRGBA8:Data([0,0,0,255]), alphaRepresentation:.straight
+            ))
+        }
         switch resolved.metadata.status {
         case .materialMissing:
             return .materialMissing
@@ -273,6 +285,24 @@ public final class GModMetalSurfaceSourceMaterialResolver:
             }
             return .resolved(bitmap)
         }
+    }
+
+    /// DuDv is only used in the absence of a resident DX9 normal. Its UV88
+    /// interpretation must stay distinct from a generic RGBA texture lookup.
+    func studioDuDv(named name: String, document: SourceVMTDocument, frameVariable: String,
+                    budget: inout GModMetalWorldBitmapRetentionBudget)
+        -> (bitmap: GModMetalSurfaceBitmap, signed: Bool)? {
+        let frame = document.textureFrame(named:frameVariable)
+        guard let image = try? sourceMaterialResolver.resolveStudioDuDvTexture(named:name,frame:frame),
+              image.flags?.contains(.environmentMap) != true, image.flags?.contains(.renderTarget) != true,
+              let width = image.width, let height = image.height, let bytes = image.rgbaBytes,
+              let bitmap = try? makeBitmap(resourceIdentifier:image.logicalPath.lowercased(),
+                  width:width,height:height,rgbaBytes:bytes,mipImages:image.mipImages,
+                  flags:image.flags,alphaRepresentation:.straight),
+              budget.retain(bitmap) else { return nil }
+        let animated = animating(bitmap,proxy:document.animatedTexture(forFrame:frameVariable),waterDuDv:true)
+        let selected = animated.animation != nil && budget.retain(animated) ? animated : bitmap
+        return (selected,image.imageFormat == .uv88)
     }
 
     /// Returns the ordered entity-colour proxy declarations from the same

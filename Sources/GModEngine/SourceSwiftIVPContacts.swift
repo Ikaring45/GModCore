@@ -25,11 +25,34 @@ extension SourceSwiftDynamics {
         func contains(_ p: V) -> Bool { facets.contains { $0.contains(p,normal:normal) } }
     }
 
+    // A compact ledge owns its vertices. Two ledges can share the same
+    // point in core space without sharing the point's adjacent edges.
+    struct FloorVertex: Equatable {
+        let arm: V
+        let child: Int
+
+        func anchor(on patch: Patch) -> Anchor {
+            Anchor(arm:arm,normal:patch.normal,distance:patch.distance,surface:patch.material,child:child)
+        }
+    }
+
+    static func floorVertices(_ children: [[V]]) -> [FloorVertex] {
+        children.enumerated().flatMap { index, points in
+            points.map { FloorVertex(arm:$0,child:index) }
+        }.sorted {
+            if $0.arm.z != $1.arm.z { return $0.arm.z > $1.arm.z }
+            if $0.arm.y != $1.arm.y { return $0.arm.y > $1.arm.y }
+            if $0.arm.x != $1.arm.x { return $0.arm.x > $1.arm.x }
+            return $0.child < $1.child
+        }
+    }
+
     struct Anchor: Equatable {
         let arm: V
         let normal: V
         let distance: Float
         let surface: Int?
+        let child: Int
         var facet: Facet?
         var expired = false
         var loadedSteps = 0
@@ -41,6 +64,26 @@ extension SourceSwiftDynamics {
         var previousGap: Float?
         var storedEnergy: Float = 0
         var excess: Float = 0
+
+        func occupies(_ point: V, on patch: Patch) -> Bool {
+            arm == point && matches(patch)
+        }
+
+        // IVP_Synapse_Friction::is_same_as matches a point within its
+        // compact ledge. The arm identifies the vertex in the immutable
+        // convex hull. A parallel step is a different contact partner.
+        func sameFeature(as other: Anchor) -> Bool {
+            child == other.child && arm == other.arm && surface == other.surface &&
+                normal.dot(other.normal) > 0.99999 && abs(distance-other.distance) < 0.002
+        }
+
+        static func sameFeature(_ a: Anchor?, _ b: Anchor?) -> Bool {
+            switch (a,b) {
+            case let (a?,b?): return a.sameFeature(as:b)
+            case (nil,nil): return true
+            default: return false
+            }
+        }
 
         func matches(_ patch: Patch) -> Bool {
             patch.normal.dot(normal) > 0.99999 && abs(distance-patch.distance) < 0.002 &&
@@ -231,19 +274,19 @@ extension SourceSwiftDynamics {
         guard time < 1 else { return nil }
         let local = path.orientation(time).inverse.rotate(n)
         guard let r = hull.points.min(by:{ $0.dot(local) < $1.dot(local) }),
-              !active.contains(where: { $0.arm == r && $0.matches(patch) }) else { return nil }
+              !active.contains(where: { $0.occupies(r,on:patch) }) else { return nil }
         let d = patch.gap(path.center) + path.delta.dot(n)*time + r.dot(local)
         guard d < tolerance, d > 0 else { return nil }
         time += (d > limit ? 0.1*(d-limit)/speed + 1e-7*dt : 1e-5*dt) / path.duration
         guard time < 1, patch.contains(path.point(r,time)),
               patch.gap(path.point(r,time)) < d else { return nil }
-        return Hit(time:time,anchor:.init(arm:r,normal:n,distance:patch.distance,surface:patch.material))
+        return Hit(time:time,anchor:FloorVertex(arm:r,child:current.child).anchor(on:patch))
     }
 
     // Sweep each vertex along the interpolated translation and rotation.
     // The arc sag bounds the interior minimum of each interval. This catches
     // rotations whose first and final poses are both clear of the face.
-    static func nextEvent(_ flight: Trajectory, vertices: [V], patches: [Patch],
+    static func nextEvent(_ flight: Trajectory, vertices: [FloorVertex], patches: [Patch],
                           active: [Anchor], afterImpact: Bool) -> Hit? {
         var best: Hit?
         let q = flight.pose, end = flight.endPose
@@ -254,12 +297,18 @@ extension SourceSwiftDynamics {
             let n = patch.normal
             let step = flight.delta.dot(n)
             let d = patch.gap(flight.center)
-            for r in vertices {
+            for vertex in vertices {
+                let r = vertex.arm
                 let initial = d + q.rotate(r).dot(n)
                 let last = d + step + end.rotate(r).dot(n)
                 let sag = r.length * (1 - min(1,cosine))
                 if min(initial,last) > tolerance + sag || initial < -tolerance { continue }
-                let known = active.contains { $0.arm == r && $0.matches(patch) }
+                // A coincident tip supports the core once. Keep its existing
+                // ledge until that support expires instead of handing its
+                // friction history to the first matching vertex in the soup.
+                let owner = active.first { $0.occupies(r,on:patch) }
+                if let owner, owner.child != vertex.child { continue }
+                let known = owner != nil
                 // IVP starts a second search inside the collision band at
                 // real_coll_dist to avoid cycling between tied features.
                 let target = initial <= tolerance + 0.0001 && (afterImpact || known)
@@ -283,7 +332,7 @@ extension SourceSwiftDynamics {
                         }
                         let point = flight.point(r,high)
                         if high < (best?.time ?? 1), patch.contains(point) {
-                            let anchor = Anchor(arm:r,normal:n,distance:patch.distance,surface:patch.material)
+                            let anchor = vertex.anchor(on:patch)
                             best = Hit(time:high,anchor:anchor)
                             break
                         }
@@ -307,7 +356,7 @@ extension SourceSwiftDynamics {
     // A single convex ledge on a static plane has one closest-feature
     // query, independent of the friction contacts already on that plane.
     // Existing points continue to apply their load on every PSI.
-    private static func floorEvent(_ flight: Trajectory, _ vertices: [V], _ patch: Patch,
+    private static func floorEvent(_ flight: Trajectory, _ vertices: [FloorVertex], _ patch: Patch,
                                    _ part: SourcePhysicsMeshPartSnapshot, _ pivot: V,
                                    _ contacts: [Anchor], _ hull: inout FloorHull?) -> Hit? {
         func sweep() -> Hit? {
@@ -316,7 +365,8 @@ extension SourceSwiftDynamics {
         let height = patch.gap(flight.center)
         let linear = flight.delta.length
         let axis = flight.pose.inverse.rotate(patch.normal)
-        guard let arm = vertices.min(by: { $0.dot(axis) < $1.dot(axis) }) else { return nil }
+        guard let vertex = vertices.min(by: { $0.arm.dot(axis) < $1.arm.dot(axis) }) else { return nil }
+        let arm = vertex.arm
         let offset = arm.dot(axis)
         let gap = height + offset
         guard gap > 0, hull != nil || gap > tolerance + 2.1*linear else {
@@ -356,13 +406,13 @@ extension SourceSwiftDynamics {
         // On a renewed exact search the closest point may already be
         // inside the collision band. IVP_EH_SMALL_DELAY advances toward
         // real_coll_dist before the push, retaining the rest of the PSI.
-        if gap <= tolerance && travel > 0 && !contacts.contains(where: { $0.arm == arm }) {
+        if gap <= tolerance && travel > 0 && !contacts.contains(where: { $0.occupies(vertex.arm,on:patch) }) {
             let extra = gap - tolerance * 0.1
             let t: Float = extra > 0 ? 0.1*extra/travel + 1e-7 : 1e-5
             if t < 1 {
                 let p = flight.point(arm,t)
                 if patch.contains(p) && patch.gap(p) < gap {
-                    let anchor = Anchor(arm:arm,normal:patch.normal,distance:patch.distance,surface:patch.material)
+                    let anchor = vertex.anchor(on:patch)
                     return Hit(time:t,anchor:anchor)
                 }
             }
@@ -380,11 +430,8 @@ extension SourceSwiftDynamics {
         var center = saved?.center ?? start.worldMassCenter
         let local = body.massProperties.massCenterLocal
         let inertia = body.massProperties.principalInertia
-        let vertices = body.creation.shape.parts.flatMap { $0.vertices }.map { $0 - local }.sorted {
-            if $0.z != $1.z { return $0.z > $1.z }
-            if $0.y != $1.y { return $0.y > $1.y }
-            return $0.x > $1.x
-        }
+        let parts = body.creation.shape.parts
+        let vertices = floorVertices(parts.map { part in part.vertices.map { $0 - local } })
         var motion = ImpactCore(body, orientation:q)
         var ground = ImpactCore()
         var contacts = [Anchor]()
@@ -392,7 +439,6 @@ extension SourceSwiftDynamics {
         func impact(_ anchor: Anchor) throws -> Impact {
             try Impact(ra:.zero,rb:anchor.arm * inch,n:anchor.normal,material:coefficients(anchor.surface))
         }
-        let parts = body.creation.shape.parts
         let planar = saved != nil && parts.count == 1 && patches.count == 1
         if start.isCollisionEnabled {
             // A single support uses IVP's simple friction controller. On a
@@ -421,14 +467,15 @@ extension SourceSwiftDynamics {
         let keeperSpeed = (2 * (2.3 - 1) * tolerance * inch * 9.81).squareRoot()
         if hull == nil && !contacts.isEmpty && motion.velocity.length < keeperSpeed {
             for patch in patches {
-                for r in vertices where contacts.count < 16 {
+                for vertex in vertices where contacts.count < 16 {
+                    let r = vertex.arm
                     let point = center + q.rotate(r)
                     let gap = patch.gap(point)
                     guard gap < tolerance, gap > -tolerance, patch.contains(point),
-                          !contacts.contains(where: { $0.arm == r && $0.matches(patch) }) else { continue }
+                          !contacts.contains(where: { $0.occupies(vertex.arm,on:patch) }) else { continue }
                     let approach = motion.at(r * inch).dot(patch.normal)
                     guard approach < 0, approach > -keeperSpeed else { continue }
-                    var anchor = Anchor(arm:r,normal:patch.normal,distance:patch.distance,surface:patch.material)
+                    var anchor = vertex.anchor(on:patch)
                     anchor.facet = patch.facets.first { $0.contains(point,normal:patch.normal) }
                     contacts.append(anchor)
                     rows.append(try Row(impact:impact(anchor),separation:gap))
@@ -444,7 +491,10 @@ extension SourceSwiftDynamics {
         body.ivpMovement = .init(point:center,start:q,end:flight.endPose)
         var count = 0
         var lastHit: Anchor?
-        let radius = vertices.reduce(Float(0)) { max($0,$1.length) }
+        // IVP_Contact_Point::get_rot_speed_uncertainty uses the core's
+        // upper_limit_radius. The support search below uses the struck
+        // ledge's own radius, deviation and vertex adjacency.
+        let radius = vertices.reduce(Float(0)) { max($0,$1.arm.length) }
         // IVP bounds the angular motion over a 5 ms interval for the
         // primary collision and again after each push in the same event.
         func rotationClearance(_ spin: V) -> Float {
@@ -460,8 +510,8 @@ extension SourceSwiftDynamics {
                 event = nextEvent(flight,vertices:vertices,patches:patches,active:contacts,afterImpact:count>0)
             }
             if let last = lastHit, let patch = patches.first(where:last.matches),
-               let part = body.creation.shape.parts.first(where:{ p in p.vertices.contains { $0-local == last.arm } }) {
-                let hull = Ledge(part,pivot:local)
+               parts.indices.contains(last.child) {
+                let hull = Ledge(parts[last.child],pivot:local)
                 if let next = nextSupport(flight,last,patch,hull,motion,dt,active:contacts),
                    next.time < (event?.time ?? 1) { event = next }
             }
@@ -474,7 +524,7 @@ extension SourceSwiftDynamics {
             var anchor = hit.anchor
             // Reusing a point preserves friction traversal order. A new
             // spring starts at zero even if the other corners are loaded.
-            let slot = contacts.firstIndex(where: { $0.arm == anchor.arm && $0.normal.dot(anchor.normal) > 0.99999 })
+            let slot = contacts.firstIndex(where: { $0.sameFeature(as:anchor) })
             if let slot {
                 anchor = contacts[slot]
                 let primary = try impact(anchor)
@@ -504,11 +554,7 @@ extension SourceSwiftDynamics {
                     // A compound shape has separate support features on its
                     // convex ledges. Keep other ledges on their own time line
                     // until they are hit or the next PSI samples their motion.
-                    let parts = body.creation.shape.parts
-                    if parts.count > 1 && !parts.contains(where: { part in
-                        part.vertices.contains { $0-local == anchor.arm } &&
-                        part.vertices.contains { $0-local == contacts[i].arm }
-                    }) { continue }
+                    guard contacts[i].child == anchor.child else { continue }
                     let other = try impact(contacts[i])
                     contacts[i].spring = other.pretension(contacts[i].spring,ground,motion,durationBeforeImpact,limit:.infinity)
                     contacts[i].elapsed = duration

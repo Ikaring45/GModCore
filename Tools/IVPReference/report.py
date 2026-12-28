@@ -87,7 +87,7 @@ def condition_summary(folder, entries):
                              *[f"{maximum(k):.9g}" for k in "pvw"],
                              f"{max(r['rotation'][1] for r in rows):.9g}", contacts, sleeps])
 
-def render(folder, baseline=None, impacts=None, sounds=None, sliding=None, focus_stack=False, focus_vehicle=False):
+def render(folder, baseline=None, impacts=None, sounds=None, sliding=None, focus_stack=False, focus_vehicle=False, focus_four_way=False):
     sets = []
     for label,groupIDs in [("同時多点接触",range(7)),("球関節とヒンジ",range(7,18))]:
         sets += group(folder,"coupled","coupled-swift",label,
@@ -148,6 +148,7 @@ def render(folder, baseline=None, impacts=None, sounds=None, sliding=None, focus
             preview += f'<label>{label}<audio controls preload="none" src="data:audio/wav;base64,{data}"></audio></label>'
         preview += "</details>"
     page = PAGE.replace("__SAMPLES__",payload).replace("__AUDIO__",preview)
+    page = page.replace("__FOCUS_FOUR_WAY__",json.dumps(focus_four_way))
     page = page.replace("__FOCUS_VEHICLE__",json.dumps(focus_vehicle))
     output.write_text(page.replace("__FOCUS_STACK__",json.dumps(focus_stack)),encoding="utf-8")
     print(output, len(sets), "traces,", sum(len(s["rows"]) for s in sets), "samples")
@@ -236,7 +237,7 @@ function refresh(){
  if(previous.length)
    el("mismatch").textContent+=" 修正前は "+previous.length+" ステップで異なり、最初の差はステップ "+previous[0]+" でした。";
  slider.max=series.length;slider.value=changed[0]||previous[0]||(1+pos.indexOf(Math.max(...pos)));
- if(focusVehicle && (trace.group==="車両" || trace.group==="床・水中")){
+ if((focusVehicle && (trace.group==="車両" || trace.group==="床・水中")) || (focusFour && trace.group==="同時多点接触")){
   const index=series[0].px.length===3 && el("compare").checked?2:1;
   const distances=series.map(r=>r.positionError[index]);
   slider.value=distances.indexOf(Math.max(...distances))+1;
@@ -249,9 +250,9 @@ function category(){
  if(g.value==="連成・拘束")c.value=list.find(([i])=>traces[i].id===62)[0];
  if(g.value==="車両" && focusVehicle)c.value=list.find(([i])=>traces[i].id===2)[0];
  if(g.value==="床・水中" && (sliding || focusVehicle))c.value=list.find(([i])=>traces[i].id===(focusVehicle?13:15))[0];
- if(g.value==="同時多点接触")c.value=list.find(([i])=>traces[i].id===43)[0];
+ if(g.value==="同時多点接触")c.value=list.find(([i])=>traces[i].id===(focusFour?42:43))[0];
  refresh();
- m.value=({"連成・拘束":focusStack?"contacts":"pz","同時多点接触":"contacts","車両":focusVehicle?"positionError":"pz","床・水中":focusVehicle?"positionError":sliding?"contacts":"pz","スライダー":"px","AdvBallsocket":"wz"})[g.value] || "pz";
+ m.value=({"連成・拘束":focusStack?"contacts":"pz","同時多点接触":focusFour?"positionError":"contacts","車両":focusVehicle?"positionError":"pz","床・水中":focusVehicle?"positionError":sliding?"contacts":"pz","スライダー":"px","AdvBallsocket":"wz"})[g.value] || "pz";
  draw()
 }
 function plotCenters(idx,limit,overlay){
@@ -333,7 +334,9 @@ chart.onpointerdown=e=>{slider.value=Math.round(1+(Number(slider.max)-1)*(e.offs
 const sliding=traces.some(t=>t.file==="world-swift.csv" && t.rows[0].contacts?.length===3);
 const focusStack=__FOCUS_STACK__;
 const focusVehicle=__FOCUS_VEHICLE__;
-if(focusVehicle)g.value="車両";
+const focusFour=__FOCUS_FOUR_WAY__;
+if(focusFour){g.value="同時多点接触";el("early").checked=false}
+else if(focusVehicle)g.value="車両";
 else if(focusStack)g.value="連成・拘束";
 else if(sliding)g.value="床・水中";
 window.addEventListener("resize",draw);category();
@@ -349,6 +352,7 @@ if __name__ == "__main__":
     parser.add_argument("--baseline-sliding",type=Path,help="Previous world, systems and optional vehicle CSV directory")
     focus = parser.add_mutually_exclusive_group()
     focus.add_argument("--focus-vehicle",action="store_true",help="Open the steering position error plot first")
+    focus.add_argument("--focus-four-way",action="store_true",help="Open the full four-way position error plot first")
     focus.add_argument("--focus-stack",action="store_true",help="Open the three-body stack contact trace first")
     args = parser.parse_args()
-    render(args.folder,args.baseline_edges,args.baseline_impacts,args.sounds,args.baseline_sliding,args.focus_stack,args.focus_vehicle)
+    render(args.folder,args.baseline_edges,args.baseline_impacts,args.sounds,args.baseline_sliding,args.focus_stack,args.focus_vehicle,args.focus_four_way)

@@ -28,6 +28,15 @@ final class GModMetalLuaRenderer {
     private var pipelines = [Int:MTLRenderPipelineState]()
     private var depthStates = [DepthKey:MTLDepthStencilState]()
     private var targets = [String:MTLTexture]()
+
+    // Do not allocate an uninitialized texture just because a VMT refers
+    // to a target. Lua's render pass owns its contents and resolution.
+    func colorTarget(named name: String) -> MTLTexture? {
+        let key = "c:" + name
+        return targets[key] ?? targets.first {
+            $0.key.caseInsensitiveCompare(key) == .orderedSame
+        }?.value
+    }
     private var touched = Set<String>()
     private var white: MTLTexture?
     private var copyPipeline, depthPipeline: MTLComputePipelineState?

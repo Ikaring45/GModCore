@@ -953,7 +953,18 @@ final class SourceSwiftIVPTests: XCTestCase {
                                      V(16.62051,0.53237,48.01437),V(-0.41991,-16.36955,48.02208),
                                      V(0.21902,16.05171,47.98235)]
                         XCTAssertLessThan((p-first[k]).length,0.005)
-                    case (4,3,60):
+                        // Native coupled.cpp: the first PSI includes
+                        // both a point/point walk and a PF to KK transition.
+                        let spin = [V(95.265465,888.657410,-346.042450),V(-308.735687,-242.444199,-51.701897),
+                                    V(988.898743,-79.704933,863.535278),V(255.807144,-136.612213,-132.393951),
+                                    V(-381.563293,-19.766870,-3.773369)]
+                        XCTAssertLessThan((w-spin[k]).length,0.1)
+                    case (4,_,60):
+                        let end = [V(-209.860413,-19.125595,39.004208),V(0.244215,-67.653465,51.041092),
+                                   V(285.248291,254.519440,55.777389),V(-181.157379,-178.137634,60.401962),
+                                   V(105.525375,10.401425,33.775337)]
+                        XCTAssertLessThan((p-end[k]).length,0.01)
+                        guard k == 3 else { break }
                         // Native coupled.cpp case 43. Choosing the face over
                         // the tied edge at the first PSI drifts by 2.23 inches.
                         XCTAssertLessThan((p-V(-181.15738,-178.13763,60.40196)).length,0.1)

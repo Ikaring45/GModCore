@@ -115,6 +115,7 @@ for name in ("WorldWaterUniforms", "WorldTerrainUniforms"):
 # pipelines. Compare the nested UV block too, including the shadow pass.
 studio_sizes = {}
 for host_file, host_name, gpu_name, expected in [
+    ("GModMetalStudioRefractionPass.swift", "GModMetalStudioRefractionPass", "PADStudioRefraction", 176),
     ("GModMetalSourceShadow.swift", "Coordinates", "PADStudioCoordinates", 64),
     ("GModMetalSourceShadow.swift", "Parameters", "PADStudioParameters", 288),
     ("GModMetalDynamicEntityScene.swift", "GModMetalDynamicEntityVertex", "DynamicEntityVertex", 48),
@@ -150,6 +151,8 @@ expected_functions = {
     "worldVertexMain",
     "padStudioVertexMain",
     "padStudioFragmentMain",
+    "padStudioRefractVertexMain",
+    "padStudioRefractFragmentMain",
     "padSandboxVertex",
     "padToolVertex",
     "padLuaVertex",

@@ -176,6 +176,7 @@ extension GModStudioModelRepository {
         }
         var materials: [SourceStudioRig.Material] = []
         var bindings: [SourceStudioMaterialBindings] = []
+        var projections = SourceStudioRig.ProjectionLoader()
         for range in render.drawRanges {
             var material: SourceStudioMaterialBindings?
             for candidate in range.material.vmtCandidates {
@@ -185,8 +186,14 @@ extension GModStudioModelRepository {
                 }
             }
             guard let m = material else { throw SourceStudioRig.Failure.missing(range.material.textureName) }
-            guard let base = m.base else { throw SourceStudioRig.Failure.missing("$basetexture") }
             bindings.append(m)
+            if SourceStudioRig.Projection.supports(m) {
+                let probe = cube(m)
+                materials.append(try projections.material(m, firstIndex:range.firstIndex, count:range.indexCount,
+                    using:resolver, environmentProbe:probe, remaining:&remaining))
+                continue
+            }
+            guard let base = m.base else { throw SourceStudioRig.Failure.missing("$basetexture") }
             let albedo = try texture(base,frame:m.textureFrame("$frame"))
             func optionalMap(_ path: String?, _ variable: String? = nil) throws -> SourceVTFDecodedImage? {
                 guard let path else { return nil }

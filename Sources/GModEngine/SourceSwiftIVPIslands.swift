@@ -686,7 +686,7 @@ extension SourceSwiftDynamics {
         guard !ids.isEmpty else { return }
         var cores = [ImpactCore()], previous = [ImpactCore()]
         var centers = [V.zero], radii: [Float] = [0]
-        var geometry: [[Ledge]] = [[]], vertices: [[V]] = [[]]
+        var geometry: [[Ledge]] = [[]], vertices: [[FloorVertex]] = [[]]
         var inertia = [V.zero], contacts = [Support]()
         var pairs = [(Int,Int,SourcePhysicsContactMaterialCoefficients)]()
         for id in ids {
@@ -699,11 +699,7 @@ extension SourceSwiftDynamics {
             let shapes = b.creation.shape.parts.map { Ledge($0,pivot:b.massProperties.massCenterLocal,coupled:true) }
             geometry.append(shapes)
             radii.append(shapes.map { $0.radius }.max() ?? 0)
-            vertices.append(shapes.flatMap { $0.points }.sorted {
-                if $0.z != $1.z { return $0.z > $1.z }
-                if $0.y != $1.y { return $0.y > $1.y }
-                return $0.x > $1.x
-            })
+            vertices.append(Self.floorVertices(shapes.map { $0.points }))
             for anchor in initial.ivpAnchors {
                 let point = p.center+p.q.rotate(anchor.arm)
                 let gap = point.dot(anchor.normal)-anchor.distance
@@ -917,8 +913,8 @@ extension SourceSwiftDynamics {
                 let active = contacts.compactMap { $0.j == j ? $0.floor : nil }
                 var hit = Self.nextEvent(paths[j],vertices:vertices[j],patches:patches,active:active,afterImpact:pass > 0)
                 if pass != 0, let anchor = active.first, let patch = patches.first(where:anchor.matches),
-                   let hull = geometry[j].first(where:{ $0.points.contains(anchor.arm) }),
-                   let next = Self.nextSupport(paths[j],anchor,patch,hull,cores[j],dt,active:active),
+                   geometry[j].indices.contains(anchor.child),
+                   let next = Self.nextSupport(paths[j],anchor,patch,geometry[j][anchor.child],cores[j],dt,active:active),
                    next.time < (hit?.time ?? 1) { hit = next }
                 if let hit, hit.time < (event?.fraction ?? 1) {
                     let mat = try coefficients(nil,id,hit.anchor.surface)
@@ -990,7 +986,7 @@ extension SourceSwiftDynamics {
             }
             var hit = event.hit
             if let k = contacts.firstIndex(where:{
-                $0.i == hit.i && $0.j == hit.j && $0.floor?.arm == hit.floor?.arm &&
+                $0.i == hit.i && $0.j == hit.j && Anchor.sameFeature($0.floor,hit.floor) &&
                 $0.pair?.owner == hit.pair?.owner &&
                 $0.pair?.edge == hit.pair?.edge &&
                 (hit.pair?.edge != nil || (($0.pair?.local ?? .zero)-(hit.pair?.local ?? .zero)).lengthSquared < 1e-6) &&

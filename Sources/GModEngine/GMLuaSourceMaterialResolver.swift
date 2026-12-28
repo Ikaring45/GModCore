@@ -786,6 +786,12 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
     }
 
     /// Use the same bounded VMT loader and Patch include policy as Water.
+    /// Refract/Core's fallback DuDv image uses signed UV88, with the same
+    /// frame selection, mip order and allocation checks as Water.
+    public func resolveStudioDuDvTexture(named name: String, frame: Int = 0) throws -> GMLuaResolvedSourceTexture? {
+        try resolveSourceTexture(named:name, mipPolicy:.authoredChain, semantic:.waterDuDv, frame:frame)
+    }
+
     /// VBSP emits a material patch per probe. Read its actual replacement so
     /// merged base textures never substitute the viewer's nearest cubemap.
     public func worldProbePath(named name: String) throws -> String? {
@@ -933,7 +939,7 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
               let path = try Self.normalizedMaterialPath(name),
               let doc = try loadVMTDocument(logicalPath: path),
               doc.shader.caseInsensitiveCompare("Refract") == .orderedSame,
-              let blur = Int(exactly: try doc.number(named: "$bluramount") ?? 1),
+              let blur = Int(exactly: try doc.number(named: "$bluramount") ?? 0),
               blur >= 0 else { return nil }
         let amount = try doc.number(named: "$refractamount") ?? 2
         guard Float(amount).isFinite else { return nil }

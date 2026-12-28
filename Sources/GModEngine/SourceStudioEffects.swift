@@ -113,7 +113,7 @@ public struct SourceStudioEffects: Sendable, Equatable {
 /// CPU-skinned viewmodels and rigid props. Resolve the VMT Patch before
 /// inspecting flags so inherited maps participate in the same combinations.
 public struct SourceStudioMaterialBindings: Sendable {
-    private let document: SourceVMTDocument
+    let document: SourceVMTDocument
     private let flags: [String: String]
     public let detailFrameVariable: String
     /// Literal VTF, distinct from the runtime env_cubemap lookup.

@@ -392,7 +392,7 @@ extension SourceSwiftDynamics {
     // same pair reaches real_coll_dist. Search each incident edge in the
     // moving local frame, then resample the global separating features.
     private static func sectorEvent(_ a: Ledge, _ b: Ledge, _ fa: Trajectory, _ fb: Trajectory,
-                                    _ initial: PairFeature, upper: Float) -> (Float,PairFeature)? {
+                                    _ initial: PairFeature, dt: Float, upper: Float) -> (Float,PairFeature)? {
         let n = initial.n
         let originA = initial.point - (initial.owner == 1 ? n*initial.gap : .zero)
         let originB = originA + n*initial.gap
@@ -404,6 +404,16 @@ extension SourceSwiftDynamics {
         let diameter = 2 * max(a.radius,b.radius)
         guard diameter > 0 else { return nil }
         let scale = tolerance * tolerance * inch / diameter
+        // Keep the rotational displacement separate from the starting
+        // vertex. Subtracting two rotated world points loses the small
+        // sector change at the far end of a nearly parallel edge.
+        let base = (fa.center-fb.center)+(pa-pb)
+        func offset(_ q: Q, _ v: V) -> V {
+            let u = V(q.x,q.y,q.z)
+            let z = cross(u,v) * 2
+            return z * q.w + cross(u,z)
+        }
+        var leftFirstEdge = false
         var end = upper
         var changed = false
         func visit(_ edge: V, _ first: Bool) {
@@ -412,15 +422,24 @@ extension SourceSwiftDynamics {
             let threshold = -scale * edge.length
             func projection(_ t: Float) -> Float {
                 let qa = fa.orientation(t), qb = fb.orientation(t)
-                let delta = (fa.center-fb.center) + (fa.delta-fb.delta)*t + (qa.rotate(pa)-qb.rotate(pb))
+                let delta = base + ((fa.delta-fb.delta)*t + (offset(qa,pa)-offset(qb,pb)))
                 return first ? delta.dot(qa.rotate(direction)) : -delta.dot(qb.rotate(direction))
             }
-            guard projection(0) > threshold, projection(end) <= threshold else { return }
+            // IVP_3D_Solver::calc_nullstelle brackets the projection
+            // using a secant and biases every fourth step to the midpoint.
+            var low = projection(0), high = projection(end)
+            guard low > threshold, high <= threshold else { return }
             var left: Float = 0
-            for _ in 0..<17 {
-                let m = (left+end)*0.5
-                if projection(m) > threshold { left = m } else { end = m }
+            for step in 0..<64 {
+                let ratio = (low-threshold)/(low-high)
+                let fraction: Float = step % 4 == 3 ? 0.375 + 0.25*ratio : ratio
+                let m = left+(end-left)*fraction
+                guard m > left && m < end else { break }
+                let value = projection(m)
+                if abs(value - threshold)*inch < 1e-8 { end = m; break }
+                if value > threshold { left = m; low = value } else { end = m; high = value }
             }
+            leftFirstEdge = first
             changed = true
         }
         for axis in a.adjacency[i] { visit(axis,true) }
@@ -431,8 +450,22 @@ extension SourceSwiftDynamics {
         let speed = fa.delta.length + fb.delta.length + a.deviation * fa.angle + b.deviation * fb.angle
         guard speed > 0 else { return nil }
         let extra = 0.1 * max(0,switched.gap - tolerance * 0.1) / speed
-        let t = min(upper,end + extra + 1e-7)
-        let next = feature(a,b,fa,fb,time:t,reach:tolerance+0.001)
+        let t = min(upper,end + extra + dt/fa.duration*1e-7)
+        var next = feature(a,b,fa,fb,time:t,reach:tolerance+0.001)
+        // p_minimize_PP follows adjacent vertices. When both ends walk
+        // to new vertices the second endpoint reached is the first
+        // synapse of the new PP pair. A PK or PF retains its own witness.
+        if a.coupled && next.edge == nil && leftFirstEdge != (next.owner == 1) {
+            let first = next.point - (next.owner == 0 ? .zero : next.n * next.gap)
+            let second = first + next.n * next.gap
+            let va = fa.orientation(t).inverse.rotate(first-(fa.center+fa.delta*t))
+            let vb = fb.orientation(t).inverse.rotate(second-(fb.center+fb.delta*t))
+            if a.adjacency[i].contains(where:{ (pa+$0-va).lengthSquared < 1e-10 }) &&
+                b.adjacency[k].contains(where:{ (pb+$0-vb).lengthSquared < 1e-10 }) {
+                let onB = leftFirstEdge
+                next = PairFeature(time:t,n:next.n,gap:next.gap,point:onB ? second : first,owner:onB ? 1 : 0)
+            }
+        }
         return next.gap <= tolerance ? (t,next) : nil
     }
 
@@ -480,7 +513,14 @@ extension SourceSwiftDynamics {
         let gap = switched.gap-tolerance*0.1
         let time = end + 0.1*max(0,gap)/speed + dt/fa.duration*(gap > 0 ? 1e-7 : 1e-5)
         guard time < 1 else { return nil }
-        let next = feature(a,b,fa,fb,time:time,reach:tolerance+0.001)
+        var next = feature(a,b,fa,fb,time:time,reach:tolerance+0.001)
+        // p_minimize_Leave_PF promotes the incident vertex's edge to
+        // K. Preserve that side on an edge/edge tie for both impulses.
+        if var edge = next.edge, edge.u != .zero, edge.v != .zero {
+            edge.incidentB = initial.owner == 1
+            let p = next.point + next.n * (Float(initial.owner-next.owner) * next.gap)
+            next = PairFeature(time:time,n:next.n,gap:next.gap,point:p,owner:initial.owner,edge:edge)
+        }
         return next.gap < switched.gap ? (time,next) : nil
     }
 
@@ -695,7 +735,7 @@ extension SourceSwiftDynamics {
             if point.gap <= target + 0.000002 {
                 if t == 0 { return a.coupled ? transition : nil }
                 if t*fa.duration < 1e-6, let queued = requeue(startGap) { return queued }
-                if let initial, let earlier = sectorEvent(a,b,fa,fb,initial,upper:t) { return earlier }
+                if let initial, let earlier = sectorEvent(a,b,fa,fb,initial,dt:dt,upper:t) { return earlier }
                 if reschedule && a.coupled && startGap > tolerance,
                    let next = scheduledEdge(a,b,fa,fb,hit:point) { return next }
                 return (t,point)

@@ -36,6 +36,9 @@ enum MetalPipelineSmoke {
                 result.position = float4(id == 1u ? 3.0f : -1.0f,
                                          id == 2u ? 3.0f : -1.0f, 0.5f, 1.0f);
                 result.worldPosition = ray.xyz;
+                result.normal = float3(0,1,0);
+                result.studioTangent = float3(1,0,0);
+                result.studioBinormal = float3(0,0,-1);
                 result.uv = float2(0.5f);
                 return result;
             }
@@ -78,7 +81,15 @@ enum MetalPipelineSmoke {
                 in: library
             )
             let firstPersonVertex = try function(named: "firstPersonViewModelVertexMain", in: library)
+            let refraction = try function(named:"padStudioRefractFragmentMain",in:library)
+            try makePipeline(device:device,vertex:dynamicEntityVertex,fragment:refraction,
+                             blendMode:.straightAlpha,colorPixelFormat:.rgba16Float)
+            try makePipeline(device:device,vertex:firstPersonVertex,fragment:refraction,blendMode:.none)
+            try checkStudioRefraction(device:device,queue:commandQueue,library:library)
             let firstPersonFragment = try function(named: "firstPersonViewModelTexturedFragmentMain", in: library)
+            let rigProjection = try function(named:"padStudioRefractVertexMain",in:library)
+            try makePipeline(device:device,vertex:rigProjection,fragment:refraction,
+                             blendMode:.straightAlpha,colorPixelFormat:.rgba16Float)
             let rigVertex = try function(named: "padStudioVertexMain", in: library)
             let rigFragment = try function(named: "padStudioFragmentMain", in: library)
             for blend in [BlendMode.none, .straightAlpha, .straightAdditive] {
@@ -505,6 +516,115 @@ enum MetalPipelineSmoke {
         print("World layers, bump weights and cheap water GPU math passed")
     }
 
+    /// Sample the production Refract/Core/Rift fragment against known linear
+    /// inputs. No BSP, game assets or display transfer function are involved.
+    private static func checkStudioRefraction(device: MTLDevice, queue: MTLCommandQueue,
+                                              library: MTLLibrary) throws {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = try function(named:"probeSkyVertex",in:library)
+        descriptor.fragmentFunction = try function(named:"padStudioRefractFragmentMain",in:library)
+        descriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
+        let pipeline = try device.makeRenderPipelineState(descriptor:descriptor)
+        descriptor.vertexFunction = try function(named:"padStudioRefractVertexMain",in:library)
+        let skinnedPipeline = try device.makeRenderPipelineState(descriptor:descriptor)
+        let storage: MTLStorageMode = device.hasUnifiedMemory ? .shared : .managed
+        func image(_ rgba: [UInt8], width: Int = 1, cube: Bool = false) throws -> MTLTexture {
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat:.rgba8Unorm,width:width,height:1,mipmapped:false)
+            if cube { d.textureType = .typeCube }
+            d.storageMode = storage
+            d.usage = .shaderRead
+            guard let t = device.makeTexture(descriptor:d) else { throw SmokeError.studioRefraction }
+            rgba.withUnsafeBytes { src in
+                for i in 0..<(cube ? 6 : 1) {
+                    t.replace(region:MTLRegionMake2D(0,0,width,1),mipmapLevel:0,slice:i,
+                              withBytes:src.baseAddress!,bytesPerRow:width*4,bytesPerImage:width*4)
+                }
+            }
+            return t
+        }
+        var stripe = [UInt8]()
+        for i in 0..<16 { stripe += [UInt8(i * 16),0,0,255] }
+        let scene = try image(stripe,width:16)
+        let normal = try image([255,128,0,255]), tint = try image([64,128,128,255])
+        let halfNormal = try image([255,128,0,128])
+        let cube = try image([64,128,0,255],cube:true)
+        let color = try image([210,10,20,255])
+        let targetDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat:.rgba8Unorm,width:16,height:1,mipmapped:false)
+        targetDesc.storageMode = storage
+        targetDesc.usage = .renderTarget
+        guard let target = device.makeTexture(descriptor:targetDesc) else { throw SmokeError.studioRefraction }
+        func sample(_ mode: Float, _ maps: Float, blur: Float = 0, skinned: Bool = false,
+                    cutoff: Float = 0) throws -> Int {
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = target
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].storeAction = .store
+            guard let buffer = queue.makeCommandBuffer(), let encoder = buffer.makeRenderCommandEncoder(descriptor:pass)
+            else { throw SmokeError.studioRefraction }
+            encoder.setRenderPipelineState(skinned ? skinnedPipeline : pipeline)
+            var world = [SIMD4<Float>](repeating:.zero,count:16)
+            if skinned {
+                // Joint translations of -2 and -6 must average to -4. The test pixel
+                // is outside both unblended triangles and inside their weighted pose.
+                typealias V = SIMD4<Float>
+                var vertices = [V]()
+                for p in [V(-0.5,5,-1,1),V(-0.5,1,-1,1),V(-0.5,5,3,1)] {
+                    vertices += [p,V(0,0,1,0),V(0,-1,0,1),V(0.5,0.5,0,0),
+                                 V(0,Float(bitPattern:1),0,0),V(0.5,0.5,0,0)]
+                }
+                let bones = [V(1,0,0,0),V(0,1,0,-2),V(0,0,1,0),
+                             V(1,0,0,0),V(0,1,0,-6),V(0,0,1,0)]
+                for i in 0..<4 { world[i][i] = 1 }
+                vertices.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!,length:$0.count,index:0) }
+                world.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!,length:$0.count,index:1) }
+                bones.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!,length:$0.count,index:2) }
+            } else {
+                var point = SIMD4<Float>(-12139,5385,-2688,1)
+                encoder.setVertexBytes(&point,length:16,index:0)
+            }
+            world.withUnsafeBytes { encoder.setFragmentBytes($0.baseAddress!,length:$0.count,index:1) }
+            let env: Float = mode == 3 ? 1 : 0
+            let fx: [SIMD4<Float>] = [
+                .init(1,1,1,0.125),.init(env,env,env,0),.init(-12139,5600,-2688,1),.zero,
+                .init(1,0,0,0),.init(0,1,0,0),.init(1,0,0,cutoff),.init(0,1,0,0),
+                .init(1/16,1,0,0),.init(repeating:1),.init(mode,maps,0,blur)
+            ]
+            fx.withUnsafeBytes { encoder.setFragmentBytes($0.baseAddress!,length:$0.count,index:4) }
+            let inputs: [MTLTexture] = [scene,cutoff > 0 ? halfNormal : normal,normal,normal,cube,tint,tint,color]
+            for (index,t) in inputs.enumerated() { encoder.setFragmentTexture(t,index:index) }
+            encoder.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:3)
+            encoder.endEncoding()
+            if storage == .managed {
+                guard let sync = buffer.makeBlitCommandEncoder() else { throw SmokeError.studioRefraction }
+                sync.synchronize(resource:target)
+                sync.endEncoding()
+            }
+            buffer.commit()
+            buffer.waitUntilCompleted()
+            guard buffer.status == .completed else { throw SmokeError.studioRefraction }
+            var bytes = [UInt8](repeating:0,count:64)
+            bytes.withUnsafeMutableBytes {
+                target.getBytes($0.baseAddress!,bytesPerRow:64,from:MTLRegionMake2D(0,0,16,1),mipmapLevel:0)
+            }
+            return Int(bytes[32])
+        }
+        let tests: [(Float,Float,Float,Int)] = [
+            (0,0,0,128), (0,2,0,160), (0,6,0,151), (0,34,1,80),
+            (1,34,0,160), (2,194,0,210), (3,2,0,64), (4,32,0,32)
+        ]
+        for (mode,maps,blur,expected) in tests {
+            let red = try sample(mode,maps,blur:blur)
+            guard abs(red-expected) <= 2 else { throw SmokeError.studioRefraction }
+        }
+        let skinnedRed = try sample(0,2,skinned:true)
+        let clipped = try sample(0,2,cutoff:0.75)
+        let retained = try sample(0,2,cutoff:0.25)
+        guard abs(skinnedRed-160) <= 2, clipped == 0, abs(retained-144) <= 2 else {
+            throw SmokeError.studioRefraction
+        }
+        print("Studio Refract, Core and Rift fragment and skinned readback passed")
+    }
+
     private static func checkWaterPixels(
         device: MTLDevice, queue: MTLCommandQueue, library: MTLLibrary
     ) throws {
@@ -615,6 +735,7 @@ enum MetalPipelineSmoke {
     private enum SmokeError: Error, CustomStringConvertible {
         case skyPixels
         case waterPixels
+        case studioRefraction
         case worldMath
         case invalidArguments
         case commandQueueCreationFailed
@@ -625,6 +746,7 @@ enum MetalPipelineSmoke {
             switch self {
             case .skyPixels: return "Sky GPU readback failed"
             case .worldMath: return "World shader math readback failed"
+            case .studioRefraction: return "Studio Refract/Core/Rift GPU readback failed"
             case .waterPixels: return "Refract GPU readback failed"
             case .invalidArguments:
                 return "expected the extracted Metal source path"

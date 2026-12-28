@@ -18,7 +18,47 @@ public final class SourceStudioRig: Sendable, Equatable {
         }
     }
 
+    public struct Projection: Sendable {
+        public let document: SourceVMTDocument
+        public let signedDuDv: Bool
+        public let images: [Int:SourceVTFDecodedImage]
+        public let animations: [Int:AnimatedTexture]
+
+        public static func supports(_ shader: SourceStudioMaterialBindings) -> Bool {
+            switch shader.document.shader.lowercased() {
+            case "refract", "refract_dx9", "core", "core_dx9", "rift_dx6", "rift_dx8": return true
+            default: return false
+            }
+        }
+
+        // The slots match the Studio Metal projection pass. Keep the VMT
+        // variable paired to its frame variable for both static and proxy reads.
+        fileprivate static func samplers(_ doc: SourceVMTDocument) -> [(Int,String,String)] {
+            var maps = [(Int,String,String)]()
+            func add(_ slot: Int, _ key: String, _ frame: String) {
+                guard let raw = try? doc.string(named:key) else { return }
+                let path = raw.trimmingCharacters(in:.whitespacesAndNewlines)
+                if !path.isEmpty && path != "0" { maps.append((slot,path,frame)) }
+            }
+            add(1,"$normalmap","$bumpframe")
+            let shader = doc.shader.lowercased()
+            if shader.hasPrefix("rift_") {
+                add(5,"$texture2","$frame2")
+            } else if shader.hasPrefix("core") {
+                add(6,"$flowmap","$flowmapframe")
+                add(7,"$corecolortexture","$corecolortextureframe")
+            } else {
+                add(2,"$normalmap2","$bumpframe2")
+                add(5,"$refracttinttexture","$refracttinttextureframe")
+            }
+            add(3,"$dudvmap","$dudvframe")
+            if !maps.contains(where:{ $0.0 == 3 }) { add(3,"$normalmap","$bumpframe") }
+            return maps
+        }
+    }
+
     public struct Material: Sendable {
+        public var projection: Projection?
         public fileprivate(set) var animations: [AnimatedTexture.Slot:AnimatedTexture] = [:]
         public let effects: SourceStudioEffects
         public let firstIndex, count: Int
@@ -37,7 +77,9 @@ public final class SourceStudioRig: Sendable, Equatable {
                     power: Float, fresnel: SourceVector3, translucent: Bool, halfLambert: Bool,
                     tint: SourceVector3, environmentTint: SourceVector3, environmentMask: SourceVTFDecodedImage?,
                     environmentNormalAlpha: Bool, baseAlphaPhong: Bool, rimMask: Bool, rimPower: Float, rimBoost: Float,
-                    effects: SourceStudioEffects = .init(), environmentSphere: SourceVTFDecodedImage? = nil) {
+                    effects: SourceStudioEffects = .init(), environmentSphere: SourceVTFDecodedImage? = nil,
+                    projection: Projection? = nil) {
+            self.projection = projection
             self.environmentSphere = environmentSphere
             self.effects = effects
             self.firstIndex = firstIndex
@@ -72,33 +114,46 @@ public final class SourceStudioRig: Sendable, Equatable {
         var framesByPath = [String:[SourceVTFDecodedImage]]()
         for (index, shader) in bindings.enumerated() {
             let m = materials[index]
-            func bind(_ slot: AnimatedTexture.Slot, _ variable: String,
-                      _ path: String?, _ image: SourceVTFDecodedImage?) {
+            func sequence(_ variable: String, _ path: String?, _ image: SourceVTFDecodedImage?,
+                          duDv: Bool = false) -> AnimatedTexture? {
                 guard let path, let image, let proxy = shader.animation(for: variable),
-                      path.caseInsensitiveCompare(proxy.textureName) == .orderedSame else { return }
-                let key = path.replacingOccurrences(of:"\\",with:"/").lowercased()
+                      path.caseInsensitiveCompare(proxy.textureName) == .orderedSame else { return nil }
+                let key = (duDv ? "dudv:" : "rgba:") + path.replacingOccurrences(of:"\\",with:"/").lowercased()
                 if framesByPath[key] == nil {
                     let available = min(remaining, 32 * 1_024 * 1_024)
                     guard available > 0,
                           let decoded = try? resolver.animatedTextureFrames(
-                              named: path, mipPolicy: .mipZeroOnly,
+                              named: path, mipPolicy: .mipZeroOnly, waterDuDv: duDv,
                               maximumBytes: available + image.rgbaBytes.count),
                           decoded.count > 1, decoded.allSatisfy({
                               $0.width == image.width && $0.height == image.height &&
                               $0.flags?.contains(.renderTarget) != true && $0.mipImages.count == 1
-                          }) else { return }
+                          }) else { return nil }
                     var frames = decoded.map { $0.mipImages[0] }
                     let authored = shader.textureFrame(variable)
                     let retained = frames.indices.contains(authored) ? authored : 0
-                    guard frames[retained] == image else { return }
+                    guard frames[retained] == image else { return nil }
                     frames[retained] = image
                     remaining -= image.rgbaBytes.count * (frames.count - 1)
                     framesByPath[key] = frames
                 }
-                guard let frames = framesByPath[key] else { return }
-                materials[index].animations[slot] = .init(proxy:proxy, images:frames)
+                guard let frames = framesByPath[key] else { return nil }
+                return .init(proxy:proxy, images:frames)
+            }
+            func bind(_ slot: AnimatedTexture.Slot, _ variable: String,
+                      _ path: String?, _ image: SourceVTFDecodedImage?) {
+                if let value = sequence(variable,path,image) { materials[index].animations[slot] = value }
             }
             bind(.base, "$frame", shader.base, m.base)
+            if let projection = m.projection {
+                var animations = [Int:AnimatedTexture]()
+                for (slot,path,frame) in Projection.samplers(projection.document) {
+                    animations[slot] = sequence(frame,path,projection.images[slot],duDv:slot == 3)
+                }
+                materials[index].projection = .init(document:projection.document, signedDuDv:projection.signedDuDv,
+                                                    images:projection.images, animations:animations)
+                continue
+            }
             bind(.normal, "$bumpframe", shader.bump, m.bump)
             if let sphere = m.environmentSphere {
                 bind(.environmentMask, "$envmapframe", shader.authoredEnvironment, sphere)
@@ -222,5 +277,84 @@ extension SourceStudioMatrix3x4 {
     var inverseRigid: Self {
         .init(m00,m10,m20,-(m00*m03+m10*m13+m20*m23), m01,m11,m21,-(m01*m03+m11*m13+m21*m23),
               m02,m12,m22,-(m02*m03+m12*m13+m22*m23))
+    }
+}
+
+extension SourceStudioRig {
+    /// Scoped to one rig. Required base maps share the rig budget with
+    /// optional projection samplers and the later animated-texture pass.
+    public struct ProjectionLoader {
+        private struct Map {
+            let image: SourceVTFDecodedImage
+            let flags: SourceVTFTextureFlags
+            let signed: Bool
+        }
+        private var retained = [String:Map]()
+
+        public init() {}
+
+        private mutating func load(_ path: String, frame: Int, duDv: Bool,
+                                   resolver: GMLuaSourceMaterialResolver, remaining: inout Int) -> Map? {
+            let name = path.lowercased().replacingOccurrences(of:"\\",with:"/")
+            let key = "\(duDv):\(frame):\(name)"
+            if let prior = retained[key] { return prior }
+            guard remaining >= 4 else { return nil }
+            let source = duDv ? try? resolver.resolveStudioDuDvTexture(named:name,frame:frame)
+                              : try? resolver.resolveTexture(named:name,frame:frame)
+            guard let source, let image = source.mipImages.first,
+                  image.width <= 4096, image.height <= 4096, image.rgbaBytes.count <= remaining,
+                  let flags = source.flags, flags.intersection([.environmentMap,.renderTarget]).isEmpty
+            else { return nil }
+            remaining -= image.rgbaBytes.count
+            let map = Map(image:image, flags:flags, signed:source.imageFormat == .uv88)
+            retained[key] = map
+            return map
+        }
+
+        public mutating func material(_ shader: SourceStudioMaterialBindings, firstIndex: Int, count: Int,
+                                      using resolver: GMLuaSourceMaterialResolver,
+                                      environmentProbe: SourceStudioCube? = nil, remaining: inout Int) throws -> Material {
+            let doc = shader.document
+            guard Projection.supports(shader) else { throw Failure.unsupported(doc.shader) }
+            let base: Map
+            if let path = shader.base, !path.lowercased().hasPrefix("_rt_") {
+                guard let map = load(path,frame:shader.textureFrame("$frame"),duDv:false,
+                                     resolver:resolver,remaining:&remaining) else { throw Failure.missing(path) }
+                base = map
+            } else if let placeholder = retained["scene"] {
+                base = placeholder
+            } else {
+                guard remaining >= 4 else { throw Failure.unsupported(doc.shader) }
+                base = Map(image:.init(width:1,height:1,rgbaBytes:Data([0,0,0,255])),flags:[],signed:false)
+                retained["scene"] = base
+                remaining -= 4
+            }
+            var maps = [Int:Map]()
+            for (slot,path,variable) in Projection.samplers(doc) {
+                if slot == 3 && variable == "$bumpframe" && maps[1] != nil { continue }
+                maps[slot] = load(path,frame:shader.textureFrame(variable),duDv:slot == 3,
+                                  resolver:resolver,remaining:&remaining)
+            }
+            let projection = Projection(document:doc,signedDuDv:maps[3]?.signed == true,
+                                        images:maps.mapValues(\.image),animations:[:])
+            let env = shader.authoredEnvironment != nil && environmentProbe == nil
+                ? SourceVector3.zero : shader.environmentTint
+            func linear(_ x: Float) -> Float { x > 1 ? x : pow(max(0,x),2.2) }
+            func alpha(_ slot: Int) -> Bool {
+                guard let flags = maps[slot]?.flags else { return false }
+                return !flags.intersection([.oneBitAlpha,.eightBitAlpha]).isEmpty
+            }
+            let kind = doc.shader.lowercased()
+            let masked = !kind.hasPrefix("core") && ((try? doc.vector(named:"$masked"))?.first ?? 0) != 0
+            let translucent = shader.translucent || masked || (kind.hasPrefix("rift_") && alpha(5))
+                || (env == .zero && alpha(1))
+            return Material(firstIndex:firstIndex, count:count, base:base.image, bump:nil, exponent:nil,
+                boost:shader.boost, power:shader.power, fresnel:shader.fresnel, translucent:translucent,
+                halfLambert:shader.halfLambert, tint:shader.tint,
+                environmentTint:.init(linear(env.x),linear(env.y),linear(env.z)), environmentMask:nil,
+                environmentNormalAlpha:false, baseAlphaPhong:false, rimMask:false,
+                rimPower:shader.rimPower, rimBoost:shader.rimBoost,
+                effects:shader.effects(baseFlags:base.flags,environmentProbe:environmentProbe), projection:projection)
+        }
     }
 }

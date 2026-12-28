@@ -305,6 +305,243 @@ final class GModMetalStudioSurfaceTests: XCTestCase {
         XCTAssertEqual(params(1 << sphere.slot.rawValue).environment,.init(0,0,0,-1))
     }
 
+    func testRefractStudioInputsKeepIndependentFramesTransformsAndTint() throws {
+        let data: [String:Data] = [
+            "materials/models/glass.vmt": Data("""
+                Refract {
+                    "$normalmap" "models/n" "$normalmap2" "models/n2"
+                    "$refracttinttexture" "models/tint" "$bumpframe2" "1"
+                    "$refractamount" "-0.2" "$refracttint" "{255 128 0}" "$bluramount" "3"
+                    "$envmap" "env_cubemap" "$envmaptint" "[.5 1 .25]"
+                    "$envmapcontrast" ".4" "$envmapsaturation" "[.6 .6 .6]"
+                    "$bumptransform2" "center 0 0 scale 2 3 rotate 0 translate .25 .75"
+                    "$fadeoutonsilhouette" "1" "$nowritez" "1" "$forcealphawrite" "1"
+                    "Proxies" {
+                        \(proxy("$normalmap","$bumpframe",2))
+                        \(proxy("$refracttinttexture","$refracttinttextureframe",4))
+                        "TextureScroll" { "texturescrollvar" "$bumptransform" "texturescrollrate" "-.25" }
+                    }
+                }
+                """.utf8),
+            "materials/models/n.vtf": sequence([1,2,3]),
+            "materials/models/n2.vtf": sequence([10,20]),
+            "materials/models/tint.vtf": sequence([51,52,53])
+        ]
+        let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount:32)
+        let range = try resource(reader,candidate:"models/glass",budget:&budget).drawRanges[0]
+        let surface = try XCTUnwrap(range.studioSurface)
+        let effect = try XCTUnwrap(surface.refract)
+        XCTAssertTrue(effect.usesSceneColor)
+        XCTAssertNil(effect.renderTarget)
+        XCTAssertFalse(effect.isCore)
+        XCTAssertEqual(surface.maps.map(\.slot), [.normal,.exponent,.emission])
+        XCTAssertEqual(surface.maps.map(\.isSRGB), [false,false,true])
+        XCTAssertEqual(surface.maps.map { $0.bitmap.frame(at:0.5).premultipliedRGBA8[0] },[2,20,53])
+        XCTAssertEqual(effect.normalUV(at:1).row0, .init(1,0,0.75))
+        XCTAssertEqual(effect.secondaryUV(at:1).row1, .init(0,3,0.75))
+        XCTAssertEqual(effect.amount,-0.2)
+        XCTAssertEqual(effect.blur,1)
+        XCTAssertTrue(effect.fadeOutOnSilhouette)
+        XCTAssertTrue(effect.forceAlphaWrite)
+        XCTAssertFalse(effect.writeDepth)
+        XCTAssertEqual(effect.tint.y,pow(Float(128)/255,2.2),accuracy:0.00001)
+        XCTAssertEqual(surface.environmentTint.x,pow(Float(0.5),2.2),accuracy:0.00001)
+        XCTAssertEqual(effect.contrast,0.4)
+        XCTAssertEqual(effect.saturation,0.6)
+        let constants = GModMetalStudioRefractionPass(effect:effect,surface:surface,
+            resident:0x26,eye:.zero,time:0.5,width:512,height:256,foreground:true,
+            color:.init(repeating:1))
+        XCTAssertEqual(constants.options,SIMD4(0,38,1,1))
+        XCTAssertEqual(constants.viewport.z,1)
+        XCTAssertEqual(constants.eyeSaturation.w,0.6)
+        XCTAssertEqual(constants.environmentContrast.w,0.4)
+        let skinned = GModMetalStudioRefractionPass(
+            effect:effect,effects:surface.effects,environment:.init(1,1,1),resident:0,
+            eye:.zero,time:0,width:1,height:1,foreground:false,color:.init(repeating:1))
+        XCTAssertEqual(skinned.environmentContrast,constants.environmentContrast)
+        XCTAssertEqual(skinned.environmentContrast.x,Float(pow(0.5,2.2)))
+        XCTAssertEqual(constants.primary0,SIMD4(effect.normalUV(at:0.5).row0,0))
+        XCTAssertEqual(constants.secondary1,SIMD4(effect.secondaryUV(at:0.5).row1,0))
+        XCTAssertEqual(range.blendMode(for:.opaque),.opaque)
+        XCTAssertEqual(budget.retainedByteCount,32)
+    }
+
+    func testStudioScreenAndNamedTexturesRetainSeparateResolutionRules() throws {
+        let data: [String:Data] = [
+            "materials/models/camera.vmt": Data(#"Refract { "$basetexture" "_rt_Camera" "$masked" 1 }"#.utf8),
+            "materials/models/authored.vmt": Data(#"Refract { "$basetexture" "models/screen" }"#.utf8),
+            "materials/models/missing.vmt": Data(#"Refract { "$basetexture" "models/absent" }"#.utf8),
+            "materials/models/regular.vmt": Data(#"UnlitGeneric { "$basetexture" "_rt_Camera" }"#.utf8),
+            "materials/models/screen.vtf": texture(120)
+        ]
+        let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount:8)
+        let camera = try resource(reader,candidate:"models/camera",budget:&budget).drawRanges[0]
+        let screen = try resource(reader,candidate:"models/authored",budget:&budget).drawRanges[0]
+        let target = try XCTUnwrap(camera.studioSurface?.refract)
+        XCTAssertEqual(target.renderTarget,"_rt_Camera")
+        XCTAssertTrue(target.usesSceneColor)
+        XCTAssertTrue(target.masked)
+        XCTAssertEqual(camera.blendMode(for:.opaque),.sourceAlpha)
+        let authored = try XCTUnwrap(screen.studioSurface?.refract)
+        XCTAssertFalse(authored.usesSceneColor)
+        XCTAssertNil(authored.renderTarget)
+        XCTAssertEqual(screen.materialResolution.bitmap?.premultipliedRGBA8[0],120)
+        XCTAssertEqual(try reader.resolveStudioMaterialCandidate(named:"models/missing"),.baseTextureMissing)
+        XCTAssertEqual(try reader.resolveStudioMaterialCandidate(named:"models/regular"),.baseTextureMissing)
+    }
+
+    func testRefractAlphaCutoffAndModulationAreIndependentOfSecondaryUV() throws {
+        for enabled in [false,true] {
+            let vmt = """
+                Refract {
+                    "$alphatest" 1 "$alphatestreference" "0.75"
+                    "$vertexcolormodulate" "\(enabled ? 1 : 0)"
+                    "$bumptransform2" "center 0 0 scale 3 2 rotate 0 translate .25 .75"
+                }
+                """
+            let source = Data(vmt.utf8)
+            let resolver = GModMetalSurfaceSourceMaterialResolver { $0 == "materials/models/cut.vmt" ? source : nil }
+            var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount:4)
+            let range = try resource(resolver,candidate:"models/cut",budget:&budget).drawRanges[0]
+            let surface = try XCTUnwrap(range.studioSurface)
+            let fx = try XCTUnwrap(surface.refract)
+            let tint = SIMD4<Float>(1,0.5,0.25,0.125)
+            let constants = GModMetalStudioRefractionPass(effect:fx,surface:surface,resident:0,
+                eye:.zero,time:0,width:640,height:480,foreground:false,color:tint)
+            XCTAssertEqual(constants.modulation,enabled ? tint : .init(repeating:1))
+            XCTAssertEqual(constants.secondary0,.init(3,0,0.25,0.75))
+        }
+    }
+
+    func testStudioDuDvUsesUV88FilteringBiasAndOwnFrameIndex() throws {
+        var uv = texture(0)
+        uv[52] = 22
+        uv[24] = 2
+        uv.replaceSubrange(80..<84,with:[128,127,255,0])
+        let data: [String:Data] = [
+            "materials/models/fallback.vmt": Data("""
+                Refract {
+                    "$dudvmap" "models/flow"
+                    "Proxies" { \(proxy("$dudvmap","$dudvframe",2)) }
+                }
+                """.utf8),
+            "materials/models/flow.vtf": uv
+        ]
+        let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount:12)
+        let range = try resource(reader,candidate:"models/fallback",budget:&budget).drawRanges[0]
+        let surface = try XCTUnwrap(range.studioSurface)
+        let fx = try XCTUnwrap(surface.refract)
+        XCTAssertTrue(fx.usesSignedDuDv)
+        XCTAssertEqual(fx.blur,0)
+        XCTAssertTrue(fx.writeDepth)
+        XCTAssertFalse(fx.fadeOutOnSilhouette)
+        let duDv = try XCTUnwrap(surface.maps.first)
+        XCTAssertEqual(duDv.slot,.environmentMask)
+        XCTAssertFalse(duDv.isSRGB)
+        XCTAssertEqual(duDv.bitmap.frame(at:0).premultipliedRGBA8,Data([1,255,0,255]))
+        XCTAssertEqual(duDv.bitmap.frame(at:0.5).premultipliedRGBA8,Data([127,128,0,255]))
+    }
+
+    func testRiftProjectsCameraWithIndependentlyAnimatedOverlay() throws {
+        for name in ["Rift_dx6", "Rift_DX8"] {
+            let data: [String:Data] = [
+                "materials/models/rift.vmt": Data("""
+                    \(name) {
+                        "$basetexture" "_rt_Camera" "$texture2" "models/portal"
+                        "$texture2transform" "center 0 0 scale 2 3 rotate 0 translate .25 .75"
+                        "$translucent" "1" "$alpha" "0.5"
+                        "Proxies" { \(proxy("$texture2","$frame2",15)) }
+                    }
+                    """.utf8),
+                "materials/models/portal.vtf": sequence([12,23,34])
+            ]
+            let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+            var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount:16)
+            let range = try resource(reader,candidate:"models/rift",budget:&budget).drawRanges[0]
+            let surface = try XCTUnwrap(range.studioSurface)
+            let fx = try XCTUnwrap(surface.refract)
+            XCTAssertTrue(fx.isRift && surface.translucent)
+            XCTAssertEqual(fx.renderTarget,"_rt_Camera")
+            XCTAssertEqual(surface.maps.map(\.slot),[.emission])
+            let layer = try XCTUnwrap(surface.maps.first)
+            XCTAssertTrue(layer.isSRGB)
+            XCTAssertEqual(layer.bitmap.frame(at:0.16).premultipliedRGBA8[0],34)
+            XCTAssertEqual(layer.bitmap.frame(at:0.21).premultipliedRGBA8[0],12)
+            let block = GModMetalStudioRefractionPass(effect:fx,surface:surface,resident:32,
+                eye:.zero,time:0.16,width:1024,height:768,foreground:false,color:.init(repeating:1))
+            XCTAssertEqual(block.options,SIMD4(4,32,0,0))
+            XCTAssertEqual(block.primary0,SIMD4(2,0,0.25,0))
+            XCTAssertEqual(block.primary1,SIMD4(0,3,0.75,0))
+            XCTAssertEqual(block.modulation.w,0.5)
+        }
+    }
+
+    func testCoreFlowAndColorUseLinearSlotsWithSineOffset() throws {
+        let data: [String:Data] = [
+            "materials/models/core.vmt": Data("""
+                Core {
+                    "$normalmap" "models/n" "$corecolortexture" "models/color"
+                    "$flowmap" "models/flow" "$flowmapscrollrate" "[.0475 .133]"
+                    "$flowmaptexcoordoffset" "0.9" "$tempmin" ".25" "$tempmax" ".75"
+                    "Proxies" {
+                        "Sine" { "resultVar" "$FLOWMAPTEXCOORDOFFSET" "sineperiod" "4"
+                                 "sinemin" "$TempMin" "sinemax" "$TempMax" "timeoffset" ".5" }
+                        \(proxy("$flowmap","$flowmapframe",2))
+                        \(proxy("$corecolortexture","$corecolortextureframe",4))
+                    }
+                }
+                """.utf8),
+            "materials/models/n.vtf": texture(33),
+            "materials/models/flow.vtf": sequence([10,20]),
+            "materials/models/color.vtf": sequence([41,42,43])
+        ]
+        let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount:28)
+        let range = try resource(reader,candidate:"models/core",budget:&budget).drawRanges[0]
+        let surface = try XCTUnwrap(range.studioSurface)
+        let fx = try XCTUnwrap(surface.refract)
+        XCTAssertTrue(fx.isCore)
+        XCTAssertEqual(surface.maps.map(\.slot),[.normal,.detail,.diffuseRamp])
+        XCTAssertTrue(surface.maps.allSatisfy { !$0.isSRGB })
+        XCTAssertEqual(surface.maps.map { $0.bitmap.frame(at:0.5).premultipliedRGBA8[0] },[33,20,43])
+        XCTAssertEqual(fx.flowRate,.init(0.0475,0.133))
+        XCTAssertEqual(fx.flowOffset(at:0.5),0.5,accuracy:0.00001)
+        XCTAssertEqual(fx.flowOffset(at:1.5),0.75,accuracy:0.00001)
+        XCTAssertEqual(fx.flowOffset(at:3.5),0.25,accuracy:0.00001)
+        XCTAssertEqual(fx.flowOffset(at:.nan),0.9)
+        func constants(_ reflection: Bool) -> GModMetalStudioRefractionPass {
+            .init(effect:fx,surface:surface,resident:0xC2,eye:SIMD3(1,2,3),time:1.5,
+                  width:2048,height:1024,foreground:false,color:SIMD4(0,0,0,1),reflection:reflection)
+        }
+        let block = constants(false)
+        XCTAssertEqual(MemoryLayout<GModMetalStudioRefractionPass>.stride,176)
+        XCTAssertEqual(block.options,SIMD4(2,194,0,0))
+        XCTAssertEqual(constants(true).options.x,3)
+        XCTAssertEqual(block.flowTime,SIMD4(0.0475,0.133,1.5,0.75))
+        XCTAssertEqual(block.viewport,SIMD4<Float>(1/2048,1/1024,0,0))
+        XCTAssertEqual(block.modulation,.init(repeating:1))
+    }
+
+    func testRefractNormalAlphaIsOpacityOnlyWithoutAnEnvironmentMap() throws {
+        var normal = texture(128)
+        normal[21] = 32
+        let data: [String:Data] = [
+            "materials/models/plain.vmt": Data(#"Refract { "$normalmap" "models/n" }"#.utf8),
+            "materials/models/cube.vmt": Data(#"Refract { "$normalmap" "models/n" "$envmap" "env_cubemap" }"#.utf8),
+            "materials/models/n.vtf": normal
+        ]
+        let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount:8)
+        let plain = try resource(reader,candidate:"models/plain",budget:&budget).drawRanges[0]
+        let cube = try resource(reader,candidate:"models/cube",budget:&budget).drawRanges[0]
+        XCTAssertEqual(plain.blendMode(for:.opaque),.sourceAlpha)
+        XCTAssertEqual(cube.blendMode(for:.opaque),.opaque)
+        XCTAssertEqual(budget.retainedByteCount,8)
+    }
+
     func testAnimatedStudioBaseUsesIndependentClocksAndRetainsStaticOnOverflow() throws {
         func screen(_ fps: Int) -> Data {
             Data("""
