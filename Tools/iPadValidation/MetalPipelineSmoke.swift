@@ -48,6 +48,21 @@ enum MetalPipelineSmoke {
                 named: "dynamicEntityVertexMain",
                 in: library
             )
+            let firstPersonVertex = try function(named: "firstPersonViewModelVertexMain", in: library)
+            let firstPersonFragment = try function(named: "firstPersonViewModelTexturedFragmentMain", in: library)
+            let rigVertex = try function(named: "padStudioVertexMain", in: library)
+            let rigFragment = try function(named: "padStudioFragmentMain", in: library)
+            for blend in [BlendMode.none, .straightAlpha, .straightAdditive] {
+                try makePipeline(device: device, vertex: firstPersonVertex, fragment: firstPersonFragment,
+                                 blendMode: blend)
+                try makePipeline(device: device, vertex: rigVertex, fragment: rigFragment,
+                                 blendMode: blend, colorPixelFormat: .rgba16Float)
+            }
+            let propShadow = MTLRenderPipelineDescriptor()
+            propShadow.vertexFunction = dynamicEntityVertex
+            propShadow.fragmentFunction = try function(named: "padPropShadowCutout", in: library)
+            propShadow.depthAttachmentPixelFormat = .depth32Float
+            _ = try device.makeRenderPipelineState(descriptor: propShadow)
             let sandboxVertex = try function(named: "padSandboxVertex", in: library)
             let sandboxFragment = try function(named: "padSandboxFragment", in: library)
             let luaVertex = try function(named: "padLuaVertex", in: library)
@@ -273,7 +288,7 @@ enum MetalPipelineSmoke {
             )
 
             print(
-                "Runtime Metal library and twenty-three render pipelines passed on "
+                "Runtime Metal library and render pipelines including Studio and cutout shadows passed on "
                     + device.name
             )
         } catch {

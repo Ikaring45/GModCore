@@ -279,6 +279,7 @@ public struct GModMetalDynamicEntityDrawRange: Sendable, Equatable {
     /// proxy; ordinary ranges remain untinted.
     public let usesPlayerWeaponColor: Bool
     public let usesUnlitShader: Bool
+    public let studioSurface: GModMetalStudioSurface?
 
     public init(
         bodyPartIndex: Int,
@@ -290,7 +291,8 @@ public struct GModMetalDynamicEntityDrawRange: Sendable, Equatable {
         materialResolution: GModMetalDynamicEntityMaterialResolution =
             .unresolved,
         usesPlayerWeaponColor: Bool = false,
-        usesUnlitShader: Bool = false
+        usesUnlitShader: Bool = false,
+        studioSurface: GModMetalStudioSurface? = nil
     ) {
         self.bodyPartIndex = bodyPartIndex
         self.submodelIndex = submodelIndex
@@ -301,6 +303,7 @@ public struct GModMetalDynamicEntityDrawRange: Sendable, Equatable {
         self.materialResolution = materialResolution
         self.usesPlayerWeaponColor = usesPlayerWeaponColor
         self.usesUnlitShader = usesUnlitShader
+        self.studioSurface = studioSurface
     }
 }
 
@@ -347,6 +350,7 @@ public struct GModMetalDynamicEntityInstanceInput: Sendable, Equatable {
     public let transform: SourceEntityTransform
     public let resourceID: GModMetalDynamicEntityResourceID
     public let ambient: SourceAmbientCube?
+    public let reflection: SourceStudioCube?
     public let colorModulation: SourceEntityRenderColor
     public let renderMode: SourceEntityRenderMode
     public let renderFX: SourceEntityRenderFX
@@ -357,6 +361,7 @@ public struct GModMetalDynamicEntityInstanceInput: Sendable, Equatable {
         transform: SourceEntityTransform,
         resourceID: GModMetalDynamicEntityResourceID,
         ambient: SourceAmbientCube? = nil,
+        reflection: SourceStudioCube? = nil,
         colorModulation: SourceEntityRenderColor = .white,
         renderMode: SourceEntityRenderMode = .normal,
         renderFX: SourceEntityRenderFX = .none
@@ -366,6 +371,7 @@ public struct GModMetalDynamicEntityInstanceInput: Sendable, Equatable {
         self.transform = transform
         self.resourceID = resourceID
         self.ambient = ambient
+        self.reflection = reflection
         self.colorModulation = colorModulation
         self.renderMode = renderMode
         self.renderFX = renderFX
@@ -517,6 +523,7 @@ public struct GModMetalDynamicEntityInstance: Sendable, Equatable {
     /// Authoritative Source `color32`; conversion to linear RGB happens in
     /// the fragment shader beside the existing world color-space contract.
     public let ambient: SourceAmbientCube?
+    public let reflection: SourceStudioCube?
     public let colorModulation: SourceEntityRenderColor
     public let renderMode: SourceEntityRenderMode
     /// Retained exactly. Time-varying RenderFX evaluation is intentionally not
@@ -1110,6 +1117,7 @@ private extension GModMetalDynamicEntityScene {
                 metalTransform: metalTransform,
                 resourceID: source.resourceID,
                 ambient: source.ambient,
+                reflection: source.reflection,
                 colorModulation: source.colorModulation,
                 renderMode: source.renderMode,
                 renderFX: source.renderFX

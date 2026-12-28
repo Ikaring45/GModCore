@@ -172,6 +172,7 @@ public final class GModDynamicEntityMetalSceneBuilder: @unchecked Sendable {
     private let lock = NSLock()
     private let policy: GModDynamicEntityMetalSceneBuilderPolicy
     private let resolveMaterial: MaterialResolver
+    private var studioResolver: GModMetalSurfaceSourceMaterialResolver?
     private var epoch: UInt64 = 0
     private var state: State?
 
@@ -198,6 +199,7 @@ public final class GModDynamicEntityMetalSceneBuilder: @unchecked Sendable {
         try self.init(policy: policy) { [textureResolver] candidate in
             try textureResolver.resolveStudioMaterialCandidate(named: candidate)
         }
+        studioResolver = textureResolver
     }
 
     public var currentScene: GModMetalDynamicEntityScene? {
@@ -430,6 +432,15 @@ private extension GModDynamicEntityMetalSceneBuilder {
                     retentionBudget: &retentionBudget,
                     resolveMaterial: resolveMaterial
                 )
+            }
+            // Reserve every primary texture before optional normal maps,
+            // masks or ramps so late entities keep their base appearance.
+            if let studioResolver {
+                for id in resolved.keys.sorted() {
+                    resolved[id] = resolved[id]?.attachingStudioSurfaces(
+                        from: studioResolver, budget: &retentionBudget
+                    )
+                }
             }
             resolvedBindPoseInputs = resolved
             retainedBitmapByteCount = retentionBudget.retainedByteCount
@@ -745,6 +756,7 @@ private extension GModDynamicEntityMetalSceneBuilder {
                 poseRevision: source.resourceID.poseRevision
             ),
             ambient: source.ambient,
+            reflection: source.reflection,
             colorModulation: source.colorModulation,
             renderMode: source.renderMode,
             renderFX: source.renderFX
@@ -766,7 +778,7 @@ private extension GModDynamicEntityMetalSceneBuilder {
             old.identity == new.identity &&
                 old.sourceTransform == new.transform &&
                 old.resourceID == new.resourceID &&
-                old.ambient == new.ambient &&
+                old.ambient == new.ambient && old.reflection == new.reflection &&
                 old.colorModulation == new.colorModulation &&
                 old.renderMode == new.renderMode &&
                 old.renderFX == new.renderFX

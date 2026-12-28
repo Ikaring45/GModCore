@@ -82,6 +82,35 @@ metal = (
     + contract_source[contract_opening + 3 : contract_closing]
     + swift_source[suffix_opening + 3 : suffix_closing]
 )
+# An MSL compile does not detect a stale CPU layout. All fields of these
+# two buffers are four-float vectors; compare names in declaration order.
+for name in ("WorldWaterUniforms", "WorldTerrainUniforms"):
+    swift = re.search(r"private struct " + name + r"\s*\{([^}]+)\}", swift_source)
+    gpu = re.search(r"struct " + name + r"\s*\{([^}]+)\}", metal)
+    if not swift or not gpu:
+        raise SystemExit(f"Missing {name} declaration")
+    host_fields = []
+    fields = re.sub(r"static let disabled = Self\(.*?\n\s*\)", "", swift[1], flags=re.S)
+    for line in fields.splitlines():
+        line = line.split("//", 1)[0].strip()
+        if not line:
+            continue
+        field = re.fullmatch(r"(?:let|var)\s+([\w, ]+?)\s*[:=]\s*SIMD4<Float>.*", line)
+        if not field:
+            raise SystemExit(f"Unsupported {name} field: {line}")
+        host_fields.extend(item.strip() for item in field[1].split(","))
+    gpu_fields = []
+    for declaration in gpu[1].split(";"):
+        if not declaration.strip():
+            continue
+        field = re.fullmatch(r"float4\s+([\w, ]+)", declaration.strip())
+        if not field:
+            raise SystemExit(f"Unsupported Metal {name} field: {declaration}")
+        gpu_fields.extend(item.strip() for item in field[1].split(","))
+    if not host_fields or host_fields != gpu_fields:
+        raise SystemExit(f"{name} layout mismatch: {host_fields} vs {gpu_fields}")
+    print(f"{name}: {len(host_fields) * 16} bytes, matching field order")
+
 expected_functions = {
     "worldVertexMain",
     "padStudioVertexMain",
@@ -97,6 +126,9 @@ expected_functions = {
     "padToolFragment",
     "padSandboxFragment",
     "padShadowCutout",
+    "padPropShadowCutout",
+    "firstPersonViewModelVertexMain",
+    "firstPersonViewModelTexturedFragmentMain",
     "padShadowReceiver",
     "padStudioShadowReceiver",
     "dynamicEntityVertexMain",

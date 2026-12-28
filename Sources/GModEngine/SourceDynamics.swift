@@ -32,6 +32,8 @@ public struct SourceDynamicsFrame: Equatable, Sendable {
     public var brushes = SourceBrushFrame()
     /// BSP leaf irradiance at the active eye, in Source world axes.
     public var viewModelAmbient: SourceAmbientCube?
+    /// Nearest BSP probe in the same space as the viewmodel's ambient cube.
+    public var viewModelReflection: SourceStudioCube?
     public var sandbox = SourceSandboxFrame()
     public var activeProjectors: [SourceFlashlight] {
         Array(((flashlight.map { [$0] } ?? []) + projectors).prefix(SourceFlashlight.maximumLights))
@@ -54,6 +56,7 @@ public struct SourceDynamicsFrame: Equatable, Sendable {
         }, wheels: wheels, velocity: velocity, gear: gear, engineRPM: engineRPM)
         next.sandbox = sandbox
         next.viewModelAmbient = viewModelAmbient
+        next.viewModelReflection = viewModelReflection
         next.brushes = brushes
         next.flashlight = flashlight
         next.projectors = projectors
@@ -106,7 +109,8 @@ public extension SourceDeterministicPhysicsEnvironment {
     }
 
     func driveSourceVehicle(throttle: Float, steering: Float, brake: Float, handbrake: Bool = false,
-                            entity: SourceCanonicalEntityIdentity? = nil) throws {
+                            entity: SourceCanonicalEntityIdentity? = nil, analogSteering: Bool = false,
+                            boost: Bool = false) throws {
         guard abs(throttle) <= 1, abs(steering) <= 1, (0...1).contains(brake) else {
             throw SourceDynamicsError.invalidControl
         }
@@ -114,6 +118,10 @@ public extension SourceDeterministicPhysicsEnvironment {
             throw SourceDynamicsError.noVehicle
         }
         ivp.rigs[slot].controls = (throttle, steering, brake, handbrake)
+        #if !canImport(PADIVP)
+        ivp.rigs[slot].driver.analog = analogSteering
+        ivp.rigs[slot].driver.requested = boost
+        #endif
     }
 
     func clearSourceDynamics() {
@@ -161,6 +169,7 @@ struct SourceIVPRigState {
         }
     }
     #if !canImport(PADIVP)
+    var driver = SourceSwiftDynamics.VehicleDriver()
     var motorReference = [V]()
     var separationTime: Float = 0
     #endif
@@ -199,6 +208,9 @@ struct SourceIVPRigState {
         car = try segment(.chassis, 0, V(28,58,6), 900, pose)
         carModel = nil
         carSetup = nil
+        #if !canImport(PADIVP)
+        driver = .init()
+        #endif
         controls = (0,0,0,false)
         wheels = []
         gear = 1

@@ -182,11 +182,12 @@ final class SourceFlashlightTests: XCTestCase {
         try session.executeClientConsoleCommandLine("pad_flashlight 1")
         XCTAssertNotNil(try session.runFixedTick().dynamics.flashlight)
         try session.executeClientConsoleCommandLine("pad_flashlight")
-        var cleared = try session.runFixedTick().dynamics
-        // The map keeps its light probe when dynamic objects and lights are gone.
-        XCTAssertNotNil(cleared.viewModelAmbient)
-        cleared.viewModelAmbient = nil
-        XCTAssertEqual(cleared, .empty)
+        // Only the eye lighting and its nearest map cubemap survive the clear.
+        let cleared = try session.runFixedTick().dynamics
+        var expected = SourceDynamicsFrame.empty
+        expected.viewModelAmbient = try XCTUnwrap(frame.viewModelAmbient)
+        expected.viewModelReflection = try XCTUnwrap(frame.viewModelReflection)
+        XCTAssertEqual(cleared, expected)
     }
 
     #if canImport(PADIVP)

@@ -21,9 +21,9 @@ public struct GModFirstPersonViewModelMetalSceneBuilderPolicy:
 
     public static let initialIpadViewModel = Self(
         metalScene: .initialIpadPropScene,
-        // The two stock citizen arm textures alone occupy 16 MiB with
-        // their authored mip levels. Share a bounded budget with the weapon.
-        maximumRetainedBitmapByteCount: 32 * 1_024 * 1_024
+        // Toolgun plus both citizen arm materials use 48.34 MiB including
+        // the authored base, normal, exponent, detail and mask mip chains.
+        maximumRetainedBitmapByteCount: 64 * 1_024 * 1_024
     )
 }
 
@@ -132,6 +132,7 @@ public final class GModFirstPersonViewModelMetalSceneBuilder:
     private let lock = NSLock()
     private let policy: GModFirstPersonViewModelMetalSceneBuilderPolicy
     private let resolveMaterial: MaterialResolver
+    private var studioResolver: GModMetalSurfaceSourceMaterialResolver?
     private let resolveEntityColorProxies: EntityColorProxyResolver
     private let resolveUnlit: @Sendable (String) -> Bool
     private var epoch: UInt64 = 0
@@ -185,6 +186,7 @@ public final class GModFirstPersonViewModelMetalSceneBuilder:
                     named: candidate.lowercased(), mipPolicy: .authoredChain).surfaceLighting?.unlit) == true
             }
         )
+        studioResolver = textureResolver
     }
 
     public var currentScene: GModMetalFirstPersonViewModelScene? {
@@ -415,16 +417,28 @@ private extension GModFirstPersonViewModelMetalSceneBuilder {
             var retentionBudget = GModMetalWorldBitmapRetentionBudget(
                 maximumByteCount: policy.maximumRetainedBitmapByteCount
             )
-            resolvedBindPoseInput = Self.resourceInput(
+            let weapon = Self.resourceInput(
                 projection.resource,
                 retentionBudget: &retentionBudget,
                 resolveUnlit: resolveUnlit,
                 resolveMaterial: resolveMaterial,
                 resolveEntityColorProxies: resolveEntityColorProxies
             )
-            resolvedHandsInput = hands.map {
+            let sleeves = hands.map {
                 Self.resourceInput($0.bindPose, retentionBudget: &retentionBudget, resolveUnlit: resolveUnlit,
                     resolveMaterial: resolveMaterial, resolveEntityColorProxies: resolveEntityColorProxies)
+            }
+            // Load both sets of base maps before reserving optional VTFs.
+            if let studioResolver {
+                resolvedBindPoseInput = weapon.attachingStudioSurfaces(
+                    from: studioResolver, budget: &retentionBudget
+                )
+                resolvedHandsInput = sleeves?.attachingStudioSurfaces(
+                    from: studioResolver, budget: &retentionBudget
+                )
+            } else {
+                resolvedBindPoseInput = weapon
+                resolvedHandsInput = sleeves
             }
             retainedBitmapByteCount = retentionBudget.retainedByteCount
         }

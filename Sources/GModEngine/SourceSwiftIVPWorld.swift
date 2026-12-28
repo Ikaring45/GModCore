@@ -15,7 +15,23 @@ extension SourceSwiftDynamics {
         let surface: Float
         let density: Float
         let damping: Float
-        let shape: SourcePhysicsShapeSnapshot
+        // Source plane uses n · x = surface in world inches. The liquid
+        // descriptor passes current through ConvertDirectionToIVP, in m/s.
+        let normal, current: V
+        let ledges: [Ledge]
+
+        init(minimum: V, maximum: V, surface: Float, density: Float,
+             damping: Float, shape: SourcePhysicsShapeSnapshot,
+             normal: V = V(0,0,1), current: V = .zero) {
+            self.minimum = minimum
+            self.maximum = maximum
+            self.surface = surface
+            self.density = density
+            self.damping = damping
+            self.normal = normal
+            self.current = current
+            ledges = shape.parts.map { Ledge($0, pivot: .zero) }
+        }
     }
 
     func makeBrush(_ entity: SourceInlineBrush, shape: SourcePhysicsShapeSnapshot,
@@ -111,8 +127,12 @@ extension SourceSwiftDynamics {
                                 }
                             }
                             let rho = density.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 1000
-                            fluid = .init(minimum: lo, maximum: hi, surface: hi.z, density: rho,
-                                          damping: 0.01, shape: shape)
+                            guard keys <= 131_072 else { throw Failure.budget }
+                            let text = raw[end..<(end+keys)].prefix { $0 != 0 }
+                            var parser = SourceKeyValuesParser(source: String(decoding: text, as: UTF8.self))
+                            let manifest = try parser.parse()
+                            fluid = try Water.parse(manifest, index: i, minimum: lo, maximum: hi,
+                                                    density: rho, shape: shape)
                         }
                     }
                     guard cursor == end else { throw Failure.format }

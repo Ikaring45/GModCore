@@ -145,7 +145,8 @@ enum GModStudioAnimatedMetalResourceAdapter {
                 ),
                 materialResolution: resolved.materialResolution,
                 usesPlayerWeaponColor: resolved.usesPlayerWeaponColor,
-                usesUnlitShader: resolved.usesUnlitShader
+                usesUnlitShader: resolved.usesUnlitShader,
+                studioSurface: resolved.studioSurface
             )
         }
         return GModMetalDynamicEntityResourceInput(

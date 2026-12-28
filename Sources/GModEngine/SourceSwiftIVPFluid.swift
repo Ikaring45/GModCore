@@ -1,6 +1,70 @@
 #if !canImport(PADIVP)
 import Foundation
 
+extension SourceSwiftDynamics.Water {
+    // CVPhysicsParse::ParseFluid and CLiquidSurfaceDescriptor. The compact
+    // hull selects the cores. Its AABB is not the equation of the liquid.
+    static func parse(_ manifest: [SourceKeyValuesParser.Entry], index: Int,
+                      minimum: SourceVector3, maximum: SourceVector3, density: Float,
+                      shape: SourcePhysicsShapeSnapshot) throws -> Self {
+        typealias V = SourceVector3
+        typealias Failure = SourceStudioSolid.Failure
+        let entries = manifest.blocks("fluid").filter { $0.strings("index").first.flatMap(Int.init) == index }
+        guard entries.count == 1, let entry = entries.first else { throw Failure.format }
+        func values(_ key: String, count: Int) throws -> [Float] {
+            let raw = entry.strings(key)
+            guard raw.count == 1, let text = raw.first else { throw Failure.format }
+            let parts = text.split(whereSeparator: \.isWhitespace)
+            guard parts.count == count else { throw Failure.format }
+            return try parts.map {
+                guard let value = Float($0), value.isFinite else { throw Failure.format }
+                return value
+            }
+        }
+        let plane = try values("surfaceplane", count: 4)
+        let n = V(plane[0], plane[1], plane[2])
+        let length = n.length
+        let velocity = try entry.strings("currentvelocity").isEmpty ? [Float](repeating: 0, count: 3)
+            : values("currentvelocity", count: 3)
+        let current = V(velocity[0], velocity[1], velocity[2])
+        let damping = try entry.strings("damping").isEmpty ? 0 : values("damping", count: 1)[0]
+        guard length > 1e-8, length.isFinite, (plane[3] / length).isFinite,
+              current.lengthSquared.isFinite, damping >= 0 else { throw Failure.format }
+        return .init(minimum: minimum, maximum: maximum, surface: plane[3] / length,
+                     density: density, damping: damping, shape: shape,
+                     normal: n / length, current: current)
+    }
+
+    // Phantom overlap is a convex pair test. Testing only the faces of
+    // the liquid can admit the empty corner of a rotated prop's bounds.
+    func overlaps(_ part: SourcePhysicsMeshPartSnapshot, vertices: [SourceVector3],
+                  center: SourceVector3, pose: SourcePhysicsConstraintQuaternion) -> Bool {
+        typealias V = SourceVector3
+        let object = SourceSwiftDynamics.Ledge(part, pivot: .zero)
+        for water in ledges {
+            let points = water.points.map { ($0 - center) * SourceSwiftDynamics.inch }
+            func separated(_ axis: V) -> Bool {
+                guard axis.lengthSquared > 1e-10 else { return false }
+                var lo = Float.infinity, hi = -Float.infinity
+                for p in vertices {
+                    let h = p.dot(axis)
+                    lo = min(lo,h)
+                    hi = max(hi,h)
+                }
+                return points.allSatisfy { $0.dot(axis) > hi } || points.allSatisfy { $0.dot(axis) < lo }
+            }
+            if water.normals.contains(where: separated) { continue }
+            if object.normals.contains(where: { separated(pose.rotate($0)) }) { continue }
+            if object.edges.contains(where: { edge in
+                let line = pose.rotate(edge)
+                return water.edges.contains { separated(SourceSwiftDynamics.cross(line, $0)) }
+            }) { continue }
+            return true
+        }
+        return false
+    }
+}
+
 // IVP_Controller_Buoyancy and IVP_Buoyancy_Solver. A VPHY liquid volume is
 // a phantom: it selects affected cores, and never produces solid contacts.
 extension SourceSwiftDynamics {
@@ -142,13 +206,16 @@ extension SourceSwiftDynamics {
         guard rho > 0 else { b.ivpFluid = nil; return zero }
         let scale = Self.inch
         let offset = b.massProperties.massCenterLocal * scale
-        let down = pose.inverse.rotate(V(0,0,-1))
+        let down = pose.inverse.rotate(-fluid.normal)
         // The plane is stored as Float, but IVP's translation is Double.
         // Rounding the world position before subtracting loses symmetry in
         // the first moment and can select a different face at grazing flow.
-        let centerZ = b.ivpPhase.flatMap { $0.sampled == b.transform ? $0.exactCenter.z : nil } ?? Double(center.z)
+        let exact = b.ivpPhase.flatMap { $0.sampled == b.transform ? $0.exactCenter : nil }
+            ?? SIMD3<Double>(Double(center.x), Double(center.y), Double(center.z))
+        let n = fluid.normal
+        let distance = exact.x * Double(n.x) + exact.y * Double(n.y) + exact.z * Double(n.z)
         let plane = Float(Double(fluid.surface) * 0.0254)
-        let level = Float(Double(plane) - centerZ * 0.0254 + Double(pose.rotate(offset).z))
+        let level = Float(Double(plane) - distance * 0.0254 + Double(pose.rotate(offset).dot(n)))
         let velocity = b.linearVelocity * scale
         // IVP_Controller_Buoyancy accelerates the adjacent water. If
         // more surface enters the liquid, mix in the undisturbed volume.
@@ -156,9 +223,10 @@ extension SourceSwiftDynamics {
         if flow.area > flow.previousArea { flow.current *= flow.previousArea / flow.area }
         flow.previousArea = flow.area
         flow.area = 0
+        let current = fluid.current + flow.current
         var nearWater = false
         var solver = Buoyancy(down:down,reference:down * -level,
-            current:pose.inverse.rotate(flow.current),velocity:velocity,
+            current:pose.inverse.rotate(current),velocity:velocity,
             spin:b.angularVelocity * (Float.pi/180),center:offset,plane:level,
             pressureCoefficient:fluid.damping * 0.5 * rho,frictionCoefficient:0.05 * 0.5 * rho,
             frame:pose)
@@ -171,27 +239,16 @@ extension SourceSwiftDynamics {
                 for k in 0..<3 { lo[k] = min(lo[k],v[k]); hi[k] = max(hi[k],v[k]) }
             }
             // physics_object.cpp retains the phantom within a 0.1 m shell.
-            if lo.z < (fluid.surface-center.z)*scale + 0.1,
+            if lo.z < (fluid.maximum.z-center.z)*scale + 0.1,
                hi.z > (fluid.minimum.z-center.z)*scale - 0.1,
                lo.x < (fluid.maximum.x-center.x)*scale + 0.1, hi.x > (fluid.minimum.x-center.x)*scale - 0.1,
                lo.y < (fluid.maximum.y-center.y)*scale + 0.1, hi.y > (fluid.minimum.y-center.y)*scale - 0.1 {
                 nearWater = true
             }
-            guard (lo.z < (fluid.surface-center.z)*scale), (hi.z > (fluid.minimum.z-center.z)*scale),
+            guard (lo.z < (fluid.maximum.z-center.z)*scale), (hi.z > (fluid.minimum.z-center.z)*scale),
                   (lo.x < (fluid.maximum.x-center.x)*scale), (hi.x > (fluid.minimum.x-center.x)*scale),
                   (lo.y < (fluid.maximum.y-center.y)*scale), (hi.y > (fluid.minimum.y-center.y)*scale) else { continue }
-            // A non-rectangular phantom can have empty corners in its AABB.
-            guard fluid.shape.parts.contains(where: { waterPart in
-                let inside = waterPart.vertices.reduce(.zero,+) / Float(waterPart.vertices.count)
-                for f in waterPart.triangles {
-                    let a = waterPart.vertices[f.first]
-                    var normal = Self.cross(waterPart.vertices[f.second]-a, waterPart.vertices[f.third]-a)
-                    if normal.dot(inside-a) > 0 { normal = -normal }
-                    let plane = (a-center).dot(normal)*scale
-                    if vertices.allSatisfy({ $0.dot(normal) > plane }) { return false }
-                }
-                return true
-            }) else { continue }
+            guard fluid.overlaps(part, vertices: vertices, center: center, pose: pose) else { continue }
             let mid = points.reduce(.zero,+) / Float(points.count)
             for (a,b,c) in Self.ledgeFaces(part) {
                 solver.triangle(points[a],points[b],points[c],interior:mid)
@@ -206,7 +263,7 @@ extension SourceSwiftDynamics {
             return zero
         }
         flow.area = solver.visible
-        flow.current += (velocity - flow.current) * (0.1 * dt)
+        flow.current += (velocity - current) * (0.1 * dt)
         b.ivpFluid = flow
         let buoyancy = (host.configuration.gravity * scale) * (solver.volume * -rho * dt)
         let centroid = solver.moment * (0.25 / solver.volume)

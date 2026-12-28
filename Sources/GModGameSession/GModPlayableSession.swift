@@ -1955,11 +1955,24 @@ public final class GModPlayableSession {
         let baseRevision = revision.flatMap { $0 >= studioPoser.revision ? $0 - studioPoser.revision : nil }
         guard let original = projector.snapshot(ifChangedFrom: baseRevision) else { return nil }
         let frame = posedResources.apply(original, poser: studioPoser, repository: studioModelRepository)
+        if studioReflections == nil { studioReflections = .init(map: bsp, pak: mapPakFileSystem) }
+        // The BSP sampler retains three probes. Reserve one for the camera
+        // and share up to two object-space probes within this publication.
+        var probes = [SourceStudioCube]()
+        func reflection(at point: SourceVector3) -> SourceStudioCube? {
+            if probes.count < 2, let cube = studioReflections?.nearest(to: point) {
+                if !probes.contains(cube) { probes.append(cube) }
+                return cube
+            }
+            return probes.min { ($0.origin - point).lengthSquared < ($1.origin - point).lengthSquared }
+        }
         return GModDynamicEntityRenderSceneSnapshot(revision: frame.revision,
             sourceProjectionCursor: frame.sourceProjectionCursor, resources: frame.resources,
             instances: frame.instances.map { item in
                 var lit = item
-                lit.ambient = bsp.studioAmbient(at: item.transform.origin)
+                lit.ambient = bsp.studioAmbient(at: item.transform.origin, hdr: true)
+                    ?? bsp.studioAmbient(at: item.transform.origin)
+                lit.reflection = reflection(at: item.transform.origin)
                 return lit
             }, issues: frame.issues)
     }
@@ -2244,7 +2257,9 @@ public final class GModPlayableSession {
             return .init(viewAngles:input.viewAngles)
         }
         try physicsEnvironment.driveSourceVehicle(throttle: gas, steering: turn, brake: brake ? 1 : 0,
-                                                  handbrake: input.buttons.contains(.duck), entity: occupiedVehicle)
+                                                  handbrake: input.buttons.contains(.duck), entity: occupiedVehicle,
+                                                  analogSteering: input.normalizedAxes,
+                                                  boost: input.buttons.contains(.speed))
         return .init(viewAngles: input.viewAngles)
     }
 
@@ -2544,6 +2559,8 @@ public final class GModPlayableSession {
         let studioEye = camera?.origin ?? movement.state.movement.origin + movement.state.viewOffset
         frame.viewModelAmbient = bsp.studioAmbient(at: studioEye, hdr: true)
             ?? bsp.studioAmbient(at: studioEye)
+        if studioReflections == nil { studioReflections = .init(map: bsp, pak: mapPakFileSystem) }
+        frame.viewModelReflection = studioReflections?.nearest(to: studioEye)
         if var controller = flashlight {
             let walk = movement.state
             if canUseFlashlight && !walk.movement.isDead {

@@ -83,6 +83,7 @@ public struct SourceVTFTextureFlags: OptionSet, Sendable, Equatable {
     public static let environmentMap = SourceVTFTextureFlags(rawValue: 0x0000_4000)
     public static let renderTarget = SourceVTFTextureFlags(rawValue: 0x0000_8000)
     public static let clampU = SourceVTFTextureFlags(rawValue: 0x0200_0000)
+    public static let selfShadowedBump = SourceVTFTextureFlags(rawValue: 0x0800_0000)
 }
 
 public enum SourceVTFError: Error, Sendable, Equatable, CustomStringConvertible {

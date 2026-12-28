@@ -1,7 +1,7 @@
 import Foundation
 
 /// Constant and texture inputs for the DX9 generic and skin shader branches.
-public struct SourceStudioEffects: Sendable {
+public struct SourceStudioEffects: Sendable, Equatable {
     public let alphaTest: Float?
     public let opacity: Float
     public let additive, unlit, noShadow, baseAlphaEnvironment, invertPhongMask: Bool
@@ -63,6 +63,6 @@ public struct SourceStudioEffects: Sendable {
         saturation = number("$envmapsaturation",1)
         specularTint = flag("$phongalbedotint") && flags["$phongtint"] == nil
             ? .init(-1,-1,-1) : vector("$phongtint",one)
-        tintReplacement = flag("$blendtintbybasealpha") ? number("$tintreplacefactor") : nil
+        tintReplacement = flag("$blendtintbybasealpha") && emissionTint == nil ? number("$tintreplacefactor") : nil
     }
 }

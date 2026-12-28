@@ -645,6 +645,17 @@ public struct GModMetalWorldWaterMaterial: Sendable, Equatable {
         let second = scroll2 ?? .zero
         return SIMD4(first.x, first.y, second.x, second.y)
     }
+    public let optics: SourceWaterOptics
+    public func normalUV(at time: Float) -> GModMetalWorldUVTransform {
+        if let proxy = optics.scroll { return .init(scroll: proxy, time: time) }
+        if let rate = textureScrollRate {
+            let proxy = GMLuaSourceTextureScroll(targetVariable:"$bumptransform",
+                rate: rate, angleDegrees: textureScrollAngleDegrees ?? 0)
+            return .init(scroll: proxy, time: time)
+        }
+        return GModMetalSurfaceSourceMaterialResolver.makeUVTransform(optics.normalTransform, scale:1) ?? .identity
+    }
+
     public let textureScrollRate: Float?
     public let textureScrollAngleDegrees: Float?
     public let unsupportedBumpTextureFormat: String?
@@ -676,6 +687,7 @@ public struct GModMetalWorldWaterMaterial: Sendable, Equatable {
         usesDX80DuDv: Bool = false,
         scroll1: SIMD3<Float>? = nil,
         scroll2: SIMD3<Float>? = nil,
+        optics: SourceWaterOptics = .init(),
         underwaterOverlay: GModMetalWaterOverlay? = nil
     ) {
         self.resourceIdentifier = resourceIdentifier
@@ -697,6 +709,7 @@ public struct GModMetalWorldWaterMaterial: Sendable, Equatable {
         self.scroll1 = scroll1
         self.scroll2 = scroll2
         self.underwaterOverlay = underwaterOverlay
+        self.optics = optics
         self.textureScrollRate = textureScrollRate
         self.textureScrollAngleDegrees = textureScrollAngleDegrees
         self.unsupportedBumpTextureFormat = unsupportedBumpTextureFormat
@@ -1136,6 +1149,12 @@ public struct GModMetalWorldUVTransform: Sendable, Equatable {
     public let row0: SIMD3<Float>
     public let row1: SIMD3<Float>
 
+    init(scroll: GMLuaSourceTextureScroll, time: Float) {
+        let offset = scroll.offset(at: time)
+        row0 = .init(scroll.scale,0,offset.x)
+        row1 = .init(0,scroll.scale,offset.y)
+    }
+
     public init(row0: SIMD3<Float>, row1: SIMD3<Float>) {
         self.row0 = row0
         self.row1 = row1
@@ -1240,6 +1259,40 @@ public struct GModMetalWorldTerrainMaterial: Sendable, Equatable {
     public let mask, bumpMaskOrWarp: GModMetalWorldMaterialResolution?
     public let probe: SourceStudioCube?
     public let baseUV, secondUV, bumpUV, auxiliaryUV: GModMetalWorldUVTransform
+
+    /// Resolve immutable proxy declarations against the current simulation
+    /// tick. Reflections and alpha-tested shadow casters use the same clock.
+    struct Coordinates {
+        var base, second, normal, aux, detail, blend: GModMetalWorldUVTransform
+    }
+
+    func coordinates(at time: Float) -> Coordinates {
+        var rows = Coordinates(base: baseUV, second: secondUV, normal: bumpUV, aux: auxiliaryUV,
+                               detail: detail?.textureTransform ?? .identity,
+                               blend: vertexTransition?.blendMaskTransform ?? .identity)
+        guard let lighting else { return rows }
+        for scroll in lighting.scrolls {
+            let transform = GModMetalWorldUVTransform(scroll: scroll,time: time)
+            switch scroll.targetVariable {
+            case "$basetexturetransform":
+                rows.base = transform
+                if lighting.baseTransform2 == nil { rows.second = transform }
+                if detail != nil {
+                    rows.detail = .init(row0: transform.row0 * lighting.detailScale,
+                                        row1: transform.row1 * lighting.detailScale)
+                }
+            case "$basetexturetransform2": rows.second = transform
+            case "$bumptransform": rows.normal = transform
+            case "$bumptransform2" where lighting.bump2 != nil: rows.aux = transform
+            case "$envmapmasktransform" where lighting.mask != nil: rows.aux = transform
+            case "$blendmasktransform": rows.blend = transform
+            case "$detailtexturetransform": rows.detail = transform
+            default: break
+            }
+        }
+        if detail != nil { rows.normal = rows.base }
+        return rows
+    }
     public let detail: GModMetalWorldDetailMaterial?
     public let vertexTransition: GModMetalWorldVertexTransitionMaterial?
 
@@ -1281,8 +1334,8 @@ public struct GModMetalWorldTerrainMaterial: Sendable, Equatable {
             GModMetalSurfaceSourceMaterialResolver.makeUVTransform(matrix,scale:1) ?? .identity
         }
         baseUV = transform(lighting?.baseTransform)
-        secondUV = transform(lighting?.baseTransform2)
-        bumpUV = transform(lighting?.bumpTransform)
+        secondUV = transform(lighting?.baseTransform2 ?? lighting?.baseTransform)
+        bumpUV = detail == nil ? transform(lighting?.bumpTransform) : baseUV
         auxiliaryUV = transform(lighting?.auxiliaryTransform)
         self.detail = detail
         self.vertexTransition = vertexTransition

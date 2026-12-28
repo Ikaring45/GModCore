@@ -80,7 +80,8 @@ extension SourceSwiftDynamics {
         var excess: Float = 0
         // IVP_OBJECT_MOVING_FAST is 1 m/s. A fast moving friction
         // system skips the shared energy correction until it slows down.
-        if rows.count > 1 && motion.velocity.lengthSquared <= 1 {
+        let slow = incoming.velocity.lengthSquared <= 1
+        if rows.count > 1 && slow {
             var work: Float = 0
             for i in rows.indices {
                 if let old = contacts[i].previousGap {
@@ -89,17 +90,13 @@ extension SourceSwiftDynamics {
                 excess += contacts[i].excess
                 contacts[i].excess = 0
             }
-            excess = (excess + max(0,work)) * exp(log(0.9) * dt)
-            let w = motion.spin
-            let i = motion.invI
-            let spinEnergy = w.x*w.x/i.x + w.y*w.y/i.y + w.z*w.z/i.z
-            let total = 0.5 * (motion.velocity.lengthSquared / motion.invMass + spinEnergy)
-            if excess > 0, total > 1e-12 {
-                let dissipated = min(0.1 * total,excess)
-                let factor = (1 - dissipated / total).squareRoot()
-                motion.velocity *= factor
-                motion.spin *= factor
-                excess -= dissipated
+            let value = (excess + max(0,work)) * exp(log(0.9) * dt)
+            if value > 0 {
+                var bodies = [floor,motion]
+                excess = removeWork(value,0,1,[floor,incoming],&bodies)
+                motion = bodies[1]
+            } else {
+                excess = 0
             }
         }
         // IVP_Contact_Point::recalc_friction_s_vals samples the incoming
@@ -117,10 +114,35 @@ extension SourceSwiftDynamics {
             contacts[i].elapsed = nil
             let stored = impact.friction(&floor,&motion,pressure:contacts[i].lastPressure * dt,
                                          spring:spring,previous:&rows[i].tangent,dt:dt)
-            change += stored - contacts[i].storedEnergy
-            contacts[i].storedEnergy = stored
+            if contacts[i].lastPressure*dt*impact.material.dynamicFriction >= 1e-6 {
+                change += stored - contacts[i].storedEnergy
+                contacts[i].storedEnergy = stored
+            }
         }
         excess += max(0,change)
+        // IVP_Friction_Solver::ease_friction_pair redistributes the
+        // spring component along the line between parallel contacts.
+        if contacts.count > 1 {
+            let countdown = contacts.map { $0.nextEase }.max() ?? 1
+            if countdown == 1 {
+                var delta = [V](repeating:.zero,count:contacts.count)
+                for i in contacts.indices {
+                    for j in (i+1)..<contacts.count where abs(contacts[i].normal.dot(contacts[j].normal)) > 0.999 {
+                        let ray = incoming.frame.rotate(contacts[j].arm - contacts[i].arm)
+                        guard ray.lengthSquared > 1e-10 else { continue }
+                        let d = ray / ray.length
+                        let part = d * ((contacts[j].spring-contacts[i].spring).dot(d)*(0.5/Float(contacts.count)))
+                        delta[i] += part
+                        delta[j] -= part
+                    }
+                }
+                for i in contacts.indices {
+                    let n = contacts[i].normal
+                    contacts[i].spring += delta[i] - n * delta[i].dot(n)
+                }
+            }
+            for i in contacts.indices { contacts[i].nextEase = countdown == 1 ? 5 : countdown-1 }
+        }
         // IVP applies the preceding PSI's tangential impulse before
         // reorder_mindists_for_complex retires expired triangle contacts.
         for i in contacts.indices.reversed() where contacts[i].expired {
@@ -135,11 +157,13 @@ extension SourceSwiftDynamics {
             contacts[i].loadedSteps = rows[i].pressure > 0 ? contacts[i].loadedSteps+1 : 0
         }
         for i in rows.indices {
-            contacts[i].previousGap = rows[i].separation
+            // IVP_Friction_Sys_Energy clears accumulated work when a fast
+            // system first slows down. Do not carry its gap across that step.
+            contacts[i].previousGap = slow ? rows[i].separation : nil
             contacts[i].excess = 0
             contacts[i].lastPressure = rows[i].pressure / dt
         }
-        if contacts.count > 1 { contacts[0].excess = excess }
+        if contacts.count > 1 && slow { contacts[0].excess = excess }
     }
 
     struct Trajectory {
@@ -333,10 +357,11 @@ extension SourceSwiftDynamics {
         // alter the interpolation interval of the core.
         body.ivpMovement = .init(point:center,start:q,end:flight.endPose)
         var count = 0
+        var lastHit: Anchor?
         let radius = vertices.reduce(Float(0)) { max($0,$1.length) }
         while duration > dt * 1e-6 && count < 12 {
             var event = nextEvent(flight,vertices:vertices,patches:patches,active:contacts,afterImpact:count>0)
-            if count > 0, let last = contacts.first, let patch = patches.first(where:last.matches),
+            if let last = lastHit, let patch = patches.first(where:last.matches),
                let part = body.creation.shape.parts.first(where:{ p in p.vertices.contains { $0-local == last.arm } }) {
                 let hull = Ledge(part,pivot:local)
                 if let next = nextSupport(flight,last,patch,hull,motion,dt,active:contacts),
@@ -349,19 +374,24 @@ extension SourceSwiftDynamics {
             try motion.store(&body)
             motion = ImpactCore(body,orientation:frame)
             var anchor = hit.anchor
-            if let index = contacts.firstIndex(where: { $0.arm == anchor.arm && $0.normal.dot(anchor.normal) > 0.99999 }) {
-                anchor = contacts.remove(at:index)
-            }
-            if anchor.previousGap == nil && !contacts.isEmpty {
-                let average = contacts.reduce(V.zero) { $0 + $1.spring } / Float(contacts.count)
-                anchor.spring = average - anchor.normal * anchor.normal.dot(average)
+            // Reusing a point preserves friction traversal order. A new
+            // spring starts at zero even if the other corners are loaded.
+            let slot = contacts.firstIndex(where: { $0.arm == anchor.arm && $0.normal.dot(anchor.normal) > 0.99999 })
+            if let slot {
+                anchor = contacts[slot]
+                let primary = try impact(anchor)
+                let elapsed = max(0,(anchor.elapsed ?? dt)-duration)
+                anchor.spring = primary.pretension(anchor.spring,ground,motion,elapsed,limit:.infinity)
             }
             let impactPoint = center+frame.rotate(anchor.arm)
             if let patch = patches.first(where:anchor.matches) {
                 anchor.facet = patch.facets.first { $0.contains(impactPoint,normal:patch.normal) }
             }
+            anchor.previousGap = max(0,impactPoint.dot(anchor.normal)-anchor.distance)
             anchor.elapsed = duration
-            contacts.insert(anchor,at:0)
+            if let slot { contacts[slot] = anchor }
+            else { contacts.insert(anchor,at:0) }
+            lastHit = anchor
             let primary = try impact(anchor)
             let beforeSpin = motion.spin.lengthSquared
             let u = min(0.25,beforeSpin * 0.005 * 0.005)
@@ -369,6 +399,26 @@ extension SourceSwiftDynamics {
             let gap = (center + frame.rotate(anchor.arm)).dot(anchor.normal) - anchor.distance
             let rescue = 2 * (max(0,tolerance-gap) + rotationGap) * inch / dt
             if !primary.collide(&ground,&motion,rescue:rescue) { break }
+            // IVP_Impact_System::impact_system_check_start_pair updates the
+            // other points after the first push, before secondary impacts.
+            // Only the remaining interval is integrated on the next PSI.
+            for i in contacts.indices {
+                let durationBeforeImpact = (contacts[i].elapsed ?? dt) - duration
+                if durationBeforeImpact > 0 {
+                    // A compound shape has separate support features on its
+                    // convex ledges. Keep other ledges on their own time line
+                    // until they are hit or the next PSI samples their motion.
+                    let parts = body.creation.shape.parts
+                    if parts.count > 1 && !parts.contains(where: { part in
+                        part.vertices.contains { $0-local == anchor.arm } &&
+                        part.vertices.contains { $0-local == contacts[i].arm }
+                    }) { continue }
+                    let other = try impact(contacts[i])
+                    contacts[i].spring = other.pretension(contacts[i].spring,ground,motion,durationBeforeImpact,limit:.infinity)
+                    contacts[i].elapsed = duration
+                    contacts[i].previousGap = (center+frame.rotate(contacts[i].arm)).dot(contacts[i].normal) - contacts[i].distance
+                }
+            }
             // A newly struck corner can drive a different member of the same
             // friction system back into the support during the same event.
             for pass in 1...12 {

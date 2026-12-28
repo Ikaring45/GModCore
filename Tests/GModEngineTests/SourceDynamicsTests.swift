@@ -84,11 +84,12 @@ final class SourceDynamicsTests: XCTestCase {
         XCTAssertGreaterThan(abs(report.dynamics.wheels[0].steer), 10)
         XCTAssertLessThan(abs(report.dynamics.velocity.x) + abs(report.dynamics.velocity.y), 30)
         XCTAssertEqual(try session.executeClientConsoleCommandLine("pad_clear"), 1)
-        var cleared = try session.runFixedTick().dynamics
-        // The map keeps its light probe when dynamic objects and lights are gone.
-        XCTAssertNotNil(cleared.viewModelAmbient)
-        cleared.viewModelAmbient = nil
-        XCTAssertEqual(cleared, .empty)
+        // Only the eye lighting and its nearest map cubemap survive the clear.
+        let cleared = try session.runFixedTick().dynamics
+        var expected = SourceDynamicsFrame.empty
+        expected.viewModelAmbient = try XCTUnwrap(report.dynamics.viewModelAmbient)
+        expected.viewModelReflection = try XCTUnwrap(report.dynamics.viewModelReflection)
+        XCTAssertEqual(cleared, expected)
     }
 
     func testSwiftHullSweepRotationFiltersAndRollback() throws {

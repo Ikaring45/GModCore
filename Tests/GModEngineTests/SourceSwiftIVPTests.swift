@@ -335,6 +335,21 @@ final class SourceSwiftIVPTests: XCTestCase {
                     XCTAssertEqual(v.z,kind == 12 ? 95.40031 : 60.11618,accuracy:0.005)
                     XCTAssertEqual(w.y,kind == 12 ? -177.53331 : 190.04678,accuracy:0.02)
                 }
+                // Native reference.cpp: rolling support, a new fourth
+                // contact during a loaded slide, and a three-point skid.
+                if kind == 2 && tick == 80 {
+                    XCTAssertEqual(v.x,-0.0238982,accuracy:0.005)
+                }
+                if kind == 13 && tick == 52 {
+                    XCTAssertEqual(env.latestContacts.count,4)
+                    XCTAssertEqual(v.x,1.87646,accuracy:0.2)
+                    XCTAssertEqual(w.z,-19.2122,accuracy:1)
+                }
+                if kind == 15 && tick == 110 {
+                    XCTAssertEqual(env.latestContacts.count,3)
+                    XCTAssertEqual(p.x,82.76277,accuracy:0.01)
+                    XCTAssertEqual(v.x,-0.55924,accuracy:0.1)
+                }
                 if kind == 14 && tick == 18 {
                     XCTAssertEqual(env.latestContacts.count,2)
                     XCTAssertEqual(w.z,-321.28839,accuracy:0.05)
@@ -849,6 +864,13 @@ final class SourceSwiftIVPTests: XCTestCase {
                     switch (pass,k,tick) {
                     case (0,_,1):
                         XCTAssertEqual(v.x,[Float(-168.48135),-41.62275,210.10408][k],accuracy:0.002)
+                    case (1,_,60):
+                        // Native coupled.cpp, reversed creation order. A tied
+                        // corner on the reference face must not replace the
+                        // incident vertex when a third box joins the impact.
+                        let end = [V(165.53235,-12.69154,35.30846),V(36.86175,30.80639,78.80639),
+                                   V(-202.39414,-18.11481,29.88519)]
+                        XCTAssertLessThan((p-end[k]).length,0.005)
                     case (2,0,1): XCTAssertEqual(v.x,-168.4804,accuracy:0.002)
                     case (3,0,1): XCTAssertEqual(v.x,-210.1084,accuracy:0.01)
                     case (4,_,1):
@@ -861,6 +883,20 @@ final class SourceSwiftIVPTests: XCTestCase {
                         // the tied edge at the first PSI drifts by 2.23 inches.
                         XCTAssertLessThan((p-V(-181.15738,-178.13763,60.40196)).length,0.1)
                         XCTAssertLessThan((v-V(-204.22315,-182.78932,13.98857)).length,0.1)
+                    case (5,1,60):
+                        // Same geometry as case 6, approached from the side.
+                        // The contact starts on a face, not the top edge.
+                        XCTAssertLessThan((p-V(489.12656,45.30784,51.50007)).length,0.005)
+                    case (6,_,60):
+                        // Native coupled.cpp, boxes landing on a long plank.
+                        // Both collision time and the retained contact normal
+                        // matter once the second box has reached the plank.
+                        let end = [V(-6.43480,-52.73442,-181.22316),V(3.52605,45.27691,-441.52408),
+                                   V(2.90924,7.45067,-265.10242)]
+                        let spin = [V(413.6919,182.15797,54.50506),V(-375.17313,-22.00514,-64.72575),
+                                    V(379.46704,-72.24753,180.79250)]
+                        XCTAssertLessThan((p-end[k]).length,0.005)
+                        XCTAssertLessThan((w-spin[k]).length,0.02)
                     case (9,1,60):
                         XCTAssertLessThan((p-V(22.93051,0,42.89902)).length,0.001)
                     case (7...17,0,60):

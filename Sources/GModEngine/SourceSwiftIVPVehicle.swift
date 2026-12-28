@@ -2,6 +2,51 @@
 import Foundation
 
 extension SourceSwiftDynamics {
+    struct VehicleSettings {
+        let steeringExponent, degreesBoost, angularLimit: Float
+        let automatic, torqueBoost: Bool
+        let boostForce, boostDuration, boostDelay: Float
+
+        init(engine: SourceIVPRigState.KV, steering: SourceIVPRigState.KV,
+             chassis: SourceIVPRigState.KV) throws {
+            let boost = engine.blocks("boost").first ?? []
+            steeringExponent = try steering.scalar("steeringExponent", default: 0)
+            degreesBoost = try steering.scalar("degreesBoost", default: 10)
+            angularLimit = try chassis.scalar("maxAngularVelocity", default: 0)
+            automatic = try engine.scalar("autotransmission", default: 1) != 0
+            torqueBoost = try boost.scalar("torqueboost", default: 0) != 0
+            boostForce = try boost.scalar("force", default: 0)
+            boostDuration = try boost.scalar("duration", default: 0)
+            boostDelay = try boost.scalar("delay", default: 0)
+            guard steeringExponent >= 0, degreesBoost >= 0, angularLimit >= 0,
+                  boostForce >= 0, boostDuration >= 0, boostDelay >= 0,
+                  (boostDuration + boostDelay).isFinite else { throw Failure.constraint }
+        }
+    }
+
+    // One timer pair per chassis. IVP counts cooldown from ignition, including
+    // the boost duration, and ignores ignition requests during that interval.
+    struct VehicleDriver {
+        var analog = false
+        var requested = false
+        var duration: Float = 0
+        var untilReady: Float = 0
+
+        mutating func advance(_ settings: VehicleSettings?, dt: Float, braking: Bool) -> Bool {
+            guard let settings else { return false }
+            if braking {
+                duration = 0
+            } else if requested && untilReady <= 0 && settings.boostForce > 0 {
+                duration = settings.boostDuration
+                untilReady = duration + settings.boostDelay
+            }
+            let active = duration > 0
+            duration = max(0, duration - dt)
+            untilReady = max(0, untilReady - dt)
+            return active
+        }
+    }
+
     static func fixtureVehicle(extraGravity: Float = 0) -> PADIVPVehicle {
         // Procedural test rigs use the fixture below. Mounted cars always use
         // the actual hardpoints, spring data and transmission from the model.
@@ -28,7 +73,13 @@ extension SourceSwiftDynamics {
         let controls = rig.controls
         var wheels = rig.wheels.count == 4 ? rig.wheels : Array(repeating: PADIVPWheel(), count: 4)
         var gear = rig.gear, rpm = rig.rpm
-        let input = try drive(setup, speed: speed, gear: &gear, rpm: &rpm, wheels: wheels, controls: controls)
+        let boosting = rigs[slot].driver.advance(setup.controller, dt: dt,
+            braking: controls.2 > 0 || controls.3)
+        let input = try drive(setup, speed: speed, gear: &gear, rpm: &rpm, wheels: wheels,
+                              controls: controls, analog: rig.driver.analog, boosting: boosting)
+        if let cap = setup.controller?.angularLimit, cap > 0, body.angularVelocity.length > cap {
+            body.angularVelocity *= cap / body.angularVelocity.length
+        }
         rigs[slot].gear = gear
         rigs[slot].rpm = rpm
         let mass = body.massProperties.massKilograms
@@ -83,7 +134,8 @@ extension SourceSwiftDynamics {
         // IVP_Controller_Raycast_Car::DoSimulationShocks uses the velocity
         // before the extra body weight. Forces below use kg * inch / s².
         body.linearVelocity += host.configuration.gravity * (setup.addGravity * dt)
-        let fixed = controls.3 || (input.brake > 0 && abs(speed) * Self.inch < 0.5)
+        let hasRoadContact = wheels.contains { $0.grounded != 0 }
+        let fixed = hasRoadContact && (input.fixWheels || (input.brake > 0 && abs(speed) * Self.inch < 0.5))
         var effort = [Float](repeating: 0, count: 4)
         var axes = [V](repeating: .zero, count: 4)
         // IVP_Core::push_core_ws uses add_multiple in SI units. Rounding
@@ -101,7 +153,8 @@ extension SourceSwiftDynamics {
         }
         for i in wheels.indices {
             let a = axles[i]
-            let share = braking > 0 ? (i < 2 ? setup.frontBrake : setup.rearBrake) / braking : 0.5
+            let factor = i < 2 ? setup.frontBrake : setup.rearBrake
+            let share = setup.controller != nil ? factor : (braking > 0 ? factor / braking : 0.5)
             let brake = stopping * 0.5 * share * (speed >= 0 ? 1 : -1)
             effort[i] = input.thrust * 0.5 * a.driveShare / total - brake * Self.inch
             let steer = wheels[i].steer * Float.pi / 180
@@ -117,6 +170,12 @@ extension SourceSwiftDynamics {
             push(n * (wheels[i].normalForce * dt), at: points[i])
         }
 
+        // The non-torque booster accelerates the core directly in m/s²,
+        // after shocks and before the lateral reaction solve.
+        if boosting, let settings = setup.controller, !settings.torqueBoost {
+            meters += forward * (settings.boostForce * dt)
+            body.linearVelocity = meters / Self.inch
+        }
         // CalcSteeringForces solves the coupled front and rear constraints
         // at the two axle midpoints before applying either tyre impulse.
         let front = (points[0] + points[1]) * 0.5, rear = (points[2] + points[3]) * 0.5

@@ -40,9 +40,14 @@ final class GModWorldSceneAdapterTests: XCTestCase {
             XCTAssertEqual(grass.bitmap?.resourceIdentifier, "materials/gm_construct/grass1.vtf")
             XCTAssertEqual(grass.bitmap?.mipLevels.count, 12)
             let transitions = scene.materialRanges.compactMap { $0.terrainMaterial?.vertexTransition }
-            XCTAssertEqual(transitions.count, map == .construct ? 2 : 0)
+            // LightmappedGeneric also uses the second grass layer on
+            // the flatgrass ground and 3D sky. Construct has a sand blend.
+            let grass2 = "materials/gm_construct/grass2.vtf"
+            let sand = "materials/gm_construct/construct_sand.vtf"
+            let expected = map == .construct ? [grass2, grass2, grass2, grass2, sand] : [grass2, grass2]
+            XCTAssertEqual(transitions.map(\.baseTexture2Name).sorted(), expected.sorted())
             for transition in transitions {
-                XCTAssertNotNil(transition.baseTexture2Bitmap, transition.baseTexture2Name)
+                XCTAssertEqual(transition.baseTexture2Bitmap?.resourceIdentifier, transition.baseTexture2Name)
             }
             for range in scene.materialRanges {
                 if let detail = range.terrainMaterial?.detail {

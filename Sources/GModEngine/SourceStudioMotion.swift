@@ -71,6 +71,11 @@ extension SourceIVPRigState {
         car = Segment(part: .chassis, half: .zero, body: body)
         carModel = model
         carSetup = params
+        #if !canImport(PADIVP)
+        carSetup?.controller = try SourceSwiftDynamics.VehicleSettings(
+            engine: engine, steering: steering, chassis: chassis)
+        driver = .init()
+        #endif
         gear = 1
         rpm = 0
         controls = (0,0,0,false)
@@ -228,6 +233,9 @@ public extension SourceDeterministicPhysicsEnvironment {
             ivp.rig.car = nil
             ivp.rig.carEntity = nil
             ivp.rig.carSetup = nil
+            #if !canImport(PADIVP)
+            ivp.rig.driver = .init()
+            #endif
             ivp.rig.carModel = nil
             ivp.rig.wheels = []
             ivp.rig.controls = (0,0,0,false)

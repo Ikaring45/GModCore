@@ -172,10 +172,14 @@ public final class GModMetalSurfaceSourceMaterialResolver:
         if let parameters = resolved.detailParameters {
             let scale = parameters.scale ?? 4
             let blendFactor = parameters.blendFactor ?? 1
-            let blendMode = parameters.blendMode ?? 0
+            let resolution = textureResolution(parameters.textureName)
+            // LightmappedGeneric_DX9 selects these combos from the VTF,
+            // overriding the VMT's ordinary detail combine mode.
+            let ssbump = resolution.bitmap?.sourceTextureFlags?.contains(.selfShadowedBump) == true
+            let blendMode = ssbump ? (resolved.surfaceLighting?.bump == nil ? 11 : 10) : (parameters.blendMode ?? 0)
             guard scale.isFinite, blendFactor.isFinite,
                   let transform = Self.makeUVTransform(
-                    parameters.textureTransform,
+                    parameters.textureTransform ?? resolved.surfaceLighting?.baseTransform,
                     scale: scale
                   ) else {
                 throw GModMetalWorldTerrainMaterialError
@@ -183,7 +187,7 @@ public final class GModMetalSurfaceSourceMaterialResolver:
             }
             detail = GModMetalWorldDetailMaterial(
                 textureName: parameters.textureName,
-                textureResolution: textureResolution(parameters.textureName),
+                textureResolution: resolution,
                 textureTransform: transform,
                 blendFactor: blendFactor,
                 blendMode: blendMode
@@ -564,6 +568,7 @@ public final class GModMetalSurfaceSourceMaterialResolver:
             usesDX80DuDv: material.usesDX80DuDv,
             scroll1: material.scroll1,
             scroll2: material.scroll2,
+            optics: material.optics,
             underwaterOverlay: overlay
         )
     }

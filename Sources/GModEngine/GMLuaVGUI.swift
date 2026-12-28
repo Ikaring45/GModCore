@@ -3563,7 +3563,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         lock.unlock()
 
         if shouldPerformImmediately {
-            _ = try performLayout(identifier: identifier)
+            _ = try performLayout(identifier: identifier, immediate: true)
         }
     }
 
@@ -3613,7 +3613,9 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         lock.unlock()
 
         var performed = 0
-        for identifier in identifiers.prefix(maxLayouts) {
+        for identifier in identifiers {
+            // A deferred panel must not consume the caller's layout budget.
+            if performed == maxLayouts { break }
             if try performLayout(identifier: identifier) {
                 performed += 1
             }
@@ -3722,7 +3724,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         }
     }
 
-    private func performLayout(identifier: Int) throws -> Bool {
+    private func performLayout(identifier: Int, immediate: Bool = false) throws -> Bool {
         let value: LuaValue
         let descriptor: GMLuaPanelValue
 
@@ -3732,6 +3734,14 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
               storedDescriptor.isLayoutInvalidated,
               !storedDescriptor.isPerformingLayout,
               GMLuaTypeSystem.typedObject(from: storedValue)?.isValid == true else {
+            lock.unlock()
+            return false
+        }
+        // A FILL or horizontal strip has no content width until its owner
+        // has allocated some space. Keep the invalidation for the next
+        // sizing pass, allowing InvalidateLayout(true) to remain synchronous.
+        if !immediate, storedDescriptor.width <= 0,
+           storedDescriptor.dock == .fill || storedDescriptor.dock == .top || storedDescriptor.dock == .bottom {
             lock.unlock()
             return false
         }

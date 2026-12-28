@@ -412,8 +412,8 @@ extension SourceSwiftDynamics {
     // IVP_Mutual_Energizer. Work from closing normal gaps and stretching
     // friction springs belongs to one core pair. Pending impulses are
     // calculated from the same incoming speeds, before gravity is applied.
-    private static func removeWork(_ work: Float, _ i: Int, _ j: Int,
-                                   _ before: [ImpactCore], _ cores: inout [ImpactCore]) -> Float {
+    static func removeWork(_ work: Float, _ i: Int, _ j: Int,
+                           _ before: [ImpactCore], _ cores: inout [ImpactCore]) -> Float {
         guard work > 0 else { return 0 }
         let a = before[i], b = before[j]
         let v = b.velocity-a.velocity, w = b.frame.rotate(b.spin)-a.frame.rotate(a.spin)

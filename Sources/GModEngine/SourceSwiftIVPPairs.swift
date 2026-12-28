@@ -253,7 +253,13 @@ extension SourceSwiftDynamics {
             }
         }
         for p in first where inside(p+n*depth,b,qb,cb) { consider(p,p,0) }
-        for q in second where inside(q,a,qa,ca) { consider(q,q,1) }
+        // p_minimize_Leave_PF keeps the vertex on the incident object.
+        // With almost parallel faces the face's own corner can also fit
+        // inside the tolerance. Letting it overwrite the unique incident
+        // point would make subsequent pushes rotate the wrong normal.
+        if !a.coupled || ia.count != 1 || ib.count < 3 || best > 0 {
+            for q in second where inside(q,a,qa,ca) { consider(q,q,1) }
+        }
         if best > 1e-8 {
             // Closest witnesses on projected supporting edges. Each point
             // is itself a zero length segment in vertex/edge configurations.
@@ -335,6 +341,40 @@ extension SourceSwiftDynamics {
             if ap.allSatisfy({ ($0-(p-ca)).dot(axis) <= 0.00015 }) &&
                bp.allSatisfy({ ($0-(q-cb)).dot(axis) >= -0.00015 }) {
                 return PairFeature(time:time,n:axis,gap:distance,point:p,owner:0)
+            }
+        }
+        // A vertex can land exactly on an edge of a larger face. At
+        // that tie IVP's point-point search starts at a ledge vertex,
+        // then walks adjacent edges. Keep the first exposed edge if the
+        // projection is interior to it; otherwise continue to the face.
+        if a.coupled && best == 0 && edgePair == nil && depth > 0 && ia.count >= 3 && ib.count >= 3 {
+            let onB = owner == 1
+            let tip = onB ? b : a
+            let target = onB ? a : b
+            let q = onB ? qa : qb
+            let witness = (onB ? qb : qa).inverse.rotate(at - (onB ? cb : ca))
+            let local = q.inverse.rotate(at - (onB ? ca : cb) + n * (onB ? -depth : depth))
+            // Use the same geometry-only ordering as the support search
+            // above so the seed is independent of the mesh's vertex IDs.
+            if let start = target.points.indices.max(by: { i,j in
+                let u = target.points[i], v = target.points[j]
+                return u.z == v.z ? (u.y == v.y ? u.x < v.x : u.y < v.y) : u.z < v.z
+            }), let corner = tip.points.first(where: { ($0-witness).lengthSquared < 1e-8 }) {
+                let origin = target.points[start]
+                for line in target.adjacency[start] where line.lengthSquared > 1e-10 {
+                    let u = (local - origin).dot(line) / line.lengthSquared
+                    guard u > 1e-5 && u < 1-1e-5,
+                          (local - origin - line*u).lengthSquared < 1e-8,
+                          abs(q.rotate(line).dot(n)) < 1e-5 else { continue }
+                    // Exclude coplanar triangulation diagonals. A boundary
+                    // line must leave the entire convex ledge on one side.
+                    let side = cross(q.inverse.rotate(n),line)
+                    guard target.points.allSatisfy({ ($0-origin).dot(side) <= 1e-5 }) ||
+                          target.points.allSatisfy({ ($0-origin).dot(side) >= -1e-5 }) else { continue }
+                    let edge = onB ? EdgeWitness(a:origin,u:line,b:corner,v:.zero)
+                                   : EdgeWitness(a:corner,u:.zero,b:origin,v:line)
+                    return PairFeature(time:time,n:n,gap:depth,point:at,owner:owner,edge:edge)
+                }
             }
         }
         // The initial PP ordering of coincident box corners is geometric.

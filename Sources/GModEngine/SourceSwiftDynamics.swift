@@ -40,6 +40,8 @@ struct PADIVPVehicle {
     let fastSteer, slowMPH, fastMPH, maxMPH, reverseMPH, frontBrake, rearBrake: Float
     let autobrakeSpeedGain, autobrakeSpeedFactor, totalWheelMass, boostMaxMPH: Float
     let addGravity, counterTorqueFactor, tiltForceHeight: Float
+    // A raw PADIVP fixture has no vehicle script / game input controller.
+    var controller: SourceSwiftDynamics.VehicleSettings? = nil
 }
 struct PADIVPWheel {
     var center = SourceVector3.zero.ivp
@@ -199,7 +201,8 @@ final class SourceSwiftDynamics {
         for i in rigs.indices where !rigs[i].isEmpty {
             let input = rigs[i].controls
             if rigs[i].car?.body.isSleeping == true,
-               input.0 != 0 || input.1 != 0 || input.2 != 0 || input.3 || simulatedBrushes != brushFrame {
+               input.0 != 0 || input.1 != 0 || input.2 != 0 || input.3 ||
+                    rigs[i].driver.requested || rigs[i].driver.duration > 0 || simulatedBrushes != brushFrame {
                 rigs[i].car?.body.isSleeping = false
                 rigs[i].car?.body.ivpCalm = nil
             }
@@ -240,27 +243,58 @@ final class SourceSwiftDynamics {
     // CVehicleController::CalcEngineTransmission averages four wheel speeds.
     // The public gear is one-based, while the engine gear array is zero-based.
     func drive(_ setup: PADIVPVehicle, speed: Float, gear: inout Int32, rpm: inout Float,
-               wheels: [PADIVPWheel], controls: (Float,Float,Float,Bool)) throws
-        -> (thrust: Float, brake: Float, angle: Float) {
+               wheels: [PADIVPWheel], controls: (Float,Float,Float,Bool),
+               analog: Bool = false, boosting: Bool = false) throws
+        -> (thrust: Float, brake: Float, angle: Float, fixWheels: Bool) {
         let gears = [setup.gearRatio, setup.secondGear, setup.thirdGear, setup.fourthGear, setup.fifthGear].filter { $0 > 0 }
         guard !gears.isEmpty, setup.front.radius > 0, setup.rear.radius > 0,
               setup.maxRPM > 0, setup.axleRatio > 0, setup.front.driveShare + setup.rear.driveShare > 0
         else { throw Failure.constraint }
-        var throttle = controls.2 > 0 ? 0 : controls.0
+        let settings = setup.controller
+        let torqueBoost = boosting && settings?.torqueBoost == true
+        var throttle = controls.2 > 0 || controls.3 ? 0 : controls.0
         var brake = controls.2
+        // CVehicleController::Update applies a small coast brake on release.
+        // Braking and dismounting must never start another boost.
+        if settings != nil && !controls.3 && brake == 0 {
+            if boosting { throttle = throttle < 0 ? -1 : 1 }
+            if throttle == 0 { brake = 0.1 }
+        }
+        let opposing = settings != nil && ((throttle < 0 && speed > 5) || (throttle > 0 && speed < -5))
         let mph = abs(speed) * 0.0254 / 0.44704
         let factor = setup.fastMPH > setup.slowMPH
             ? min(1, max(0, (mph - setup.slowMPH) / (setup.fastMPH - setup.slowMPH))) : 0
-        let angle = controls.1 * (setup.maxSteerDegrees + (setup.fastSteer - setup.maxSteerDegrees) * factor)
+        var degrees = setup.maxSteerDegrees + (setup.fastSteer - setup.maxSteerDegrees) * factor
+        if let settings, mph > setup.maxMPH, setup.boostMaxMPH > setup.maxMPH {
+            let boostFraction = min(1, (mph - setup.maxMPH) / (setup.boostMaxMPH - setup.maxMPH))
+            degrees = setup.fastSteer + (settings.degreesBoost - setup.fastSteer) * boostFraction
+        }
+        let angle: Float
+        // CalcSteering maps the full analog stick through the slow-speed
+        // cone, *then* clips it to the current speed-dependent cone.
+        if let settings, settings.steeringExponent > 0 {
+            if analog {
+                let value = controls.1 * abs(controls.1) * setup.maxSteerDegrees
+                angle = max(-degrees, min(degrees, value))
+            } else {
+                let sign: Float = controls.1 < 0 ? -1 : 1
+                angle = sign * pow(abs(controls.1), settings.steeringExponent) * degrees
+            }
+        } else {
+            angle = controls.1 * degrees
+        }
         var g = min(gears.count - 1, max(0, Int(gear) - 1))
         let shaftRPM = wheels.reduce(Float.zero) { $0 + abs($1.angularSpeed) } * setup.axleRatio / 24
-        while throttle > 0 && g + 1 < gears.count && shaftRPM * gears[g] > setup.shiftUpRPM { g += 1 }
-        while g > 0 && shaftRPM * gears[g] < setup.shiftDownRPM { g -= 1 }
+        if settings?.automatic != false {
+            while throttle > 0 && g + 1 < gears.count && shaftRPM * gears[g] > setup.shiftUpRPM { g += 1 }
+            while g > 0 && shaftRPM * gears[g] < setup.shiftDownRPM { g -= 1 }
+        }
         gear = Int32(g + 1)
         rpm = shaftRPM * gears[g]
-        if setup.maxMPH > 0 {
-            if throttle > 0 && mph > setup.maxMPH {
-                let ratio = mph / setup.maxMPH
+        let limit = torqueBoost && setup.boostMaxMPH > 0 ? setup.boostMaxMPH : setup.maxMPH
+        if limit > 0 {
+            if throttle > 0 && mph > limit {
+                let ratio = mph / limit
                 if ratio > setup.autobrakeSpeedGain {
                     throttle = 0
                     brake = wheels.contains { $0.grounded != 0 } ? (ratio - 1) * setup.autobrakeSpeedFactor : 0
@@ -268,11 +302,22 @@ final class SourceSwiftDynamics {
                 throttle *= 0.1
             }
         }
+        // Reverse has its own governor. Unconfigured fixture limits are zero.
+        if throttle < 0 && !torqueBoost && setup.reverseMPH > 0 && mph > setup.reverseMPH {
+            throttle *= 0.1
+        }
         let watts = throttle * setup.horsepower * (745 * 60)
         let radius = max(setup.front.radius, setup.rear.radius) * 0.0254
-        let thrust = watts * gears[g] * setup.axleRatio / (setup.maxRPM * radius * 2 * Float.pi)
+        var thrust = watts * gears[g] * setup.axleRatio / (setup.maxRPM * radius * 2 * Float.pi)
+        if torqueBoost, let settings {
+            // The axle split below already includes the ordinary 0.5 per wheel.
+            let fraction = setup.maxMPH > 0 ? min(1, mph / setup.maxMPH) : 1
+            let speedFactor = 0.1 + 0.9 * fraction
+            let turnFactor = 1 - 0.95 * abs(controls.1)
+            thrust *= max(1, 2 * settings.boostForce * speedFactor * turnFactor)
+        }
         guard (thrust + angle + brake + rpm).isFinite else { throw Failure.invalidStep }
-        return (rpm >= setup.maxRPM ? 0 : thrust, brake, angle)
+        return (rpm >= setup.maxRPM ? 0 : thrust, brake, angle, controls.3 || opposing)
     }
 }
 #endif
