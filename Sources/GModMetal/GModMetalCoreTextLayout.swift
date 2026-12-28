@@ -11,7 +11,9 @@ public struct GModMetalCoreTextLayout {
     public let widths: [Double]
 
     public init(text: String, font: CTFont, requestedTall: Int, fitsFallbackGlyphs: Bool = true) {
-        let strings = text.split(separator: "\n", omittingEmptySubsequences: false)
+        // Swift treats CRLF as one Character, so splitting only on the LF
+        // character missed line breaks in Windows-authored VGUI strings.
+        let strings = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         let usesJapaneseKana = text.unicodeScalars.contains {
             (0x3040...0x30FF).contains($0.value) || (0xFF66...0xFF9F).contains($0.value)
         }
@@ -39,10 +41,11 @@ public struct GModMetalCoreTextLayout {
         let tall = CGFloat(max(1, requestedTall))
         // Normalize per font, never per input string: measuring "ABC" as a
         // caret prefix must use the same size as "ABC日本語" in the full line.
-        let faceHeight = CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font)
-        // A symbol image must not shrink to accommodate unrelated CJK probe
-        // fallback glyphs. Its supported characters come from the exact face.
-        var maximumHeight = faceHeight
+        var above = CTFontGetAscent(font)
+        var below = CTFontGetDescent(font)
+        var leading = max(0, CTFontGetLeading(font))
+        // One baseline per font/tall, independent of the particular glyphs
+        // in a label. A single kana must not shift adjoining Latin labels.
         if fitsFallbackGlyphs {
             let probe = CTLineCreateWithAttributedString(NSAttributedString(
                 string: "Ag日本語かなカナ",
@@ -52,8 +55,11 @@ public struct GModMetalCoreTextLayout {
                 ]
             ))
             let m = metrics(probe)
-            maximumHeight = max(faceHeight, m.ascent + m.descent + max(0, m.leading))
+            above = max(above, m.ascent)
+            below = max(below, m.descent)
+            leading = max(leading, m.leading)
         }
+        let maximumHeight = above + below + leading
         var fitted = font
         if maximumHeight.isFinite, maximumHeight > tall + 0.01 {
             fitted = CTFontCreateCopyWithAttributes(
@@ -64,6 +70,8 @@ public struct GModMetalCoreTextLayout {
         let measured = shaped.map(metrics)
         lines = shaped
         widths = measured.map(\.width)
-        ascents = measured.map { min(tall, max(0, $0.ascent)) }
+        let scale = CTFontGetSize(fitted) / max(0.01, CTFontGetSize(font))
+        let baseline = (tall + (above - below) * scale) * 0.5
+        ascents = Array(repeating: max(0, min(tall, baseline)), count: shaped.count)
     }
 }

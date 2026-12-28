@@ -6,6 +6,28 @@ import UIKit
 extension GModMenuWebContract {
     static let htmlAudioBridgeScript = """
     (function(){
+      // A click can dismantle WKWebView in an Angular handler before the
+      // document's delegated control.Menu.js handler sees the event.
+      // Capture that click first and consume only its matching stock echo.
+      let capturedClick=null;
+      function sendMenuSound(name){
+        window.webkit.messageHandlers.garrysPAD.postMessage({action:'sound',name:name});
+      }
+      window.__garrysPadPlayMenuSound=function(name){
+        if(capturedClick && capturedClick.event.eventPhase!==0 &&
+           capturedClick.name===name) return;
+        sendMenuSound(name);
+      };
+      document.addEventListener('click',function(e){
+        const t=e.target && e.target.closest &&
+          e.target.closest('.ui_sound_return,.options a,.noisy,button[data-garryspad-phrase]');
+        if(!t || t.disabled || t.getAttribute('aria-disabled')==='true') return;
+        const name=t.matches('.ui_sound_return')?'garrysmod/ui_return.wav':'garrysmod/ui_click.wav';
+        const token={event:e,name:name};
+        capturedClick=token;
+        sendMenuSound(name);
+        setTimeout(function(){if(capturedClick===token) capturedClick=null;},0);
+      },true);
       function audioSource(element){
         let value=element.getAttribute('src')||'';
         if(!value){
@@ -501,6 +523,43 @@ enum GModMenuVoicePoolPolicy {
     }
 }
 
+/// Source varies both frequency and duration. Preserve the cached wave and
+/// adjust only the sample and byte rates of the private PCM playback copy.
+enum GModSourceWavePitch {
+    static func adjusted(_ data: Data, pitch: Double) -> Data? {
+        guard pitch.isFinite, pitch >= 1, pitch <= 255 else { return nil }
+        if pitch == 100 { return data }
+        let bytes = [UInt8](data)
+        guard bytes.count >= 36, bytes[0..<4].elementsEqual("RIFF".utf8),
+              bytes[8..<12].elementsEqual("WAVE".utf8) else { return nil }
+        func read32(_ i: Int) -> Int {
+            Int(bytes[i]) | Int(bytes[i+1]) << 8 |
+            Int(bytes[i+2]) << 16 | Int(bytes[i+3]) << 24
+        }
+        var i = 12
+        while i <= bytes.count - 8 {
+            let size = read32(i + 4)
+            let body = i + 8
+            guard size <= bytes.count - body else { return nil }
+            if bytes[i..<(i+4)].elementsEqual("fmt ".utf8) {
+                guard size >= 16, bytes[body] == 1, bytes[body+1] == 0 else { return nil }
+                let alignment = Int(bytes[body+12]) | Int(bytes[body+13]) << 8
+                let rate = Int((Double(read32(body + 4)) * pitch / 100).rounded())
+                guard alignment > 0, (800...384_000).contains(rate),
+                      rate * alignment <= Int(UInt32.max) else { return nil }
+                var copy = bytes
+                for offset in 0..<4 {
+                    copy[body+4+offset] = UInt8(truncatingIfNeeded: rate >> (8*offset))
+                    copy[body+8+offset] = UInt8(truncatingIfNeeded: (rate*alignment) >> (8*offset))
+                }
+                return Data(copy)
+            }
+            i = body + size + (size & 1)
+        }
+        return nil
+    }
+}
+
 @MainActor
 final class GModMenuAudioController: NSObject, AVAudioPlayerDelegate {
     typealias Resolver = (_ logicalPath: String, _ maximumByteCount: UInt64) throws -> Data?
@@ -511,6 +570,7 @@ final class GModMenuAudioController: NSObject, AVAudioPlayerDelegate {
         var path: String
         var bus: GModAudioBus
         var eventGain: Float
+        let pitch: Double
         var player: AVAudioPlayer
         var lastUse: UInt64
     }
@@ -596,7 +656,8 @@ final class GModMenuAudioController: NSObject, AVAudioPlayerDelegate {
         origin: GModMenuSoundOrigin,
         documentURL: URL? = nil,
         bus: GModAudioBus = .menu,
-        gain: Double = 1
+        gain: Double = 1,
+        pitch: Double = 100
     ) {
         let effectiveDocumentURL = documentURL ?? (origin == .html
             ? URL(string: "asset://garrysmod/html/menu.html")
@@ -614,7 +675,8 @@ final class GModMenuAudioController: NSObject, AVAudioPlayerDelegate {
             )
             return
         }
-        play(logicalPath: path, bus: bus, gain: gain)
+        let normalizedPitch = pitch.isFinite && pitch > 0 ? min(255, max(1, pitch)) : 100
+        play(logicalPath: path, bus: bus, gain: gain, pitch: normalizedPitch)
     }
 
     func stopAll() {
@@ -622,9 +684,16 @@ final class GModMenuAudioController: NSObject, AVAudioPlayerDelegate {
         voices.removeAll(keepingCapacity: false)
     }
 
-    func stop(bus: GModAudioBus) {
+    func stop(bus: GModAudioBus, preservingMenuEffects: Bool = false) {
+        let clicks: Set<String> = [
+            "sound/garrysmod/ui_click.wav", "sound/garrysmod/ui_hover.wav",
+            "sound/garrysmod/ui_return.wav"
+        ]
         let identifiers = voices.values
-            .filter { $0.bus == bus }
+            .filter { voice in
+                guard voice.bus == bus else { return false }
+                return !(preservingMenuEffects && bus == .menu && clicks.contains(voice.path))
+            }
             .map(\.id)
         for identifier in identifiers {
             voices[identifier]?.player.stop()
@@ -668,7 +737,8 @@ final class GModMenuAudioController: NSObject, AVAudioPlayerDelegate {
     private func play(
         logicalPath: String,
         bus: GModAudioBus,
-        gain: Double
+        gain: Double,
+        pitch: Double
     ) {
         let normalizedGain = Float(
             gain.isFinite ? min(1, max(0, gain)) : 1
@@ -711,6 +781,7 @@ final class GModMenuAudioController: NSObject, AVAudioPlayerDelegate {
 
         if var voice = voices[targetID],
            voice.path == logicalPath,
+           voice.pitch == pitch,
            voice.bus == bus {
             voice.player.currentTime = 0
             voice.eventGain = normalizedGain
@@ -780,7 +851,14 @@ final class GModMenuAudioController: NSObject, AVAudioPlayerDelegate {
 
         let player: AVAudioPlayer
         do {
-            player = try AVAudioPlayer(data: data)
+            if let pitched = GModSourceWavePitch.adjusted(data, pitch: pitch) {
+                player = try AVAudioPlayer(data: pitched)
+            } else {
+                // Compressed audio keeps its original container.
+                player = try AVAudioPlayer(data: data)
+                player.enableRate = true
+                player.rate = Float(min(2, max(0.5, pitch / 100)))
+            }
         } catch {
             emit(
                 code: .decodeFailed,
@@ -803,6 +881,7 @@ final class GModMenuAudioController: NSObject, AVAudioPlayerDelegate {
             path: logicalPath,
             bus: bus,
             eventGain: normalizedGain,
+            pitch: pitch,
             player: player,
             lastUse: useCounter
         )
@@ -845,7 +924,9 @@ final class GModMenuAudioController: NSObject, AVAudioPlayerDelegate {
     private func configureAudioSession(context: String) {
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.ambient, options: [.mixWithOthers])
+            // Keep other apps playing. The app's volume buses and hardware
+            // volume remain independent of the ring/silent selection.
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
         } catch {
             emit(

@@ -819,6 +819,31 @@ final class GModMetalSurfaceSceneTests: XCTestCase {
         )
     }
 
+    func testCoreTextMixedJapaneseRowsShareBaselineAndRespectWindowsNewlines() throws {
+        let factory = GModAppRuntimeFactory()
+        let client = factory.makeRuntime(realm: .client, logger: { _ in })
+        try client.execute("""
+            surface.CreateFont("MixedRow", {font="Tahoma",size=24,weight=500,extended=true})
+            """, sourceName: "@MixedRow.lua")
+        let state = try XCTUnwrap(client.surfaceCommandState)
+        let descriptor = try XCTUnwrap(state.fontDescriptor(named: "MixedRow"))
+        let rasterizer = factory.surfaceTextRasterizer
+        let dos = try XCTUnwrap(rasterizer.rasterizeSurfaceText("L\r\nL 日本語\r\n", font: descriptor))
+        let unix = try XCTUnwrap(rasterizer.rasterizeSurfaceText("L\nL 日本語\n", font: descriptor))
+        XCTAssertEqual(dos.height, 72)
+        XCTAssertEqual(dos.premultipliedRGBA8, unix.premultipliedRGBA8)
+        XCTAssertEqual(alphaSum(in: dos, rows: 48..<72), 0)
+        let stem = try XCTUnwrap(rasterizer.rasterizeSurfaceText("L", font: descriptor))
+        func rows(_ index: Int) -> [Int] {
+            (0..<24).filter { row in
+                let offset = (row + index * 24) * dos.width * 4
+                return (0..<stem.width).contains { dos.premultipliedRGBA8[offset + $0 * 4 + 3] > 8 }
+            }
+        }
+        XCTAssertFalse(rows(0).isEmpty)
+        XCTAssertEqual(rows(0), rows(1))
+    }
+
     func testCoreTextRasterizerUsesRegisteredBundledFaceOffRenderThread() throws {
         let registry = GModBundledFontRegistry.shared
         XCTAssertTrue(registry.registerAllFonts().failures.isEmpty)

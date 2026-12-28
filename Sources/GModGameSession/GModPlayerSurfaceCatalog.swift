@@ -13,7 +13,18 @@ final class GModPlayerSurfaceCatalog {
     struct Sound {
         let waves: [String]
         let level: Double
-        let pitch: Double
+        let pitchRange: ClosedRange<Int>
+        var pitch: Double { Double(Int.random(in: pitchRange)) }
+
+        static func pitches(_ text: String) -> ClosedRange<Int>? {
+            if text.caseInsensitiveCompare("PITCH_NORM") == .orderedSame { return 100...100 }
+            let parts = text.split(separator: ",", omittingEmptySubsequences: false)
+            guard (1...2).contains(parts.count),
+                  let low = Int(parts[0].trimmingCharacters(in: .whitespaces)),
+                  let high = Int(parts[parts.count - 1].trimmingCharacters(in: .whitespaces)),
+                  low > 0, low <= high, high <= 255 else { return nil }
+            return low...high
+        }
     }
     private let files: SourceSearchPathFileSystem
     private let properties: SourceSurfacePropertiesAttestation?
@@ -78,6 +89,14 @@ final class GModPlayerSurfaceCatalog {
         return value
     }
 
+    /// The BSP trace and texture lookup can be absent on a dynamic prop.
+    /// Water and ladders use their own surface, even above a concrete floor.
+    func stepSurface(kind: SourcePlayerStepKind, trace: SourceTraceSurface?) throws -> Surface? {
+        if let name = kind.surfaceName { return surface(named: name) }
+        if let trace, !trace.name.isEmpty, let resolved = try surface(for: trace.name) { return resolved }
+        return surface(named: "default")
+    }
+
     func sound(named name: String) throws -> Sound? {
         if sounds == nil {
             var loaded: [String: Sound] = [:]
@@ -106,13 +125,11 @@ final class GModPlayerSurfaceCatalog {
                             }
                             let pitchText = scalar("pitch") ?? "100"
                             let levelText = scalar("soundlevel") ?? "SNDLVL_75dB"
-                            let pitch = pitchText == "PITCH_NORM" ? 100 : Double(pitchText)
+                            let pitch = Sound.pitches(pitchText)
                             let level = Double(levelText.replacingOccurrences(of: "SNDLVL_", with: "")
                                 .replacingOccurrences(of: "dB", with: ""))
-                            // Unsupported ranges/macros are explicit misses, not
-                            // silently flattened to invented audio parameters.
                             if !waves.isEmpty, let pitch, let level {
-                                loaded[definition.key.lowercased()] = Sound(waves: waves, level: level, pitch: pitch)
+                                loaded[definition.key.lowercased()] = Sound(waves: waves, level: level, pitchRange: pitch)
                             }
                         }
                     }

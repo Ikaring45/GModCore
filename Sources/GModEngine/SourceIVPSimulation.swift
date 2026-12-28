@@ -35,6 +35,11 @@ final class SourceIVPSimulation {
     // Topology changes rebuild native bodies, not the game session's stream.
     private var randomState: PADIVPRandomState?
     var rig = SourceIVPRigState()
+    // The optional native bridge has a single rig slot.
+    var rigs: [SourceIVPRigState] {
+        get { [rig] }
+        set { rig = newValue[0] }
+    }
     var propGroups: [SourceCanonicalEntityIdentity:Int32] = [:] {
         didSet { if propGroups != oldValue { discardWorld() } }
     }

@@ -4,6 +4,19 @@ import GModGameAssets
 @testable import GModGameSession
 
 final class GModWorldSky3DVisibilityTests: XCTestCase {
+    func testSameElevationOutsideLakeKeepsOutdoorSky() {
+        let map = GModWorldSkyVisibility(
+            headNode: 0, planes: [.init(normal: .init(1, 0, 0), distance: 0)],
+            nodes: [.init(planeIndex: 0, frontChild: -1, backChild: -2)],
+            leafFlags: [1, 1], waterColumns: [nil, -100...20])
+        XCTAssertEqual(map.visibility(at: .init(100, 0, 5)), .sky3D)
+        XCTAssertEqual(map.isSubmerged(at: .init(100, 0, 5)), false)
+        XCTAssertEqual(map.isSubmerged(at: .init(-100, 0, 5)), true)
+        XCTAssertEqual(map.isSubmerged(at: .init(-100, 0, 20)), false)
+        XCTAssertEqual(map.isSubmerged(at: .init(-100, 0, -101)), false)
+        XCTAssertNil(map.isSubmerged(at: .init(.nan, 0, 5)))
+    }
+
     func testOutdoorSpawnActuallySelectsSkyTerrainInCardinalViews() throws {
         for map in GModBundledMap.allCases {
             let bsp = try SourceBSP(data: GModGameAssets.data(for: map, kind: .bsp))
@@ -16,6 +29,7 @@ final class GModWorldSky3DVisibilityTests: XCTestCase {
             XCTAssertEqual(coordinates.count, 3)
             let eye = SourceVector3(coordinates[0], coordinates[1], coordinates[2] + 64)
             XCTAssertEqual(mesh.skyVisibility?.visibility(at: eye), .sky3D)
+            XCTAssertEqual(mesh.skyVisibility?.isSubmerged(at: eye), false)
             var counts: [Int] = []
             for direction in [SourceVector3(1, 0, 0), SourceVector3(0, 1, 0),
                               SourceVector3(-1, 0, 0), SourceVector3(0, -1, 0)] {

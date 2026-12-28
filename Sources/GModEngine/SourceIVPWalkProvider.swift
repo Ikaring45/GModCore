@@ -25,7 +25,7 @@ private final class SourceIVPWalkProvider: SourceWorldWalkCollisionProvider, @un
     func allowsMovementHit(_ handle: SourceBaseHandle) -> Bool {
         if handle.entryIndex == 0 { return true }
         if host.bodies.keys.contains(where: { $0.entityIdentity.handle == handle }) { return true }
-        return host.ivp?.rig.segments.contains { $0.body.bodyID.entityIdentity.handle == handle } ?? false
+        return host.ivp?.rigs.contains { $0.segments.contains { $0.body.bodyID.entityIdentity.handle == handle } } ?? false
     }
     func traceWorldWalk(_ ray: SourceRay, mask: SourceContents) throws -> SourceGameTrace {
         var best = try base.traceWorldWalk(ray, mask: mask)
@@ -68,13 +68,13 @@ public extension SourceDeterministicPhysicsEnvironment {
 
     private func clipDynamicBodies(_ ray: SourceRay, excludingVehicle: Bool, flashlight: Bool) throws -> SourceGameTrace {
         var best = SourceGameTrace(ray: ray)
-        guard let ivp, !bodies.isEmpty || !ivp.rig.isEmpty else { return best }
+        guard let ivp, !bodies.isEmpty || ivp.rigs.contains(where: { !$0.isEmpty }) else { return best }
         let sorted = bodies.values.sorted {
             let a = $0.bodyID, b = $1.bodyID
             return a.entityIdentity == b.entityIdentity ? a.solidIndex < b.solidIndex :
                 a.entityIdentity.handle < b.entityIdentity.handle
         }
-        let segments = excludingVehicle ? ivp.rig.figure : ivp.rig.segments
+        let segments = ivp.rigs.flatMap { excludingVehicle ? $0.figure : $0.segments }
         for body in sorted + segments.map({ $0.body }) where body.isCollisionEnabled {
             let group = ivp.group(of: body.bodyID)
             guard flashlight ? Self.flashlightHits(group: group) : SourceNativeRuntime.shouldCollide(8,group) else { continue }

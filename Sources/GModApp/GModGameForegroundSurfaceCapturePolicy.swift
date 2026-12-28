@@ -61,3 +61,25 @@ enum GModGameForegroundSurfaceCapturePolicy {
     }
 
 }
+
+/// Preserve the last requested Q/C owner across an asynchronous Lua lifecycle.
+/// A second tap on an opening menu cancels it, and Q-C-Q settles on Q.
+/// A failed Lua open is never retried unless a new tap requested it.
+struct GModMenuSwitchIntent: Equatable {
+    private(set) var target: GModGameClientMenu?
+    private var updated = false
+
+    mutating func begin(_ owner: GModGameClientMenu?) {
+        target = owner
+        updated = false
+    }
+
+    mutating func toggle(_ owner: GModGameClientMenu) {
+        target = target == owner ? nil : owner
+        updated = true
+    }
+
+    func supersedes(_ committed: GModGameClientMenu?) -> Bool {
+        updated && target != committed
+    }
+}

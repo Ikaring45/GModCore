@@ -258,6 +258,10 @@ return function(create,sequence)
     function ents.Create(name)
         if type(name)~="string" then return createOther(name) end
         name=string.lower(name)
+        -- The stock hands SENT also has a scripted definition. Its native
+        -- factory owns the player handle and bonemerge slot. Returning NULL
+        -- here silently short-circuits Player:SetupHands on every respawn.
+        if name=="gmod_hands" then return createOther(name) end
         local definition=scripted_ents and scripted_ents.GetStored(name)
         if not classes[name] and not tools[name] and not definition then return createOther(name) end
         local ent=create(name)

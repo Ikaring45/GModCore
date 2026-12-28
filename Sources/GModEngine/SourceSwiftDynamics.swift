@@ -60,7 +60,30 @@ final class SourceSwiftDynamics {
     enum Failure: Error { case invalidStep, constraint }
     unowned let host: Host
     init(_ host: Host) { self.host = host }
-    var rig = SourceIVPRigState()
+    // Slot zero is for unowned console fixtures. Spawned Studio actors live in
+    // the same contact world but never share a motor, suspension or joint state.
+    var rigs = [SourceIVPRigState()]
+    var rig: SourceIVPRigState {
+        get { rigs[0] }
+        set { rigs[0] = newValue }
+        _modify { yield &rigs[0] }
+    }
+    private var lastStudioSerial = 1
+    func nextStudioSerial() throws -> Int {
+        // Keep solver IDs separate from the canonical prop proxy, including
+        // during a remove/recreate in the same tick.
+        for _ in 2...65535 {
+            lastStudioSerial = lastStudioSerial == 65535 ? 2 : lastStudioSerial + 1
+            if !rigs.contains(where: { $0.serial == lastStudioSerial }) { return lastStudioSerial }
+        }
+        throw Failure.constraint
+    }
+
+    func figureIndex(_ entity: SourceCanonicalEntityIdentity) -> Int? {
+        rigs.firstIndex { $0.figure.first?.body.bodyID.entityIdentity == entity }
+    }
+    func isFigure(_ entity: SourceCanonicalEntityIdentity) -> Bool { figureIndex(entity) != nil }
+    func carIndex(_ id: ID) -> Int? { rigs.firstIndex { $0.car?.body.bodyID == id } }
     var movementClock = MovementClock()
     var terrainCounts = (closed: 0, open: 0)
     var inlineSolids: [ID:InlineSolid] = [:]
@@ -74,13 +97,13 @@ final class SourceSwiftDynamics {
 
     func group(of id: ID) -> Int32 {
         if let b = inlineSolids[id] { return b.entity.group }
-        if id == rig.car?.body.bodyID { return 7 }
+        if carIndex(id) != nil { return 7 }
         return propGroups[id.entityIdentity] ?? 0
     }
 
     func allows(_ a: ID, _ b: ID) -> Bool {
-        if let root = rig.figure.first?.body.bodyID.entityIdentity,
-           a.entityIdentity == root, b.entityIdentity == root {
+        if a.entityIdentity == b.entityIdentity, let i = figureIndex(a.entityIdentity) {
+            let rig = rigs[i]
             if !rig.figurePairs.isEmpty {
                 return rig.figurePairs.contains(min(a.solidIndex,b.solidIndex) * 64 + max(a.solidIndex,b.solidIndex))
             }
@@ -95,8 +118,8 @@ final class SourceSwiftDynamics {
     func studioSurface(for id: ID) -> SourceSurfacePhysicsProperties? {
         guard !studioMaterials.isEmpty else { return nil }
         let model: SourceStudioRig?
-        if id == rig.car?.body.bodyID { model = rig.carModel }
-        else if id.entityIdentity == rig.figure.first?.body.bodyID.entityIdentity { model = rig.figureModel }
+        if let i = carIndex(id) { model = rigs[i].carModel }
+        else if let i = figureIndex(id.entityIdentity) { model = rigs[i].figureModel }
         else { return nil }
         guard let solids = model?.physics.blocks("solid"), solids.indices.contains(id.solidIndex) else { return nil }
         let name = solids[id.solidIndex].strings("surfaceprop").first?.lowercased() ?? "default"
@@ -165,28 +188,30 @@ final class SourceSwiftDynamics {
     }
 
     func insertSegments(into bodies: inout [ID: Body], dt: Float, part: Int, count: Int) throws -> Set<ID> {
-        guard !rig.isEmpty || !bodies.isEmpty else { simulatedBrushes = brushFrame; return [] }
+        guard rigs.contains(where: { !$0.isEmpty }) || !bodies.isEmpty else { simulatedBrushes = brushFrame; return [] }
         for b in brushBodies(dt: dt * Float(count), fraction: Float(part+1) / Float(count)) {
             guard bodies[b.bodyID] == nil else { throw Failure.constraint }
             bodies[b.bodyID] = b
         }
         // A change in engine torque, steering or the road beneath a
         // resting chassis wakes the suspension controller.
-        let input = rig.controls
-        if rig.car?.body.isSleeping == true,
-           input.0 != 0 || input.1 != 0 || input.2 != 0 || input.3 || simulatedBrushes != brushFrame {
-            rig.car?.body.isSleeping = false
-            rig.car?.body.ivpCalm = nil
+        var ids = Set<ID>()
+        for i in rigs.indices where !rigs[i].isEmpty {
+            let input = rigs[i].controls
+            if rigs[i].car?.body.isSleeping == true,
+               input.0 != 0 || input.1 != 0 || input.2 != 0 || input.3 || simulatedBrushes != brushFrame {
+                rigs[i].car?.body.isSleeping = false
+                rigs[i].car?.body.ivpCalm = nil
+            }
+            for segment in rigs[i].segments {
+                let id = segment.body.bodyID
+                guard bodies[id] == nil else { throw Failure.constraint }
+                bodies[id] = segment.body
+                ids.insert(id)
+            }
+            try solveArticulation(in: &bodies, dt: dt, slot: i)
         }
         if part+1 == count { simulatedBrushes = brushFrame }
-        var ids = Set<ID>()
-        for part in rig.segments {
-            let id = part.body.bodyID
-            guard bodies[id] == nil else { throw Failure.constraint }
-            bodies[id] = part.body
-            ids.insert(id)
-        }
-        try solveArticulation(in: &bodies, dt: dt)
         return ids
     }
 
@@ -198,10 +223,12 @@ final class SourceSwiftDynamics {
                   body.linearVelocity.lengthSquared.isFinite else { throw Failure.invalidStep }
             return body
         }
-        if let id = rig.car?.body.bodyID { rig.car?.body = try take(id) }
-        for i in rig.figure.indices {
-            let id = rig.figure[i].body.bodyID
-            rig.figure[i].body = try take(id)
+        for slot in rigs.indices {
+            if let id = rigs[slot].car?.body.bodyID { rigs[slot].car?.body = try take(id) }
+            for i in rigs[slot].figure.indices {
+                let id = rigs[slot].figure[i].body.bodyID
+                rigs[slot].figure[i].body = try take(id)
+            }
         }
     }
 

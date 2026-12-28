@@ -20,12 +20,20 @@ public struct SourceVGUIResource: Equatable, Sendable {
         public var controlName: String? { value("ControlName") }
         public var fieldName: String { value("fieldName") ?? name }
 
-        public func frame(parent: GMLuaPanelRect, screen: GMLuaPanelRect) throws -> GMLuaPanelRect {
+        public func frame(parent: GMLuaPanelRect, screen: GMLuaPanelRect,
+                          proportionalScale: Double? = nil) throws -> GMLuaPanelRect {
             func number(_ text: String, field: String) throws -> Double {
                 guard let value = Double(text), value.isFinite else {
                     throw ResourceError.unsupportedCoordinate(control: name, field: field, value: text)
                 }
-                return value
+                guard let scale = proportionalScale else { return value }
+                let scaled = value * scale
+                guard scale > 0, scaled.isFinite, abs(scaled) <= Double(Int32.max) else {
+                    throw ResourceError.unsupportedCoordinate(control: name, field: field, value: text)
+                }
+                // Scheme::GetProportionalScaledValue truncates each authored
+                // coordinate before resolving its screen-relative anchor.
+                return scaled.rounded(.towardZero)
             }
             let width = try number(value("wide") ?? "0", field: "wide")
             let height = try number(value("tall") ?? "0", field: "tall")

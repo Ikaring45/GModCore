@@ -277,12 +277,18 @@ public final class GModMetalCoreTextRasterizer:
                 // Baselines are measured up from the bottom. CGContext's raw
                 // bitmap storage is already in the image row order consumed
                 // by the Surface upload; do not reverse those bytes again.
-                let lineTop = CGFloat(index * max(1, descriptor.size))
-                context.textPosition = CGPoint(
-                    x: 0,
-                    y: CGFloat(height) - lineTop - layout.ascents[index]
-                )
+                let rowHeight = CGFloat(max(1, descriptor.size))
+                let top = CGFloat(height) - CGFloat(index) * rowHeight
+                // Fallback fonts with unusually tall ink must not paint over
+                // the line above or below, especially on mixed-language rows.
+                if coreTextLines.count > 1 {
+                    context.saveGState()
+                    context.clip(to: CGRect(x: 0, y: top - rowHeight,
+                                            width: CGFloat(width), height: rowHeight))
+                }
+                context.textPosition = CGPoint(x: 0, y: top - layout.ascents[index])
                 CTLineDraw(line, context)
+                if coreTextLines.count > 1 { context.restoreGState() }
             }
             drew = true
         }

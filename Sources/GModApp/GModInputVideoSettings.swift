@@ -25,10 +25,37 @@ final class GModInputVideoSettingsStore: ObservableObject {
     @Published private(set) var invertTouchLookY: Bool
     @Published private(set) var preferredFramesPerSecond: Int
 
+    static let bindingKey = "GarrysPAD.Input.Keyboard.v1"
+    static let mouseSensitivityKey = "GarrysPAD.Input.MouseSensitivity.v1"
+    static let invertMouseKey = "GarrysPAD.Input.InvertMouseY.v1"
+    static let gameKey = "GarrysPAD.Game.Options.v1"
+    static let hideToolsKey = "GarrysPAD.Game.HideToolShortcuts.v1"
+    @Published private(set) var bindings: GModOptionBindings
+    static let enableMouseKey = "GarrysPAD.Input.EnableMouse.v1"
+    @Published private(set) var mouseEnabled: Bool
+    @Published private(set) var mouseSensitivity: Double
+    @Published private(set) var invertMouseY: Bool
+    @Published private(set) var sandbox: GModSandboxOptions
+    @Published private(set) var showTools: Bool
+
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        mouseEnabled = defaults.bool(forKey: Self.enableMouseKey)
+        bindings = GModOptionBindings(saved: defaults.dictionary(forKey: Self.bindingKey) as? [String:String] ?? [:])
+        mouseSensitivity = Self.clampedTouchLookSensitivity(
+            defaults.object(forKey: Self.mouseSensitivityKey) as? Double ?? 0.12
+        )
+        invertMouseY = defaults.bool(forKey: Self.invertMouseKey)
+        showTools = !defaults.bool(forKey: Self.hideToolsKey)
+        let options = defaults.dictionary(forKey: Self.gameKey) ?? [:]
+        sandbox = GModSandboxOptions(
+            fieldOfView: min(120, max(60, options["fov_desired"] as? Int ?? 75)),
+            showHints: options["cl_showhints"] as? Bool ?? true,
+            disableAI: options["ai_disabled"] as? Bool ?? false,
+            ignorePlayers: options["ai_ignoreplayers"] as? Bool ?? false
+        )
         touchLookSensitivity = Self.clampedTouchLookSensitivity(
             defaults.object(forKey: Self.touchLookSensitivityKey) == nil
                 ? Self.defaultTouchLookSensitivity
@@ -42,6 +69,51 @@ final class GModInputVideoSettingsStore: ObservableObject {
                 ? 60
                 : defaults.integer(forKey: Self.preferredFrameRateKey)
         )
+    }
+
+    func setShowTools(_ enabled: Bool) {
+        showTools = enabled
+        defaults.set(!enabled, forKey: Self.hideToolsKey)
+    }
+
+    func setSandbox(_ replacement: GModSandboxOptions) {
+        var options = replacement
+        options.fieldOfView = min(120, max(60, options.fieldOfView))
+        guard options != sandbox else { return }
+        sandbox = options
+        let values: [String: Any] = [
+            "fov_desired": options.fieldOfView, "cl_showhints": options.showHints,
+            "ai_disabled": options.disableAI, "ai_ignoreplayers": options.ignorePlayers
+        ]
+        defaults.set(values, forKey: Self.gameKey)
+    }
+
+    func assign(_ key: String, to action: GModBoundAction) {
+        var replacement = bindings
+        replacement.assign(key, to: action)
+        guard replacement != bindings else { return }
+        bindings = replacement
+        defaults.set(replacement.mapping, forKey: Self.bindingKey)
+    }
+
+    func restoreBindings() {
+        bindings = GModOptionBindings()
+        defaults.removeObject(forKey: Self.bindingKey)
+    }
+
+    func setMouseEnabled(_ enabled: Bool) {
+        mouseEnabled = enabled
+        defaults.set(enabled, forKey: Self.enableMouseKey)
+    }
+
+    func setMouseSensitivity(_ value: Double) {
+        mouseSensitivity = Self.clampedTouchLookSensitivity(value)
+        defaults.set(mouseSensitivity, forKey: Self.mouseSensitivityKey)
+    }
+
+    func setInvertMouseY(_ enabled: Bool) {
+        invertMouseY = enabled
+        defaults.set(enabled, forKey: Self.invertMouseKey)
     }
 
     func setTouchLookSensitivity(_ value: Double) {

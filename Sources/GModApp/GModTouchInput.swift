@@ -76,6 +76,14 @@ struct GModJoystickTouchState: Sendable, Equatable {
     private var lifecycle = GModSingleTouchLifecycle()
     private(set) var output = GModJoystickTouchOutput.zero
 
+    /// CInput::ScaleAxisValue followed by the default joy_response_move 1.
+    /// The touch origin is top-left, so callers invert the forward axis.
+    static func movementAxis(_ raw: Double) -> Float {
+        guard raw.isFinite else { return 0 }
+        let magnitude = max(0, min(1, abs(raw)) - 0.15) / 0.85
+        return Float(magnitude * magnitude * (raw < 0 ? -1 : 1))
+    }
+
     var isTracking: Bool { lifecycle.isActive }
 
     mutating func consume(
@@ -101,8 +109,8 @@ struct GModJoystickTouchState: Sendable, Equatable {
             output = GModJoystickTouchOutput(
                 offsetX: dx,
                 offsetY: dy,
-                forward: Float(-dy / radius),
-                side: Float(dx / radius)
+                forward: Self.movementAxis(-dy / radius),
+                side: Self.movementAxis(dx / radius)
             )
             return output
         case .ended, .cancelled:

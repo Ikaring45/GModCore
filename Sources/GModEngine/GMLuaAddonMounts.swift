@@ -274,7 +274,16 @@ public final class GMLuaAddonMounts: SourceFileProvider, Sendable {
                                workshopID: "", size: 0, updated: 0))
             return true
         }
-        func mountArchive(_ encoded: Data, name: String, item: SourceWorkshopItem? = nil) throws {
+        // Steam's numeric item directory carries the published ID. A
+        // *_legacy.bin basename can instead contain a content handle.
+        func publishedID(in directory: URL) -> UInt64? {
+            guard directory.deletingLastPathComponent().lastPathComponent == "4000",
+                  let id = UInt64(directory.lastPathComponent), id > 0,
+                  String(id) == directory.lastPathComponent else { return nil }
+            return id
+        }
+        func mountArchive(_ encoded: Data, name: String, item: SourceWorkshopItem? = nil,
+                          publishedID: UInt64? = nil) throws {
             let data = try SourceWorkshop.unpack(encoded,limit:remaining)
             guard data.count <= remaining else { throw GMLuaGMAArchive.Failure.limit }
             remaining -= data.count
@@ -283,17 +292,33 @@ public final class GMLuaAddonMounts: SourceFileProvider, Sendable {
                                               maximumPathBytes: min(8 * 1024 * 1024, remainingArchivePaths))
             remainingArchiveEntries -= archive.entryCount
             remainingArchivePaths -= archive.indexPathBytes
+            if publishedID != nil { try archive.validateWorkshopPayload() }
             let stem = name.dropLast(4).split(separator: "_").last ?? ""
-            if let id = UInt64(stem), id > 0, originalFiles[String(id)] == nil {
+            let id = item?.id ?? publishedID ?? UInt64(stem) ?? 0
+            if id > 0, originalFiles[String(id)] == nil {
                 originalFiles[String(id)] = data
             }
             let path = "addons/" + name
             mounts.append(try .init(name: path, writable: false, fileSystem: archive))
             found.append(.init(downloaded: true, models: archive.modelCount, title: archive.title,
-                               file: path, mounted: true, workshopID: UInt64(stem) == nil ? "" : String(stem),
+                               file: path, mounted: true, workshopID: id > 0 ? String(id) : "",
                                size: data.count, updated: archive.updated, workshopItem: item))
         }
-        func scan(_ source: any LuaVirtualFileSystem, root: String) throws {
+        func mountWorkshopItem(_ source: any LuaVirtualFileSystem, root: String, id: UInt64) throws {
+            let list = try source.listDirectory(at: root)
+            guard list.count <= 4096 else { throw GMLuaGMAArchive.Failure.limit }
+            let archives = list.filter { !$0.isDirectory && Self.isArchiveName($0.name) }
+            // Never choose between multiple builds implicitly. An individual
+            // file selection is always possible, and never reads its siblings.
+            guard archives.count == 1, let name = archives.first?.name,
+                  !name.contains("/"), !name.contains("\\"), !name.contains(":") else {
+                throw GMLuaAddonError.invalidSelection(root)
+            }
+            let path = root.isEmpty ? name : root + "/" + name
+            let bytes = try boundedAddonRead(source, at: path, limit: remaining)
+            try mountArchive(bytes, name: "\(id)/\(name)", publishedID: id)
+        }
+        func scan(_ source: any LuaVirtualFileSystem, root: String, steamRoot: URL? = nil) throws {
             let list = try source.listDirectory(at: root)
             guard list.count <= 4096 else { throw GMLuaGMAArchive.Failure.limit }
             let ordered = list.sorted {
@@ -306,7 +331,13 @@ public final class GMLuaAddonMounts: SourceFileProvider, Sendable {
                       !item.name.isEmpty, !item.name.contains("/"), !item.name.contains("\\"),
                       !item.name.contains(":") else { rejected.append(path); continue }
                 do {
-                    if item.isDirectory {
+                    if let steamRoot {
+                        // One level only beneath an explicitly selected 4000 directory.
+                        guard item.isDirectory,
+                              let id = publishedID(in: steamRoot.appendingPathComponent(item.name, isDirectory: true))
+                        else { continue }
+                        try mountWorkshopItem(source, root: path, id: id)
+                    } else if item.isDirectory {
                         _ = try mountDirectory(source, root: path, name: item.name)
                     } else {
                         let url = root.isEmpty ? selectedURL?.appendingPathComponent(item.name) : nil
@@ -322,7 +353,11 @@ public final class GMLuaAddonMounts: SourceFileProvider, Sendable {
             let attributes = try url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
             if attributes.isDirectory == true {
                 let source = try GMLuaHostDirectoryFileSystem(rootURL: url, writable: false, shareDirectoryCache: false)
-                if try !mountDirectory(source, root: "", name: name) {
+                if let id = publishedID(in: url) {
+                    try mountWorkshopItem(source, root: "", id: id)
+                } else if name == "4000" {
+                    try scan(source, root: "", steamRoot: url)
+                } else if try !mountDirectory(source, root: "", name: name) {
                     try scan(source, root: "")
                 }
             } else if attributes.isRegularFile == true && Self.isArchiveName(name) {
@@ -333,7 +368,8 @@ public final class GMLuaAddonMounts: SourceFileProvider, Sendable {
                 try file.seek(toOffset: 0)
                 let data = try file.read(upToCount: Int(length)) ?? Data()
                 guard data.count == length else { throw GMLuaGMAArchive.Failure.truncated }
-                try mountArchive(data, name: name, item: SourceWorkshop.selectedItem(for:url))
+                try mountArchive(data, name: name, item: SourceWorkshop.selectedItem(for: url),
+                                 publishedID: publishedID(in: url.deletingLastPathComponent()))
             }
             guard !found.isEmpty else { throw GMLuaAddonError.invalidSelection(name) }
         }

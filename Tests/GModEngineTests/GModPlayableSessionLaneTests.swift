@@ -757,6 +757,28 @@ final class GModPlayableSessionLaneTests: XCTestCase {
             assert(p.Slider:GetX() + p.Slider:GetWide() <= p.TextArea:GetX(), "slider overlaps value")
             p:Remove()
             """, realm: .client, expectedGeneration: initial.generation)
+        // Each close invalidates both pointer and keyboard epochs. A later
+        // Q after a quick cross-menu transition must still render content.
+        var current = reopened
+        for _ in 0..<3 {
+            let close = try await lane.transitionClientMenu(
+                from: .spawn, to: nil, expectedGeneration: initial.generation,
+                expectedPointerEpoch: current.pointerEpoch, expectedInputEpoch: current.inputEpoch
+            )
+            XCTAssertNil(close.lifecycleFailure)
+            let context = try await lane.transitionClientMenu(
+                from: nil, to: .context, expectedGeneration: initial.generation,
+                expectedPointerEpoch: close.pointerEpoch, expectedInputEpoch: close.inputEpoch
+            )
+            XCTAssertNil(context.lifecycleFailure)
+            current = try await lane.transitionClientMenu(
+                from: .context, to: .spawn, expectedGeneration: initial.generation,
+                expectedPointerEpoch: context.pointerEpoch, expectedInputEpoch: context.inputEpoch
+            )
+            XCTAssertNil(current.lifecycleFailure)
+            frame = try await lane.renderClientVGUIFrame(expectedGeneration: initial.generation)
+            XCTAssertTrue(frame.commands.contains { if case .texturedRectangle = $0 { return true }; return false })
+        }
         XCTAssertTrue(diagnostics.failures.isEmpty, diagnostics.failures.joined(separator: "\n"))
         _ = try await lane.close()
     }

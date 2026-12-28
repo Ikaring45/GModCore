@@ -22,10 +22,12 @@ extension SourceVGUIScheme {
         }
     }
 
-    /// Resolves one unscaled glyph set for the current logical viewport.
+    /// Resolves one glyph set for the current logical viewport. Explicit
+    /// yres variants already describe a particular resolution.
     /// Multiple overlapping glyph ranges/fallback faces cannot be represented
     /// by Surface's single-face descriptor and are not silently collapsed.
-    public func font(_ alias: String, viewportHeight: Int) throws -> FontDefinition {
+    public func font(_ alias: String, viewportHeight: Int,
+                     proportionalScale: Double? = nil) throws -> FontDefinition {
         guard viewportHeight > 0,
               let entry = fonts.first(where: { $0.key.caseInsensitiveCompare(alias) == .orderedSame }),
               case let .object(variants) = entry.value else { throw SchemeError.missingFont(alias) }
@@ -65,7 +67,10 @@ extension SourceVGUIScheme {
         }
         guard let blur = Int(field("blursize", values) ?? "0"), (0...80).contains(blur),
               let scanlines = Int32(field("scanlines", values) ?? "0") else { throw SchemeError.unsupportedFont(alias) }
-        return .init(alias: alias, face: face, tall: tall, weight: Int(weight), blurSize: blur,
-            scanlines: Int(scanlines), flags: flags)
+        let scale = field("yres", values) == nil ? (proportionalScale ?? 1) : 1
+        guard scale.isFinite, scale > 0, scale <= 64 else { throw SchemeError.unsupportedFont(alias) }
+        return .init(alias: alias, face: face, tall: min(255, max(4, Int(Double(tall) * scale))),
+            weight: Int(weight), blurSize: min(80, Int(Double(blur) * scale)),
+            scanlines: Int(Int32(clamping: Int(Double(scanlines) * scale))), flags: flags)
     }
 }

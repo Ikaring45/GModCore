@@ -641,6 +641,9 @@ public final class SourceCanonicalWeaponGameplayController {
     public var nativeWeaponLines: [SourceSandboxLine] { native.renderLines }
     public func presentNativeProjectiles(in client: GMLuaRuntime) { native.present(in: client) }
     public var nativeZoomed: Bool { native.zoomed }
+    public func canHolsterWeapon(for player: SourceCanonicalEntityIdentity) -> Bool {
+        native.canHolster(player)
+    }
     public var nativeProjectileCount: Int { native.projectileCount }
     public var gravityGunHeldEntity: SourceCanonicalEntityIdentity? { native.heldIdentity }
     private var nativeWeapons: Set<SourceCanonicalEntityIdentity> = []
@@ -665,7 +668,7 @@ public final class SourceCanonicalWeaponGameplayController {
     public func dropActiveWeapon(
         playerIdentity: SourceCanonicalEntityIdentity
     ) throws -> Bool {
-        guard let host,
+        guard canHolsterWeapon(for: playerIdentity), let host,
               let player = host.canonicalSnapshot(for: playerIdentity),
               player.kind == .player,
               let weaponIdentity = player.weaponInventory.activeWeapon,

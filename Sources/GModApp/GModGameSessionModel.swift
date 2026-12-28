@@ -297,6 +297,7 @@ private final class GModGameFrameMailbox: @unchecked Sendable {
             input = GModPlayableMovementInput(viewAngles: input.viewAngles,
                 forwardMove: input.forwardMove, sideMove: input.sideMove, upMove: input.upMove,
                 buttons: input.buttons.union(pulse), normalizedAxes: input.normalizedAxes,
+                usesSourceCommandScale: input.usesSourceCommandScale,
                 physgunManipulation: input.physgunManipulation)
         }
         // A one-tick tap must not become an eight-tick burst on slow frames.
@@ -501,6 +502,10 @@ final class GModGameSessionModel: ObservableObject {
     private var sideAxis: Float = 0
     private var jumpPressed = false
     private var heldActionButtons: SourceInputButtons = []
+    private var hardwareInput = GModHeldHardwareInput()
+    private var allActionButtons: SourceInputButtons {
+        heldActionButtons.union(hardwareInput.buttons)
+    }
     let cameraCapture = GModCameraCapture()
     private var cameraView: GModCameraWeaponView?
     private var cameraMouseDelta = SIMD2<Float>.zero
@@ -520,6 +525,8 @@ final class GModGameSessionModel: ObservableObject {
         GModForegroundSurfaceBuildRequest?
     private var foregroundSurfaceBuildTask: Task<Void, Never>?
     @Published private var initialForegroundSurfaceCaptureInFlight = false
+    private var menuSwitch = GModMenuSwitchIntent()
+    private var pendingPointerPaint: Task<Void, Never>?
     private var foregroundSurfaceRetryBudget =
         GModGameForegroundSurfaceRetryBudget()
     private var lastForegroundSurfaceCompletionTime: TimeInterval?
@@ -575,12 +582,14 @@ final class GModGameSessionModel: ObservableObject {
     var isContextMenuTransitioning: Bool {
         transitioningClientMenu == .context
     }
+    var acceptsMenuToggle: Bool {
+        isReady && !isInputSuspended && !isHostPopupPresented && !inputSuspensionInFlight
+    }
     var acceptsMenuInput: Bool {
-        isReady && !isInputSuspended && !isHostPopupPresented &&
-            !inputSuspensionInFlight && !isClientMenuTransitioning
+        acceptsMenuToggle && !isClientMenuTransitioning
     }
     var acceptsMenuShortcuts: Bool {
-        acceptsMenuInput && focusedClientTextEntry == nil
+        acceptsMenuToggle && focusedClientTextEntry == nil
     }
     var acceptsWorldInput: Bool {
         !hasClientPopup && !inputSuspensionInFlight && !initialForegroundSurfaceCaptureInFlight &&
@@ -799,6 +808,7 @@ final class GModGameSessionModel: ObservableObject {
                 inputEpoch = snapshot.inputEpoch
                 permissionSessionTransport = permissionTransport
                 isReady = true
+                applyGameOptions(changedFrom: nil)
                 guiHost.connect(guiController) { [weak self] enabled in
                     self?.updateClientPointerOwner(clicker: enabled)
                 }
@@ -958,6 +968,53 @@ final class GModGameSessionModel: ObservableObject {
         }
     }
 
+    func applyGameOptions(changedFrom previous: GModSandboxOptions?) {
+        guard isReady else { return }
+        let commands = inputVideoSettings.sandbox.commands(changedFrom: previous)
+        for command in commands { executeActiveConsoleCommandLine(command) }
+    }
+
+    func releaseHardwareInput() {
+        guard hardwareInput != GModHeldHardwareInput() else { return }
+        hardwareInput = GModHeldHardwareInput()
+        publishMovementInput()
+    }
+
+    func hardwareKey(_ usage: Int, pressed: Bool) {
+        if !pressed {
+            if hardwareInput.keys.removeValue(forKey: usage) != nil { publishMovementInput() }
+            return
+        }
+        guard acceptsMenuShortcuts, hardwareInput.keys[usage] == nil,
+              let key = GModOptionBindings.name(usage: usage),
+              let action = inputVideoSettings.bindings.action(for: key) else { return }
+        if action == .spawn { toggleSpawnMenu(); return }
+        if action == .context { toggleContextMenu(); return }
+        guard acceptsWorldInput else { return }
+        hardwareInput.keys[usage] = action
+        switch action {
+        case .flashlight: executeActiveConsoleCommandLine("impulse 100")
+        case .previous: selectPreviousWeapon()
+        case .next: selectNextWeapon()
+        case .undo: undoLastAction()
+        case .noclip: toggleNoClip()
+        default: publishMovementInput()
+        }
+    }
+
+    func hardwareMouse(primary: Bool, pressed: Bool) {
+        guard acceptsWorldInput || !pressed else { return }
+        if primary {
+            hardwareInput.primary = pressed
+        } else {
+            if pressed, holdingPhysgunProp, allActionButtons.contains(.attack) {
+                physgunInput.requestFreeze()
+            }
+            hardwareInput.secondary = pressed
+        }
+        publishMovementInput()
+    }
+
     func setMovementAxes(forward: Float, side: Float) {
         guard acceptsWorldInput else {
             rejectLateWorldInput()
@@ -993,7 +1050,7 @@ final class GModGameSessionModel: ObservableObject {
             return
         }
         if pressed {
-            if action == .attack2, holdingPhysgunProp, heldActionButtons.contains(.attack) {
+            if action == .attack2, holdingPhysgunProp, allActionButtons.contains(.attack) {
                 physgunInput.requestFreeze()
             }
             heldActionButtons.insert(action.sourceButton)
@@ -1046,7 +1103,7 @@ final class GModGameSessionModel: ObservableObject {
     }
 
     func adjustPhysgun(distance: Float = 0, pitch: Float = 0, yaw: Float = 0, roll: Float = 0) {
-        guard acceptsWorldInput, holdingPhysgunProp, heldActionButtons.contains(.attack) else { return }
+        guard acceptsWorldInput, holdingPhysgunProp, allActionButtons.contains(.attack) else { return }
         physgunInput.adjust(distance: distance, pitch: pitch, yaw: yaw, roll: roll)
     }
 
@@ -1145,13 +1202,13 @@ final class GModGameSessionModel: ObservableObject {
         }
     }
 
-    func adjustLook(deltaX: Float, deltaY: Float) {
+    func adjustLook(deltaX: Float, deltaY: Float, physicalMouse: Bool = false) {
         guard acceptsWorldInput else {
             rejectLateWorldInput()
             return
         }
         guard deltaX.isFinite, deltaY.isFinite else { return }
-        if cameraView != nil && heldActionButtons.contains(.attack2) {
+        if cameraView != nil && allActionButtons.contains(.attack2) {
             let sum = cameraMouseDelta + SIMD2(deltaX, deltaY)
             if sum.x.isFinite && sum.y.isFinite { cameraMouseDelta = sum }
             return
@@ -1160,8 +1217,8 @@ final class GModGameSessionModel: ObservableObject {
         guard touchLookFrameState.adjust(
             deltaX: deltaX * scale,
             deltaY: deltaY * scale,
-            sensitivity: inputVideoSettings.touchLookSensitivity,
-            invertY: inputVideoSettings.invertTouchLookY
+            sensitivity: physicalMouse ? inputVideoSettings.mouseSensitivity : inputVideoSettings.touchLookSensitivity,
+            invertY: physicalMouse ? inputVideoSettings.invertMouseY : inputVideoSettings.invertTouchLookY
         ) else { return }
         cameraFrameMailbox.markDirty()
         // Movement receives the latest Source angle immediately. The immutable
@@ -1401,10 +1458,21 @@ final class GModGameSessionModel: ObservableObject {
     }
 
     func toggleSpawnMenu() {
-        setSpawnMenuOpen(!isSpawnMenuOpen)
+        toggleClientMenu(.spawn)
+    }
+
+    private func toggleClientMenu(_ menu: GModGameClientMenu) {
+        guard acceptsMenuToggle else { return }
+        if isClientMenuTransitioning {
+            menuSwitch.toggle(menu)
+            return
+        }
+        setClientMenu(menu, open: activeClientMenu != menu)
     }
 
     private func disconnectGUI() {
+        menuSwitch = GModMenuSwitchIntent()
+        initialForegroundSurfaceCaptureInFlight = false
         guiHost.disconnect()
         screenClickerEnabled = false
         hasClientPopup = false
@@ -1453,7 +1521,7 @@ final class GModGameSessionModel: ObservableObject {
     }
 
     func toggleContextMenu() {
-        setContextMenuOpen(!isContextMenuOpen)
+        toggleClientMenu(.context)
     }
 
     func setSpawnMenuOpen(_ replacement: Bool) {
@@ -1521,6 +1589,7 @@ final class GModGameSessionModel: ObservableObject {
         }
         let requestedGeneration = sessionGeneration
         let priorMenu = activeClientMenu
+        menuSwitch.begin(replacement ? menu : nil)
         focusedClientTextEntry = nil
         if replacement {
             foregroundSurfaceRetryBudget.arm()
@@ -1616,7 +1685,7 @@ final class GModGameSessionModel: ObservableObject {
             if requestedGeneration == sessionGeneration {
                 transitioningClientMenu = nil
                 var capturedInitialMenuSurface = false
-                if !isInputSuspended,
+                if !isInputSuspended, !menuSwitch.supersedes(activeClientMenu),
                    activeClientMenu != nil,
                    requestedLaneGeneration == laneGeneration {
                     // Keep the 120 Hz host mailbox disabled until the first
@@ -1624,7 +1693,11 @@ final class GModGameSessionModel: ObservableObject {
                     // burst of fixed-step work can repeatedly win the actor
                     // race and leave a successful Q lifecycle with no pixels.
                     initialForegroundSurfaceCaptureInFlight = true
-                    defer { initialForegroundSurfaceCaptureInFlight = false }
+                    defer {
+                        if requestedGeneration == sessionGeneration {
+                            initialForegroundSurfaceCaptureInFlight = false
+                        }
+                    }
                     await refreshClientSurface(request:
                         GModGameSurfaceRefreshRequest(
                             generation: GModGameSessionGenerationToken(
@@ -1677,7 +1750,13 @@ final class GModGameSessionModel: ObservableObject {
                     }
                 }
                 if isInputSuspended {
+                    if pauseMenuNotificationPending { activeClientMenu = nil }
                     beginInputSuspensionIfPossible()
+                } else if acceptsMenuToggle, menuSwitch.supersedes(activeClientMenu),
+                          let next = menuSwitch.target ?? activeClientMenu {
+                    // Retire the first pointer epoch before switching. Keep the
+                    // simulation mailbox stopped until the last owner is ready.
+                    setClientMenu(next, open: menuSwitch.target != nil)
                 } else {
                     activateInputIfPossible(
                         scheduleInitialMenuSurface:
@@ -2091,6 +2170,8 @@ final class GModGameSessionModel: ObservableObject {
     }
 
     private func invalidateSurfaceRequests() {
+        pendingPointerPaint?.cancel()
+        pendingPointerPaint = nil
         surfaceRequestRevision &+= 1
         lastPublishedSurfaceSnapshot = nil
         surfaceRefreshQueue.removeAll()
@@ -2601,11 +2682,34 @@ final class GModGameSessionModel: ObservableObject {
                 "VGUI pointer panel=\(panel) callbacks=" +
                 "\(result.callbackNames.count)"
             lastPointerFailure = nil
-            scheduleClientSurfaceRefresh(
-                applicationGeneration: sample.generation.application,
-                laneGeneration: sample.generation.lane,
-                cause: .pointerMutation
-            )
+            // A tap dispatches press and release in order on the game lane.
+            // Let a queued release land before starting a second full Derma
+            // traversal. Long presses and continuous drags still show feedback.
+            if sample.phase == .began || sample.phase == .moved {
+                guard pendingPointerPaint == nil else { return }
+                pendingPointerPaint = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(nanoseconds: 16_000_000) } catch { return }
+                    guard let self, !Task.isCancelled else { return }
+                    self.pendingPointerPaint = nil
+                    guard self.pointerEpoch == sample.pointerEpoch,
+                          self.acceptsMenuInput, self.isClientMenuOpen,
+                          sample.generation.matches(application: self.sessionGeneration,
+                                                    lane: self.laneGeneration) else { return }
+                    self.scheduleClientSurfaceRefresh(
+                        applicationGeneration: sample.generation.application,
+                        laneGeneration: sample.generation.lane,
+                        cause: .pointerMutation
+                    )
+                }
+            } else {
+                pendingPointerPaint?.cancel()
+                pendingPointerPaint = nil
+                scheduleClientSurfaceRefresh(
+                    applicationGeneration: sample.generation.application,
+                    laneGeneration: sample.generation.lane,
+                    cause: .pointerMutation
+                )
+            }
         } catch {
             guard sample.generation.application == sessionGeneration,
                   sample.pointerEpoch == pointerEpoch else {
@@ -2779,17 +2883,15 @@ final class GModGameSessionModel: ObservableObject {
     /// rejected or failed playback event.
     private func playClientGameplaySounds(_ events: [GMLuaSoundPlayEvent]) {
         for event in events {
-            // The current AVAudioPlayer path is a local, nonspatial bus. Do
-            // not silently discard DSP or claim Source pitch/spatial parity.
-            guard event.pitch == 100, event.dsp == 0 else {
-                appendLog("[CLIENT][AUDIO] unsupported gameplay pitch/DSP: \(event.sound)")
-                continue
+            // Preserve the dry sample if an authored DSP has no local processor.
+            if event.dsp != 0 {
+                appendLog("[CLIENT][AUDIO] playing without DSP \(event.dsp): \(event.sound)")
             }
             guard let path = String(bytes: event.sound.bytes, encoding: .utf8) else {
                 appendLog("[CLIENT][AUDIO] gameplay sound path is not UTF-8")
                 continue
             }
-            audioController.play(path, origin: .lua, bus: .gameplay, gain: event.volume)
+            audioController.play(path, origin: .lua, bus: .gameplay, gain: event.volume, pitch: event.pitch)
         }
     }
 
@@ -2959,6 +3061,7 @@ final class GModGameSessionModel: ObservableObject {
         sideAxis = 0
         jumpPressed = false
         heldActionButtons = []
+        hardwareInput = GModHeldHardwareInput()
         physgunInput = GModPhysgunTouchInput()
         cameraMouseDelta = .zero
     }
@@ -2968,10 +3071,10 @@ final class GModGameSessionModel: ObservableObject {
             GModGameWorldInputPolicy.movementInput(
                 acceptsWorldInput: acceptsWorldInput,
                 viewAngles: touchLookFrameState.inputAngles,
-                forwardAxis: forwardAxis,
-                sideAxis: sideAxis,
-                jumpPressed: jumpPressed,
-                heldActionButtons: heldActionButtons
+                forwardAxis: max(-1, min(1, forwardAxis + hardwareInput.forward)),
+                sideAxis: max(-1, min(1, sideAxis + hardwareInput.side)),
+                jumpPressed: jumpPressed || hardwareInput.jump,
+                heldActionButtons: allActionButtons
             )
         )
     }
@@ -3003,6 +3106,7 @@ final class GModGameSessionModel: ObservableObject {
             forward: Self.cameraForward(for: presentationAngles),
             up: Self.cameraUp(for: presentationAngles),
             skyboxVisibility: skyboxVisibility,
+            cameraIsInWater: worldSkyVisibility?.isSubmerged(at: sourceEye),
             verticalFieldOfViewRadians:
                 GModMetalSourceFOVContract.verticalRadians(
                     baseHorizontalDegrees:
@@ -3397,6 +3501,7 @@ final class GModGameSessionModel: ObservableObject {
                     at: playerOrigin + playerViewOffset
                 ) ?? .notVisible
             ),
+            cameraIsInWater: mesh.skyVisibility?.isSubmerged(at: playerOrigin + playerViewOffset),
             cameraEye: cameraEye(for: playerOrigin, offset: playerViewOffset),
             cameraForward: cameraForward(for: viewAngles),
             cameraUp: cameraUp(for: viewAngles),

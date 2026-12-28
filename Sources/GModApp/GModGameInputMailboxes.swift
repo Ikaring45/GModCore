@@ -75,6 +75,7 @@ struct GModPhysgunTouchInput: Sendable {
         return .init(viewAngles: input.viewAngles, forwardMove: input.forwardMove,
                      sideMove: input.sideMove, upMove: input.upMove,
                      buttons: input.buttons.union(.attack), normalizedAxes: input.normalizedAxes,
+                     usesSourceCommandScale: input.usesSourceCommandScale,
                      physgunManipulation: freeze ? .idle : pending)
     }
 
@@ -127,7 +128,8 @@ enum GModGameWorldInputPolicy {
             forwardMove: forwardAxis,
             sideMove: sideAxis,
             buttons: buttons,
-            normalizedAxes: true
+            normalizedAxes: true,
+            usesSourceCommandScale: true
         )
     }
 }

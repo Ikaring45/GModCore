@@ -135,7 +135,12 @@ final class SourceNativeWeaponGameplay {
     private weak var host: (any SourceCanonicalEntityLuaHost)?
     private var held: Hold?
     private var reload: Reload?
-    private var charging: (weapon:ID, deadline:Float)?
+    private var charging: (weapon: ID, owner: ID, deadline: Float, script: Script)?
+    func canHolster(_ owner: ID) -> Bool {
+        guard let charging, charging.owner == owner,
+              let player = host?.canonicalSnapshot(for: owner), player.motion.isAlive else { return true }
+        return player.weaponInventory.activeWeapon != charging.weapon
+    }
     private var shots = [Projectile]()
     private var retiredModels = [ID]()
     private var baitWindup: (weapon: ID, ready: Float)?
@@ -258,7 +263,7 @@ final class SourceNativeWeaponGameplay {
     }
 
     private func startReload(_ weapon:Entity,_ owner:Entity,_ script:Script) throws {
-        guard script.capacity > 0, reload == nil, let ammo = script.ammo,
+        guard script.capacity > 0, reload == nil, charging == nil, let ammo = script.ammo,
               weapon.weaponRuntime.clip1 < script.capacity,
               (owner.playerAmmoState?.count(for:ammo) ?? 0) > 0 else { return }
         try animate(weapon.identity,owner.identity,"ACT_VM_RELOAD",reload:true)
@@ -299,7 +304,7 @@ final class SourceNativeWeaponGameplay {
         let kind = script.weapon
         let weapon = w.identity, player = p.identity
         guard now >= (alternate ? w.weaponRuntime.nextSecondaryFire : w.weaponRuntime.nextPrimaryFire),
-              reload == nil else { return }
+              reload == nil, charging == nil else { return }
         let eye = p.transform.origin + p.viewOffset
         let basis = p.transform.angles.sourceBasis
         let dir = basis.forward
@@ -384,8 +389,13 @@ final class SourceNativeWeaponGameplay {
             launch(.smg,p,w,dir*1000,lifetime:6)
             cooldownTime = 0.5
         case .ar2 where alternate:
-            charging = (weapon,now+0.5)
-            cooldownTime = 1
+            // CWeaponAR2::SecondaryAttack only primes the launcher. Do not debit
+            // ammunition until DelayedAttack actually releases the combine ball.
+            charging = (weapon, player, now + 0.5, script)
+            try cooldown(weapon, 0.5)
+            try animate(weapon, player, "ACT_VM_FIDGET")
+            try sound(player, script.sounds["special1"])
+            return
         case .crossbow:
             let speed:Float = p.motion.waterLevel == .eyes ? 1500 : 2500
             launch(.bolt,p,w,dir*speed,lifetime:10)
@@ -876,17 +886,39 @@ final class SourceNativeWeaponGameplay {
         }
     }
 
+    private func advanceAR2Charge(_ owner: Entity, active: ID?) throws {
+        guard let pending = charging else { return }
+        // Scripted strip, forced switch and death may still interrupt the windup.
+        guard pending.owner == owner.identity, active == pending.weapon,
+              let weapon = host?.canonicalSnapshot(for: pending.weapon) else {
+            charging = nil
+            return
+        }
+        guard now >= pending.deadline else { return }
+        charging = nil
+        guard let ammo = pending.script.secondary,
+              (owner.playerAmmoState?.count(for: ammo) ?? 0) > 0 else {
+            try dryFire(weapon, owner, pending.script)
+            return
+        }
+        try consume(1, from: owner.identity, type: ammo)
+        launch(.energy, owner, weapon, owner.transform.angles.sourceBasis.forward * 1000, lifetime: 4)
+        let fired = now
+        _ = try host?.updateCanonicalEntity(pending.weapon) { entity in
+            entity.weaponRuntime.nextPrimaryFire = fired + 0.5
+            entity.weaponRuntime.nextSecondaryFire = fired + 1.0
+        }
+        try animate(pending.weapon, owner.identity, "ACT_VM_SECONDARYATTACK")
+        try sound(owner.identity, pending.script.sounds["double_shot"] ?? pending.script.sounds["double"])
+    }
+
     func tick(_ owner:Entity) throws {
         let dt = SourceGlobalVars.intervalPerTick
         for index in effects.indices { effects[index].remaining -= dt }
         effects.removeAll { $0.remaining <= 0 }
         let active = owner.motion.isAlive ? owner.weaponInventory.activeWeapon : nil
         if scoped?.weapon != active { scoped = nil }
-        if active != charging?.weapon { charging = nil }
-        if let pending = charging, now >= pending.deadline, let weapon = host?.canonicalSnapshot(for:pending.weapon) {
-            charging = nil
-            launch(.energy,owner,weapon,owner.transform.angles.sourceBasis.forward*1000,lifetime:4)
-        }
+        try advanceAR2Charge(owner, active: active)
         if let pending = reload {
             if active != pending.weapon { reload = nil }
             else if now >= pending.deadline {

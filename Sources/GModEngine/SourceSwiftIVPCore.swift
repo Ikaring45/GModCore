@@ -110,7 +110,9 @@ extension SourceSwiftDynamics {
         for c in fixed.values { connect(c.creation.referenceBodyID,c.creation.attachedBodyID) }
         for c in length.values { connect(c.creation.reference.bodyID,c.creation.attached.bodyID) }
         for c in joints.values { connect(c.creation.reference.bodyID,c.creation.attached.bodyID) }
-        for link in rig.links { connect(link.parent,link.child) }
+        for rig in rigs {
+            for link in rig.links { connect(link.parent,link.child) }
+        }
         for (i,j) in edges { connect(i,j) }
         var seen = Set<ID>()
         var units = [SimulationUnit]()
@@ -251,14 +253,15 @@ extension SourceSwiftDynamics {
             center = saved.center
             exact = saved.exactCenter
         }
-        if !controlled && (rig.links.isEmpty || b.bodyID.entityIdentity != rig.figure.first?.body.bodyID.entityIdentity) {
+        let articulation = figureIndex(b.bodyID.entityIdentity)
+        if !controlled && (articulation.map { rigs[$0].links.isEmpty } ?? true) {
             applyControllers(&b, center: center, pose: pose, dt: dt)
         }
-        if b.bodyID == rig.car?.body.bodyID {
+        if let slot = carIndex(b.bodyID) {
             // The controller is evaluated at the last full PSI, after gravity.
             b.transform.angles = pose.sourceAngles
             b.transform.origin = center - pose.rotate(b.massProperties.massCenterLocal)
-            try advanceVehicle(&b, in: bodies, dt: dt)
+            try advanceVehicle(&b, in: bodies, dt: dt, slot: slot)
         }
         let linearLimit: Float = 2000 / Self.inch
         let spinLimit: Float = 90 / dt

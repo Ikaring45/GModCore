@@ -14,7 +14,7 @@ extension SourceIVPRigState {
             .compactMap { Float($0) } ?? []
         let com = center.count == 3 ? V(center[0],center[1],center[2]) : geometry.center
         let entity = SourceCanonicalEntityIdentity(handle: SourceBaseHandle(
-            entryIndex: model.kind == .vehicle ? 65534 : 65533, serialNumber: 1))
+            entryIndex: model.kind == .vehicle ? 65534 : 65533, serialNumber: serial))
         let creation = try SourcePhysicsBodyCreationCommand(
             bodyID: .init(entityIdentity: entity, solidIndex: i), shape: geometry.shape,
             massProperties: .init(massKilograms: mass, principalInertia: geometry.inertiaPerKilogram * (mass*inertia),
@@ -177,6 +177,18 @@ extension SourceIVPRigState {
 }
 
 public extension SourceDeterministicPhysicsEnvironment {
+    /// Return only physics roots here. Skinning the entire palette a second
+    /// time just to commit transforms is expensive on a crowded map.
+    var studioActorTransforms: [(SourceCanonicalEntityIdentity, SourceEntityTransform)] {
+        var roots: [(SourceCanonicalEntityIdentity, SourceEntityTransform)] = []
+        guard let ivp else { return roots }
+        for rig in ivp.rigs {
+            if let owner = rig.carEntity, let root = rig.car { roots.append((owner, root.body.transform)) }
+            if let owner = rig.figureEntity, let root = rig.figure.first { roots.append((owner, root.body.transform)) }
+        }
+        return roots
+    }
+
     private func castStudio(_ rig: SourceIVPRigState, kind: SourceStudioRig.Kind, by delta: SourceVector3,
                             ivp: SourceIVPSimulation, startingOffset: SourceVector3 = .zero) throws
         -> SourcePhysicsQueryHitSnapshot? {
@@ -188,7 +200,8 @@ public extension SourceDeterministicPhysicsEnvironment {
                 a.entityIdentity.handle < b.entityIdentity.handle
         }
         return try ivp.cast(kind == .vehicle ? car : figure, by: delta,
-                            against: props + (kind == .vehicle ? figure : car),
+                            against: props + (kind == .vehicle ? figure : car) +
+                            ivp.rigs.filter { $0.serial != rig.serial }.flatMap { $0.segments.map { $0.body } },
                             startingOffset: startingOffset, movingGroup: kind == .vehicle ? 7 : nil)
     }
 
@@ -200,8 +213,14 @@ public extension SourceDeterministicPhysicsEnvironment {
         return try castStudio(ivp.rig, kind: kind, by: delta, ivp: ivp)
     }
 
-    func removeStudioDynamics(_ kind: SourceStudioRig.Kind) {
+    func removeStudioDynamics(_ kind: SourceStudioRig.Kind, entity: SourceCanonicalEntityIdentity? = nil) {
         guard let ivp else { return }
+        #if !canImport(PADIVP)
+        if let entity {
+            ivp.rigs.removeAll { (kind == .vehicle ? $0.carEntity : $0.figureEntity) == entity }
+            return
+        }
+        #endif
         #if canImport(PADIVP)
         ivp.discardWorld()
         #endif
@@ -229,6 +248,18 @@ public extension SourceDeterministicPhysicsEnvironment {
                              sweepFrom: SourceVector3? = nil, entity: SourceCanonicalEntityIdentity? = nil) throws {
         guard let ivp else { throw SourceDynamicsError.nativePhysicsUnavailable }
         var staged = ivp.rig
+        #if !canImport(PADIVP)
+        if let entity {
+            guard !ivp.rigs.contains(where: { $0.carEntity == entity || $0.figureEntity == entity })
+            else { throw SourceDynamicsError.invalidCommand }
+            staged = .init()
+            staged.serial = try ivp.nextStudioSerial()
+        }
+        #else
+        if entity != nil, (model.kind == .vehicle ? staged.carEntity : staged.figureEntity) != nil {
+            throw SourceDynamicsError.obstructed
+        }
+        #endif
         switch model.kind {
         case .vehicle: try staged.installStudioCar(model, at: pose); staged.carEntity = entity
         case .ragdoll: try staged.installStudioRagdoll(model, at: pose, velocity: velocity); staged.figureEntity = entity
@@ -249,6 +280,11 @@ public extension SourceDeterministicPhysicsEnvironment {
         }
         #if canImport(PADIVP)
         ivp.discardWorld()
+        #else
+        if entity != nil {
+            ivp.rigs.append(staged)
+            return
+        }
         #endif
         ivp.rig = staged
     }

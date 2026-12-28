@@ -178,7 +178,8 @@ extension SourceSwiftDynamics {
         }
     }
 
-    func solveArticulation(in bodies: inout [ID: Body], dt: Float) throws {
+    func solveArticulation(in bodies: inout [ID: Body], dt: Float, slot: Int) throws {
+        let rig = rigs[slot]
         guard !rig.links.isEmpty else { return }
         let parts = try rig.figure.map { part -> Body in
             guard var b = bodies[part.body.bodyID] else { throw Failure.constraint }
@@ -209,7 +210,7 @@ extension SourceSwiftDynamics {
                 bones[j] = b
             }
         }
-        rig.motorReference = joints.map { V($0.limits[0].reference,$0.limits[1].reference,$0.limits[2].reference) }
+        rigs[slot].motorReference = joints.map { V($0.limits[0].reference,$0.limits[1].reference,$0.limits[2].reference) }
         for i in parts.indices {
             var body = parts[i]
             body.linearVelocity = bones[i].velocity / Self.inch
@@ -225,6 +226,12 @@ extension SourceSwiftDynamics {
     // Project only those contact corrections onto the articulated chain.
     // This changes neither momentum nor the free-flight Havana solve.
     func reconcileContacts(_ bodies: inout [ID:Body], reversed: Bool) {
+        for rig in rigs where !rig.links.isEmpty {
+            reconcileContacts(&bodies, reversed: reversed, rig: rig)
+        }
+    }
+
+    private func reconcileContacts(_ bodies: inout [ID:Body], reversed: Bool, rig: SourceIVPRigState) {
         guard !rig.links.isEmpty else { return }
         for k in rig.links.indices {
             let l = rig.links[reversed ? rig.links.count-1-k : k]
@@ -244,6 +251,10 @@ extension SourceSwiftDynamics {
     // A displacement can reach an already processed joint via a neighbour.
     // Preserve the mass centre of each pair and leave velocities untouched.
     func stabilizeArticulation(_ bodies: inout [ID:Body]) {
+        for rig in rigs where !rig.links.isEmpty { stabilizeArticulation(&bodies, rig: rig) }
+    }
+
+    private func stabilizeArticulation(_ bodies: inout [ID:Body], rig: SourceIVPRigState) {
         guard rig.figureModel != nil, !rig.links.isEmpty else { return }
         for _ in 0..<6 {
             guard rig.links.contains(where:{ l in
@@ -252,8 +263,8 @@ extension SourceSwiftDynamics {
                 let s = b.transform.transformPointFromLocal(V(l.spec.childAnchor))
                 return (r-s).lengthSquared > Self.frictionDistance * Self.frictionDistance
             }) else { break }
-            reconcileContacts(&bodies,reversed:true)
-            reconcileContacts(&bodies,reversed:false)
+            reconcileContacts(&bodies, reversed: true, rig: rig)
+            reconcileContacts(&bodies, reversed: false, rig: rig)
         }
     }
 
@@ -261,16 +272,24 @@ extension SourceSwiftDynamics {
     // reference body is the anatomical child. The attached body is its parent.
     func repairSeparation(_ bodies: inout [ID:Body], dt: Float,
                           touching: (ID,V) -> Bool) throws {
+        for i in rigs.indices where rigs[i].figureModel != nil {
+            try repairSeparation(&bodies, dt: dt, slot: i, touching: touching)
+        }
+    }
+
+    private func repairSeparation(_ bodies: inout [ID:Body], dt: Float, slot: Int,
+                                  touching: (ID,V) -> Bool) throws {
+        let rig = rigs[slot]
         guard rig.figureModel != nil, let identity = rig.figure.first?.body.bodyID.entityIdentity else { return }
         let separated = rig.links.contains { link in
             guard let child = bodies[link.parent], let parent = bodies[link.child] else { return false }
             let target = parent.transform.transformPointFromLocal(V(link.spec.childAnchor))
             return (target - child.transform.origin).lengthSquared > 9
         }
-        guard separated else { rig.separationTime = 0; return }
-        rig.separationTime += dt
-        guard rig.separationTime + 1e-6 >= 15 * SourcePhysicsContract.fixedTimeStepSeconds else { return }
-        rig.separationTime = 0
+        guard separated else { rigs[slot].separationTime = 0; return }
+        rigs[slot].separationTime += dt
+        guard rigs[slot].separationTime + 1e-6 >= 15 * SourcePhysicsContract.fixedTimeStepSeconds else { return }
+        rigs[slot].separationTime = 0
         var detached = Set<ID>()
         for link in rig.links {
             guard let child = bodies[link.parent], let parent = bodies[link.child] else { throw Failure.constraint }

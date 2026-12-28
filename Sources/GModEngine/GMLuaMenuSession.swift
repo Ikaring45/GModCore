@@ -459,14 +459,17 @@ public final class GMLuaMenuSession: @unchecked Sendable {
             constructorConVars: constructorConVars, missingFactoryPolicy: missingFactoryPolicy, onCommand: onCommand)
     }
 
-    public func loadLoadingResource(_ resource: SourceVGUIResource, scheme: SourceVGUIScheme? = nil) throws -> GMLuaVGUIResourceInstance {
+    public func loadLoadingResource(_ resource: SourceVGUIResource, scheme: SourceVGUIScheme? = nil,
+                                    proportional: Bool = false) throws -> GMLuaVGUIResourceInstance {
         let hostState = self.hostState
-        return try loadResource(resource, rootControlName: "LoadingDialog", scheme: scheme) { command in
+        let instance = try loadResource(resource, rootControlName: "LoadingDialog", scheme: scheme) { command in
             guard command.lowercased() == "cancel" else {
                 throw GMLuaMenuSessionError.invalidAction("unsupported loading resource command: \(command)")
             }
             try hostState.append(.disconnect)
         }
+        if proportional { instance.enableProportionalLoadingLayout() }
+        return instance
     }
 
     public func dismissUtility() throws {

@@ -211,17 +211,21 @@ public struct GModWorldSkyVisibility: Sendable, Equatable {
     public let planes: [GModWorldSkyVisibilityPlane]
     public let nodes: [GModWorldSkyVisibilityNode]
     public let leafFlags: [UInt8]
+    /// Nil entries are dry leaves, even below the height of a distant lake.
+    private let waterColumns: [ClosedRange<Float>?]
 
     public init(
         headNode: Int32,
         planes: [GModWorldSkyVisibilityPlane],
         nodes: [GModWorldSkyVisibilityNode],
-        leafFlags: [UInt8]
+        leafFlags: [UInt8],
+        waterColumns: [ClosedRange<Float>?] = []
     ) {
         self.headNode = headNode
         self.planes = planes
         self.nodes = nodes
         self.leafFlags = leafFlags
+        self.waterColumns = waterColumns
     }
 
     public func visibility(
@@ -234,6 +238,19 @@ public struct GModWorldSkyVisibility: Sendable, Equatable {
     }
 
     public func flags(at point: SourceVector3) -> UInt8? {
+        leafIndex(at: point).map { leafFlags[$0] }
+    }
+
+    /// Preserve unknown for synthetic scenes without BSP water metadata.
+    public func isSubmerged(at point: SourceVector3) -> Bool? {
+        guard let index = leafIndex(at: point),
+              waterColumns.indices.contains(index) else { return nil }
+        guard let column = waterColumns[index] else { return false }
+        return point.z >= column.lowerBound && point.z < column.upperBound
+    }
+
+    private func leafIndex(at point: SourceVector3) -> Int? {
+        guard point.x.isFinite, point.y.isFinite, point.z.isFinite else { return nil }
         var child = headNode
         var remainingSteps = nodes.count + 1
         while child >= 0, remainingSteps > 0 {
@@ -250,7 +267,7 @@ public struct GModWorldSkyVisibility: Sendable, Equatable {
         let leafIndex64 = -1 - Int64(child)
         guard leafIndex64 >= 0,
               leafIndex64 < Int64(leafFlags.count) else { return nil }
-        return leafFlags[Int(leafIndex64)]
+        return Int(leafIndex64)
     }
 }
 
@@ -2976,7 +2993,13 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                     backChild: $0.children[1]
                 )
             },
-            leafFlags: bsp.leaves.map(\.flags)
+            leafFlags: bsp.leaves.map(\.flags),
+            waterColumns: bsp.leaves.map { leaf in
+                let index = Int(leaf.leafWaterDataID)
+                guard bsp.leafWaterData.indices.contains(index) else { return nil }
+                let water = bsp.leafWaterData[index]
+                return water.minimumZ...water.surfaceZ
+            }
         )
     }
 

@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 @testable import GModEngine
+import GModLua
 
 final class SourceWorkshopTests: XCTestCase {
     private func response(_ url: String, _ size: Int, app: Int = 4000,
@@ -33,8 +34,73 @@ final class SourceWorkshopTests: XCTestCase {
         XCTAssertThrowsError(try response("",SourceWorkshop.limit+1))
     }
 
+    private func encodedArchive() throws -> Data {
+        try XCTUnwrap(Data(base64Encoded:"XQAABAD//////////wAjk0QlyKW649W+8Pg5h/dr4GnKwdaEz6S02ezr5hOSmzWhl22bE/sSArcm0xdqrhugaHGmSoDhvIeYSBuoib3QbDFe0ZNS/eNMB1daRPvtPdbXfZldt+7pL+ubu1scTAlidmWO8UH4aaqipES/Eg5Hy1i1Klm7BX//fM4AAA=="))
+    }
+
+    func testSteamContentFolderPreservesPublishedIDsAndDeliversLocalGMAToLua() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let library = directory.appendingPathComponent("4000", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let encoded = try encodedArchive()
+        let archive = try SourceWorkshop.unpack(encoded, limit: 20_000)
+        @discardableResult
+        func place(_ name: String, _ bytes: Data) throws -> URL {
+            let file = library.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try bytes.write(to: file)
+            return file
+        }
+        let legacy = try place("123/987654321_legacy.bin", encoded)
+        try place("123/preview.jpg", Data())
+        try place("345/addon_889.gma", archive)
+        var damaged = archive
+        damaged[damaged.count - 10] ^= 1
+        try place("456/broken.gma", damaged)
+        let original = try place("567/old.gma", archive)
+        try place("567/new.gma", archive)
+        try place("678/deeper/extra.gma", archive)
+        try place("unrelated/999.gma", archive)
+
+        let mounts = try GMLuaAddonMounts(selectedURL: library)
+        XCTAssertEqual(mounts.addons.map(\.workshopID), ["123", "345"])
+        XCTAssertEqual(mounts.skipped, ["456", "567", "678"])
+        XCTAssertEqual(mounts.workshopFiles["123"], archive)
+        XCTAssertNil(mounts.workshopFiles["987654321"])
+        XCTAssertEqual(try GMLuaAddonMounts(selectedURL: legacy).addons.map(\.workshopID), ["123"])
+        let single = try GMLuaAddonMounts(selectedURL: legacy.deletingLastPathComponent())
+        XCTAssertEqual(single.addons.map(\.workshopID), ["123"])
+        XCTAssertThrowsError(try GMLuaAddonMounts(selectedURL: original.deletingLastPathComponent()))
+        XCTAssertEqual(try GMLuaAddonMounts(selectedURL: original).addons.map(\.workshopID), ["567"])
+
+        let files = GMLuaMountedFileSystem(mounts: [
+            try GMLuaFileMount(name: "local-addons", priority: 300, fileSystem: mounts.files),
+            try GMLuaFileMount(name: "data", priority: 1000, writable: true, fileSystem: LuaMemoryFileSystem())
+        ], addonMounts: mounts)
+        let runtime = GMLuaRuntime(realm: .client, logger: { _ in }, virtualFileSystem: files,
+            engineConfiguration: .init(games: [], addons: mounts.addons, isPlayingDemo: false, isRecordingDemo: false))
+        defer { _ = runtime.close() }
+        try runtime.execute("""
+            local ids = steamworks.GetDownloadedItems()
+            assert(#ids == 2 and ids[1] == "123" and ids[2] == "345")
+            assert(not steamworks.ShouldMountAddon("987654321"))
+            steamworks.FileInfo("123", function(item)
+                assert(item.id == 123 and item.installed and not item.disabled)
+                metadata = true
+            end)
+            steamworks.DownloadUGC("123", function(name, f)
+                assert(name == "cache/workshop/123.gma" and f:Read(4) == "GMAD")
+                delivered = true
+            end)
+            assert(not metadata and not delivered)
+            """)
+        XCTAssertEqual(try runtime.timerScheduler?.advance(by: 0.1), [])
+        try runtime.execute("assert(metadata and delivered)")
+    }
+
     func testValidatedCompressedDownloadToMountedGMADAndFailClosedOnDamage() throws {
-        let encoded = try XCTUnwrap(Data(base64Encoded:"XQAABAD//////////wAjk0QlyKW649W+8Pg5h/dr4GnKwdaEz6S02ezr5hOSmzWhl22bE/sSArcm0xdqrhugaHGmSoDhvIeYSBuoib3QbDFe0ZNS/eNMB1daRPvtPdbXfZldt+7pL+ubu1scTAlidmWO8UH4aaqipES/Eg5Hy1i1Klm7BX//fM4AAA=="))
+        let encoded = try encodedArchive()
         let url = "http://cloud-4.steamusercontent.com/ugc/123/content"
         let item = try response(url,encoded.count)
         XCTAssertEqual(item.contentURL?.scheme,"https")

@@ -38,7 +38,7 @@ jobs:
   validate-ipados:
     name: iPadOS libraries, app, launch, and XCTest
     runs-on: macos-15
-    timeout-minutes: 75
+    timeout-minutes: 90
 
     steps:
       - name: Checkout
@@ -348,6 +348,9 @@ jobs:
           test "$(xcrun lipo -archs "$executable_path")" = "arm64"
           echo "Unsigned generic-device .app: $app_path"
 
+      - name: Type-check for Playgrounds without the SwiftPM package name
+        run: python3 Tools/iPadValidation/verify-playgrounds-access.py "$RUNNER_TEMP/gmod-host-iphoneos" Release
+
       - name: Compile embedded Metal library and smoke runtime pipelines
         run: |
           set -euo pipefail
@@ -520,6 +523,18 @@ jobs:
             -only-testing:GModAppTests/GModMetalSurfaceSceneTests/testStockQFirstVisiblePublicationRequiresResolvedGwenScene \
             -only-testing:GModAppTests/GModMetalSurfaceSceneTests/testRetinaStockQAndContextResolveVisibleContent \
             -only-testing:GModAppTests/GModMetalSurfaceSceneTests/testCoreTextRasterizerUsesRegisteredBundledFaceOffRenderThread \
+            -only-testing:GModAppTests/GModMetalSurfaceSceneTests/testCoreTextMixedJapaneseRowsShareBaselineAndRespectWindowsNewlines \
+            -only-testing:GModAppTests/GModGameForegroundSurfaceCapturePolicyTests \
+            -only-testing:GModAppTests/GModMetalSky3DVisibilityTests/testDryCameraBelowRemoteWaterDoesNotHideSky \
+            -only-testing:GModAppTests/GModLoadingPageTests \
+            -only-testing:GModAppTests/GModTouchInputTests \
+            -only-testing:GModAppTests/GModOptionBindingsTests \
+            -only-testing:GModAppTests/GModMenuAudioTests \
+            -only-testing:GModEngineTests/GModOptionsRuntimeTests \
+            -only-testing:GModEngineTests/SourceNetworkTests \
+            -only-testing:GModEngineTests/SourceWorkshopTests \
+            -only-testing:GModEngineTests/GModFootstepPlaybackTests \
+            -only-testing:GModEngineTests/GModPlayableFirstPersonHandsIntegrationTests \
             -only-testing:GModEngineTests/GMLuaMenuSessionTests \
             -only-testing:GModEngineTests/SourceVGUIResourceTests \
             -only-testing:GModEngineTests/GMLuaVGUIResourceInstanceTests \

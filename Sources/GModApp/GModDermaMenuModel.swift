@@ -120,7 +120,7 @@ actor GModDermaMenuSessionLane {
         expectedGeneration: UInt64) throws -> [GMLuaVGUIResourceInstance.UnappliedField] {
         let session = try requiredSession(expectedGeneration: expectedGeneration)
         try resourceInstance?.remove()
-        resourceInstance = try session.loadLoadingResource(resource, scheme: scheme)
+        resourceInstance = try session.loadLoadingResource(resource, scheme: scheme, proportional: scheme != nil)
         return resourceInstance?.unappliedFields ?? []
     }
 
@@ -568,6 +568,8 @@ final class GModDermaMenuModel: ObservableObject {
         guard hasSession, !resourcePresented else { return }
         presentationRevision &+= 1
         deferredActions = []
+        surfaceScene = nil
+        failure = nil
         resourcePresented = true
         let generation = sessionGeneration
         let installation = installationTask
@@ -596,10 +598,12 @@ final class GModDermaMenuModel: ObservableObject {
     func updateLoadingResource(status: String, fraction: Double) {
         guard hasSession, resourcePresented else { return }
         let generation = sessionGeneration
+        let presentation = presentationRevision
         let previous = mutationTask
         mutationTask = Task { [weak self] in
             await previous?.value
-            guard let self else { return }
+            guard let self, generation == sessionGeneration, presentation == presentationRevision,
+                  resourcePresented else { return }
             do {
                 try await sessionLane.updateLoadingResource(status: status, fraction: fraction, expectedGeneration: generation)
                 guard generation == sessionGeneration else { return }
@@ -749,7 +753,9 @@ final class GModDermaMenuModel: ObservableObject {
     func advancePresentationFrame() {
         // No queued passive backlog: a slow Lua/texture frame must finish
         // before the next idle animation capture can be requested.
-        guard hasSession, presentedUtility != nil || resourcePresented, !buildInFlight else { return }
+        // The loading panel is static between progress, viewport and
+        // pointer changes. Its HTML animation has an independent clock.
+        guard hasSession, presentedUtility != nil, !buildInFlight else { return }
         requestFrame()
     }
 

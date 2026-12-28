@@ -151,11 +151,10 @@ extension SourceSwiftDynamics {
     // Create the persistent friction graph before deciding which cores may
     // go to sleep. Moving jointed bones use the articulation's contact pass.
     func bridges(_ bodies: [ID:Body], ids: [ID], dt: Float, allowed: (ID,ID) -> Bool) throws -> [Bridge] {
-        let figure = rig.figure.first?.body.bodyID.entityIdentity
         let free = ids.filter { id in
             guard let b = bodies[id] else { return false }
             return b.isDynamic && b.isCollisionEnabled && b.creation.shape.topology == .convexParts &&
-                id.entityIdentity != figure
+                !isFigure(id.entityIdentity)
         }
         guard free.count > 1 else { return [] }
         var boxes = [SourcePhysicsDynamicBroadphaseEntry]()

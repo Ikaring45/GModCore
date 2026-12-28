@@ -18,7 +18,8 @@ extension SourceSwiftDynamics {
             counterTorqueFactor: 0, tiltForceHeight: 0)
     }
 
-    func advanceVehicle(_ body: inout Body, in bodies: [ID: Body], dt: Float) throws {
+    func advanceVehicle(_ body: inout Body, in bodies: [ID: Body], dt: Float, slot: Int) throws {
+        let rig = rigs[slot]
         let setup = rig.carSetup ?? Self.fixtureVehicle()
         let pose = body.transform
         let up = pose.transformDirectionFromLocal(V(0,0,1))
@@ -28,8 +29,8 @@ extension SourceSwiftDynamics {
         var wheels = rig.wheels.count == 4 ? rig.wheels : Array(repeating: PADIVPWheel(), count: 4)
         var gear = rig.gear, rpm = rig.rpm
         let input = try drive(setup, speed: speed, gear: &gear, rpm: &rpm, wheels: wheels, controls: controls)
-        rig.gear = gear
-        rig.rpm = rpm
+        rigs[slot].gear = gear
+        rigs[slot].rpm = rpm
         let mass = body.massProperties.massKilograms
         let gravity = host.configuration.gravity.length
         let stopping = min(abs(speed) * mass / dt, input.brake * gravity * (mass + setup.totalWheelMass))
@@ -170,7 +171,7 @@ extension SourceSwiftDynamics {
               wheels.allSatisfy({ $0.rotation.isFinite && $0.normalForce.isFinite }) else {
             throw Failure.invalidStep
         }
-        rig.wheels = wheels
+        rigs[slot].wheels = wheels
     }
 }
 #endif

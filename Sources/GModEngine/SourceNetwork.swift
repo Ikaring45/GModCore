@@ -629,8 +629,18 @@ public struct SourceUserCommandHistory: Sendable {
     }
 
     public mutating func store(_ command: SourceUserCommand) {
-        precondition(command.commandNumber >= 0, "Source command ring requires a nonnegative sequence")
-        slots[slotIndex(for: command.commandNumber)] = command
+        guard command.commandNumber >= 0 else { return }
+        let slot = slotIndex(for: command.commandNumber)
+        // A late duplicate cannot evict a newer command using the same slot.
+        // First-time status is local to the sequence, even after a correction.
+        var value = command
+        if let previous = slots[slot] {
+            guard previous.commandNumber <= command.commandNumber else { return }
+            if previous.commandNumber == command.commandNumber, previous.hasBeenPredicted {
+                value.hasBeenPredicted = true
+            }
+        }
+        slots[slot] = value
     }
 
     public func command(number: Int32) -> SourceUserCommand? {
@@ -656,6 +666,8 @@ public struct SourcePredictionReplay<State> {
     public let firstTimePredictionFlags: [Bool]
     public let stoppedAtMissingCommand: Int32?
     public let reachedBackupLimit: Bool
+    /// Older snapshots cannot replace a newer acknowledged state.
+    public let ignoredStaleAcknowledgement: Bool
 }
 
 /// A deterministic first prediction kernel around the SDK's command ring and
@@ -678,7 +690,20 @@ public struct SourcePredictionKernel<State> {
     }
 
     public mutating func submit(_ command: SourceUserCommand) {
+        let number = command.commandNumber
+        let previous = commands.command(number: number)
         commands.store(command)
+        guard let stored = commands.command(number: number), stored != previous else { return }
+        // A newly occupied slot can no longer describe the old sequence.
+        frames[Int(number) % SourceNetworkEncodingConstants.multiplayerBackup] = nil
+        if previous != nil {
+            // Later predictions also depend on the corrected command.
+            for index in frames.indices {
+                if let frame = frames[index], frame.command.commandNumber > number {
+                    frames[index] = nil
+                }
+            }
+        }
     }
 
     public func predictedFrame(commandNumber: Int32) -> SourcePredictionFrame<State>? {
@@ -696,8 +721,18 @@ public struct SourcePredictionKernel<State> {
         outgoingCommandNumber: Int32,
         simulate: (inout State, SourceUserCommand, Bool) -> Void
     ) -> SourcePredictionReplay<State> {
+        guard newAcknowledgement >= acknowledgedCommandNumber else {
+            return SourcePredictionReplay(
+                state: predictedState, executedCommandNumbers: [], firstTimePredictionFlags: [],
+                stoppedAtMissingCommand: nil, reachedBackupLimit: false,
+                ignoredStaleAcknowledgement: true
+            )
+        }
         acknowledgedCommandNumber = newAcknowledgement
-        invalidateFrames(through: newAcknowledgement)
+        // This path always starts from the authoritative state. Old suffix
+        // frames are invalid even if the new replay stops at a shorter horizon
+        // or at a missing command. The ring retains hasBeenPredicted separately.
+        for index in frames.indices where frames[index] != nil { frames[index] = nil }
 
         var replayState = authoritativeState
         var executed: [Int32] = []
@@ -705,9 +740,12 @@ public struct SourcePredictionKernel<State> {
         var missing: Int32?
         var reachedLimit = false
         var predictionIndex = 1
-        var commandNumber = newAcknowledgement &+ 1
+        // Widen the cursor so reaching Int32.max cannot fabricate a missing
+        // negative command after the requested replay is already complete.
+        var cursor = Int64(newAcknowledgement) + 1
 
-        while commandNumber <= outgoingCommandNumber {
+        while cursor <= Int64(outgoingCommandNumber) {
+            let commandNumber = Int32(cursor)
             if predictionIndex >= SourceNetworkEncodingConstants.multiplayerBackup {
                 reachedLimit = true
                 break
@@ -731,7 +769,7 @@ public struct SourcePredictionKernel<State> {
             executed.append(commandNumber)
             firstTimeFlags.append(isFirstTime)
             predictionIndex += 1
-            commandNumber &+= 1
+            cursor += 1
         }
 
         predictedState = replayState
@@ -740,16 +778,9 @@ public struct SourcePredictionKernel<State> {
             executedCommandNumbers: executed,
             firstTimePredictionFlags: firstTimeFlags,
             stoppedAtMissingCommand: missing,
-            reachedBackupLimit: reachedLimit
+            reachedBackupLimit: reachedLimit,
+            ignoredStaleAcknowledgement: false
         )
-    }
-
-    private mutating func invalidateFrames(through acknowledgement: Int32) {
-        for index in frames.indices {
-            if let frame = frames[index], frame.command.commandNumber <= acknowledgement {
-                frames[index] = nil
-            }
-        }
     }
 }
 

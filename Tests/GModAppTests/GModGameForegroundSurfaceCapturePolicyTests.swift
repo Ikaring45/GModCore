@@ -3,6 +3,26 @@ import GModEngine
 @testable import GModApp
 
 final class GModGameForegroundSurfaceCapturePolicyTests: XCTestCase {
+    func testFastMenuSwitchesKeepOnlyLatestIntentAndRespectFailedOpens() {
+        var intent = GModMenuSwitchIntent()
+        intent.begin(.spawn)
+        XCTAssertFalse(intent.supersedes(nil))
+        intent.toggle(.context)
+        XCTAssertEqual(intent.target, .context)
+        XCTAssertTrue(intent.supersedes(.spawn))
+        intent.toggle(.spawn)
+        XCTAssertFalse(intent.supersedes(.spawn))
+        intent.toggle(.spawn)
+        XCTAssertNil(intent.target)
+        XCTAssertTrue(intent.supersedes(.spawn))
+        intent.begin(nil)
+        intent.toggle(.context)
+        XCTAssertTrue(intent.supersedes(nil))
+        XCTAssertEqual(intent.target, .context)
+        intent.begin(.context)
+        XCTAssertFalse(intent.supersedes(nil))
+    }
+
     func testPassiveHostFramesCannotChainBehindForegroundWork() {
         XCTAssertFalse(GModGameForegroundSurfaceCapturePolicy.shouldAdmit(
             scope: .all,

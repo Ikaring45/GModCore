@@ -328,10 +328,6 @@ struct GModHomeMenuView: UIViewRepresentable {
             onLanguageChange?(languageSnapshot)
         }
 
-        func stopAudio() {
-            audioController.stop(bus: .menu)
-        }
-
         fileprivate func installBackground(into container: GModHomeMenuContainerView) {
             backgroundContainer = container
             refreshBackgroundPresentation()
@@ -487,6 +483,11 @@ struct GModHomeMenuView: UIViewRepresentable {
               };
             })();
             """
+        }
+
+        func stopAudio() {
+            // Stop page media, but let the click that dismissed Home finish.
+            audioController.stop(bus: .menu, preservingMenuEffects: true)
         }
 
         func userContentController(
@@ -696,9 +697,7 @@ struct GModHomeMenuView: UIViewRepresentable {
         });
       };
       window.lua.PlaySound=function(name){
-        window.webkit.messageHandlers.garrysPAD.postMessage({
-          action:'sound',name:String(name)
-        });
+        window.__garrysPadPlayMenuSound(String(name));
       };
 
       // WKWebView normally synthesizes clicks from taps, but the stock menu was
@@ -984,10 +983,9 @@ private final class GModHomeMenuContainerView: UIView {
     }
 }
 
-/// The stock GMod loading document from the user-supplied content pack. The
-/// host only supplies the same GameDetails/SetStatusChanged values Source
-/// normally injects and rewrites the engine-only mapimage URL to this pack's
-/// VPK-backed scheme.
+/// Load the mounted document, including its original CSS and animation.
+/// The same handler resolves asset://mapimage/ through the mounted VPKs.
+@MainActor
 struct GModStockLoadingView: UIViewRepresentable {
     private static let scheme = "garryspadloading"
     private static let loadingPath = "garrysmod/html/loading.html"
@@ -998,233 +996,115 @@ struct GModStockLoadingView: UIViewRepresentable {
     let languageCode: String
     let gameModeTitle: String
     let status: String
-    let task: String
     let progress: GModPlayableSessionLoadingProgress
     var nativeProgressVisible: Bool = false
 
+    private var page: GModLoadingPage {
+        GModLoadingPage(map: map.rawValue, language: languageCode,
+                        gameMode: gameModeTitle, status: status,
+                        percent: progress.percentComplete, nativeProgress: nativeProgressVisible)
+    }
+
     func makeCoordinator() -> Coordinator {
-        Coordinator(
-            pack: pack,
-            assetSource: assetSource,
-            map: map,
-            languageCode: languageCode,
-            gameModeTitle: gameModeTitle,
-            status: status,
-            task: task,
-            progress: progress
-        )
+        Coordinator(pack: pack, assetSource: assetSource, page: page)
     }
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
-        configuration.setURLSchemeHandler(
-            context.coordinator.contentHandler,
-            forURLScheme: Self.scheme
-        )
-        configuration.setURLSchemeHandler(
-            context.coordinator.contentHandler,
-            forURLScheme: "asset"
-        )
+        configuration.setURLSchemeHandler(context.coordinator.contentHandler, forURLScheme: Self.scheme)
+        configuration.setURLSchemeHandler(context.coordinator.contentHandler, forURLScheme: "asset")
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: GModLoadingPage.viewportScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true
+        ))
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
         webView.isOpaque = true
         webView.backgroundColor = .black
         webView.scrollView.backgroundColor = .black
-        webView.scrollView.bounces = false
-        webView.customUserAgent =
-            "Valve Source Client GarrysPAD/iPad Chrome/120.0"
+        webView.scrollView.isScrollEnabled = false
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.customUserAgent = "Valve Source Client GarrysPAD/iPad Chrome/120.0"
         webView.accessibilityIdentifier = "garryspad.loading.web"
         if let entry = try? pack.entry(for: Self.loadingPath),
            entry.compressionMethod == 0,
            let url = URL(string: "\(Self.scheme)://content/\(Self.loadingPath)") {
             webView.load(URLRequest(url: url))
         } else {
-            webView.loadHTMLString(
-                """
-                <html><body style="margin:0;background:#111;color:#fff;
-                font-family:Helvetica,Arial,sans-serif;overflow:hidden">
-                <div style="position:fixed;left:28px;top:24px">
-                <strong style="font-size:26px">Garry's PAD</strong><br>
-                <span style="font-size:15px">\(map.rawValue)</span><br>
-                <span id="garryspad-gamemode" style="font-size:13px;opacity:.72">
-                </span></div>
-                <div style="position:fixed;inset:0;display:grid;place-items:center;
-                font-size:88px;font-weight:bold;text-shadow:0 2px 18px #000">g</div>
-                </body></html>
-                """,
-                baseURL: nil
-            )
+            context.coordinator.presentFallback(in: webView)
         }
         return webView
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
-        context.coordinator.update(
-            map: map,
-            languageCode: languageCode,
-            gameModeTitle: gameModeTitle,
-            status: status,
-            task: task,
-            progress: progress,
-            in: webView
-        )
-        context.coordinator.updateNativeProgressVisibility(nativeProgressVisible, in: webView)
+        context.coordinator.update(page, in: webView)
     }
 
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        webView.navigationDelegate = nil
+        webView.stopLoading()
+    }
+
+    @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate {
         fileprivate let contentHandler: ContentSchemeHandler
-        private var map: GModBundledMap
-        private var languageCode: String
-        private var gameModeTitle: String
-        private var status: String
-        private var task: String
-        private var progress: GModPlayableSessionLoadingProgress
-        private var nativeProgressVisible = false
+        private var pending: GModLoadingPage
+        private var published: GModLoadingPage?
+        private var ready = false
+        private var usingFallback = false
+        private var retried = false
 
-        func updateNativeProgressVisibility(_ visible: Bool, in webView: WKWebView) {
-            nativeProgressVisible = visible
-            applyNativeProgressVisibility(in: webView)
+        init(pack: GarrysPADContentPack, assetSource: GModContentPackAssetSource?, page: GModLoadingPage) {
+            contentHandler = ContentSchemeHandler(pack: pack, assetSource: assetSource)
+            pending = page
         }
 
-        private func applyNativeProgressVisibility(in webView: WKWebView) {
-            webView.evaluateJavaScript("""
-                ['garryspad-real-progress','spambox'].forEach(function(id){
-                  var node=document.getElementById(id);
-                  if(node) node.style.display=\(nativeProgressVisible ? "'none'" : "''");
-                });
-                """)
+        func update(_ page: GModLoadingPage, in webView: WKWebView) {
+            pending = page
+            guard ready, let script = page.updateScript(after: published) else { return }
+            published = page
+            webView.evaluateJavaScript(script, completionHandler: nil)
         }
 
-        init(
-            pack: GarrysPADContentPack,
-            assetSource: GModContentPackAssetSource?,
-            map: GModBundledMap,
-            languageCode: String,
-            gameModeTitle: String,
-            status: String,
-            task: String,
-            progress: GModPlayableSessionLoadingProgress
-        ) {
-            let source = assetSource
-            contentHandler = ContentSchemeHandler(pack: pack, assetSource: source)
-            self.map = map
-            self.languageCode = languageCode
-            self.gameModeTitle = gameModeTitle
-            self.status = status
-            self.task = task
-            self.progress = progress
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            ready = true
+            published = nil
+            update(pending, in: webView)
         }
 
-        func update(
-            map: GModBundledMap,
-            languageCode: String,
-            gameModeTitle: String,
-            status: String,
-            task: String,
-            progress: GModPlayableSessionLoadingProgress,
-            in webView: WKWebView
-        ) {
-            self.map = map
-            self.languageCode = languageCode
-            self.gameModeTitle = gameModeTitle
-            self.status = status
-            self.task = task
-            self.progress = progress
-            webView.evaluateJavaScript(Self.script(
-                map: map,
-                languageCode: languageCode,
-                gameModeTitle: gameModeTitle,
-                status: status,
-                task: task,
-                progress: progress
-            ))
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+                     withError error: Error) {
+            guard (error as? URLError)?.code != .cancelled else { return }
+            presentFallback(in: webView)
         }
 
-        func webView(
-            _ webView: WKWebView,
-            didFinish navigation: WKNavigation!
-        ) {
-            webView.evaluateJavaScript(Self.script(
-                map: map,
-                languageCode: languageCode,
-                gameModeTitle: gameModeTitle,
-                status: status,
-                task: task,
-                progress: progress
-            ))
-            applyNativeProgressVisibility(in: webView)
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            guard (error as? URLError)?.code != .cancelled else { return }
+            presentFallback(in: webView)
         }
 
-        private static func script(
-            map: GModBundledMap,
-            languageCode: String,
-            gameModeTitle: String,
-            status: String,
-            task: String,
-            progress: GModPlayableSessionLoadingProgress
-        ) -> String {
-            let mapName = quoted(map.rawValue)
-            let language = quoted(languageCode)
-            let gameMode = quoted(gameModeTitle)
-            let statusText = quoted(status)
-            let taskText = quoted(task)
-            let percent = Swift.max(0, Swift.min(100, progress.percentComplete))
-            let imageURL = quoted(
-                "\(GModStockLoadingView.scheme)://content/maps/thumb/" +
-                    "\(map.rawValue).png"
-            )
-            return """
-            (function(){
-              var map=\(mapName), image=\(imageURL), status=\(statusText),
-                  task=\(taskText), language=\(language), gameMode=\(gameMode),
-                  percent=\(percent);
-              if(typeof GameDetails==='function'){
-                GameDetails(
-                  "Garry's PAD","",map,1,"","sandbox",1,language,gameMode
-                );
-              }
-              var gameModeNode=document.getElementById('garryspad-gamemode');
-              if(gameModeNode) gameModeNode.textContent=gameMode;
-              var mapImage=document.querySelector('#mapimg');
-              if(mapImage) mapImage.setAttribute('src',image);
-              document.body.style.backgroundImage="url('"+image+"')";
-              if(typeof SetStatusChanged==='function') SetStatusChanged(status);
-              var statusBox=document.querySelector('#spambox');
-              if(statusBox){statusBox.textContent=status;statusBox.style.cssText=
-                'position:fixed;right:24px;bottom:82px;padding:6px 10px;'+
-                'background:rgba(0,0,0,.55);color:white;font:13px monospace;';}
-              var box=document.getElementById('garryspad-real-progress');
-              if(!box){
-                box=document.createElement('div');
-                box.id='garryspad-real-progress';
-                box.style.cssText='position:fixed;right:24px;bottom:20px;width:'+
-                  'min(420px,calc(100vw - 48px));padding:10px 12px;box-sizing:'+
-                  'border-box;background:rgba(0,0,0,.68);color:white;font:'+
-                  '13px monospace;z-index:2147483647';
-                box.innerHTML='<div style="display:flex;gap:18px">'+
-                  '<span id="garryspad-progress-task" style="flex:1"></span>'+
-                  '<span id="garryspad-progress-percent"></span></div>'+
-                  '<div style="height:7px;margin-top:7px;background:'+
-                  'rgba(255,255,255,.22);overflow:hidden">'+
-                  '<div id="garryspad-progress-fill" style="height:100%;'+
-                  'background:#fff;width:0"></div></div>';
-                document.body.appendChild(box);
-              }
-              var taskNode=document.getElementById('garryspad-progress-task');
-              var percentNode=document.getElementById('garryspad-progress-percent');
-              var fill=document.getElementById('garryspad-progress-fill');
-              if(taskNode) taskNode.textContent=task;
-              if(percentNode) percentNode.textContent=percent+'%';
-              if(fill) fill.style.width=percent+'%';
-            })();
-            """
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            ready = false
+            if usingFallback {
+                usingFallback = false
+                presentFallback(in: webView)
+            } else if retried || webView.url == nil {
+                presentFallback(in: webView)
+            } else {
+                retried = true
+                webView.reload()
+            }
         }
 
-        private static func quoted(_ value: String) -> String {
-            guard let data = try? JSONSerialization.data(withJSONObject: [value]),
-                  let array = String(data: data, encoding: .utf8),
-                  array.count >= 2 else { return "\"\"" }
-            return String(array.dropFirst().dropLast())
+        func presentFallback(in webView: WKWebView) {
+            guard !usingFallback else { return }
+            usingFallback = true
+            ready = false
+            webView.loadHTMLString("""
+                <html><body style="margin:24px;background:#111 center/cover no-repeat;color:white;
+                font:18px Helvetica,Arial,sans-serif;overflow:hidden">
+                <strong>Garry's PAD</strong><div id="serverMap"></div><div id="serverGamemode"></div>
+                </body></html>
+                """, baseURL: nil)
         }
     }
 }

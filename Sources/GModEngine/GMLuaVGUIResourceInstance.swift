@@ -70,6 +70,7 @@ public final class GMLuaVGUIResourceInstance {
     private let rootControlName: String?
     private let contextPanel: LuaValue?
     private let worldPanel: LuaValue?
+    private var proportionalLoading = false
     private var laidOutViewport: GMLuaViewportSize?
     private var laidOutContextBounds: GMLuaPanelRect?
 
@@ -276,16 +277,17 @@ public final class GMLuaVGUIResourceInstance {
                     // continuous green DProgress skin. Independently implement
                     // its eastward 4-gap/8-width/4-inset geometry; retain the
                     // real fraction accessor and the installed GMod palette.
-                    // Full dynamic scheme/proportional scaling remains separate.
                     let install = try runtime.executeReturningValues("""
                         return function(p)
                             p.Paint = function(self, w, h)
                                 surface.SetDrawColor(0, 0, 0, 128)
                                 surface.DrawRect(0, 0, w, h)
                                 surface.SetDrawColor(255, 255, 255, 255)
-                                local count = math.floor(math.floor(w / 12) * self:GetFraction())
+                                local s = self.GarrysPAD_ProgressScale or 1
+                                local gap, bar = math.max(1, math.floor(4*s)), math.max(1, math.floor(8*s))
+                                local count = math.floor(math.floor(w / (gap + bar)) * self:GetFraction())
                                 for i = 0, count - 1 do
-                                    surface.DrawRect(4 + i * 12, 4, 8, math.max(0, h - 8))
+                                    surface.DrawRect(gap + i * (bar + gap), gap, bar, math.max(0, h - 2*gap))
                                 end
                                 return true
                             end
@@ -420,6 +422,50 @@ public final class GMLuaVGUIResourceInstance {
         }
     }
 
+    func enableProportionalLoadingLayout() {
+        proportionalLoading = true
+        // Zero-valued pinning, resize, tab and default-button fields are
+        // explicit defaults. This host re-resolves every frame on size changes.
+        let defaults: Set<String> = ["autoresize", "pincorner", "tabposition", "default"]
+        unappliedFields.removeAll { field in
+            guard let control = controls.first(where: { $0.fieldName == field.control }) else { return false }
+            // Buttons use Button.TextColor unless a distinct label style is
+            // explicitly requested. Keep nonzero overrides diagnosable.
+            if control.controlName?.lowercased() == "button",
+               ["dulltext", "brighttext"].contains(field.key.lowercased()) {
+                return control.value(field.key) == "0"
+            }
+            if control.fieldName == rootControlName, field.key.lowercased() == "visible" {
+                return control.value(field.key) == "1"
+            }
+            return defaults.contains(field.key.lowercased()) && control.value(field.key) == "0"
+        }
+    }
+
+    private func layoutLoadingRow(_ frames: inout [(String, GMLuaPanelRect)], scale: Double) throws {
+        let setScale = try runtime.executeReturningValues("""
+            return function(p,s) p.GarrysPAD_ProgressScale = s end
+            """).first ?? .nilValue
+        for control in controls where control.controlName?.lowercased() == "progressbar" {
+            if let panel = panels[control.fieldName] {
+                _ = try runtime.state.call(setScale, arguments: [panel, .number(scale)])
+            }
+        }
+        // "キャンセル" is wider than the authored English button in the
+        // mounted scheme. Keep the right edge and the gap to Progress fixed.
+        guard let buttonIndex = frames.firstIndex(where: { $0.0 == "CancelButton" }),
+              let barIndex = frames.firstIndex(where: { $0.0 == "Progress" }),
+              case let .number(measured) = try call("CancelButton", "GetTextSize", []).first,
+              measured.isFinite else { return }
+        let button = frames[buttonIndex].1, bar = frames[barIndex].1
+        let padding = max(1, (4 * scale).rounded(.towardZero))
+        let delta = min(bar.width * 0.5, ceil(measured) + padding * 2 - button.width)
+        guard delta > 0, button.x >= bar.x + bar.width else { return }
+        frames[buttonIndex].1 = .init(x: button.x - delta, y: button.y,
+                                      width: button.width + delta, height: button.height)
+        frames[barIndex].1 = .init(x: bar.x, y: bar.y, width: bar.width - delta, height: bar.height)
+    }
+
     public func layout(viewportWidth: Int, viewportHeight: Int) throws {
         guard viewportWidth > 0, viewportHeight > 0 else {
             throw ResourceError.invalidField(control: resource.name, key: "viewport")
@@ -445,13 +491,21 @@ public final class GMLuaVGUIResourceInstance {
         let contextBounds = contextPanel == nil ? nil : parent
         guard viewport != laidOutViewport || contextBounds != laidOutContextBounds else { return }
         var frames: [(String, GMLuaPanelRect)] = []
+        var scale: Double?
         if let root = controls.first(where: { $0.fieldName == rootControlName }) {
-            let frame = try root.frame(parent: parent, screen: screen)
+            if proportionalLoading {
+                // VGUI's proportional reference height is 480. In portrait
+                // and Split View, keep both margins within the actual window.
+                let base = try root.frame(parent: parent, screen: screen)
+                let right = max(0, screen.width - (base.x + base.width))
+                scale = min(screen.height / 480, screen.width / max(1, base.width + 2 * right), 64)
+            }
+            let frame = try root.frame(parent: parent, screen: screen, proportionalScale: scale)
             frames.append((root.fieldName, frame))
             parent = GMLuaPanelRect(x: 0, y: 0, width: frame.width, height: frame.height)
         }
         for control in controls where control.fieldName != rootControlName {
-            frames.append((control.fieldName, try control.frame(parent: parent, screen: screen)))
+            frames.append((control.fieldName, try control.frame(parent: parent, screen: screen, proportionalScale: scale)))
         }
         // Resolve every alias/range before mutating live control fonts. Names
         // are content-addressed so another resource can use a different Scheme
@@ -467,7 +521,7 @@ public final class GMLuaVGUIResourceInstance {
                 if let symbol, !GMLuaMarlettSymbolText.supports(face: symbol.face) || symbol.flags["symbol"] != true {
                     throw SourceVGUIScheme.SchemeError.unsupportedFont(symbol.alias)
                 }
-                return (control, try scheme.font(alias, viewportHeight: viewportHeight), symbol)
+                return (control, try scheme.font(alias, viewportHeight: viewportHeight, proportionalScale: scale), symbol)
             }
             let assign = try runtime.executeReturningValues("""
                 return function(p, kind, name, symbol)
@@ -494,6 +548,7 @@ public final class GMLuaVGUIResourceInstance {
         }
         // Resolve all coordinates before touching live panels. Reapplying them
         // on idle frames would undo native dragging/resizing and relayout.
+        if let scale { try layoutLoadingRow(&frames, scale: scale) }
         for (name, frame) in frames { try applyFrame(frame, to: name) }
         laidOutViewport = viewport
         laidOutContextBounds = contextBounds

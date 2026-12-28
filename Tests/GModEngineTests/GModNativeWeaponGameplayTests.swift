@@ -221,6 +221,38 @@ final class GModNativeWeaponGameplayTests: XCTestCase {
         }
     }
 
+    func testMountedAR2ChargeDefersAmmoAndPreventsHolsteringUntilRelease() throws {
+        let game = try session()
+        defer { _ = try? game.close() }
+        try step(game)
+        try equip("weapon_ar2", in: game)
+        let ar2 = try find("weapon_ar2", in: game)
+        func altRounds() throws -> Int {
+            let result = try game.serverRuntime.executeReturningValues("return Player(1):GetAmmoCount('AR2AltFire')")
+            return try XCTUnwrap(result.first.flatMap { Int($0.printable) })
+        }
+        let initial = try altRounds()
+        XCTAssertGreaterThan(initial, 0)
+        try step(game, .attack2)
+        XCTAssertEqual(try altRounds(), initial)
+        XCTAssertFalse(try game.dropActiveWeapon())
+        try game.requestWeaponSelection(className: "weapon_pistol")
+        for _ in 0..<30 { try step(game) }
+        let player = try XCTUnwrap(game.sourceAdapter.canonicalEntitySnapshots.first { $0.kind == .player })
+        XCTAssertEqual(player.weaponInventory.activeWeapon, ar2.identity)
+        XCTAssertEqual(game.nativeProjectileCount, 0)
+        XCTAssertEqual(try altRounds(), initial)
+
+        for _ in 0..<8 { try step(game) }
+        XCTAssertEqual(game.nativeProjectileCount, 1)
+        XCTAssertEqual(try altRounds(), initial - 1)
+        let fired = try find("weapon_ar2", in: game).weaponRuntime
+        XCTAssertEqual(fired.nextSecondaryFire - fired.nextPrimaryFire, 0.5, accuracy: 0.001)
+        XCTAssertEqual(fired.clip1, ar2.weaponRuntime.clip1)
+        try equip("weapon_pistol", in: game)
+        XCTAssertEqual(game.nativeProjectileCount, 1)
+    }
+
     func testMountedBoltZoomGrenadesRocketsAndEnergySurviveSelectionChanges() throws {
         let game = try session()
         defer { _ = try? game.close() }

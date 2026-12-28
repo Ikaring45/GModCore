@@ -113,6 +113,49 @@ final class GModMountedActorTests: XCTestCase {
         XCTAssertFalse(session.physicsEnvironment.dynamicsFrame.studio.contains { $0.entity == car.identity })
     }
 
+    func testRepeatedStudioSpawnsKeepIndependentBodiesAndUndoOnlyLast() throws {
+        let session = try open()
+        defer { _ = try? session.close() }
+        func step(_ yaw: Float, ticks: Int = 2) throws {
+            for _ in 0..<ticks {
+                let result = try session.runFixedTick(movementInput: .init(viewAngles: .init(pitch: 24, yaw: yaw)))
+                XCTAssertTrue(result.actionFailures.isEmpty, String(describing: result.actionFailures))
+            }
+        }
+        let physics = session.physicsEnvironment
+        for yaw: Float in [0, 90, 180, 270] {
+            try step(yaw)
+            let command = yaw < 180 ? "gm_spawnvehicle Jeep" : "gm_spawn models/player/urban.mdl 0"
+            _ = try session.executeClientConsoleCommandLine(command)
+            try step(yaw, ticks: 4)
+        }
+        let poses = physics.dynamicsFrame.studio
+        let cars = poses.filter { $0.model.kind == .vehicle }.compactMap(\.entity)
+        let dolls = poses.filter { $0.model.kind == .ragdoll }.compactMap(\.entity)
+        XCTAssertEqual(cars.count, 2, session.sandboxRigWarnings.joined())
+        XCTAssertEqual(dolls.count, 2, session.sandboxRigWarnings.joined())
+        guard cars.count == 2, dolls.count == 2 else { return }
+        XCTAssertEqual(Set(poses.compactMap(\.entity)).count, 4)
+        XCTAssertEqual(physics.dynamicsFrame.pieces.filter { $0.part == .wheel }.count, 8)
+        XCTAssertEqual(physics.dynamicsFrame.pieces.filter { $0.part == .pelvis }.count, 2)
+        XCTAssertEqual(physics.studioActorTransforms.count, 4)
+        let initial = Dictionary(uniqueKeysWithValues: physics.studioActorTransforms)
+        try physics.driveSourceVehicle(throttle: 1, steering: 0, brake: 0, entity: cars[1])
+        try step(270, ticks: 16)
+        XCTAssertGreaterThan(physics.dynamicsFrame(following: cars[1]).engineRPM,
+                             physics.dynamicsFrame(following: cars[0]).engineRPM)
+        for (id, root) in physics.studioActorTransforms {
+            XCTAssertEqual(session.sourceAdapter.canonicalSnapshot(for: id)?.transform, root)
+            XCTAssertTrue(root.origin.lengthSquared.isFinite)
+            XCTAssertNotNil(initial[id])
+        }
+        _ = try session.executeClientConsoleCommandLine("undo")
+        try step(270, ticks: 3)
+        let remaining = Set(physics.dynamicsFrame.studio.compactMap(\.entity))
+        XCTAssertEqual(remaining, Set(cars + [dolls[0]]))
+        XCTAssertFalse(remaining.contains(dolls[1]))
+    }
+
     func testMountedNextBotRunsLuaMovementCoroutine() throws {
         let session = try open()
         defer { _ = try? session.close() }

@@ -4,6 +4,17 @@ import GModGameAssets
 @testable import GModMetal
 
 final class GModMetalSky3DVisibilityTests: XCTestCase {
+    func testDryCameraBelowRemoteWaterDoesNotHideSky() {
+        let scene = GModMetalWorldScene(
+            meshIdentifier: "dry", sourcePositions: [], sourceNormals: [], indices: [],
+            skyboxVisibility: .sky3D, cameraIsInWater: false,
+            cameraEye: .init(4, 0, -10), cameraForward: .init(1, 0, 0))
+        XCTAssertFalse(scene.submergedBelow(surfaceZ: 0))
+        let wet = scene.updatingCamera(eye: .init(-4, 0, -10), forward: scene.cameraForward, cameraIsInWater: true)
+        XCTAssertTrue(wet.submergedBelow(surfaceZ: 0))
+        XCTAssertFalse(wet.submergedBelow(surfaceZ: -10))
+    }
+
     func testAuthoredConstructVTFDrivesSkyMipSamplerLOD() throws {
         let bsp = try SourceBSP(
             data: GModGameAssets.data(for: .construct, kind: .bsp)

@@ -1,14 +1,18 @@
 import GModLua
 
 extension GMLuaRuntime {
-    /// Normal dry-ground step, after the replicated player and key state
+    /// Called for a local step after the replicated player and key state
     /// have reached the CLIENT. No script-supplied sound path is executed.
     public func normalPlayerStepTime(playerIndex: Int, walking: Bool) throws -> Float? {
+        try playerStepTime(playerIndex: playerIndex, kind: .normal, walking: walking)
+    }
+
+    public func playerStepTime(playerIndex: Int, kind: SourcePlayerStepKind, walking: Bool) throws -> Float? {
         guard realm == .client, !isClosed, let entityRegistry else {
             throw LuaError.runtime("PlayerStepSoundTime requires a live CLIENT player")
         }
         let results = try callHostHook(named: "PlayerStepSoundTime", arguments: [
-            entityRegistry.player(at: playerIndex), .number(0), .boolean(walking)])
+            entityRegistry.player(at: playerIndex), .number(Double(kind.rawValue)), .boolean(walking)])
         guard case let .number(value)? = results.first else { return nil }
         guard value >= 0, Float(value).isFinite else {
             throw LuaError.runtime("invalid PlayerStepSoundTime")

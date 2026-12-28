@@ -27,25 +27,27 @@ Garry's Mod の Lua とゲーム素材を、iPad の Swift / Metal 上で動か�
 
 </details>
 
-## 0.1.86　新しい起動画面とアイコン、Q からのスポーン
+## 0.1.87　Q / C の切り替え、オプション、ロードと Sandbox
 
-青地に白い「i」のアイコンは、[ソース同梱版](https://github.com/Ikaring45/GModCore/releases/download/0.1.86/GarrysPAD-0.1.86-Sources.swiftpm.zip) と [GitHub 依存版](https://github.com/Ikaring45/GModCore/releases/download/0.1.86/GarrysPAD-0.1.86-Playgrounds.swiftpm.zip) に設定済みです。既存の App はパッケージの更新で新しい画面を利用できます。ホーム画面のアイコンは、その App 自身の設定に従います。
+青地に白い「i」のアイコンは、[ソース同梱版](https://github.com/Ikaring45/GModCore/releases/download/0.1.87/GarrysPAD-0.1.87-Sources.swiftpm.zip) と [GitHub 依存版](https://github.com/Ikaring45/GModCore/releases/download/0.1.87/GarrysPAD-0.1.87-Playgrounds.swiftpm.zip) に設定済みです。既存の App はパッケージの更新で新しい画面を利用できます。ホーム画面のアイコンは、その App 自身の設定に従います。
+
+起動直後は歯車から、Home とポーズ中は「オプション」からゲーム、キーボード、マウス、オーディオ、ビデオなどの設定を開けます。変更は保存されます。Q / C を連続して押したときは最後の操作を反映します。
 
 ホーム右上の「コンテンツ」から ZIP の切り替えや全件検証ができます。アドオンの選択と有効化は「アドオン」で行います。
 
 これまで使っていた **`GarrysPAD_Content_Playable.zip` をそのまま使えます**。物理 JSON の追加は不要です。
 
-1. Swift Playgrounds の既存の App では、`https://github.com/Ikaring45/GModCore.git` を **0.1.86** に更新し、製品 `GModApp` を使います。[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.1.86/Apps/GarrysPADPlayground/ContentView.swift) が `GModMainView()` を表示していれば、コードの変更は不要です。
+1. Swift Playgrounds の既存の App では、`https://github.com/Ikaring45/GModCore.git` を **0.1.87** に更新し、製品 `GModApp` を使います。[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.1.87/Apps/GarrysPADPlayground/ContentView.swift) が `GModMainView()` を表示していれば、コードの変更は不要です。
 2. ▶ を押して、初回は「ファイル」で **`GarrysPAD_Content_Playable.zip` を展開せずに選びます**。保存済みのアクセス権が有効なら自動で開きます。
 3. Home から新規ゲームを開き、`gm_construct` または `gm_flatgrass` を選んで開始します。ロード画面を経て、ゲーム内で Q と C を使えます。
 
-新しい App を開く場合は [Swift ソース同梱版](https://github.com/Ikaring45/GModCore/releases/download/0.1.86/GarrysPAD-0.1.86-Sources.swiftpm.zip) か [小容量の GitHub 依存版](https://github.com/Ikaring45/GModCore/releases/download/0.1.86/GarrysPAD-0.1.86-Playgrounds.swiftpm.zip) をダウンロードします。**アプリの .swiftpm.zip だけを展開**し、出てきた .swiftpm を開いて手順 2 に進みます。ソース同梱版なら Git の取得は不要です。
+新しい App を開く場合は [Swift ソース同梱版](https://github.com/Ikaring45/GModCore/releases/download/0.1.87/GarrysPAD-0.1.87-Sources.swiftpm.zip) か [小容量の GitHub 依存版](https://github.com/Ikaring45/GModCore/releases/download/0.1.87/GarrysPAD-0.1.87-Playgrounds.swiftpm.zip) をダウンロードします。**アプリの .swiftpm.zip だけを展開**し、出てきた .swiftpm を開いて手順 2 に進みます。ソース同梱版なら Git の取得は不要です。
 
 ### Sandbox
 
 Q の **Weapons** から武器を装備できます。**NPCs** や **Vehicles** を選ぶと、その種類のアイコンから生成できます。既定リストのない ZIP では Props 内に **Ragdolls** も表示されます。車体に近づいて USE で乗り降りします。Toolgun の装置は左上のテンキーから操作できます。Q の Saves にローカルのセーブとロードを追加しました。
 
-[0.1.86 の操作と対応範囲](RELEASE_NOTES_0.1.86.md) ・ [複製と保存](Docs/SandboxSaves.md)
+[0.1.87 の操作と対応範囲](RELEASE_NOTES_0.1.87.md) ・ [複製と保存](Docs/SandboxSaves.md)
 
 ### Prop と Physgun
 
@@ -99,7 +101,7 @@ CLIENT / MENU の `steamworks.ShouldMountAddon` と `steamworks.FileInfo` は選
 
 モデルの取り付け位置には静止姿勢を使います。アニメーション中のボーン追従、すべてのマテリアル表現、すべての GLua API、ネイティブ拡張やマルチプレイの完全互換は未達です。アドオンの取得成功だけでは Lua の動作は保証できません。
 
-[0.1.86 の変更](RELEASE_NOTES_0.1.86.md) ・ [0.1.85 の変更](RELEASE_NOTES_0.1.85.md) ・ [0.1.84 の変更](RELEASE_NOTES_0.1.84.md) ・ [0.1.83 の変更](RELEASE_NOTES_0.1.83.md) ・ [0.1.82 の Lua とプレイ操作](RELEASE_NOTES_0.1.82.md) ・ [Source との比較](Docs/SourceParity.md)
+[0.1.87 の変更](RELEASE_NOTES_0.1.87.md) ・ [0.1.85 の変更](RELEASE_NOTES_0.1.85.md) ・ [0.1.84 の変更](RELEASE_NOTES_0.1.84.md) ・ [0.1.83 の変更](RELEASE_NOTES_0.1.83.md) ・ [0.1.82 の Lua とプレイ操作](RELEASE_NOTES_0.1.82.md) ・ [Source との比較](Docs/SourceParity.md)
 
 ### カメラの操作
 
@@ -146,13 +148,13 @@ ZIP は複数 GB になります。ZIP64 と内部 VPK の必要範囲を直接�
 
 ## 現在の制限・報告されている不具合
 
-- Q/C の起動・操作遅延、再表示できない状態、不安定さが実機で報告されています。対策は追加していますが、解消確認は未完了です。
-- VGUI 文字の上下反転・配置崩れを調査中です。Apple の画素検証と実機表示を別々に確認する必要があります。
-- 設定は限定的なホスト設定用 Derma ウィンドウです。**原版の Game / キーボード / マウス / オーディオ等のタブ付き Options は未完成です。** 設定が開けない報告も残っています。
-- ロード画面は原版 HTML と .res への対応途中です。分割バーは実装していますが、配色の上書き・比例サイズ・枠・翻訳を含む完全一致ではありません。
-- Home の効果音が再度鳴らない、足音が鳴らない、歩行感が Source と異なるという報告があります。
-- 3D skybox のコードはありますが、実機で境界外の拡大背景が見えないという報告は未解決です。
-- 物理・武器・Toolgun / Physgun は部分的な実装です。一般的な VPhysics 互換、全ツール、ragdoll、車両、マルチプレイ予測、Steam / Workshop 互換は完成していません。
+- Q / C の切り替え中も入力を受け付けます。ポインターの再描画をまとめました。実機での初回待ち時間と長時間プレイ時の安定性は引き続き確認が必要です。
+- VGUI は同じフォントの英字と日本語で基準線を共有し、Windows の改行を扱います。iPad 実機での最終表示や全アドオンのフォントは未確認です。
+- タブ式の設定は iPad ホストの実装です。PC 版の全設定や外部デバイス固有の操作には対応しません。
+- ロード画面では元の HTML に差分を送り、.res の枠、配色、言語、表示領域を反映します。すべてのカスタム HTML や scheme は保証できません。
+- Home 効果音、足音、歩行入力と、乾いた場所で遠くの水面に隠れていた空の判定を修正しました。実機での音量、操作感、全マップの空の見え方は未確認です。
+- 対応する車両とラグドールは複数同時にシミュレートできます。一般的な VPhysics、全武器・全ツール、任意の車両や骨格との完全互換には至っていません。
+- 予測履歴の訂正・再送を修正しました。PC サーバーへの参加、Steam ログイン、Steam クライアント限定の Workshop 配信は未対応です。手元の Workshop フォルダ（4000 以下）と GMA を取り込めます。
 
 未対応 API・不足アセットを成功したダミーとして隠さず、診断として残す方針です。
 

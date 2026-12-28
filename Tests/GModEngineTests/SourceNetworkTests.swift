@@ -382,6 +382,73 @@ final class SourceNetworkTests: XCTestCase {
         XCTAssertEqual(missing.state, 23)
     }
 
+    func testDuplicateAndCorrectedInputsDoNotRepeatFirstPredictionEffects() {
+        var kernel = SourcePredictionKernel<Float>(initialState: 0)
+        var command = SourceUserCommand(commandNumber: 1, forwardMove: 2)
+        kernel.submit(command)
+        kernel.submit(.init(commandNumber: 2, forwardMove: 3))
+        let first = kernel.acknowledgeAndReplay(
+            acknowledged: 0, authoritativeState: 0, outgoingCommandNumber: 2
+        ) { state, input, _ in state += input.forwardMove }
+        XCTAssertEqual(first.firstTimePredictionFlags, [true, true])
+        kernel.submit(command)
+        XCTAssertEqual(kernel.predictedFrame(commandNumber: 2)?.state, 5)
+        command.forwardMove = 4
+        kernel.submit(command)
+        XCTAssertNil(kernel.predictedFrame(commandNumber: 1))
+        XCTAssertNil(kernel.predictedFrame(commandNumber: 2))
+        let corrected = kernel.acknowledgeAndReplay(
+            acknowledged: 0, authoritativeState: 0, outgoingCommandNumber: 2
+        ) { state, input, _ in state += input.forwardMove }
+        XCTAssertEqual(corrected.firstTimePredictionFlags, [false, false])
+        XCTAssertEqual(corrected.state, 7)
+    }
+
+    func testLateCommandDoesNotEvictNewerRingSlotOrLeaveOverwrittenFrame() {
+        var kernel = SourcePredictionKernel<Int>(initialState: 0)
+        kernel.submit(.init(commandNumber: 1))
+        kernel.acknowledgeAndReplay(
+            acknowledged: 0, authoritativeState: 0, outgoingCommandNumber: 1
+        ) { state, _, _ in state += 1 }
+        kernel.submit(.init(commandNumber: 91))
+        XCTAssertNil(kernel.predictedFrame(commandNumber: 1))
+        kernel.submit(.init(commandNumber: 1))
+        kernel.submit(.init(commandNumber: -1))
+        XCTAssertNil(kernel.commands.command(number: 1))
+        XCTAssertEqual(kernel.commands.command(number: 91)?.commandNumber, 91)
+    }
+
+    func testShorterPredictionDropsSuffixAndStaleAcknowledgementIsIgnored() {
+        var kernel = SourcePredictionKernel<Int>(initialState: 0)
+        for number in Int32(1)...3 { kernel.submit(.init(commandNumber: number)) }
+        kernel.acknowledgeAndReplay(
+            acknowledged: 0, authoritativeState: 0, outgoingCommandNumber: 3
+        ) { state, _, _ in state += 1 }
+        kernel.acknowledgeAndReplay(
+            acknowledged: 1, authoritativeState: 10, outgoingCommandNumber: 2
+        ) { state, _, _ in state += 1 }
+        XCTAssertNil(kernel.predictedFrame(commandNumber: 3))
+        let old = kernel.acknowledgeAndReplay(
+            acknowledged: 0, authoritativeState: -1, outgoingCommandNumber: 3
+        ) { _, _, _ in XCTFail("Stale acknowledgements must not simulate commands") }
+        XCTAssertTrue(old.ignoredStaleAcknowledgement)
+        XCTAssertTrue(old.executedCommandNumbers.isEmpty)
+        XCTAssertEqual(old.state, 11)
+        XCTAssertEqual(kernel.acknowledgedCommandNumber, 1)
+        XCTAssertEqual(kernel.predictedFrame(commandNumber: 2)?.state, 11)
+    }
+
+    func testPredictionAtMaximumCommandNumberStopsWithoutWrapping() {
+        var kernel = SourcePredictionKernel<Int>(initialState: 0, acknowledgedCommandNumber: Int32.max - 1)
+        kernel.submit(.init(commandNumber: .max))
+        let final = kernel.acknowledgeAndReplay(
+            acknowledged: .max - 1, authoritativeState: 0, outgoingCommandNumber: .max
+        ) { state, _, _ in state += 1 }
+        XCTAssertEqual(final.executedCommandNumbers, [Int32.max])
+        XCTAssertNil(final.stoppedAtMissingCommand)
+        XCTAssertFalse(final.ignoredStaleAcknowledgement)
+    }
+
     func testPredictionStopsAtSDKBackupBoundary() {
         var kernel = SourcePredictionKernel<Int>(initialState: 0)
         for number in Int32(1)...Int32(90) {

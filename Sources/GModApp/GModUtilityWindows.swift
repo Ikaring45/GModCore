@@ -11,7 +11,6 @@ enum GModOptionsTab: String, CaseIterable, Identifiable, Sendable {
     case mouse
     case audio
     case video
-    case voice
     case legal
     case garrysPAD
 
@@ -74,6 +73,7 @@ private struct GModUtilityWindowFrame<Content: View>: View {
                 .buttonStyle(.plain)
                 .foregroundColor(.white)
                 .accessibilityLabel(closeLabel)
+                .keyboardShortcut(.cancelAction)
             }
             .padding(.horizontal, 9)
             .frame(height: 34)
@@ -84,8 +84,8 @@ private struct GModUtilityWindowFrame<Content: View>: View {
                     state = value.translation
                 }
                 .onEnded { value in
-                    settledOffset.width += value.translation.width
-                    settledOffset.height += value.translation.height
+                    settledOffset.width = max(-64, min(64, settledOffset.width + value.translation.width))
+                    settledOffset.height = max(0, min(64, settledOffset.height + value.translation.height))
                 })
 
             content
@@ -99,8 +99,8 @@ private struct GModUtilityWindowFrame<Content: View>: View {
         )
         .shadow(color: .black.opacity(0.7), radius: 24, x: 0, y: 10)
         .offset(
-            x: settledOffset.width + dragOffset.width,
-            y: settledOffset.height + dragOffset.height
+            x: max(-64, min(64, settledOffset.width + dragOffset.width)),
+            y: max(0, min(64, settledOffset.height + dragOffset.height))
         )
     }
 }
@@ -125,6 +125,7 @@ struct GModOptionsWindow: View {
 
     @State private var selectedTab = GModOptionsTab.game
     @State private var permissionActionError: String?
+    private var japanese: Bool { localization.code == "ja" }
 
     var body: some View {
         ZStack {
@@ -144,6 +145,8 @@ struct GModOptionsWindow: View {
                                 Button(text(tab.localizationKey)) {
                                     selectedTab = tab
                                 }
+                                .accessibilityIdentifier("garryspad.options.tab.\(tab.rawValue)")
+                                .accessibilityAddTraits(selectedTab == tab ? .isSelected : [])
                                 .buttonStyle(GModUtilityTabButtonStyle(
                                     isSelected: selectedTab == tab
                                 ))
@@ -156,13 +159,26 @@ struct GModOptionsWindow: View {
                     Divider().overlay(Color.white.opacity(0.28))
 
                     tabBody
+                        .id(selectedTab)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Divider().overlay(Color.white.opacity(0.28))
+                    HStack {
+                        Text(japanese ? "変更は自動的に保存されます" : "Changes are saved automatically")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        Spacer()
+                        Button(text("garryspad.control.ok"), action: onClose)
+                            .buttonStyle(GModUtilityActionButtonStyle())
+                            .frame(width: 96)
+                            .accessibilityIdentifier("garryspad.options.done")
+                    }
+                    .padding(10)
                 }
-                .frame(minHeight: 450)
             }
             .frame(maxWidth: 880, maxHeight: 650)
-            .padding(36)
+            .padding(16)
         }
+        .environment(\.colorScheme, .dark)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("garryspad.options.window")
     }
 
@@ -210,26 +226,55 @@ struct GModOptionsWindow: View {
             videoTab
 
         case .legal:
-            unavailableOrLegal(
-                titleKey: "garryspad.options.legal.title",
-                detailKey: "garryspad.options.legal.detail",
-                isUnavailable: false
-            )
-
+            ScrollView {
+                Text(text("garryspad.options.legal.detail"))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(24)
+            }
         case .game:
             gameInputTab
         case .keyboard:
-            unavailableOrLegal(
-                titleKey: "garryspad.options.tab.keyboard",
-                detailKey: "garryspad.options.unavailable.keyboard",
-                isUnavailable: true
-            )
-        case .voice:
-            unavailableOrLegal(
-                titleKey: "garryspad.options.tab.voice",
-                detailKey: "garryspad.options.unavailable.voice",
-                isUnavailable: true
-            )
+            keyboardTab
+        }
+    }
+
+    private var keyboardTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text(text("garryspad.options.tab.keyboard")).font(.headline)
+                    Spacer()
+                    Button(japanese ? "初期設定に戻す" : "Use defaults") {
+                        inputVideo.restoreBindings()
+                    }
+                    .buttonStyle(.bordered)
+                }
+                Text(japanese ? "割り当て済みのキーを選ぶと、2つの操作のキーを入れ替えます。" :
+                    "Selecting a key already in use swaps the two bindings.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                ForEach(GModBoundAction.allCases, id: \.rawValue) { action in
+                    HStack {
+                        Text(text("garryspad.options.key.\(action.rawValue)"))
+                        Spacer()
+                        Picker(text("garryspad.options.key.\(action.rawValue)"), selection: Binding(
+                            get: { inputVideo.bindings[action] },
+                            set: { inputVideo.assign($0, to: action) }
+                        )) {
+                            ForEach(GModOptionBindings.keys, id: \.self) { key in
+                                Text(verbatim: key).tag(key)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .accessibilityIdentifier("garryspad.options.bind.\(action.rawValue)")
+                        .tint(.white)
+                        .frame(minWidth: 100, minHeight: 40)
+                        .background(Color.white.opacity(0.09))
+                    }
+                    Divider()
+                }
+            }
+            .padding(20)
         }
     }
 
@@ -262,7 +307,19 @@ struct GModOptionsWindow: View {
                 Text(text("garryspad.options.mouse.live-note"))
                     .font(.system(size: 12))
                     .foregroundColor(.white.opacity(0.68))
-                capabilityBlocker("garryspad.options.unavailable.mouse")
+                Divider()
+                Toggle(japanese ? "外付けマウスで視点と射撃を操作" : "Mouse look and fire",
+                       isOn: Binding(get: { inputVideo.mouseEnabled }, set: { inputVideo.setMouseEnabled($0) }))
+                HStack {
+                    Text(japanese ? "マウス感度" : "Mouse sensitivity")
+                    Spacer()
+                    Text(String(format: "%.2f", inputVideo.mouseSensitivity)).monospacedDigit()
+                }
+                Slider(value: Binding(get: { inputVideo.mouseSensitivity },
+                                      set: { inputVideo.setMouseSensitivity($0) }),
+                       in: 0.05...1.50, step: 0.01)
+                Toggle(japanese ? "マウスの上下操作を反転" : "Invert mouse Y",
+                       isOn: Binding(get: { inputVideo.invertMouseY }, set: { inputVideo.setInvertMouseY($0) }))
             }
             .padding(24)
         }
@@ -274,20 +331,28 @@ struct GModOptionsWindow: View {
             VStack(alignment: .leading, spacing: 18) {
                 Text(text("garryspad.options.tab.game"))
                     .font(.title3.weight(.semibold))
-                Label(
-                    text("garryspad.options.game.touch-actions-title"),
-                    systemImage: "hand.tap"
-                )
-                .font(.headline)
-                Text(text("garryspad.options.game.touch-actions-detail"))
-                    .font(.system(size: 13))
-                    .foregroundColor(.white.opacity(0.74))
-                    .fixedSize(horizontal: false, vertical: true)
-                capabilityBlocker("garryspad.options.unavailable.game")
+                Toggle(japanese ? "ヒントを表示" : "Show hints", isOn: gameBinding.showHints)
+                Toggle(japanese ? "ツールのショートカットを表示" : "Show tool shortcuts",
+                       isOn: Binding(get: { inputVideo.showTools }, set: { inputVideo.setShowTools($0) }))
+                Divider()
+                Text("Sandbox").font(.headline)
+                Toggle(japanese ? "NPC の AI を停止" : "Disable NPC AI", isOn: gameBinding.disableAI)
+                Toggle(japanese ? "NPC がプレイヤーを無視" : "NPCs ignore players", isOn: gameBinding.ignorePlayers)
+                Divider()
+                Picker(text("garryspad.options.language"), selection: Binding(
+                    get: { localization.code }, set: onLanguageChange
+                )) {
+                    Text(text("garryspad.language.en")).tag("en")
+                    Text(text("garryspad.language.ja")).tag("ja")
+                }.pickerStyle(.segmented)
             }
             .padding(24)
         }
         .foregroundColor(.white)
+    }
+
+    private var gameBinding: Binding<GModSandboxOptions> {
+        Binding(get: { inputVideo.sandbox }, set: { inputVideo.setSandbox($0) })
     }
 
     private var videoTab: some View {
@@ -309,7 +374,11 @@ struct GModOptionsWindow: View {
                 Text(text("garryspad.options.video.live-note"))
                     .font(.system(size: 12))
                     .foregroundColor(.white.opacity(0.68))
-                capabilityBlocker("garryspad.options.unavailable.video")
+                Divider()
+                Stepper(value: gameBinding.fieldOfView, in: 60...120, step: 5) {
+                    Text((japanese ? "視野角 " : "Field of view ") + "\(inputVideo.sandbox.fieldOfView)°")
+                        .monospacedDigit()
+                }
             }
             .padding(24)
         }
@@ -498,11 +567,6 @@ struct GModOptionsWindow: View {
                         action: revokeConnectPermission,
                         disabled: !hasConnectPermission
                     )
-                    utilityButton(
-                        "garryspad.permissions.connect-unavailable-action",
-                        action: {},
-                        disabled: true
-                    )
                 }
 
                 Text(text("garryspad.permissions.native-boundary"))
@@ -585,46 +649,6 @@ struct GModOptionsWindow: View {
             Slider(value: value, in: 0...1)
         }
         .foregroundColor(.white)
-    }
-
-    private func unavailableOrLegal(
-        titleKey: String,
-        detailKey: String,
-        isUnavailable: Bool
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(text(titleKey)).font(.title3.weight(.semibold))
-            if isUnavailable {
-                Label(
-                    text("garryspad.status.unavailable"),
-                    systemImage: "exclamationmark.triangle.fill"
-                )
-                .foregroundColor(Color(red: 1, green: 0.72, blue: 0.25))
-            }
-            Text(text(detailKey))
-                .font(.system(size: 13))
-                .foregroundColor(.white.opacity(0.72))
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer()
-        }
-        .foregroundColor(.white)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .padding(24)
-    }
-
-    private func capabilityBlocker(_ detailKey: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label(
-                text("garryspad.status.unavailable"),
-                systemImage: "exclamationmark.triangle.fill"
-            )
-            .foregroundColor(Color(red: 1, green: 0.72, blue: 0.25))
-            Text(text(detailKey))
-                .font(.system(size: 13))
-                .foregroundColor(.white.opacity(0.72))
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.top, 8)
     }
 
     private func metadataRow(_ key: String, _ value: String?) -> some View {
@@ -889,7 +913,7 @@ private struct GModUtilityTabButtonStyle: ButtonStyle {
             .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
             .foregroundColor(isSelected ? .black : .white.opacity(0.82))
             .padding(.horizontal, 13)
-            .frame(height: 30)
+            .frame(height: 40)
             .background(
                 isSelected
                     ? Color(white: 0.88)

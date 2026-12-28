@@ -415,7 +415,7 @@ public struct GModMainView: View {
 
                         ZStack {
                             if game.acceptsWorldInput {
-                                if !presentation.showsHomeMenu, !game.isStarting, !game.isDisconnecting,
+                                if inputVideoSettings.showTools, !presentation.showsHomeMenu, !game.isStarting, !game.isDisconnecting,
                                    game.equippedWeaponClass != nil || game.holdingPhysgunProp {
                                     GModConstructionControls(
                                         game: game, layout: layout,
@@ -602,15 +602,14 @@ public struct GModMainView: View {
                                 HStack(spacing: CGFloat(layout.utilitySpacing)) {
                                     Spacer(minLength: 0)
 
-                                    Button("Q") {
+                                    Button(inputVideoSettings.bindings[.spawn]) {
                                         game.toggleSpawnMenu()
                                     }
-                                    .keyboardShortcut(game.acceptsMenuShortcuts ? KeyboardShortcut("q", modifiers: []) : nil)
                                     .buttonStyle(GModInGameButtonStyle(
                                         size: layout.utilityButtonSize,
                                         isActive: game.isSpawnMenuOpen
                                     ))
-                                    .disabled(!game.acceptsMenuInput)
+                                    .disabled(!game.acceptsMenuToggle)
                                     .accessibilityLabel(
                                         Text(localizedSpawnMenuButton)
                                     )
@@ -618,15 +617,14 @@ public struct GModMainView: View {
                                         "garryspad.control.spawn-menu"
                                     )
 
-                                    Button("C") {
+                                    Button(inputVideoSettings.bindings[.context]) {
                                         game.toggleContextMenu()
                                     }
-                                    .keyboardShortcut(game.acceptsMenuShortcuts ? KeyboardShortcut("c", modifiers: []) : nil)
                                     .buttonStyle(GModInGameButtonStyle(
                                         size: layout.utilityButtonSize,
                                         isActive: game.isContextMenuOpen
                                     ))
-                                    .disabled(!game.acceptsMenuInput)
+                                    .disabled(!game.acceptsMenuToggle)
                                     .accessibilityLabel(
                                         Text(localizedContextMenuButton)
                                     )
@@ -660,7 +658,7 @@ public struct GModMainView: View {
                                 Spacer(minLength: 0)
                             }
                             .opacity(game.isReady ? 1 : 0)
-                            .allowsHitTesting(game.acceptsMenuInput)
+                            .allowsHitTesting(game.acceptsMenuToggle)
                         }
                     }
 
@@ -701,13 +699,26 @@ public struct GModMainView: View {
             contentOverlay
                 // Hidden Home must never remain a full-screen hit-test layer
                 // above the real Q/C/pause controls.
-                .allowsHitTesting(presentation.showsHomeMenu)
+                .allowsHitTesting(presentation.showsHomeMenu && activeHomeUtility != .settings)
+                .accessibilityHidden(activeHomeUtility == .settings)
+
+            if presentation.showsHomeMenu && activeHomeUtility == .settings {
+                optionsWindow
+            }
 
             if game.isStarting {
                 loadingOverlay
             }
         }
         .preferredColorScheme(.dark)
+        .background {
+            if scenePhase == .active && !presentation.showsHomeMenu && game.isReady {
+                GModHardwareInputBridge(game: game, mouseEnabled: inputVideoSettings.mouseEnabled)
+            }
+        }
+        .onChange(of: inputVideoSettings.sandbox) { [old = inputVideoSettings.sandbox] _ in
+            game.applyGameOptions(changedFrom: old)
+        }
         .onReceive(game.guiHost.requests, perform: handleGUIRequest)
         .onReceive(dermaMenu.guiHost.requests, perform: handleGUIRequest)
         .onChange(of: guiVisibility) { _ in publishGUIVisibility() }
@@ -829,10 +840,11 @@ public struct GModMainView: View {
                     languageCode: localizationSelection.snapshot.code,
                     gameModeTitle: localizedSandboxTitle,
                     status: localizedLoadingTask,
-                    task: localizedLoadingTask,
                     progress: game.loadingProgress,
-                    nativeProgressVisible: loadingDerma.resourcePresented && loadingDerma.surfaceScene != nil
+                    nativeProgressVisible: loadingDerma.resourcePresented && loadingDerma.surfaceScene != nil &&
+                        loadingDerma.failure == nil
                 )
+                .id(content.activeMountGeneration)
                 .ignoresSafeArea()
                 .transition(.opacity)
             } else {
@@ -910,6 +922,8 @@ public struct GModMainView: View {
         }
         .accessibilityIdentifier("garryspad.loading")
         .onAppear { activateLoadingResource() }
+        .onChange(of: localizationSelection.snapshot.code) { _ in activateLoadingResource() }
+        .onChange(of: content.activeMountGeneration) { _ in activateLoadingResource() }
         .onChange(of: game.loadingProgress.percentComplete) { _ in updateLoadingResource() }
         .onChange(of: localizedLoadingTask) { _ in updateLoadingResource() }
         .onDisappear {
@@ -919,7 +933,11 @@ public struct GModMainView: View {
     }
 
     private func activateLoadingResource() {
-        guard case let .ready(pack, _, _) = content.state else { return }
+        guard case let .ready(pack, _, _) = content.state else {
+            loadingDerma.dismissUtility()
+            loadingDerma.deactivate()
+            return
+        }
         do {
             let data: Data
             if let mounted = try content.assetSource?.data(for: "resource/LoadingDialogGMod.res", maximumByteCount: 1_024 * 1_024) {
@@ -927,7 +945,8 @@ public struct GModMainView: View {
             } else {
                 data = try pack.data(for: "garrysmod/resource/LoadingDialogGMod.res", maximumByteCount: 1_024 * 1_024)
             }
-            let resource = try SourceVGUIResource(source: String(decoding: data, as: UTF8.self))
+            let resource = try SourceVGUIResource(source: String(decoding: data, as: UTF8.self),
+                                                  activeSymbols: ["WIN32", "WINDOWS"])
             let schemeData: Data
             if let mounted = try content.assetSource?.data(for: "resource/SourceScheme.res", maximumByteCount: 1_024 * 1_024) {
                 schemeData = mounted
@@ -938,12 +957,21 @@ public struct GModMainView: View {
             // never select Xbox/POSIX colors from the iPad host's own OS.
             let scheme = try SourceVGUIScheme(source: String(decoding: schemeData, as: UTF8.self),
                 activeSymbols: ["WIN32", "WINDOWS"])
+            // Prefer mounted GameUI tokens, then the localized host action
+            // for playable packs which omit the desktop language catalog.
+            let language = localizationSelection.snapshot
+            var phrases = language.phrases
+            if (phrases["GameUI_Cancel"] ?? "").isEmpty {
+                phrases["GameUI_Cancel"] = language.phrase("garryspad.control.cancel")
+            }
             loadingDerma.activate(mountGeneration: content.activeMountGeneration,
-                phrases: localizationSelection.snapshot.phrases, problemLines: [], consoleLines: [],
+                phrases: phrases, problemLines: [], consoleLines: [],
                 settings: dermaMenuSettings, permissionSessionTransport: nil)
             loadingDerma.presentLoadingResource(resource, scheme: scheme)
             updateLoadingResource()
         } catch {
+            loadingDerma.dismissUtility()
+            loadingDerma.deactivate()
             diagnostics.record(kind: .compatibility, severity: .warning,
                 title: "Native loading resource unavailable",
                 detail: GMLuaRuntime.describe(error), source: "resource/LoadingDialogGMod.res")
@@ -997,6 +1025,9 @@ public struct GModMainView: View {
             GModPackLanding(content: content, language: localizationSelection.snapshot) {
                 isChoosingContentPack = true
             }
+            .overlay(alignment: .topTrailing) {
+                if activeHomeUtility == nil { optionsShortcut.padding(12) }
+            }
         case let .ready(pack, backgroundJPEG, logoPNG):
             if presentation.showsHomeMenu {
                 ZStack {
@@ -1030,7 +1061,7 @@ public struct GModMainView: View {
                     .allowsHitTesting(activeHomeUtility == nil)
                     .accessibilityHidden(activeHomeUtility != nil)
 
-                    if activeHomeUtility != nil {
+                    if activeHomeUtility != nil && activeHomeUtility != .settings {
                         GModDermaMenuSurface(
                             model: dermaMenu,
                             preferredFramesPerSecond:
@@ -1044,10 +1075,13 @@ public struct GModMainView: View {
                 }
                 .ignoresSafeArea()
                 .overlay(alignment: .topTrailing) {
-                    if activeHomeUtility == nil && !game.hasActiveSession {
-                        libraryToolbar
-                            .padding(.horizontal,12)
-                            .padding(.top,8)
+                    if activeHomeUtility == nil {
+                        HStack(spacing: 8) {
+                            if !game.hasActiveSession { libraryToolbar }
+                            optionsShortcut
+                        }
+                        .padding(.horizontal,12)
+                        .padding(.top,8)
                     }
                 }
                 .transition(.opacity)
@@ -1081,7 +1115,7 @@ public struct GModMainView: View {
                     dermaMenu.replaceSettings(settings)
                 }
                 .onChange(of: dermaMenu.failure) { failure in
-                    guard let failure else { return }
+                    guard let failure, activeHomeUtility != .settings else { return }
                     activeHomeUtility = nil
                     diagnostics.record(
                         kind: .compatibility,
@@ -1092,7 +1126,7 @@ public struct GModMainView: View {
                     )
                 }
                 .onChange(of: activeHomeUtility) { utility in
-                    if let utility {
+                    if let utility, utility != .settings {
                         activateDermaMenu()
                         dermaMenu.present(utility)
                     } else {
@@ -1120,6 +1154,34 @@ public struct GModMainView: View {
             guard (error as? CocoaError)?.code != .userCancelled else { return }
             content.reportSelectionFailure(error)
         }
+    }
+
+    // Options must also be reachable before a ZIP or MENU realm is available.
+    private var optionsShortcut: some View {
+        Button { activeHomeUtility = .settings } label: {
+            Image(systemName: "gearshape.fill")
+                .frame(width: 44, height: 44)
+                .background(Color.black.opacity(0.62), in: Circle())
+        }
+        .buttonStyle(.plain).foregroundStyle(.white)
+        .accessibilityIdentifier("garryspad.options.open")
+        .accessibilityLabel(localizationSelection.snapshot.phrase("garryspad.options.title"))
+    }
+
+    private var optionsWindow: some View {
+        GModOptionsWindow(
+            localization: localizationSelection.snapshot,
+            audio: menuAudio, inputVideo: inputVideoSettings,
+            developerDiagnostics: developerDiagnostics, contentSettings: contentSettings,
+            content: content, permissions: permissions, currentMap: game.activeMap?.rawValue,
+            onClose: { activeHomeUtility = nil },
+            onLanguageChange: { selectLanguageFromOptions($0) },
+            onChooseZIP: { requestContentManagementAction(.chooseZIP) },
+            onUnmountZIP: { requestContentManagementAction(.unmountZIP) },
+            onRevalidateZIP: { requestContentManagementAction(.revalidateZIP) },
+            onClearCaches: { content.clearCaches() },
+            onDumpDiagnostics: { dumpContentDiagnostics() }
+        )
     }
 
     private var libraryToolbar: some View {
@@ -1234,8 +1296,8 @@ public struct GModMainView: View {
                 } footer: {
                     Text(
                         ja
-                            ? "展開済みのフォルダ、.gma、*_legacy.bin に対応しています。選び直すとスイッチはオフになります。"
-                            : "Choose an unpacked folder, a .gma or a *_legacy.bin file. A new selection turns the switch off."
+                            ? "展開済みのフォルダ、.gma、*_legacy.bin のほか、Steam の 4000 フォルダやその中の ID フォルダを選択できます。1つの ID に複数のファイルがある場合は使うアーカイブを直接選んでください。選び直すとスイッチはオフになります。"
+                            : "Choose an unpacked folder, a .gma, a *_legacy.bin, the Steam 4000 folder or an item ID folder inside it. If an ID has several archives, choose one file directly. A new selection turns the switch off."
                     )
                 }
                 GModWorkshopSection(japanese: ja) { url in
@@ -1440,7 +1502,7 @@ public struct GModMainView: View {
     }
 
     private func reactivateVisibleDermaUtility() {
-        guard let utility = activeHomeUtility else { return }
+        guard let utility = activeHomeUtility, utility != .settings else { return }
         activateDermaMenu()
         dermaMenu.present(utility)
     }
@@ -1470,6 +1532,7 @@ public struct GModMainView: View {
         _ actions: [GMLuaMenuAction],
         pack: GarrysPADContentPack
     ) {
+        guard activeHomeUtility != .settings else { return }
         for action in actions {
             switch action {
             case let .startMap(rawMap):
@@ -1629,8 +1692,15 @@ public struct GModMainView: View {
     }
 
     private func selectLanguageFromOptions(_ rawCode: String) {
-        guard case let .ready(pack, _, _) = content.state else { return }
-        publishLanguageSelection(rawCode, from: pack)
+        if case let .ready(pack, _, _) = content.state {
+            publishLanguageSelection(rawCode, from: pack)
+        } else {
+            let catalog = GModMenuLocalizationCatalog(phrasesByLanguage: GModBundledAppLocalization.load())
+            _ = localizationSelection.publishHomeSelection(
+                catalog.snapshot(languageCode: rawCode), catalog: catalog,
+                preferenceStore: GModMenuLanguagePreferenceStore()
+            )
+        }
     }
 
     private func publishHomeLanguageSelection(
@@ -1715,6 +1785,7 @@ public struct GModMainView: View {
     private func performContentManagementAction(
         _ action: GModPendingContentManagementAction
     ) {
+        activeHomeUtility = nil
         switch action {
         case .chooseZIP:
             isChoosingContentPack = true

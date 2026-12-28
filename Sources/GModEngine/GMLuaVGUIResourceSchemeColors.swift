@@ -189,8 +189,12 @@ enum GMLuaVGUIResourceSchemeColors {
             elseif kind == 'progressbar' then
                 p.Paint = function(self, w, h)
                     if paintBackground then fill(c['ProgressBar.BgColor'], 0, 0, w, h) end
-                    local count = math.floor(math.floor(w / 12) * self:GetFraction())
-                    for i = 0, count - 1 do fill(c['ProgressBar.FgColor'], 4 + i * 12, 4, 8, math.max(0, h - 8)) end
+                    local s = self.GarrysPAD_ProgressScale or 1
+                    local gap, bar = math.max(1, math.floor(4*s)), math.max(1, math.floor(8*s))
+                    local count = math.floor(math.floor(w / (bar + gap)) * self:GetFraction())
+                    for i = 0, count - 1 do
+                        fill(c['ProgressBar.FgColor'], gap + i * (bar + gap), gap, bar, math.max(0, h - 2*gap))
+                    end
                     return true
                 end
             end

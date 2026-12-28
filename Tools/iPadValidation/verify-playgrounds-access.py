@@ -12,14 +12,17 @@ import sys
 def main():
     root = Path(__file__).resolve().parents[2]
     build = Path(sys.argv[1]).resolve() / "Build"
-    products = build / "Products" / "Debug-iphoneos"
+    variant = sys.argv[2] if len(sys.argv) > 2 else "Debug"
+    products = build / "Products" / f"{variant}-iphoneos"
     generated = list((build / "Intermediates.noindex").rglob("resource_bundle_accessor.swift"))
     sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
     command = [
         "xcrun", "--sdk", "iphoneos", "swiftc", "-typecheck", "-whole-module-optimization",
         "-parse-as-library", "-swift-version", "5", "-target", "arm64-apple-ios16.0",
-        "-sdk", sdk, "-I", str(products), "-F", str(products), "-D", "DEBUG", "-D", "SWIFT_PACKAGE",
+        "-sdk", sdk, "-I", str(products), "-F", str(products), "-D", "SWIFT_PACKAGE",
     ]
+    if variant == "Debug":
+        command.extend(["-D", "DEBUG"])
     modules = ("GModLua", "GModGameAssets", "GModEngine", "GModGameSession", "GModMetal", "GModApp")
     for name in modules:
         files = sorted((root / "Sources" / name).rglob("*.swift"))

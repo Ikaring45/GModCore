@@ -12,6 +12,7 @@ public struct SourceDynamicsFrame: Equatable, Sendable {
         public let part: Part
         public let transform: SourceEntityTransform
         public let halfSize: SourceVector3
+        public internal(set) var entity: SourceCanonicalEntityIdentity? = nil
         public internal(set) var ambient: SourceAmbientCube?
     }
     public struct Wheel: Equatable, Sendable {
@@ -68,7 +69,22 @@ public enum SourceDynamicsError: Error {
 
 public extension SourceDeterministicPhysicsEnvironment {
     var dynamicsFrame: SourceDynamicsFrame {
-        return ivp?.rig.frame ?? .empty
+        dynamicsFrame(following: nil)
+    }
+
+    /// Report transmission and suspension telemetry for the driven chassis.
+    /// Every visible actor still contributes its own skin palette and pieces.
+    func dynamicsFrame(following driver: SourceCanonicalEntityIdentity?) -> SourceDynamicsFrame {
+        guard let ivp else { return .empty }
+        let live = ivp.rigs.filter { !$0.isEmpty }
+        guard !live.isEmpty else { return .empty }
+        if live.count == 1 { return live[0].frame }
+        let frames = live.map(\.frame)
+        let index = live.firstIndex { $0.car != nil && $0.carEntity == driver }
+            ?? live.firstIndex { $0.car != nil } ?? 0
+        let car = frames[index]
+        return .init(pieces: frames.flatMap(\.pieces), wheels: car.wheels, velocity: car.velocity,
+                     gear: car.gear, engineRPM: car.engineRPM, studio: frames.flatMap(\.studio))
     }
 
     /// The vehicle origin is the centre of its chassis. Forward is local +Y.
@@ -89,16 +105,19 @@ public extension SourceDeterministicPhysicsEnvironment {
         #endif
     }
 
-    func driveSourceVehicle(throttle: Float, steering: Float, brake: Float, handbrake: Bool = false) throws {
+    func driveSourceVehicle(throttle: Float, steering: Float, brake: Float, handbrake: Bool = false,
+                            entity: SourceCanonicalEntityIdentity? = nil) throws {
         guard abs(throttle) <= 1, abs(steering) <= 1, (0...1).contains(brake) else {
             throw SourceDynamicsError.invalidControl
         }
-        guard let ivp, ivp.rig.car != nil else { throw SourceDynamicsError.noVehicle }
-        ivp.rig.controls = (throttle, steering, brake, handbrake)
+        guard let ivp, let slot = ivp.rigs.firstIndex(where: { $0.car != nil && $0.carEntity == entity }) else {
+            throw SourceDynamicsError.noVehicle
+        }
+        ivp.rigs[slot].controls = (throttle, steering, brake, handbrake)
     }
 
     func clearSourceDynamics() {
-        ivp?.rig = .init()
+        ivp?.rigs = [.init()]
         #if canImport(PADIVP)
         ivp?.discardWorld()
         #endif
@@ -125,6 +144,7 @@ struct SourceIVPRigState {
         let spec: PADIVPJoint
     }
 
+    var serial = 1
     var carEntity, figureEntity: SourceCanonicalEntityIdentity?
     var carModel, figureModel: SourceStudioRig?
     var carSetup: PADIVPVehicle?
@@ -291,14 +311,15 @@ struct SourceIVPRigState {
 
     var frame: SourceDynamicsFrame {
         guard !isEmpty else { return .empty }
-        var items = segments.map { SourceDynamicsFrame.Piece(part: $0.part, transform: $0.body.transform, halfSize: $0.half) }
+        var items = segments.map { SourceDynamicsFrame.Piece(part: $0.part, transform: $0.body.transform, halfSize: $0.half,
+                                                        entity: $0.part == .chassis ? carEntity : figureEntity) }
         if let pose = car?.body.transform {
             let q = SourcePhysicsConstraintQuaternion(pose.angles)
             for w in wheels {
                 let local = SourcePhysicsConstraintQuaternion(.init(yaw: w.steer, roll: w.rotation))
                 let placed = SourceEntityTransform(origin: pose.transformPointFromLocal(V(w.center)),
                                                    angles: (q * local).sourceAngles)
-                items.append(.init(part: .wheel, transform: placed, halfSize: V(5,13,13)))
+                items.append(.init(part: .wheel, transform: placed, halfSize: V(5,13,13), entity: carEntity))
             }
         }
         return SourceDynamicsFrame(pieces: items, wheels: wheels.map {

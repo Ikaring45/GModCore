@@ -3481,8 +3481,7 @@ public struct GModMetalView:
             }
             let eyeIsBelowPlannedWater: Bool
             if let pair = worldPair, let plan = waterPlan {
-                eyeIsBelowPlannedWater =
-                    pair.scene.cameraEye.z < plan.sourceSurfaceZ
+                eyeIsBelowPlannedWater = pair.scene.submergedBelow(surfaceZ: plan.sourceSurfaceZ)
             } else {
                 eyeIsBelowPlannedWater = false
             }
@@ -3662,8 +3661,7 @@ public struct GModMetalView:
                     refractionSkyDescriptor.depthAttachment.loadAction = .clear
                     refractionSkyDescriptor.depthAttachment.storeAction = .dontCare
 
-                    let eyeIsBelowWater =
-                        pair.scene.cameraEye.z < waterPlan.sourceSurfaceZ
+                    let eyeIsBelowWater = eyeIsBelowPlannedWater
                     if eyeIsBelowWater {
                         guard let refractionSkyEncoder =
                             commandBuffer.makeRenderCommandEncoder(

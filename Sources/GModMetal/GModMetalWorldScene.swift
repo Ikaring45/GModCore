@@ -2184,6 +2184,13 @@ public struct GModMetalWorldScene: Sendable, Equatable {
     public let worldVisibility: GModMetalWorldVisibility?
     public let sky3DVisibility: GModMetalSky3DVisibility?
     public let skyboxVisibility: GModMetalSkyboxVisibility
+    public let cameraIsInWater: Bool?
+
+    /// A water reflection/refraction target can belong to a different leaf.
+    /// Suppress the main sky only from inside the actual water volume.
+    func submergedBelow(surfaceZ: Float) -> Bool {
+        cameraEye.z < surfaceZ && cameraIsInWater != false
+    }
     /// Fixed Source session time. Pause freezes this value, so material
     /// proxies such as TextureScroll freeze with the singleplayer world.
     public let sourceFixedTime: Float
@@ -2228,6 +2235,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         worldVisibility: GModMetalWorldVisibility? = nil,
         sky3DVisibility: GModMetalSky3DVisibility? = nil,
         skyboxVisibility: GModMetalSkyboxVisibility = .notVisible,
+        cameraIsInWater: Bool? = nil,
         cameraEye: SIMD3<Float>,
         cameraForward: SIMD3<Float>,
         cameraUp: SIMD3<Float> = SIMD3<Float>(0, 0, 1),
@@ -2264,6 +2272,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         self.worldVisibility = worldVisibility
         self.sky3DVisibility = sky3DVisibility
         self.skyboxVisibility = skyboxVisibility
+        self.cameraIsInWater = cameraIsInWater
         self.sourceFixedTime = sourceFixedTime
         self.verticalFieldOfViewRadians = verticalFieldOfViewRadians
         self.cameraEye = cameraEye
@@ -2281,6 +2290,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         forward: SIMD3<Float>,
         up: SIMD3<Float>? = nil,
         skyboxVisibility: GModMetalSkyboxVisibility? = nil,
+        cameraIsInWater: Bool? = nil,
         verticalFieldOfViewRadians: Float? = nil,
         sourceFixedTime: Float? = nil
     ) -> Self {
@@ -2306,6 +2316,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
             worldVisibility: worldVisibility,
             sky3DVisibility: sky3DVisibility,
             skyboxVisibility: skyboxVisibility ?? self.skyboxVisibility,
+            cameraIsInWater: cameraIsInWater ?? (eye == cameraEye ? self.cameraIsInWater : nil),
             cameraEye: eye,
             cameraForward: forward,
             cameraUp: up ?? cameraUp,
@@ -2345,6 +2356,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         worldVisibility: GModMetalWorldVisibility?,
         sky3DVisibility: GModMetalSky3DVisibility?,
         skyboxVisibility: GModMetalSkyboxVisibility,
+        cameraIsInWater: Bool?,
         cameraEye: SIMD3<Float>,
         cameraForward: SIMD3<Float>,
         cameraUp: SIMD3<Float>,
@@ -2373,6 +2385,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         self.worldVisibility = worldVisibility
         self.sky3DVisibility = sky3DVisibility
         self.skyboxVisibility = skyboxVisibility
+        self.cameraIsInWater = cameraIsInWater
         self.sourceFixedTime = sourceFixedTime
         self.verticalFieldOfViewRadians = verticalFieldOfViewRadians
         self.cameraEye = cameraEye

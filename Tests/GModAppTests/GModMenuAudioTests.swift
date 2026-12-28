@@ -3,6 +3,25 @@ import XCTest
 @testable import GModApp
 
 final class GModMenuAudioTests: XCTestCase {
+    func testWavePitchPreservesCacheAndHandlesOddChunks() throws {
+        var wave = Data("RIFF".utf8)
+        wave.append(contentsOf: [48, 0, 0, 0])
+        wave.append(Data("WAVEJUNK".utf8))
+        wave.append(contentsOf: [1, 0, 0, 0, 42, 0])
+        wave.append(Data("fmt ".utf8))
+        wave.append(contentsOf: [16, 0, 0, 0, 1, 0, 1, 0])
+        wave.append(contentsOf: [16, 39, 0, 0, 32, 78, 0, 0, 2, 0, 16, 0])
+        wave.append(Data("data".utf8))
+        wave.append(contentsOf: [2, 0, 0, 0, 1, 0])
+        let result = try XCTUnwrap(GModSourceWavePitch.adjusted(wave, pitch: 110))
+        XCTAssertEqual(Array(result[34..<42]), [248, 42, 0, 0, 240, 85, 0, 0])
+        XCTAssertEqual(Array(wave[34..<42]), [16, 39, 0, 0, 32, 78, 0, 0])
+        XCTAssertEqual(result.suffix(14), wave.suffix(14))
+        XCTAssertEqual(GModSourceWavePitch.adjusted(wave, pitch: 100), wave)
+        XCTAssertNil(GModSourceWavePitch.adjusted(wave, pitch: .infinity))
+        XCTAssertNil(GModSourceWavePitch.adjusted(wave.prefix(40), pitch: 105))
+    }
+
     func testStockLuaSoundNamesResolveInsideSoundWithoutLosingNamespace() {
         for file in ["ui_click.wav", "ui_hover.wav", "ui_return.wav"] {
             XCTAssertEqual(

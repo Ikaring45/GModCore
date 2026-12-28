@@ -903,14 +903,14 @@ public final class SourceDeterministicPhysicsEnvironment:
 
         // A later invalid command must not leave a speculative IVP world live.
         var committed = false
-        let savedRig = ivp?.rig
+        let savedRigs = ivp?.rigs
         #if !canImport(PADIVP)
         let savedBrushes = ivp?.simulatedBrushes
         let savedClock = ivp?.movementClock
         #endif
         defer {
             if !committed {
-                if let savedRig { ivp?.rig = savedRig }
+                if let savedRigs { ivp?.rigs = savedRigs }
                 #if canImport(PADIVP)
                 ivp?.discardWorld()
                 #else
@@ -1509,7 +1509,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         simulationTick: UInt64
     ) throws -> [ContactSnapshot] {
         #if !canImport(PADIVP)
-        let count = ivp?.rig.figureModel == nil ? 1 : 3
+        let count = ivp?.rigs.contains(where: { $0.figureModel != nil }) == true ? 3 : 1
         #else
         let count = 1 // Native step() performs its own subdivision.
         #endif
@@ -1829,8 +1829,8 @@ public final class SourceDeterministicPhysicsEnvironment:
             #if !canImport(PADIVP)
             // Feed world event corrections back through the articulation
             // even if this iteration has no body/body contact.
-            if iteration == 0, let ivp, let root = ivp.rig.figure.first?.body.bodyID.entityIdentity,
-               resolvedFaces.keys.contains(where: { $0.entityIdentity == root }) {
+            if iteration == 0, let ivp,
+               resolvedFaces.keys.contains(where: { ivp.isFigure($0.entityIdentity) }) {
                 ivp.reconcileContacts(&bodies,reversed:true)
                 ivp.reconcileContacts(&bodies,reversed:false)
             }
@@ -1866,10 +1866,9 @@ public final class SourceDeterministicPhysicsEnvironment:
             if let ivp {
                 // The broad phase uses friction_dist for carrying existing
                 // contacts. New free-core impacts start at min_coll_dists.
-                let figure = ivp.rig.figure.first?.body.bodyID.entityIdentity
                 contacts.removeAll { c in
                     c.penetration > 0 && c.penetration < SourceSwiftDynamics.tolerance &&
-                    c.firstBodyID.entityIdentity != figure && c.secondBodyID.entityIdentity != figure &&
+                    !ivp.isFigure(c.firstBodyID.entityIdentity) && !ivp.isFigure(c.secondBodyID.entityIdentity) &&
                     bodies[c.firstBodyID]?.isDynamic == true && bodies[c.secondBodyID]?.isDynamic == true
                 }
             }
@@ -1898,8 +1897,9 @@ public final class SourceDeterministicPhysicsEnvironment:
                 )
             }
             #if !canImport(PADIVP)
-            if let ivp, let figure = ivp.rig.figure.first?.body.bodyID.entityIdentity,
-               contacts.contains(where: { $0.firstBodyID.entityIdentity == figure || $0.secondBodyID.entityIdentity == figure }) {
+            if let ivp, contacts.contains(where: {
+                ivp.isFigure($0.firstBodyID.entityIdentity) || ivp.isFigure($0.secondBodyID.entityIdentity)
+            }) {
                 ivp.reconcileContacts(&bodies, reversed: iteration.isMultiple(of: 2))
             }
             #endif
@@ -2488,8 +2488,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                   let boundsA = finalBounds[i], let boundsB = finalBounds[j],
                   !ignored.contains(BodyPair(i,j)), ivp.allows(i,j) else { continue }
             let retained = a.ivpPair?.second == j && b.ivpPair?.first == i
-            let figure = ivp.rig.figure.first?.body.bodyID.entityIdentity
-            let free = i.entityIdentity != figure && j.entityIdentity != figure
+            let free = !ivp.isFigure(i.entityIdentity) && !ivp.isFigure(j.entityIdentity)
             let sweep = free && ((da-db).lengthSquared > 1e-8 ||
                 max(a.angularVelocity.lengthSquared,b.angularVelocity.lengthSquared)*dt*dt > 1e-6)
             // Free cores can rotate through each other with zero translation.
@@ -3509,7 +3508,7 @@ public final class SourceDeterministicPhysicsEnvironment:
             )
         }
         let ignored = Set(query.ignoredEntities)
-        var candidates = Array(bodies.values) + (ivp?.rig.segments.map { $0.body } ?? [])
+        var candidates = Array(bodies.values) + (ivp?.rigs.flatMap { $0.segments.map { $0.body } } ?? [])
         #if !canImport(PADIVP)
         if let ivp {
             let mask = SourceContents(rawValue: query.contentsMask)

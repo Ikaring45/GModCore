@@ -96,6 +96,15 @@ final class GModTouchInputTests: XCTestCase {
         XCTAssertFalse(lifecycle.accept(.cancelled))
     }
 
+    func testSourceMovementDeadZoneAndQuadraticResponse() {
+        for raw in [0, 0.149, 0.15, -0.15, .infinity, .nan] as [Double] {
+            XCTAssertEqual(GModJoystickTouchState.movementAxis(raw), 0)
+        }
+        XCTAssertEqual(GModJoystickTouchState.movementAxis(0.575), 0.25, accuracy: 0.0001)
+        XCTAssertEqual(GModJoystickTouchState.movementAxis(-0.575), -0.25, accuracy: 0.0001)
+        XCTAssertEqual(GModJoystickTouchState.movementAxis(1.2), 1)
+    }
+
     func testJoystickCancellationZerosAxesAndOffsetExactlyOnce() throws {
         var state = GModJoystickTouchState()
 
