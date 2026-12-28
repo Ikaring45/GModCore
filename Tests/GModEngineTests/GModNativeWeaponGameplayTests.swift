@@ -240,6 +240,7 @@ final class GModNativeWeaponGameplayTests: XCTestCase {
         for _ in 0..<30 { try step(game) }
         let player = try XCTUnwrap(game.sourceAdapter.canonicalEntitySnapshots.first { $0.kind == .player })
         XCTAssertEqual(player.weaponInventory.activeWeapon, ar2.identity)
+        XCTAssertEqual(try find("weapon_ar2", in: game).weaponRuntime.pendingSecondaryOwner, player.identity)
         XCTAssertEqual(game.nativeProjectileCount, 0)
         XCTAssertEqual(try altRounds(), initial)
 
@@ -248,6 +249,7 @@ final class GModNativeWeaponGameplayTests: XCTestCase {
         XCTAssertEqual(try altRounds(), initial - 1)
         let fired = try find("weapon_ar2", in: game).weaponRuntime
         XCTAssertEqual(fired.nextSecondaryFire - fired.nextPrimaryFire, 0.5, accuracy: 0.001)
+        XCTAssertNil(fired.pendingSecondaryOwner)
         XCTAssertEqual(fired.clip1, ar2.weaponRuntime.clip1)
         try equip("weapon_pistol", in: game)
         XCTAssertEqual(game.nativeProjectileCount, 1)

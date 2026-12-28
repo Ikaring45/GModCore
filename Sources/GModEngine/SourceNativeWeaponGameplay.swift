@@ -391,8 +391,13 @@ final class SourceNativeWeaponGameplay {
         case .ar2 where alternate:
             // CWeaponAR2::SecondaryAttack only primes the launcher. Do not debit
             // ammunition until DelayedAttack actually releases the combine ball.
-            charging = (weapon, player, now + 0.5, script)
-            try cooldown(weapon, 0.5)
+            let deadline = now + 0.5
+            _ = try host?.updateCanonicalEntity(weapon) { entity in
+                entity.weaponRuntime.pendingSecondaryOwner = player
+                entity.weaponRuntime.nextPrimaryFire = deadline
+                entity.weaponRuntime.nextSecondaryFire = deadline
+            }
+            charging = (weapon, player, deadline, script)
             try animate(weapon, player, "ACT_VM_FIDGET")
             try sound(player, script.sounds["special1"])
             return
@@ -889,13 +894,15 @@ final class SourceNativeWeaponGameplay {
     private func advanceAR2Charge(_ owner: Entity, active: ID?) throws {
         guard let pending = charging else { return }
         // Scripted strip, forced switch and death may still interrupt the windup.
-        guard pending.owner == owner.identity, active == pending.weapon,
-              let weapon = host?.canonicalSnapshot(for: pending.weapon) else {
+        guard let weapon = host?.canonicalSnapshot(for: pending.weapon) else {
             charging = nil
             return
         }
-        guard now >= pending.deadline else { return }
+        let release = pending.owner == owner.identity && active == pending.weapon
+        guard !release || now >= pending.deadline else { return }
+        _ = try host?.updateCanonicalEntity(pending.weapon) { $0.weaponRuntime.pendingSecondaryOwner = nil }
         charging = nil
+        guard release else { return }
         guard let ammo = pending.script.secondary,
               (owner.playerAmmoState?.count(for: ammo) ?? 0) > 0 else {
             try dryFire(weapon, owner, pending.script)

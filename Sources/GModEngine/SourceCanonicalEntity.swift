@@ -571,6 +571,9 @@ public struct SourceCanonicalWeaponRuntimeState: Equatable, Sendable {
     public var clip2: Int32
     public var nextPrimaryFire: Float
     public var nextSecondaryFire: Float
+    /// Entity handle, including generation, that started an unreleased AR2 shot.
+    /// Console use reads the weapon snapshot, never the mutable simulation.
+    public internal(set) var pendingSecondaryOwner: SourceCanonicalEntityIdentity?
     public var floatNetworkVariables: [Float?]
     public var intNetworkVariables: [Int32?]
     public var animationSequence: Int32

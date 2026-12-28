@@ -92,6 +92,12 @@ public enum SourceCanonicalWeaponUseConsoleCommand {
             return .rejected(.invalidWeaponClassName)
         }
 
+        if let player = adapter.canonicalSnapshot(for: playerIdentity), player.motion.isAlive,
+           let active = player.weaponInventory.activeWeapon,
+           adapter.canonicalSnapshot(for: active)?.weaponRuntime.pendingSecondaryOwner == playerIdentity {
+            return .handled
+        }
+
         // `selectCanonicalWeapon` owns both Source's unowned-class no-op and
         // the full-EHANDLE Player update appended to the replication journal.
         _ = try adapter.selectCanonicalWeapon(

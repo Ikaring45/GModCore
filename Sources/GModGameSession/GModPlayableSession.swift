@@ -1653,7 +1653,7 @@ public final class GModPlayableSession {
             // retain an immutable full EHANDLE while preserving the earlier
             // mp_friendlyfire host route used during SERVER startup.
             server.consoleCommandDispatcher?.connectHost {
-                [weak sourceAdapter, weak loadedWeaponGameplayController] invocation in
+                [weak sourceAdapter] invocation in
                 let aiName = invocation.command.lowercased()
                 if ["ai_disabled","ai_ignoreplayers","ai_serverragdolls","npc_citizen_auto_player_squad"].contains(aiName),
                    serverConVars.contains(aiName) {
@@ -1693,9 +1693,6 @@ public final class GModPlayableSession {
                 guard let sourceAdapter else {
                     throw SourceCanonicalWeaponUseConsoleHostError
                         .runtimeAdapterReleased
-                }
-                if loadedWeaponGameplayController?.canHolsterWeapon(for: sourcePlayer.identity) == false {
-                    return .handled
                 }
                 return try SourceCanonicalWeaponUseConsoleCommand.handle(
                     invocation,
