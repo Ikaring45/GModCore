@@ -120,6 +120,7 @@ public struct GModPlayableHostFrameReport: Sendable, Equatable {
     public let worldHorizontalFieldOfViewDegrees: Float
     public let cameraView: GModCameraWeaponView?
     public let cameraCaptureRequests: [SourceCanonicalCameraCaptureRequest]
+    public let sandboxLoadRevision: UInt64
 
     public init(
         fixedTicks: [GModPlayableFixedTickReport],
@@ -136,7 +137,8 @@ public struct GModPlayableHostFrameReport: Sendable, Equatable {
         worldHorizontalFieldOfViewDegrees: Float =
             GModPlayableWorldFieldOfView.defaultHorizontalDegrees,
         cameraView: GModCameraWeaponView? = nil,
-        cameraCaptureRequests: [SourceCanonicalCameraCaptureRequest] = []
+        cameraCaptureRequests: [SourceCanonicalCameraCaptureRequest] = [],
+        sandboxLoadRevision: UInt64 = 0
     ) {
         self.fixedTicks = fixedTicks
         self.inputButtons = inputButtons
@@ -150,6 +152,7 @@ public struct GModPlayableHostFrameReport: Sendable, Equatable {
         self.canonicalEntityCursor = canonicalEntityCursor
         self.cameraView = cameraView
         self.cameraCaptureRequests = cameraCaptureRequests
+        self.sandboxLoadRevision = sandboxLoadRevision
         self.worldHorizontalFieldOfViewDegrees =
             worldHorizontalFieldOfViewDegrees
     }
@@ -349,6 +352,7 @@ public actor GModPlayableSessionLane {
         viewport: GMLuaViewportSize? = nil,
         movementInput: GModPlayableMovementInput = .idle,
         cameraMouseDelta: SIMD2<Float> = .zero,
+        acknowledgedLoadRevision: UInt64? = nil,
         expectedGeneration: UInt64? = nil,
         expectedInputEpoch: UInt64? = nil,
         maximumDeliveries: Int = 10_000
@@ -397,6 +401,7 @@ public actor GModPlayableSessionLane {
                         movementInput: movementInput.fixedTickInput(
                             at: tickIndex
                         ),
+                        acknowledgedLoadRevision: acknowledgedLoadRevision,
                         maximumDeliveries: maximumDeliveries
                     )
                 }
@@ -435,7 +440,8 @@ public actor GModPlayableSessionLane {
             worldHorizontalFieldOfViewDegrees:
                 session.clientWorldHorizontalFieldOfViewDegrees,
             cameraView: session.clientCameraView,
-            cameraCaptureRequests: session.clientRuntime.cameraCaptureRequests?.drain() ?? []
+            cameraCaptureRequests: session.clientRuntime.cameraCaptureRequests?.drain() ?? [],
+            sandboxLoadRevision: session.sourceAdapter.sandboxLoadRevision
         )
     }
 
@@ -872,7 +878,8 @@ public actor GModPlayableSessionLane {
         phase: GMLuaPointerPhase,
         timestamp: TimeInterval,
         expectedGeneration: UInt64? = nil,
-        expectedPointerEpoch: UInt64? = nil
+        expectedPointerEpoch: UInt64? = nil,
+        button: GMLuaPointerButton = .primary
     ) throws -> GMLuaPointerDispatchResult {
         dedicatedExecutor.preconditionIsCurrentWorker()
         guard let session else {
@@ -895,7 +902,8 @@ public actor GModPlayableSessionLane {
             x: x,
             y: y,
             phase: phase,
-            timestamp: timestamp
+            timestamp: timestamp,
+            button: button
         )
     }
 

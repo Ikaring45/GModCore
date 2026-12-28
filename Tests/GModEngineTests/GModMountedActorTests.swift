@@ -156,6 +156,130 @@ final class GModMountedActorTests: XCTestCase {
         XCTAssertFalse(remaining.contains(dolls[1]))
     }
 
+    func testSaveRestoresActorPosesAndRejectsCorruptArchiveWithoutReplacingScene() throws {
+        let session = try open()
+        defer { _ = try? session.close() }
+        let server = session.serverRuntime
+        let physics = session.physicsEnvironment
+        func step(_ n: Int, _ yaw: Float = 0) throws {
+            for _ in 0..<n {
+                let result = try session.runFixedTick(movementInput:.init(viewAngles:.init(pitch:24,yaw:yaw)))
+                XCTAssertTrue(result.actionFailures.isEmpty,String(describing:result.actionFailures))
+            }
+        }
+        func actors() -> [SourceCanonicalEntitySnapshot] {
+            session.sourceAdapter.canonicalEntitySnapshots.filter {
+                $0.kind == .propPhysics && ($0.lifecycle == .active || $0.lifecycle == .spawned)
+            }
+        }
+        func poses() -> [SourceEntityTransform] {
+            physics.dynamicsFrame.pieces.map(\.transform)
+        }
+        let commands = ["gm_spawn models/player/urban.mdl 0", "gm_spawnvehicle Jeep",
+                        "gm_spawn models/props_junk/wood_crate001a.mdl 0", "gmod_spawnnpc npc_zombie"]
+        for (index, command) in commands.enumerated() {
+            let yaw = Float(index*90)
+            try step(2,yaw)
+            _ = try session.executeClientConsoleCommandLine(command)
+            try step(3,yaw)
+        }
+        let original = actors()
+        let npc = try XCTUnwrap(original.first { $0.className == "npc_zombie" })
+        let originalPoses = poses()
+        let savedAngles = session.playerWalkState.viewAngles
+        XCTAssertGreaterThan(originalPoses.count, 2)
+        XCTAssertEqual(original.count, 4)
+        XCTAssertEqual(physics.studioActorTransforms.count, 2)
+        try server.execute("""
+            local npc = Entity(\(npc.identity.entryIndex))
+            npc:SetHealth(37)
+            npc.NPCName = "npc_zombie"
+            local ply=player.GetAll()[1]
+            ply:SetMaxHealth(145)
+            ply:SetHealth(81)
+            ply:SetMaxArmor(135)
+            ply:SetArmor(42)
+            ply:RemoveAllAmmo()
+            assert(ply:GiveAmmo(23,"Pistol",true)==23)
+            SAVE_ACTORS = gmsave.SaveMap()
+            ply:SetHealth(52)
+            ply:SetArmor(20)
+            ply:RemoveAllAmmo()
+            local bad = util.JSONToTable(SAVE_ACTORS,true)
+            assert(bad.ActorVersion==1)
+            bad.Actors = "not-json"
+            assert(not gmsave.LoadMap(util.TableToJSON(bad)))
+            bad = util.JSONToTable(SAVE_ACTORS,true)
+            local rows = util.JSONToTable(bad.Actors,true)
+            assert(#rows==3)
+            rows[2].index = rows[1].index
+            bad.Actors = util.TableToJSON(rows)
+            assert(not gmsave.LoadMap(util.TableToJSON(bad)))
+            bad = util.JSONToTable(SAVE_ACTORS,true)
+            bad.Player.Stats.Armor=-1
+            assert(not gmsave.LoadMap(util.TableToJSON(bad)))
+            bad = util.JSONToTable(SAVE_ACTORS,true)
+            bad.Player.Stats.ReserveAmmo[999]=1
+            assert(not gmsave.LoadMap(util.TableToJSON(bad)))
+            assert(ply:Health()==52 and ply:Armor()==20 and ply:GetAmmoCount("Pistol")==0)
+            npc:SetHealth(14)
+            """,sourceName:"=(save actor archive)")
+        XCTAssertEqual(actors().map(\.identity),original.map(\.identity))
+        XCTAssertEqual(poses(),originalPoses)
+        XCTAssertEqual(session.sourceAdapter.sandboxLoadRevision, 0)
+        for revision in 0..<2 {
+            try step(3)
+            let previous = Set(actors().map(\.identity))
+            try server.execute("""
+                local ply=player.GetAll()[1]
+                ply:SetMaxHealth(90)
+                ply:SetMaxArmor(80)
+                ply:SetHealth(0)
+                ply:GiveAmmo(4,"SMG1",true)
+                local weapon=ply:GetActiveWeapon()
+                assert(gmsave.LoadMap(SAVE_ACTORS))
+                assert(ply:Alive() and ply:Health()==81 and ply:GetMaxHealth()==145)
+                assert(ply:Armor()==42 and ply:GetMaxArmor()==135)
+                assert(ply:GetAmmoCount("Pistol")==23 and ply:GetAmmoCount("SMG1")==0)
+                assert(ply:GetActiveWeapon()==weapon)
+                """,sourceName:"=(restore actor archive)")
+            let restored = actors()
+            XCTAssertEqual(restored.map(\.className).sorted(),original.map(\.className).sorted())
+            XCTAssertTrue(previous.isDisjoint(with:restored.map(\.identity)))
+            let zombie = try XCTUnwrap(restored.first { $0.className == npc.className })
+            XCTAssertEqual(zombie.combat.health,37)
+            XCTAssertEqual(zombie.transform,npc.transform)
+            XCTAssertEqual(poses(),originalPoses)
+            XCTAssertEqual(session.sourceAdapter.sandboxLoadRevision, UInt64(revision+1))
+            for _ in 0..<2 {
+                _ = try session.runFixedTick(movementInput: .init(viewAngles: .zero),
+                                             acknowledgedLoadRevision: UInt64(revision))
+                XCTAssertEqual(session.playerWalkState.viewAngles, savedAngles)
+            }
+            _ = try session.runFixedTick(movementInput: .init(viewAngles: .zero),
+                                         acknowledgedLoadRevision: UInt64(revision+1))
+            XCTAssertEqual(session.playerWalkState.viewAngles, .zero)
+            XCTAssertEqual(actors().count,4)
+            XCTAssertEqual(physics.studioActorTransforms.count,2)
+            XCTAssertTrue(session.sandboxRigWarnings.isEmpty,session.sandboxRigWarnings.joined())
+        }
+        try server.execute("""
+            local legacy=util.JSONToTable(SAVE_ACTORS,true)
+            legacy.ActorVersion=nil
+            legacy.Actors=nil
+            legacy.Player.Stats=nil
+            local ply=player.GetAll()[1]
+            ply:SetHealth(77)
+            ply:SetArmor(12)
+            ply:RemoveAllAmmo()
+            assert(gmsave.LoadMap(util.TableToJSON(legacy)))
+            assert(ply:Health()==77 and ply:Armor()==12 and ply:GetAmmoCount("Pistol")==0)
+            """,sourceName:"=(legacy prop archive)")
+        try step(2)
+        XCTAssertEqual(actors().count,4)
+        XCTAssertEqual(physics.studioActorTransforms.count,2)
+    }
+
     func testTurnBlueReplicatesOnlyWhenNPCChangesState() throws {
         let session = try open()
         defer { _ = try? session.close() }

@@ -80,7 +80,7 @@ public struct SourceCanonicalPhysicsObjectSnapshot: Equatable, Sendable {
         buoyancyRatio = body.buoyancyRatio
     }
 
-    private static func bounds(
+    static func bounds(
         of shape: SourcePhysicsShapeSnapshot
     ) throws -> SourceCollisionProperty {
         var minimums = SourceVector3(

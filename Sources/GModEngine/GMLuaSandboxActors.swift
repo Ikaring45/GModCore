@@ -58,7 +58,8 @@ enum SandboxActorClass {
 extension GMLuaRuntime {
     /// Stock Sandbox owns the spawn permissions, selection, undo and cleanup.
     /// Only registered classes reach the engine factory, on the SERVER lane.
-    public func installSandboxActors(host: GMLuaSourceRuntimeAdapter) throws {
+    public func installSandboxActors(host: GMLuaSourceRuntimeAdapter,
+                                     navigation: (() -> Data?)? = nil, bspBytes: Int? = nil) throws {
         guard realm == .server, let registry = entityRegistry else { return }
         let make = LuaNativeFunctionBox({ [weak host,weak registry] args in
             guard let host, let registry, case let .string(value)? = args.first else { return [.nilValue] }
@@ -82,7 +83,35 @@ extension GMLuaRuntime {
             }
             return [.number(Double(metadata.index)),.number(Double(metadata.duration))]
         },debugName:"Sandbox.ModelSequence")
-        _ = try state.call(first,arguments:[.nativeFunction(make),.nativeFunction(sequence)])
+        // Parse once, on the first path request. An absent or stale graph
+        // falls back to BSP hull traces for this server session.
+        var load = navigation
+        var mesh: SourceSandboxNavigation?
+        let navigate = LuaNativeFunctionBox({ arguments in
+            if let read = load {
+                load = nil
+                if let data = read() { mesh = SourceSandboxNavigation(data,matchingBSPBytes:bspBytes) }
+            }
+            guard let mesh else { return [] }
+            let numbers = arguments.compactMap { value -> Float? in
+                guard case let .number(n) = value, n.isFinite, abs(n) <= 1_048_576 else { return nil }
+                return Float(n)
+            }
+            guard numbers.count == arguments.count, numbers.count >= 3 else { return [] }
+            let start = SourceVector3(numbers[0],numbers[1],numbers[2])
+            func xyz(_ v: SourceVector3) -> [LuaValue] {
+                [.number(Double(v.x)),.number(Double(v.y)),.number(Double(v.z))]
+            }
+            if numbers.count == 4, let area = mesh.nearest(start,distance:max(0,numbers[3])) {
+                return [.number(Double(area.id))] + xyz(area.project(start)) + xyz(area.center)
+            }
+            if numbers.count == 7, let area = mesh.areas[Int(numbers[6])] { return xyz(area.project(start)) }
+            guard numbers.count == 6 else { return [] }
+            let end = SourceVector3(numbers[3],numbers[4],numbers[5])
+            guard let route = mesh.route(from:start,to:end) else { return [] }
+            return route.prefix(24).flatMap(xyz)
+        },debugName:"Sandbox.NavRoute")
+        _ = try state.call(first,arguments:[.nativeFunction(make),.nativeFunction(sequence),.nativeFunction(navigate)])
     }
 
     /// Lua coroutine.resume runs on the interpreter's worker thread. Dispatch
@@ -96,7 +125,7 @@ extension GMLuaRuntime {
     }
 
     private static let sandboxActorSource = #"""
-return function(create,sequence)
+return function(create,sequence,navigate)
     local classes = {
         npc_citizen="humans/group01/male_07", npc_alyx="alyx", npc_barney="barney", npc_breen="breen",
         npc_dog="dog", npc_eli="eli", npc_gman="gman_high", npc_kleiner="kleiner", npc_mossman="mossman",
@@ -126,6 +155,13 @@ return function(create,sequence)
         prop_vehicle_apc="combine_apc",prop_vehicle_prisoner_pod="vehicles/prisoner_pod_inner",
         hunter_flechette="weapons/hunter_flechette",weapon_striderbuster="magnusson_device",prop_ragdoll=true,prop_effect=true
     }
+    -- Saves can instantiate only an actor from this built-in factory, never a
+    -- scripted class name supplied by the file.
+    function __padSaveActorClass(name)
+        return classes[name] ~= nil and (name == "prop_ragdoll" or
+            string.sub(name,1,13) == "prop_vehicle_" or
+            (string.sub(name,1,4) == "npc_" and name ~= "npc_grenade_frag"))
+    end
     local tools={gmod_button=true,gmod_balloon=true,gmod_cameraprop=true,gmod_hoverball=true,gmod_emitter=true,
         gmod_light=true,gmod_lamp=true,gmod_thruster=true,gmod_wheel=true,gmod_dynamite=true}
     local instance, actor = {}, {}
@@ -319,7 +355,38 @@ return function(create,sequence)
             return teamof(s)==teamof(target) and (D_LI or 3) or (D_HT or 1)
         end
         ent.GetEnemy=function(s) return IsValid(s.SandboxEnemy) and s.SandboxEnemy or NULL end
-        ent.SetEnemy=function(s,e) s.SandboxEnemy=e end
+        ent.ClearEnemyMemory=function(s,enemy)
+            if enemy and enemy~=s.SandboxEnemy then return end
+            s.SandboxEnemy=nil
+            s.SandboxLastSeen=nil
+            s.SandboxForget=nil
+            s.SandboxRoute=nil
+            s.SandboxSight=false
+            s.SandboxDecision=0
+        end
+        ent.UpdateEnemyMemory=function(s,enemy,pos)
+            if not IsValid(enemy) then return end
+            if enemy~=s.SandboxEnemy then s:ClearEnemyMemory() end
+            s.SandboxEnemy=enemy
+            s.SandboxLastSeen=Vector(pos.x,pos.y,pos.z)
+            s.SandboxForget=CurTime()+6
+        end
+        ent.SetEnemy=function(s,enemy)
+            s:ClearEnemyMemory()
+            if IsValid(enemy) then s:UpdateEnemyMemory(enemy,enemy:GetPos()) end
+        end
+        ent.GetEnemyLastKnownPos=function(s,enemy)
+            if enemy==s.SandboxEnemy and s.SandboxLastSeen then
+                local p=s.SandboxLastSeen
+                return Vector(p.x,p.y,p.z)
+            end
+            return Vector(0,0,0)
+        end
+        ent.GetNPCState=function(s)
+            if s:Health()<=0 then return NPC_STATE_DEAD end
+            if not IsValid(s.SandboxEnemy) then return NPC_STATE_IDLE end
+            return s.SandboxSight and NPC_STATE_COMBAT or NPC_STATE_ALERT
+        end
         ent.SetSchedule=function(s,n) s.SandboxSchedule=n end
         ent.GetCurrentSchedule=function(s) return s.SandboxSchedule or 0 end
         ent.NextThink=function(s,t) s.SandboxNextThink=t end
@@ -405,12 +472,21 @@ return function(create,sequence)
     end
     if not navmesh.GetNearestNavArea then
         function navmesh.GetNearestNavArea(pos,anyZ,dist)
-            local p=floorAt(pos,math.min(tonumber(dist) or 256,2048))
+            local limit=math.Clamp(tonumber(dist) or 256,0,2048)
+            local id,x,y,z,cx,cy,cz=navigate(pos.x,pos.y,pos.z,limit)
+            local p=id and Vector(cx,cy,cz) or floorAt(pos,limit)
             if not p then return nil end
             local area={center=p}
+            function area:GetID() return id or 0 end
             function area:IsValid() return self.center~=nil end
             function area:GetCenter() return self.center end
-            function area:GetClosestPointOnArea(v) return floorAt(v,96) or self.center end
+            function area:GetClosestPointOnArea(v)
+                if id then
+                    local a,b,c=navigate(v.x,v.y,v.z,0,0,0,id)
+                    if a then return Vector(a,b,c) end
+                end
+                return floorAt(v,96) or self.center
+            end
             function area:GetHidingSpots() return self.hiding or {} end
             return area
         end
@@ -431,6 +507,82 @@ return function(create,sequence)
             return result
         end
     end
+    -- Keep the graph route while pursuing the same goal. Recheck the
+    -- immediate hull against the live scene, including newly spawned props.
+    local function plan(pos,goal,now,previous)
+        local points={navigate(pos.x,pos.y,pos.z,goal.x,goal.y,goal.z)}
+        -- A stationary goal and its ground graph remain valid across ticks.
+        -- Nearby dynamic blockers are checked separately on each decision.
+        local refresh=(#points==0 or #points>=72) and 0.8 or 2.4
+        return {points=points,index=1,goal=goal,next=now+refresh,turn=previous and previous.turn}
+    end
+    local function steer(e,goal,route,ignore)
+        if e.SandboxFlying then return goal end
+        local pos=e:GetPos()
+        local list=route.points
+        local nextPoint=goal
+        while route.index<=#list do
+            local i=route.index
+            local p=Vector(list[i],list[i+1],list[i+2])
+            local delta=p-pos
+            if delta.x*delta.x+delta.y*delta.y>24*24 then nextPoint=p break end
+            route.index=i+3
+        end
+        local delta=nextPoint-pos
+        delta.z=0
+        local distance=delta:Length()
+        if distance<1 then return goal end
+        local heading=delta:GetNormalized()
+        local small=string.find(e:GetClass(),"headcrab")
+        local mins=small and Vector(-9,-9,3) or Vector(-15,-15,4)
+        local maxs=small and Vector(9,9,15) or Vector(15,15,68)
+        local filter={e}
+        if IsValid(ignore) then filter[#filter+1]=ignore end
+        -- Newly spawned actors may not have a published physics hull yet.
+        -- Check their current footprints once for all steering candidates.
+        local neighbors={}
+        for other in pairs(actor) do
+            if other~=e and other~=ignore and IsValid(other) then
+                local diff=other:GetPos()-pos
+                local sq=diff.x*diff.x+diff.y*diff.y
+                if sq<80*80 and diff.z<maxs.z and diff.z> -68 then
+                    local radius=(small and 9 or 16)+(string.find(other:GetClass(),"headcrab") and 9 or 16)
+                    neighbors[#neighbors+1]={offset=diff,radius=radius}
+                    -- Allow a separating move from an existing overlap.
+                    -- The physics solver still owns the actual collision.
+                    if math.abs(diff.x)<radius and math.abs(diff.y)<radius then
+                        filter[#filter+1]=other
+                    end
+                end
+            end
+        end
+        local function clear(direction,length)
+            for _,near in ipairs(neighbors) do
+                local d=near.offset
+                local along=math.min(length,d.x*direction.x+d.y*direction.y)
+                if along>0 then
+                    local x,y=d.x-direction.x*along,d.y-direction.y*along
+                    if x*x+y*y<near.radius*near.radius then return false end
+                end
+            end
+            local to=pos+direction*length
+            local tr=util.TraceHull({start=pos,endpos=to,mins=mins,maxs=maxs,mask=MASK_NPCSOLID,filter=filter})
+            if tr.StartSolid or tr.Hit then return false end
+            -- Do not march off an unsupported lip or up a steep wall.
+            local ground=floorAt(to,70)
+            return ground and ground.z<=pos.z+19
+        end
+        if clear(heading,math.min(distance,44)) then return nextPoint end
+        local side=Vector(-heading.y,heading.x,0)
+        -- Preserve which side was clear to avoid reversing at every tick.
+        for _,turn in ipairs({route.turn or 1,-(route.turn or 1)}) do
+            for _,forward in ipairs({0.8,0,-0.35}) do
+                local step=(side*turn+heading*forward):GetNormalized()
+                if clear(step,36) then route.turn=turn return pos+step*36 end
+            end
+        end
+        return pos
+    end
     if not Path then
         function Path(kind)
             local path={tolerance=20,look=300}
@@ -442,10 +594,20 @@ return function(create,sequence)
             function path:GetAge() return CurTime()-(self.born or CurTime()) end
             function path:Compute(bot,dest)
                 self.goal=dest
+                self.heading=nil
                 self.born=CurTime()
                 self.last=self.born
                 self.origin=bot:GetPos()
-                self.length=(dest-self.origin):Length()
+                self.route=plan(self.origin,dest,self.born)
+                self.length=0
+                local last=self.origin
+                local points=self.route.points
+                for i=1,#points,3 do
+                    local p=Vector(points[i],points[i+1],points[i+2])
+                    self.length=self.length+(p-last):Length()
+                    last=p
+                end
+                self.length=self.length+(dest-last):Length()
                 return true
             end
             function path:Update(bot)
@@ -459,12 +621,19 @@ return function(create,sequence)
                     return
                 end
                 if (self.origin-pos):Length()>4 then self.origin=pos self.last=CurTime() end
-                if CurTime()-self.last>1.5 then bot.loco.stuck=true self:Invalidate() return end
-                local heading=delta:GetNormalized()
-                local eye=pos+Vector(0,0,24)
-                local tr=util.TraceLine({start=eye,endpos=eye+heading*math.min(delta:Length(),self.look,70),filter=bot})
-                if tr.Hit then heading=Vector(-heading.y,heading.x,0) end
-                bot.loco:Approach(pos+heading*72,1)
+                local now=CurTime()
+                if now-self.last>1.5 then
+                    bot.loco.stuck=true
+                    self:Invalidate()
+                    moveToward(bot,pos,0)
+                    return
+                end
+                if now>=self.route.next then self.route=plan(pos,self.goal,now,self.route) end
+                if not self.heading or now>=(self.check or 0) then
+                    self.heading=steer(bot,self.goal,self.route)
+                    self.check=now+0.08
+                end
+                bot.loco:Approach(self.heading,1)
             end
             return path
         end
@@ -499,15 +668,31 @@ return function(create,sequence)
         e.WorldSpaceCenter=e.WorldSpaceCenter or function(s) return s:GetPos()+Vector(0,0,36) end
         if not e.MoveToPos then
             e.MoveToPos=function(s,dest,opt)
-                local untilTime=CurTime()+((opt or {}).maxage or 15)
-                while IsValid(s) and (dest-s:GetPos()):Length()>((opt or {}).tolerance or 20) do
-                    if CurTime()>untilTime then loco.stuck=true return "stuck" end
-                    loco:Approach(dest,1)
+                opt=opt or {}
+                local path=Path("Follow")
+                path:SetGoalTolerance(opt.tolerance or 20)
+                if not path:Compute(s,dest) then return "failed" end
+                while IsValid(s) and path:IsValid() do
+                    if path:GetAge()>(opt.maxage or 15) then
+                        moveToward(s,s:GetPos(),0)
+                        return "timeout"
+                    end
+                    path:Update(s)
+                    if loco:IsStuck() then return "stuck" end
                     coroutine.yield()
                 end
                 return "ok"
             end
         end
+    end
+    local function stop(e)
+        if e.SandboxSpeed and e.SandboxSpeed>0 then moveToward(e,e:GetPos(),0) end
+        e.SandboxSpeed=nil
+        e.SandboxHeading=nil
+    end
+    local function enabled(name)
+        local var=GetConVar(name)
+        return var and var:GetBool()
     end
     local function behave(e,ply,now)
         if e:Health()<=0 then
@@ -526,8 +711,8 @@ return function(create,sequence)
             return
         end
         if (e.SandboxStaggerUntil or 0) > now then
-            e.SandboxSpeed = nil
-            e.SandboxEnemy = nil
+            stop(e)
+            e:ClearEnemyMemory()
             return
         end
         if e.SandboxBaitGoal then
@@ -535,9 +720,9 @@ return function(create,sequence)
                 local goal = e.SandboxRecall and e.SandboxBaitGoal:GetPos() or e.SandboxBaitGoal
                 local delta = goal - e:GetPos()
                 local stop = e.SandboxRecall and 72 or 28
-                e.SandboxEnemy = nil
-                e.SandboxSpeed = nil
-                moveToward(e, goal, delta:Length() > stop and 215 or 0)
+                e:ClearEnemyMemory()
+                e.SandboxSpeed=delta:Length()>stop and 215 or 0
+                moveToward(e,goal,e.SandboxSpeed)
                 return
             end
             e.SandboxBaitGoal = nil
@@ -554,40 +739,83 @@ return function(create,sequence)
             return
         end
         if (e.SandboxDecision or 0)>now then
-            if IsValid(e.SandboxEnemy) and e.SandboxSpeed then moveToward(e,e.SandboxEnemy:GetPos(),e.SandboxSpeed) end
+            if e.SandboxHeading and IsValid(e.SandboxEnemy) then
+                moveToward(e,e.SandboxHeading,e.SandboxSpeed)
+            end
             return
         end
-        e.SandboxSpeed=nil
-        e.SandboxDecision=now+0.1
         local c=e:GetClass()
         local side=teamof(e)
-        if side==0 or GetConVar("ai_disabled") and GetConVar("ai_disabled"):GetBool() then return end
-        local pos=e:GetPos()
-        local target,dist=nil,1600
-        local function consider(other)
-            if other==e or not IsValid(other) or other:Health()<=0 then return end
-            local t=teamof(other)
-            if t==0 or t==side then return end
-            local d=(other:GetPos()-pos):Length()
-            if d<dist then target=other dist=d end
+        if side==0 or enabled("ai_disabled") then
+            stop(e)
+            e:ClearEnemyMemory()
+            e.SandboxDecision=now+0.1
+            return
         end
-        if not (GetConVar("ai_ignoreplayers") and GetConVar("ai_ignoreplayers"):GetBool()) then consider(ply) end
+        local pos=e:GetPos()
+        local eye=pos+Vector(0,0,string.find(c,"headcrab") and 10 or 28)
+        local ignorePlayers=enabled("ai_ignoreplayers")
+        local function hostile(other)
+            if not IsValid(other) or other==e or other:Health()<=0 then return false end
+            if other:IsPlayer() and (ignorePlayers or not other:Alive()) then return false end
+            local t=teamof(other)
+            return t~=0 and t~=side
+        end
+        local target,dist,impact=nil,1600
+        local function consider(other)
+            if not hostile(other) then return end
+            local dest=other:GetPos()
+            local d=(dest-pos):Length()
+            if d>=dist then return end
+            -- A closer enemy behind cover must not mask a visible one.
+            local point=dest+Vector(0,0,string.find(other:GetClass(),"headcrab") and 9 or 24)
+            local tr=util.TraceLine({start=eye,endpos=point,filter=e,mask=MASK_SHOT})
+            if not tr.StartSolid and (not tr.Hit or tr.Entity==other) then
+                target=other
+                dist=d
+                impact=tr.Hit and tr.HitPos or point
+            end
+        end
+        if not ignorePlayers then consider(ply) end
         for other in pairs(actor) do consider(other) end
-        e.SandboxEnemy=target
-        if not target then return end
-        local dest=target:GetPos()
-        if not stationary[c] and not e.SandboxFlying then
-            local body=e:GetPhysicsObject()
-            if IsValid(body) then body:SetAngles(Angle(0,(dest-pos):Angle().y,0)) end
+        if target then
+            e:UpdateEnemyMemory(target,target:GetPos())
+        elseif not hostile(e.SandboxEnemy) or (e.SandboxForget or 0)<=now then
+            stop(e)
+            e:ClearEnemyMemory()
+            e.SandboxDecision=now+0.1
+            return
+        end
+        e.SandboxDecision=now+0.1
+        e.SandboxSight=target~=nil
+        -- While occluded, the only valid destination is the last observed
+        -- position. Never steer using a hidden target's current transform.
+        local dest=e.SandboxLastSeen
+        if not dest or (not target and (pos-dest):Length()<24) then
+            stop(e)
+            return
         end
         local reach=range[c] or (e.Equipment and e.Equipment~="none" and 800) or 62
-        local tr=util.TraceLine({start=pos+Vector(0,0,28),endpos=dest+Vector(0,0,24),filter=e})
-        local visible=not tr.Hit or tr.Entity==target
-        local attack=visible and dist<=reach
-        if not stationary[c] then
-            local speed=(string.find(c,"fast") or string.find(c,"antlion")) and 215 or 90
-            e.SandboxSpeed=attack and 0 or speed
-            moveToward(e,dest,e.SandboxSpeed)
+        local attack=target and dist<=reach
+        local aim=dest
+        if not stationary[c] and not attack then
+            local route=e.SandboxRoute
+            if not e.SandboxFlying then
+                if not route or now>=route.next or (route.goal-dest):Length()>96 then
+                    route=plan(pos,dest,now,route)
+                    e.SandboxRoute=route
+                end
+                aim=steer(e,dest,route,target)
+            end
+            e.SandboxSpeed=(string.find(c,"fast") or string.find(c,"antlion")) and 215 or 90
+            e.SandboxHeading=aim
+            moveToward(e,aim,e.SandboxSpeed)
+        else
+            stop(e)
+        end
+        if not stationary[c] and not e.SandboxFlying then
+            local body=e:GetPhysicsObject()
+            if IsValid(body) then body:SetAngles(Angle(0,(aim-pos):Angle().y,0)) end
         end
         if not attack or now<(e.SandboxAttack or 0) then return end
         local shot=reach>100
@@ -597,11 +825,19 @@ return function(create,sequence)
         hurt:SetInflictor(e)
         hurt:SetDamage(shot and 6 or 12)
         hurt:SetDamageType(shot and 2 or 4)
-        hurt:SetDamagePosition(dest+Vector(0,0,28))
+        hurt:SetDamagePosition(impact)
         target:TakeDamageInfo(hurt)
     end
     hook.Add("EntityTakeDamage","SandboxActors.Attacker",function(e,d)
-        if actor[e] then e.SandboxLastAttacker=d:GetAttacker() e.SandboxLastInflictor=d:GetInflictor() end
+        if not actor[e] then return end
+        local attacker=d:GetAttacker()
+        e.SandboxLastAttacker=attacker
+        e.SandboxLastInflictor=d:GetInflictor()
+        -- Damage is a one-time stimulus, not permanent sight through cover.
+        if IsValid(attacker) and (attacker:IsNPC() or attacker:IsPlayer())
+            and e:Disposition(attacker)==(D_HT or 1) and not e.SandboxSight then
+            e:UpdateEnemyMemory(attacker,attacker:GetPos())
+        end
     end)
     local function tickInstance(e,ply,now)
         if e:GetClass()=="hunter_flechette" then advanceDart(e,now) return end

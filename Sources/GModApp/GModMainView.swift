@@ -379,15 +379,11 @@ public struct GModMainView: View {
                     }
 
                     if game.isClientMenuOpen && game.acceptsMenuInput {
-                        GModSpawnMenuPointerSurface {
-                            x, y, width, height, phase, timestamp in
+                        GModSpawnMenuPointerSurface(context: game.isContextMenuOpen) { sample in
                             game.submitClientMenuPointer(
-                                x: x,
-                                y: y,
-                                viewWidth: width,
-                                viewHeight: height,
-                                phase: phase,
-                                timestamp: timestamp
+                                x: sample.x, y: sample.y,
+                                viewWidth: sample.viewWidth, viewHeight: sample.viewHeight,
+                                phase: sample.phase, timestamp: sample.timestamp, button: sample.button
                             )
                         }
                         .id(game.activeClientMenu?.rawValue)
@@ -2111,32 +2107,17 @@ public struct GModMainView: View {
 /// touchesCancelled terminal phase, without synthesizing VGUI clicks. The
 /// Engine owns stock DButton enabled-state and mouse-capture callbacks.
 private struct GModSpawnMenuPointerSurface: View {
-    typealias Handler = (
-        _ x: Double,
-        _ y: Double,
-        _ viewWidth: Double,
-        _ viewHeight: Double,
-        _ phase: GMLuaPointerPhase,
-        _ timestamp: TimeInterval
-    ) -> Void
-
-    let onPointer: Handler
+    let context: Bool
+    let onPointer: (GModTouchSample) -> Void
 
     var body: some View {
-        GModTouchInputBridge(menuPointer: true) { sample in
-            onPointer(
-                sample.x,
-                sample.y,
-                sample.viewWidth,
-                sample.viewHeight,
-                sample.phase,
-                sample.timestamp
-            )
-        }
+        GModTouchInputBridge(menuPointer: true, contextPress: context, onTouch: onPointer)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
         .accessibilityLabel("VGUI")
-        .accessibilityHint("Tap to select. Scroll with two fingers.")
+        .accessibilityHint(context ?
+            Text("Hold an object for properties. Tap to select. Scroll with two fingers.") :
+            Text("Tap to select. Scroll with two fingers."))
     }
 }
 

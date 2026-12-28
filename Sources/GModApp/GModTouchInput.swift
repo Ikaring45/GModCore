@@ -30,6 +30,25 @@ struct GModTouchSample: Sendable, Equatable {
     let viewHeight: Double
     let phase: GMLuaPointerPhase
     let timestamp: TimeInterval
+    var button: GMLuaPointerButton = .primary
+}
+
+/// Wait only on a direct C-menu touch. A drag starts at its original
+/// coordinate and a two-finger scroll never presses an underlying control.
+struct GModContextPress {
+    private(set) var pending: GModTouchSample?
+    mutating func begin(_ sample: GModTouchSample) { pending = sample }
+    mutating func resolve(_ sample: GModTouchSample, held: Bool = false) -> GModTouchSample? {
+        guard var start = pending else { return nil }
+        if sample.phase == .cancelled { pending = nil; return nil }
+        let stationary = hypot(sample.x - start.x, sample.y - start.y) <= 9
+        if stationary && !held && sample.phase == .moved { return nil }
+        pending = nil
+        if stationary && (held || sample.timestamp - start.timestamp >= 0.45) {
+            start.button = .secondary
+        }
+        return start
+    }
 }
 
 /// A single-touch lifecycle shared by the UIKit bridge and the pure control
@@ -186,11 +205,12 @@ struct GModLookTouchState: Sendable, Equatable {
 @MainActor
 struct GModTouchInputBridge: UIViewRepresentable {
     var menuPointer = false
+    var contextPress = false
     let onTouch: (GModTouchSample) -> Void
 
     func makeUIView(context: Context) -> GModSingleTouchCaptureView {
         let view = GModSingleTouchCaptureView()
-        if menuPointer { view.enableMenuPointer() }
+        if menuPointer { view.enableMenuPointer(contextPress: contextPress) }
         view.onTouch = onTouch
         return view
     }
@@ -241,7 +261,13 @@ final class GModSingleTouchCaptureView: UIView {
         isAccessibilityElement = false
     }
 
-    func enableMenuPointer() {
+    private var contextPress = false
+    private var menuPress = GModContextPress()
+    private var hold: Task<Void, Never>?
+    private var pressedButton = GMLuaPointerButton.primary
+
+    func enableMenuPointer(contextPress: Bool = false) {
+        self.contextPress = contextPress
         guard !isMenuPointer else { return }
         isMenuPointer = true
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handleMenuPan(_:)))
@@ -301,6 +327,7 @@ final class GModSingleTouchCaptureView: UIView {
             return
         }
         activeTouch = touch
+        pressedButton = isMenuPointer && event?.buttonMask.contains(.secondary) == true ? .secondary : .primary
         emit(touch, phase: .began, event: event)
     }
 
@@ -343,7 +370,7 @@ final class GModSingleTouchCaptureView: UIView {
             phase: .cancelled,
             timestamp: timestamp
         )
-        onTouch?(sample)
+        deliver(sample, direct: false)
     }
 
     private func matchingActiveTouch(
@@ -366,14 +393,14 @@ final class GModSingleTouchCaptureView: UIView {
         // Clear before the callback: it may synchronously dismantle this view.
         activeTouch = nil
         guard lifecycle.accept(phase) else { return }
-        onTouch?(GModTouchSample(
+        deliver(GModTouchSample(
             x: lastX,
             y: lastY,
             viewWidth: Double(bounds.width),
             viewHeight: Double(bounds.height),
             phase: phase,
             timestamp: event?.timestamp ?? touch.timestamp
-        ))
+        ), direct: touch.type == .direct)
     }
 
     private func emit(
@@ -384,14 +411,40 @@ final class GModSingleTouchCaptureView: UIView {
         let point = touch.location(in: self)
         lastX = Double(point.x)
         lastY = Double(point.y)
-        onTouch?(GModTouchSample(
+        deliver(GModTouchSample(
             x: lastX,
             y: lastY,
             viewWidth: Double(bounds.width),
             viewHeight: Double(bounds.height),
             phase: phase,
             timestamp: event?.timestamp ?? touch.timestamp
-        ))
+        ), direct: touch.type == .direct)
+    }
+
+    private func deliver(_ sample: GModTouchSample, direct: Bool) {
+        if sample.phase == .began, contextPress, direct, pressedButton == .primary {
+            menuPress.begin(sample)
+            hold = Task { @MainActor [weak self] in
+                do { try await Task.sleep(nanoseconds: 450_000_000) } catch { return }
+                guard let self, !Task.isCancelled, self.activeTouch != nil,
+                      let press = self.menuPress.resolve(sample, held: true) else { return }
+                self.pressedButton = press.button
+                self.onTouch?(press)
+            }
+            return
+        }
+        if menuPress.pending != nil {
+            let press = menuPress.resolve(sample)
+            if menuPress.pending != nil { return }
+            hold?.cancel()
+            hold = nil
+            guard let press else { return }
+            pressedButton = press.button
+            onTouch?(press)
+        }
+        var event = sample
+        event.button = pressedButton
+        onTouch?(event)
     }
 }
 
@@ -460,6 +513,7 @@ struct GModLookTouchInputBridge: UIViewRepresentable {
 @MainActor
 struct GModTouchInputBridge: View {
     var menuPointer = false
+    var contextPress = false
     let onTouch: (GModTouchSample) -> Void
     @State private var lifecycle = GModSingleTouchLifecycle()
 

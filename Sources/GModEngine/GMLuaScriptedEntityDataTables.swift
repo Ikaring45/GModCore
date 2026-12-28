@@ -9,6 +9,9 @@ extension GMLuaRuntime {
         materialNames: SourcePhysicsMaterialNameTable? = nil
     ) throws {
         guard let registry = entityRegistry, realm != .menu else { return }
+        // The stock net.WriteEntity/ReadEntity extensions share one width.
+        // Include all canonical entity slots, including those above MAX_EDICTS.
+        state.setGlobal("MAX_EDICT_BITS", value: .number(Double(SourceEntityConstants.numEntEntryBits)))
         let identity = LuaNativeFunctionBox({ [weak registry] args in
             guard let value = args.first, let id = registry?.canonicalIdentity(for: value) else {
                 return [.nilValue]
@@ -51,6 +54,22 @@ extension GMLuaRuntime {
     private static let scriptedEntityDTSource = #"""
     return function(identity, sphere, bounds)
     local meta = FindMetaTable("Entity")
+    -- Property toggles must survive replication and entity index reuse.
+    -- Store booleans using the canonical NWInt transport, like DT Bool.
+    function meta:GetNWBool(name, fallback)
+        return self:GetNWInt(name, fallback and 1 or 0) ~= 0
+    end
+    if SERVER then
+        function meta:SetNWBool(name, value)
+            self:SetNWInt(name, value and 1 or 0)
+        end
+    end
+    if not meta.OBBCenter then
+        function meta:OBBCenter() return (self:OBBMins() + self:OBBMaxs()) * 0.5 end
+    end
+    if not meta.IsOnFire then
+        function meta:IsOnFire() return self:GetNWBool("IsOnFire") end
+    end
     local weaponNetworkVar = meta.NetworkVar
     local function key(t, index)
         assert(isnumber(index) and index >= 0 and index <= 31 and index == math.floor(index), "invalid DT slot")

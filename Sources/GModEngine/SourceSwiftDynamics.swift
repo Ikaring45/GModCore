@@ -200,7 +200,7 @@ final class SourceSwiftDynamics {
         var ids = Set<ID>()
         for i in rigs.indices where !rigs[i].isEmpty {
             let input = rigs[i].controls
-            if rigs[i].car?.body.isSleeping == true,
+            if rigs[i].car?.body.isMotionEnabled == true, rigs[i].car?.body.isSleeping == true,
                input.0 != 0 || input.1 != 0 || input.2 != 0 || input.3 ||
                     rigs[i].driver.requested || rigs[i].driver.duration > 0 || simulatedBrushes != brushFrame {
                 rigs[i].car?.body.isSleeping = false

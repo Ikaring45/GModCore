@@ -107,9 +107,18 @@ public struct SourceStudioEye: Equatable, Sendable {
     }
 }
 
+/// Teeth uses the geometric normal for mouth occlusion, even with a
+/// tangent-space normal map. Authored forward vectors are in Source space.
+public struct SourceStudioTeeth: Equatable, Sendable {
+    public let forward: SourceVector3
+    public let usesModelForward: Bool
+    public let illumination, exponent: Float
+}
+
 /// Constant and texture inputs for the DX9 generic and skin shader branches.
 public struct SourceStudioEffects: Sendable, Equatable {
     public let eye: SourceStudioEye?
+    public let teeth: SourceStudioTeeth?
     public let alphaTest: Float?
     public let opacity: Float
     public let additive, unlit, noShadow, baseAlphaEnvironment, invertPhongMask: Bool
@@ -157,6 +166,14 @@ public struct SourceStudioEffects: Sendable, Equatable {
             return SourceVector3(f[0],f[1],f[2]) / (token.contains("{") ? 255 : 1)
         }
         eye = document.flatMap(SourceStudioEye.init)
+        switch shader.lowercased() {
+        case "teeth", "teeth_dx9":
+            teeth = .init(forward: vector("$forward", .init(1,0,0)),
+                          usesModelForward: flags["$forward"] == nil,
+                          illumination: number("$illumfactor", 1),
+                          exponent: max(0, number("$phongexponent", 100)))
+        default: teeth = nil
+        }
         let one = SourceVector3(1,1,1)
         let threshold = number("$alphatestreference")
         alphaTest = flag("$alphatest") ? (threshold > 0 ? min(1,threshold) : 0.5) : nil

@@ -345,6 +345,7 @@ struct GModGamePointerSample: Sendable, Equatable {
     let y: Double
     let phase: GMLuaPointerPhase
     let timestamp: TimeInterval
+    var button: GMLuaPointerButton = .primary
 }
 
 struct GModGamePointerLocation: Sendable, Equatable {

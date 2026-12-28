@@ -1480,6 +1480,9 @@ public final class GModPlayableSession {
                     staticCollisionScene: loadedStaticWorldPhysicsScene,
                     useNativeIVP: true
                 )
+            sourceAdapter.connectStudioPhysics(loadedPhysicsEnvironment)
+            serverDynamicTraceSource.studioPhysics = loadedPhysicsEnvironment
+            clientDynamicTraceSource.studioPhysics = loadedPhysicsEnvironment
             if loadedPhysicsEnvironment.supportsStudioPhysics {
                 var installed: [String:SourceSurfacePhysicsProperties] = [:]
                 if loadedSurfacePropertiesAttestation == nil,
@@ -1608,7 +1611,15 @@ public final class GModPlayableSession {
                 runtime: server,
                 fileSystem: serverFiles
             ).start(targetGamemodeNamed: trimmedGamemode)
-            if trimmedGamemode == "sandbox" { try server.installSandboxActors(host:sourceAdapter) }
+            if trimmedGamemode == "sandbox" {
+                let map = configuration.map
+                try server.installSandboxActors(host:sourceAdapter,navigation:{
+                    if let data = try? serverFiles.readFile(at:"maps/\(map.rawValue).nav",maximumBytes:32*1024*1024) {
+                        return data
+                    }
+                    return try? GModGameAssets.data(for:map,kind:.nav)
+                },bspBytes:bspData.count)
+            }
             try server.installScriptedEntityDataTables(
                 serverHost: sourceAdapter, materialNames: loadedPhysicsMaterialCatalog?.nameTable ?? mountedPropMaterials
             )
@@ -1710,7 +1721,11 @@ public final class GModPlayableSession {
                     server: server, client: client, host: sourceAdapter, files: clientFiles,
                     mapName: configuration.map.rawValue, playerIndex: configuration.playerEntityIndex,
                     welds: loadedServerWeldConstraintBridge, ropes: loadedServerRopeConstraintBridge,
-                    pairs: loadedServerNoCollideConstraintBridge)
+                    pairs: loadedServerNoCollideConstraintBridge, physics: loadedPhysicsEnvironment,
+                    studioResolver: { kind, path in
+                        guard let loadedStudioModelRepository else { throw SourceStudioRig.Failure.missing(path) }
+                        return try loadedStudioModelRepository.dynamicsModel(kind, modelPath: path)
+                    })
             }
             try paint.install(in: client)
             let surfaceNames = loadedPhysicsMaterialCatalog?.nameTable ?? mountedPropMaterials
@@ -2107,13 +2122,14 @@ public final class GModPlayableSession {
     private var examinedRigs = Set<SourceCanonicalEntityIdentity>()
     private var occupiedVehicle: SourceCanonicalEntityIdentity?
     private var vehicleUseHeld = false
+    private var lastMovementLoadRevision: UInt64 = 0
     public private(set) var sandboxRigWarnings = [String]()
 
     /// Bind each Studio rig to a full entity handle. An undo or handle
     /// reuse must never remove another spawn of the same model.
     private func synchronizeSandboxRigs() throws {
         let all = sourceAdapter.canonicalEntitySnapshots
-        let live = all.filter { $0.kind == .propPhysics && ($0.lifecycle == .active || $0.lifecycle == .spawned) &&
+        let live = all.filter { $0.kind == .propPhysics && !$0.isNotSolid && ($0.lifecycle == .active || $0.lifecycle == .spawned) &&
             ($0.className == "prop_ragdoll" || $0.className.hasPrefix("prop_vehicle_")) }
         guard !live.isEmpty || !actorRigs.isEmpty || occupiedVehicle != nil || !examinedRigs.isEmpty else { return }
         let ids = Set(live.map(\.identity))
@@ -2130,6 +2146,13 @@ public final class GModPlayableSession {
             guard kind == .ragdoll || path == "models/vehicle.mdl" || path == "models/buggy.mdl",
                   actorRigs[ent.identity] == nil, examinedRigs.insert(ent.identity).inserted else { continue }
             do {
+                // A save can already have installed every solid in world space.
+                // Running the spawn offset again would move the pelvis by the bind pose.
+                if physicsEnvironment.hasRestoredStudioActor(ent.identity, kind: kind) {
+                    actorRigs[ent.identity] = kind
+                    if studioReflections == nil { studioReflections = .init(map:bsp,pak:mapPakFileSystem) }
+                    continue
+                }
                 let model = try studioModelRepository.dynamicsModel(kind,modelPath:path)
                 var pose = ent.transform
                 if kind == .ragdoll {
@@ -2143,7 +2166,7 @@ public final class GModPlayableSession {
                 _ = try sourceAdapter.updateCanonicalEntity(ent.identity) {
                     $0.moveType = .none
                     $0.isNoDraw = true
-                    $0.isNotSolid = true
+                    $0.isNotSolid = false
                 }
                 actorRigs[ent.identity] = kind
                 if studioReflections == nil { studioReflections = .init(map:bsp,pak:mapPakFileSystem) }
@@ -2354,6 +2377,7 @@ public final class GModPlayableSession {
         weaponPickupContactCandidates:
             [SourceCanonicalEntityIdentity] = [],
         weaponPickupUseTarget: SourceCanonicalEntityIdentity? = nil,
+        acknowledgedLoadRevision: UInt64? = nil,
         maximumDeliveries: Int = 10_000
     ) throws -> GModPlayableFixedTickReport {
         try ensureOpen()
@@ -2370,6 +2394,8 @@ public final class GModPlayableSession {
         try useSandboxVehicle(movementInput,player:playerSnapshot)
         let movementInput = try routedInput(movementInput, speed: playerMovement.maximumSpeed(for: movementInput.buttons))
         let stateBeforeMovement = Self.playerWalkState(from: playerSnapshot)
+        let loadRevision = sourceAdapter.sandboxLoadRevision
+        let restoringView = (acknowledgedLoadRevision ?? lastMovementLoadRevision) != loadRevision
         let maximumSpeed = playerMovement.maximumSpeed(for: movementInput.buttons)
         let axisScale: Float
         if !movementInput.normalizedAxes {
@@ -2384,7 +2410,8 @@ public final class GModPlayableSession {
         var command = SourceUserCommand(
             commandNumber: commandNumber,
             tickCount: commandNumber,
-            viewAngles: movementInput.viewAngles ?? stateBeforeMovement.viewAngles,
+            viewAngles: restoringView ? stateBeforeMovement.viewAngles :
+                (movementInput.viewAngles ?? stateBeforeMovement.viewAngles),
             forwardMove: movementInput.forwardMove * axisScale,
             sideMove: movementInput.sideMove * axisScale,
             upMove: movementInput.upMove,
@@ -2533,6 +2560,7 @@ public final class GModPlayableSession {
         serverRuntime.engineRegistry?.setSessionTick(Int(sourceAdapter.serverGlobals.tickCount))
         clientRuntime.synchronizeClientToolgun(for: playerIdentity)
         let clientReport = try sourceAdapter.runClientFixedTick()
+        lastMovementLoadRevision = loadRevision
         if case let .advanced(tick) = movement {
             updatePlayerFootsteps(state: tick.state, surface: tick.groundSurface)
         }
@@ -2710,13 +2738,16 @@ public final class GModPlayableSession {
         }
     }
 
+    private var activePointerButton: GMLuaPointerButton?
+
     /// Routes one value-only host pointer sample through the live CLIENT VGUI
     /// hit-test and original Lua callbacks.
     public func dispatchClientVGUIPointerEvent(
         x: Double,
         y: Double,
         phase: GMLuaPointerPhase,
-        timestamp: TimeInterval
+        timestamp: TimeInterval,
+        button: GMLuaPointerButton = .primary
     ) throws -> GMLuaPointerDispatchResult {
         try ensureOpen()
         guard let input = clientRuntime.input else {
@@ -2726,25 +2757,19 @@ public final class GModPlayableSession {
             )
         }
         input.updateCursorPosition(x: x, y: y)
-        let releasesLeftMouse: Bool
-        switch phase {
-        case .began:
-            input.updateMouseButton(GMLuaInput.leftMouseButton, isDown: true)
-            releasesLeftMouse = false
-        case .ended, .cancelled:
-            releasesLeftMouse = true
-        case .moved, .scroll:
-            releasesLeftMouse = false
+        let active = phase == .began ? button : (activePointerButton ?? button)
+        if phase == .began {
+            if let old = activePointerButton, old != active {
+                input.updateMouseButton(old.rawValue, isDown: false)
+            }
+            activePointerButton = active
+            input.updateMouseButton(active.rawValue, isDown: true)
         }
+        var succeeded = false
         defer {
-            if releasesLeftMouse {
-                // This release must survive a throwing Lua callback; otherwise
-                // input.IsMouseDown can remain stuck across a retired pointer
-                // epoch even though VGUI capture has already been cleared.
-                input.updateMouseButton(
-                    GMLuaInput.leftMouseButton,
-                    isDown: false
-                )
+            if phase == .ended || phase == .cancelled || (phase == .began && !succeeded) {
+                activePointerButton = nil
+                input.updateMouseButton(active.rawValue, isDown: false)
             }
         }
         let registry = try clientVGUIRegistry()
@@ -2754,14 +2779,21 @@ public final class GModPlayableSession {
                 "screen metrics"
             )
         }
-        return try registry.dispatchPointerEvent(
+        let result = try registry.dispatchPointerEvent(
             x: x,
             y: y,
             phase: phase,
             timestamp: timestamp,
             viewportWidth: viewport.width,
-            viewportHeight: viewport.height
+            viewportHeight: viewport.height,
+            button: active,
+            beforePress: { [clientRuntime] panel, button in
+                try clientRuntime.dispatchHostHook(named: "VGUIMousePressed",
+                    arguments: [panel, .number(Double(button.rawValue))])
+            }
         )
+        succeeded = true
+        return result
     }
 
     /// Inserts UTF-8 text into the currently focused CLIENT TextEntry. A nil

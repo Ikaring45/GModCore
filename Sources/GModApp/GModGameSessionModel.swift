@@ -445,6 +445,7 @@ final class GModGameSessionModel: ObservableObject {
     private var playerViewOffset = SourceVector3(0, 0, 64)
     @Published private(set) var movementStatus = "Movement idle"
     @Published private(set) var viewAngles = SourceQAngle.zero
+    private var acknowledgedLoadRevision: UInt64 = 0
     @Published private(set) var worldHorizontalFieldOfViewDegrees =
         GModPlayableWorldFieldOfView.defaultHorizontalDegrees
     @Published private(set) var worldScene: GModMetalWorldScene?
@@ -817,6 +818,7 @@ final class GModGameSessionModel: ObservableObject {
                 playerOrigin = snapshot.playerWalkState.origin
                 playerViewOffset = snapshot.playerWalkState.viewOffset
                 movementStatus = "Movement ready"
+                acknowledgedLoadRevision = 0
                 viewAngles = snapshot.playerWalkState.viewAngles
                 touchLookFrameState.reset(
                     to: snapshot.playerWalkState.viewAngles
@@ -1776,7 +1778,8 @@ final class GModGameSessionModel: ObservableObject {
         viewWidth: Double,
         viewHeight: Double,
         phase: GMLuaPointerPhase,
-        timestamp: TimeInterval
+        timestamp: TimeInterval,
+        button: GMLuaPointerButton = .primary
     ) {
         guard isReady, !isInputSuspended, !inputSuspensionInFlight,
               !isHostPopupPresented || phase == .cancelled,
@@ -1806,7 +1809,8 @@ final class GModGameSessionModel: ObservableObject {
                 x: mapped.x,
                 y: mapped.y,
                 phase: phase,
-                timestamp: timestamp
+                timestamp: timestamp,
+                button: button
             )
         ) { [weak self] sample in
             await self?.consumePointer(sample)
@@ -1842,6 +1846,7 @@ final class GModGameSessionModel: ObservableObject {
                 viewport: batch.viewport,
                 movementInput: movement,
                 cameraMouseDelta: delta,
+                acknowledgedLoadRevision: acknowledgedLoadRevision,
                 expectedGeneration: activeToken.generation.lane,
                 expectedInputEpoch: activeToken.inputEpoch
             )
@@ -1858,6 +1863,12 @@ final class GModGameSessionModel: ObservableObject {
             lastDeliveredMessages = report.deliveredMessages
             playerOrigin = report.playerWalkState.origin
             playerViewOffset = report.playerWalkState.viewOffset
+            if report.sandboxLoadRevision != acknowledgedLoadRevision {
+                acknowledgedLoadRevision = report.sandboxLoadRevision
+                viewAngles = report.playerWalkState.viewAngles
+                touchLookFrameState.reset(to: viewAngles)
+                publishMovementInput()
+            }
             worldHorizontalFieldOfViewDegrees =
                 report.worldHorizontalFieldOfViewDegrees
             if let tick = report.fixedTicks.last {
@@ -2666,7 +2677,8 @@ final class GModGameSessionModel: ObservableObject {
                 phase: sample.phase,
                 timestamp: sample.timestamp,
                 expectedGeneration: sample.generation.lane,
-                expectedPointerEpoch: sample.pointerEpoch
+                expectedPointerEpoch: sample.pointerEpoch,
+                button: sample.button
             )
             guard isReady, !isInputSuspended,
                   isClientMenuOpen, !isClientMenuTransitioning,

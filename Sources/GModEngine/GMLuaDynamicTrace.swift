@@ -87,13 +87,29 @@ public struct GMLuaDynamicHullCollision: Equatable, Sendable {
     public let physicsShape: SourcePhysicsShapeSnapshot
     public let contents: SourceContents
     public let surface: SourceTraceSurface
+    public let physicsBone: Int16
+
+    // For decoded Studio solids the bounds were built directly from the
+    // same immutable shape. Only the pose and the material can change.
+    init?(segment: SourceIVPRigState.Segment, ordinal: Int) {
+        let body = segment.body
+        guard body.isCollisionEnabled, body.creation.shape.topology == .convexParts,
+              let bounds = segment.localBounds, let bone = Int16(exactly: ordinal) else { return nil }
+        transform = body.transform
+        physicsShape = body.creation.shape
+        collisionProperty = bounds
+        contents = [.solid, .moveable]
+        surface = SourceTraceSurface(surfaceProperties: Int16(clamping: body.materialIndex))
+        physicsBone = bone
+    }
 
     public init(
         transform: SourceEntityTransform,
         collisionProperty: SourceCollisionProperty,
         physicsShape: SourcePhysicsShapeSnapshot,
         contents: SourceContents,
-        surface: SourceTraceSurface
+        surface: SourceTraceSurface,
+        physicsBone: Int16 = 0
     ) throws {
         guard physicsShape.topology == .convexParts else {
             throw GMLuaDynamicTraceGeometryError
@@ -118,6 +134,7 @@ public struct GMLuaDynamicHullCollision: Equatable, Sendable {
         self.physicsShape = physicsShape
         self.contents = contents
         self.surface = surface
+        self.physicsBone = physicsBone
     }
 }
 
@@ -129,19 +146,22 @@ public struct GMLuaDynamicTraceCandidate: Equatable, Sendable {
     public let collisionGroup: Int32
     public let studioHitboxes: [GMLuaDynamicStudioHitbox]
     public let hullCollision: GMLuaDynamicHullCollision?
+    public let studioHulls: [GMLuaDynamicHullCollision]
 
     public init(
         identity: SourceCanonicalEntityIdentity,
         className: String,
         collisionGroup: Int32,
         studioHitboxes: [GMLuaDynamicStudioHitbox] = [],
-        hullCollision: GMLuaDynamicHullCollision? = nil
+        hullCollision: GMLuaDynamicHullCollision? = nil,
+        studioHulls: [GMLuaDynamicHullCollision] = []
     ) {
         self.identity = identity
         self.className = className
         self.collisionGroup = collisionGroup
         self.studioHitboxes = studioHitboxes
         self.hullCollision = hullCollision
+        self.studioHulls = studioHulls
     }
 
     /// Resolves the parsed MDL's compiled default pose. Animated entities must
@@ -289,6 +309,19 @@ public enum GMLuaDynamicTraceEngine {
         candidate: GMLuaDynamicTraceCandidate,
         tolerance: Float = SourceCollisionConstants.distanceEpsilon
     ) throws -> SourceGameTrace {
+        // A ragdoll has one filter callback and multiple independent moving
+        // solids. Preserve the ordinal even when a nearer solid is disabled.
+        if !candidate.studioHulls.isEmpty {
+            var result = SourceGameTrace(ray: request.ray)
+            for hull in candidate.studioHulls {
+                var hit = try traceHull(request, candidate: candidate, tolerance: tolerance, supplied: hull)
+                if hit.didHit {
+                    hit.physicsBone = hull.physicsBone
+                    merge(hit, into: &result)
+                }
+            }
+            return result
+        }
         switch request.kind {
         case .line:
             if candidate.hullCollision != nil && !candidate.studioHitboxes.contains(where: {
@@ -352,10 +385,11 @@ public enum GMLuaDynamicTraceEngine {
     private static func traceHull(
         _ request: GMLuaTraceRequest,
         candidate: GMLuaDynamicTraceCandidate,
-        tolerance: Float
+        tolerance: Float,
+        supplied: GMLuaDynamicHullCollision? = nil
     ) throws -> SourceGameTrace {
         var result = SourceGameTrace(ray: request.ray)
-        guard let hull = candidate.hullCollision,
+        guard let hull = supplied ?? candidate.hullCollision,
               !hull.contents.intersection(request.mask).isEmpty else {
             return result
         }

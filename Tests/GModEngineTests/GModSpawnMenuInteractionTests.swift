@@ -26,6 +26,73 @@ final class GModSpawnMenuInteractionTests: XCTestCase {
         for _ in 0..<4 { _ = try session.renderClientVGUIFrame() }
     }
 
+    func testContextSecondaryPressUsesWorldRayAndReleasesOnCancellation() throws {
+        let game = try GModPlayableSession(configuration: .init(map: .construct), logger: { _, _ in })
+        defer { _ = try? game.close() }
+        _ = try game.updateViewport(width: 1024, height: 768)
+        try game.setContextMenuOpen(true)
+        _ = try game.renderClientVGUIFrame()
+        try game.clientRuntime.execute("""
+            hook.Add("VGUIMousePressed", "ProbeContext", function(panel, code)
+                assert(panel == vgui.GetHoveredPanel() and code == MOUSE_RIGHT)
+                assert(input.IsButtonDown(MOUSE_RIGHT) and not input.IsMouseDown(MOUSE_LEFT))
+                sawVGUI = true
+            end)
+            hook.Add("GUIMousePressed", "ProbeContext", function(code, ray)
+                assert(code == MOUSE_RIGHT and sawVGUI)
+                assert((ray - gui.ScreenToVector(417, 365)):Length() < 0.00001)
+                sawRay = true
+            end)
+            hook.Add("GUIMouseReleased", "ProbeContext", function(code)
+                releasedSecondary = code == MOUSE_RIGHT
+            end)
+            """, sourceName: "=(context mouse probes)")
+        let down = try game.dispatchClientVGUIPointerEvent(
+            x: 417, y: 365, phase: .began, timestamp: 1, button: .secondary)
+        XCTAssertTrue(down.worldClicker)
+        _ = try game.dispatchClientVGUIPointerEvent(x: 418, y: 365, phase: .cancelled, timestamp: 2)
+        try game.clientRuntime.execute("""
+            assert(sawRay and releasedSecondary)
+            assert(not input.IsMouseDown(MOUSE_RIGHT) and not input.IsMouseDown(MOUSE_LEFT))
+            """, sourceName: "=(context cancellation)")
+    }
+
+    func testMountedContextPropertyGravityRoundTrip() throws {
+        guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
+            throw XCTSkip("Requires the mounted playable ZIP")
+        }
+        let game = try GModPlayableSession(configuration: .init(map: .flatgrass,
+            contentPackURL: URL(fileURLWithPath: path)), logger: { _, _ in })
+        defer { _ = try? game.close() }
+        _ = try game.updateViewport(width: 1024, height: 768)
+        func step() throws {
+            _ = try game.runFixedTick(movementInput: .init(viewAngles: .init(pitch: 25, yaw: 0), buttons: []))
+        }
+        try step()
+        try game.clientRuntime.execute("""
+            RunConsoleCommand("gm_spawn", "models/props_junk/wood_crate001a.mdl", "0", "")
+            properties.List.gravity.OnCreate = function(self, menu, option)
+                gravityOption = option
+            end
+            """, sourceName: "=(context prop)")
+        for _ in 0..<4 { try step() }
+        try game.setContextMenuOpen(true)
+        _ = try game.renderClientVGUIFrame()
+        _ = try game.dispatchClientVGUIPointerEvent(x: 512, y: 384, phase: .began, timestamp: 1, button: .secondary)
+        _ = try game.dispatchClientVGUIPointerEvent(x: 512, y: 384, phase: .ended, timestamp: 2)
+        _ = try game.renderClientVGUIFrame()
+        try game.clientRuntime.execute("""
+            assert(IsValid(gravityOption))
+            gravityOption:DoClick()
+            """, sourceName: "=(stock Derma gravity action)")
+        for _ in 0..<4 { try step() }
+        for runtime in [game.serverRuntime, game.clientRuntime] {
+            try runtime.execute("""
+                assert(ents.FindByClass("prop_physics")[1]:GetNWBool("gravity_disabled"))
+                """, sourceName: "=(replicated gravity property)")
+        }
+    }
+
     func testContextScreenRayUsesLiveViewAndUnitDirections() throws {
         let session = try GModPlayableSession(
             configuration: GModPlayableSessionConfiguration(map: .construct), logger: { _, _ in })

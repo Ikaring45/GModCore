@@ -7,6 +7,7 @@ import GModEngine
 final class GModCanonicalDynamicTraceSource:
     GMLuaDynamicTraceCandidateProvider, @unchecked Sendable
 {
+    weak var studioPhysics: SourceDeterministicPhysicsEnvironment?
     private let lock = NSLock()
     private let studioRepository: GModStudioModelRepository?
     private let propPhysicsResolver: GModAttestedPropPhysicsAssetResolver?
@@ -53,6 +54,15 @@ final class GModCanonicalDynamicTraceSource:
         var candidates: [GMLuaDynamicTraceCandidate] = []
         candidates.reserveCapacity(entities.count)
         for entity in entities {
+            if entity.kind == .propPhysics,
+               entity.className == "prop_ragdoll" || entity.className.hasPrefix("prop_vehicle_"),
+               let hulls = studioPhysics?.studioTraceHulls(for: entity.identity) {
+                if !hulls.isEmpty, !request.mask.intersection([.solid, .moveable]).isEmpty {
+                    candidates.append(.init(identity: entity.identity, className: entity.className,
+                        collisionGroup: entity.collisionGroup, studioHitboxes: [], studioHulls: hulls))
+                }
+                continue
+            }
             guard let ref = entity.model else { continue }
             var hitboxes: [GMLuaDynamicStudioHitbox] = []
             if request.kind == .line, entity.kind == .propPhysics || entity.kind == .weapon,

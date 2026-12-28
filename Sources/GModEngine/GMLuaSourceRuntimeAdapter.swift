@@ -468,6 +468,20 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
         }
     }
 
+    // Session-lane token. The app acknowledges it after resetting its
+    // absolute touch-look angles. A failed load must never advance it.
+    public internal(set) var sandboxLoadRevision: UInt64 = 0
+
+    private weak var studioPhysics: SourceDeterministicPhysicsEnvironment?
+
+    public func connectStudioPhysics(_ physics: SourceDeterministicPhysicsEnvironment) {
+        studioPhysics = physics
+    }
+
+    func studioPhysicsObjectCount(for owner: SourceCanonicalEntityIdentity) -> Int {
+        studioPhysics?.studioBodyCount(for: owner) ?? 0
+    }
+
     public func primaryCanonicalPhysicsObject(
         for entity: SourceCanonicalEntityIdentity
     ) -> SourceCanonicalPhysicsObjectSnapshot? {
@@ -475,6 +489,10 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
             mutationLock.lock()
             defer { mutationLock.unlock() }
             guard !isClosedStorage, !serverRuntime.isClosed else { return nil }
+            if studioPhysicsObjectCount(for: entity) > 0,
+               let id = try? SourcePhysicsBodyID(entityIdentity: entity, solidIndex: 0) {
+                return canonicalPhysicsObjectLocked(for: id)
+            }
             let bodyID = canonicalPhysicsBodyDefinitions.keys
                 .filter { $0.entityIdentity == entity }
                 .min { $0.solidIndex < $1.solidIndex }
@@ -498,6 +516,13 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
         _ command: SourcePhysicsBodyMutationCommand
     ) throws {
         try withMutationBoundary {
+            if let studioPhysics, studioPhysics.studioBodyCount(for: command.bodyID.entityIdentity) > 0 {
+                guard canonicalPhysicsObjectLocked(for: command.bodyID) != nil else {
+                    throw GMLuaSourceRuntimeAdapterError.canonicalPhysicsBodyMissing(command.bodyID)
+                }
+                try studioPhysics.mutateStudioPhysicsObject(command)
+                return
+            }
             let creation = try pendingPhysicsCreationLocked(command.bodyID)
             var queued: [SourceCanonicalQueuedPhysicsBodyCommand] = []
             if let creation { queued.append(.create(creation)) }
@@ -529,6 +554,7 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
               ),
               entity.kind == .propPhysics,
               !(entity.moveType == .none && entity.isNotSolid),
+              studioPhysicsObjectCount(for: bodyID.entityIdentity) == 0,
               entity.lifecycle == .spawned || entity.lifecycle == .active
         else {
             throw GMLuaSourceRuntimeAdapterError
@@ -571,6 +597,9 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
                 )
                 guard let entity = canonicalEntities.snapshot(for: identity),
                       entity.kind == .propPhysics else { continue }
+                // The rig already participates in the same solver with its
+                // decoded bodies. Do not also create the spawn-time proxy.
+                if studioPhysicsObjectCount(for: identity) > 0 { continue }
                 let definitionEntry = canonicalPhysicsBodyDefinitions
                     .filter { $0.key.entityIdentity == identity }
                     .min { $0.key.solidIndex < $1.key.solidIndex }
@@ -2468,6 +2497,11 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
     private func canonicalPhysicsObjectLocked(
         for bodyID: SourcePhysicsBodyID
     ) -> SourceCanonicalPhysicsObjectSnapshot? {
+        if let studioPhysics, studioPhysics.studioBodyCount(for: bodyID.entityIdentity) > 0 {
+            guard let owner = canonicalEntities.snapshot(for: bodyID.entityIdentity), !owner.isNotSolid,
+                  owner.lifecycle == .spawned || owner.lifecycle == .active else { return nil }
+            return studioPhysics.studioPhysicsObject(bodyID)
+        }
         guard let definition = canonicalPhysicsBodyDefinitions[bodyID],
               let entity = canonicalEntities.snapshot(
                   for: bodyID.entityIdentity

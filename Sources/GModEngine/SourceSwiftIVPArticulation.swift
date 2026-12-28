@@ -15,8 +15,8 @@ extension SourceSwiftDynamics {
         init(_ body: Body) {
             frame = Q(body.transform.angles)
             let i = body.massProperties.principalInertia
-            invI = V(1/i.x,1/i.y,1/i.z)
-            invMass = 1/body.massProperties.massKilograms
+            invI = body.isDynamic ? V(1/i.x,1/i.y,1/i.z) : .zero
+            invMass = body.isDynamic ? 1/body.massProperties.massKilograms : 0
             center = body.worldMassCenter * inch
             velocity = body.linearVelocity * inch
             spin = frame.rotate(body.angularVelocity) * (Float.pi / 180)
@@ -183,6 +183,7 @@ extension SourceSwiftDynamics {
         guard !rig.links.isEmpty else { return }
         let parts = try rig.figure.map { part -> Body in
             guard var b = bodies[part.body.bodyID] else { throw Failure.constraint }
+            guard b.isDynamic else { return b }
             b.isSleeping = false
             if let phase = b.ivpPhase, phase.sampled == b.transform {
                 b.transform.angles = phase.orientation.sourceAngles
@@ -192,10 +193,16 @@ extension SourceSwiftDynamics {
             return b
         }
         var bones = parts.map(Bone.init)
-        var joints = try rig.links.enumerated().map { n, link -> Joint in
+        var references = rig.motorReference
+        if references.count != rig.links.count { references = Array(repeating: .zero, count: rig.links.count) }
+        var activeLinks: [Int] = []
+        var joints = try rig.links.enumerated().compactMap { n, link -> Joint? in
             let i = link.parent.solidIndex, j = link.child.solidIndex
             guard parts.indices.contains(i), parts.indices.contains(j), i != j,
                   parts[i].bodyID == link.parent, parts[j].bodyID == link.child else { throw Failure.constraint }
+            // Two frozen links have a singular response matrix.
+            guard parts[i].isDynamic || parts[j].isDynamic else { return nil }
+            activeLinks.append(n)
             let r = rig.motorReference.indices.contains(n) ? rig.motorReference[n] : nil
             return try Joint(link,i,j,parts,bones,r,dt:dt)
         }
@@ -210,8 +217,11 @@ extension SourceSwiftDynamics {
                 bones[j] = b
             }
         }
-        rigs[slot].motorReference = joints.map { V($0.limits[0].reference,$0.limits[1].reference,$0.limits[2].reference) }
-        for i in parts.indices {
+        for (index, joint) in zip(activeLinks, joints) {
+            references[index] = V(joint.limits[0].reference,joint.limits[1].reference,joint.limits[2].reference)
+        }
+        rigs[slot].motorReference = references
+        for i in parts.indices where parts[i].isDynamic {
             var body = parts[i]
             body.linearVelocity = bones[i].velocity / Self.inch
             body.angularVelocity = bones[i].frame.inverse.rotate(bones[i].spin) * (180 / Float.pi)
@@ -239,9 +249,15 @@ extension SourceSwiftDynamics {
             let d = b.transform.transformPointFromLocal(V(l.spec.childAnchor))
                   - a.transform.transformPointFromLocal(V(l.spec.parentAnchor))
             if d.lengthSquared < 1e-4 { continue }
-            let ratio = b.massProperties.massKilograms / (a.massProperties.massKilograms + b.massProperties.massKilograms)
-            a.transform.origin += d * ratio
-            b.transform.origin -= d * (1 - ratio)
+            if a.isDynamic && b.isDynamic {
+                let ratio = b.massProperties.massKilograms / (a.massProperties.massKilograms + b.massProperties.massKilograms)
+                a.transform.origin += d * ratio
+                b.transform.origin -= d * (1 - ratio)
+            } else if a.isDynamic {
+                a.transform.origin += d
+            } else if b.isDynamic {
+                b.transform.origin -= d
+            }
             bodies[l.parent] = a
             bodies[l.child] = b
         }
@@ -318,6 +334,7 @@ extension SourceSwiftDynamics {
         for link in rig.links where detached.contains(link.parent) {
             guard var child = bodies[link.parent], let parent = bodies[link.child] else { throw Failure.constraint }
             let target = parent.transform.transformPointFromLocal(V(link.spec.childAnchor))
+            guard child.isDynamic else { continue }
             child.transform.origin = target
             child.linearVelocity = motion(parent).velocity(at: target)
             child.angularVelocity = .zero

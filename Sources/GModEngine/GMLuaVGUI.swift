@@ -314,6 +314,11 @@ public struct GMLuaPanelRenderSnapshot: Equatable, Sendable {
     public let imageName: LuaString?
 }
 
+public enum GMLuaPointerButton: Int, Sendable, Equatable {
+    case primary = 107
+    case secondary = 108
+}
+
 public enum GMLuaPointerPhase: Sendable, Equatable {
     case moved
     case began
@@ -555,6 +560,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
     private var textBridgeAttached = false
     private var hoveredPanelIdentifier: Int?
     private var pressedPanelIdentifier: Int?
+    private var pressedButton: GMLuaPointerButton?
     private var mouseCapturePanelIdentifier: Int?
     private var touchSizingFrameIdentifier: Int?
     private var touchDraggingFrameIdentifier: Int?
@@ -1717,7 +1723,9 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         phase: GMLuaPointerPhase,
         timestamp: TimeInterval,
         viewportWidth: Int,
-        viewportHeight: Int
+        viewportHeight: Int,
+        button: GMLuaPointerButton = .primary,
+        beforePress: ((LuaValue, GMLuaPointerButton) throws -> Void)? = nil
     ) throws -> GMLuaPointerDispatchResult {
         lock.lock()
         if phase == .cancelled {
@@ -1757,7 +1765,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         )
         let ordinaryHitIdentifier = hit?.identifier
         let touchResizeIdentifier: Int?
-        if phase == .began {
+        if phase == .began && button == .primary {
             touchResizeIdentifier = try touchSizableFrameAncestor(
                 from: ordinaryHitIdentifier,
                 x: x,
@@ -1845,13 +1853,17 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         case .began:
             lock.lock()
             pressedPanelIdentifier = hitIdentifier
+            pressedButton = button
             lock.unlock()
+            // Close unrelated Derma menus before the pressed panel creates
+            // a new one. The Lua hook knows which descendants belong to it.
+            try beforePress?(panel(identifier: hitIdentifier) ?? .nilValue, button)
             if let hitIdentifier { focus(identifier: hitIdentifier) }
             if let hitIdentifier,
                try callPanelMethod(
                     identifier: hitIdentifier,
                     name: "OnMousePressed",
-                    arguments: [.number(107)]
+                    arguments: [.number(Double(button.rawValue))]
                ) {
                 callbacks.append("OnMousePressed")
             }
@@ -1861,7 +1873,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
                     pointerX: x,
                     pointerY: y
                 )
-            } else if let hitIdentifier {
+            } else if button == .primary, let hitIdentifier {
                 try trackTouchFrameDragIfActive(identifier: hitIdentifier)
             }
         case .ended:
@@ -1870,6 +1882,8 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             let draggingFrame: Int?
             lock.lock()
             releaseTarget = mouseCapturePanelIdentifier ?? pressedPanelIdentifier
+            let releasedButton = pressedButton ?? button
+            pressedButton = nil
             sizingFrame = touchSizingFrameIdentifier
             draggingFrame = touchDraggingFrameIdentifier
             pressedPanelIdentifier = nil
@@ -1883,7 +1897,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
                    try callPanelMethod(
                         identifier: releaseTarget,
                         name: "OnMouseReleased",
-                        arguments: [.number(107)]
+                        arguments: [.number(Double(releasedButton.rawValue))]
                    ) {
                     callbacks.append("OnMouseReleased")
                 }
@@ -1894,6 +1908,8 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             let draggingFrame: Int?
             lock.lock()
             releaseTarget = mouseCapturePanelIdentifier ?? pressedPanelIdentifier
+            let releasedButton = pressedButton ?? button
+            pressedButton = nil
             sizingFrame = touchSizingFrameIdentifier
             draggingFrame = touchDraggingFrameIdentifier
             pressedPanelIdentifier = nil
@@ -1913,7 +1929,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
                    try callPanelMethod(
                         identifier: releaseTarget,
                         name: "OnMouseReleased",
-                        arguments: [.number(107)]
+                        arguments: [.number(Double(releasedButton.rawValue))]
                    ) {
                     callbacks.append("OnMouseReleased")
                 }

@@ -8830,7 +8830,7 @@ public struct GModMetalView:
             output.lightmapUV = ocular ? sourceVertex.uvTangentXY.zw :
                 float2(padLegacyCoreChord(uniforms.fogCameraEye.xyz,output.worldPosition),0.0f);
             if (ocular) { output.studioTangent = float3(0); output.studioBinormal = float3(0); }
-            output.seamlessWeights = float3(0.0f);
+            output.seamlessWeights = -model.metalZAxis.xyz;
             output.displacementAlpha = ocular ? 1.0f : 0.0f;
             return output;
         }
@@ -8866,7 +8866,7 @@ public struct GModMetalView:
             output.lightmapUV = ocular ? sourceVertex.uvTangentXY.zw :
                 float2(padLegacyCoreChord(uniforms.fogCameraEye.xyz,output.worldPosition),0.0f);
             if (ocular) { output.studioTangent = float3(0); output.studioBinormal = float3(0); }
-            output.seamlessWeights = float3(0.0f);
+            output.seamlessWeights = -cameraToWorld[2].xyz;
             output.displacementAlpha = ocular ? 1.0f : 0.0f;
             return output;
         }
@@ -9981,6 +9981,7 @@ public struct GModMetalView:
             float3 normal;
             float3 tangent, binormal;
             float2 uv, iris;
+            float3 modelForward;
         };
         struct PADStudioCoordinates {
             float4 base0, base1, detail0, detail1;
@@ -10025,6 +10026,7 @@ public struct GModMetalView:
             o.binormal = padStudioUnit(cross(o.normal,o.tangent)) * v.tangent.w;
             o.uv = v.uv;
             o.iris = v.tangent.w > 1.5f ? v.tangent.xy : v.uv;
+            o.modelForward = padStudioTransform(r[0],r[1],r[2],float4(1,0,0,0));
             if (v.tangent.w > 1.5f) { o.tangent = float3(0); o.binormal = float3(0); }
             return o;
         }
@@ -10049,6 +10051,7 @@ public struct GModMetalView:
             output.worldPosition = skin.worldPosition;
             output.lightmapUV.x = padLegacyCoreChord(uniforms.fogCameraEye.xyz,skin.worldPosition);
             output.normal = skin.normal;
+            output.seamlessWeights = skin.modelForward;
             output.studioTangent = skin.tangent;
             output.studioBinormal = skin.binormal;
             output.uv = skin.uv;
@@ -10056,6 +10059,13 @@ public struct GModMetalView:
         }
         // eye_refract_ps2x: the cornea map occupies twice the width of
         // the iris UVs. The blue channel drives the signed parallax offset.
+        inline float padTeethAttenuation(float3 geometricNormal, float3 forward, float factor) {
+            return factor * saturate(dot(geometricNormal,forward));
+        }
+        inline float padTeethExponent(float exponent, float normalAlpha) {
+            return exponent == 0.0f ? mix(1.0f,150.0f,normalAlpha) : exponent;
+        }
+
         inline float2 padEyeParallax(float3 ray, float depth, float strength) {
             float2 shift = ray.xy * (depth * strength) / max(1.0f-ray.z,1.0e-6f);
             return float2(-shift.x, shift.y);
@@ -10103,7 +10113,8 @@ public struct GModMetalView:
             // diffuse modulation. Its output alpha is one on DX9.
             bool twoTexture = params.coordinates.detail1.w > 0.5f;
             float4 detailColor = float4(1);
-            bool eye = params.detailTint.w > 0.5f;
+            bool teeth = params.detailTint.w > 3.5f;
+            bool eye = params.detailTint.w > 0.5f && !teeth;
             if (!eye && params.detailParams.w > 0.5f) {
                 float2 uv = padStudioUV(studio.uv, params.coordinates.detail0, params.coordinates.detail1);
                 detailColor = detailMap.sample(surface,uv * params.detailParams.x);
@@ -10145,6 +10156,24 @@ public struct GModMetalView:
                 projected += perLight[i];
             }
             float3 lightTerm = padStudioLight(n,uniforms,appearance);
+            if (teeth) {
+                // teeth_vs20 and teeth_bump_vs20 use the unperturbed normal
+                // for mouth closure. Bump alpha only drives the exponent if
+                // the material explicitly supplies a zero exponent.
+                float3 forward = params.detailParams.z > 0.5f ? padStudioUnit(studio.modelForward)
+                                                              : params.detailTint.xyz;
+                float mouth = padTeethAttenuation(padStudioUnit(studio.normal),forward,params.detailParams.x);
+                float3 gloss = float3(0);
+                bool bumped = params.phong.z > 0.5f;
+                if (bumped && uniforms.lightDirection.w > 0.5f) {
+                    float3 light = padStudioUnit(uniforms.lightDirection.xyz);
+                    float power = padTeethExponent(params.detailParams.y,mask);
+                    float response = pow(saturate(dot(reflect(-view,n),light)),power);
+                    gloss = uniforms.directLinearRGB.xyz * (response * base.a);
+                }
+                float3 result = mouth * (gloss + diffuse * (lightTerm + projected));
+                return gmodWorldFogOutput(input,uniforms,result,bumped ? 1.0f : base.a);
+            }
             if (eye) {
                 constexpr sampler ocularSampler(coord::normalized,address::clamp_to_edge,filter::linear,mip_filter::linear);
                 // Static and skinned vertices share a projected coordinate.
@@ -10360,6 +10389,7 @@ public struct GModMetalView:
             PADStudioOutput studio;
             studio.worldPosition = input.worldPosition;
             studio.normal = input.normal;
+            studio.modelForward = input.seamlessWeights;
             studio.position = input.position;
             studio.uv = input.uv;
             studio.iris = input.displacementAlpha > 0.5f ? input.lightmapUV : input.uv;

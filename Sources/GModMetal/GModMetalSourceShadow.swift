@@ -129,11 +129,16 @@ extension GModMetalStudioRig {
 
         let coordinates: Coordinates
 
-        // Eye passes replace the two generic detail registers. Keep the
-        // original 288-byte block and fall back to albedo if a map is absent.
-        private static func eyeRegisters(_ e: SourceStudioEye?, cornea: Bool, layer: Bool)
+        // Eyes and Teeth reuse the two generic detail registers, preserving
+        // the original 288-byte block for rigid and skinned surfaces.
+        private static func faceRegisters(_ effects: SourceStudioEffects?, cornea: Bool, layer: Bool)
             -> (SIMD4<Float>, SIMD4<Float>)? {
-            guard let e, e.refractive ? cornea : layer else { return nil }
+            if let teeth = effects?.teeth {
+                let f = teeth.forward
+                return (.init(-f.y,f.z,-f.x,4),
+                        .init(teeth.illumination,teeth.exponent,teeth.usesModelForward ? 1 : 0,0))
+            }
+            guard let e = effects?.eye, e.refractive ? cornea : layer else { return nil }
             let mode: Float = e.refractive ? (layer ? 3 : 2) : 1
             return (.init(e.occlusion,mode),.init(e.parallax,e.bump,e.dilation,e.gloss))
         }
@@ -184,8 +189,8 @@ extension GModMetalStudioRig {
             else { mode = has(.emission) ? 2 : 1 }
             emission = .init(glowTint.x, glowTint.y, glowTint.z, mode)
             let d = e?.detailTint ?? .init(1,1,1)
-            let eyes = Self.eyeRegisters(e?.eye,cornea:has(.normal),layer:has(.detail))
-            detailTint = eyes?.0 ?? .init(d.x,d.y,d.z,0)
+            let face = Self.faceRegisters(e,cornea:has(.normal),layer:has(.detail))
+            detailTint = face?.0 ?? .init(d.x,d.y,d.z,0)
             let v = e?.emissionFresnel ?? .zero
             let bias = v.y == 0 ? 0 : v.x / v.y
             glow = .init(1-bias,bias,max(0,v.z),v.y)
@@ -195,7 +200,7 @@ extension GModMetalStudioRig {
             specular = .init(spec.x,spec.y,spec.z,e?.tintReplacement ?? 0)
             warps = .init(has(.diffuseRamp) ? 1 : 0,has(.specularRamp) ? 1 : 0,e?.envMapFresnel ?? 0,
                           e?.phong == true ? 1 : 0)
-            detailParams = eyes?.1 ?? .init(e?.detailScale ?? 4,Float(e?.detailMode ?? 0),
+            detailParams = face?.1 ?? .init(e?.detailScale ?? 4,Float(e?.detailMode ?? 0),
                                  s?.emissiveBlend?.usesVortProxy == true ? actor?.blend(at:time) ?? 0 : e?.detailFactor ?? 1,
                                  has(.detail) ? 1 : 0)
         }
@@ -218,8 +223,8 @@ extension GModMetalStudioRig {
             let mode: Float = e.emissionTint == nil ? 0 : (e.emissionFresnel != nil ? 3 : (e.emissionMask != nil ? 2 : 1))
             let maskAlpha = e.emissionFromEnvironmentAlpha && m.environmentMask != nil
             emission = .init(c.x,c.y,c.z,maskAlpha ? 4 : mode)
-            let eyes = Self.eyeRegisters(e.eye,cornea:m.bump != nil,layer:e.detail != nil)
-            detailTint = eyes?.0 ?? .init(e.detailTint.x,e.detailTint.y,e.detailTint.z,0)
+            let face = Self.faceRegisters(e,cornea:m.bump != nil,layer:e.detail != nil)
+            detailTint = face?.0 ?? .init(e.detailTint.x,e.detailTint.y,e.detailTint.z,0)
             let v = e.emissionFresnel ?? .zero
             let bias = v.y == 0 ? 0 : v.x / v.y
             glow = .init(1-bias,bias,max(0,v.z),v.y)
@@ -227,7 +232,7 @@ extension GModMetalStudioRig {
             let spec = e.specularTint.x < 0 && m.exponent == nil ? SourceVector3(1,1,1) : e.specularTint
             specular = .init(spec.x,spec.y,spec.z,e.tintReplacement ?? 0)
             warps = .init(e.lightWarp == nil ? 0 : 1,e.phongWarp == nil ? 0 : 1,e.envMapFresnel,e.phong ? 1 : 0)
-            detailParams = eyes?.1 ?? .init(e.detailScale,Float(e.detailMode),e.detailFactor,e.detail == nil ? 0 : 1)
+            detailParams = face?.1 ?? .init(e.detailScale,Float(e.detailMode),e.detailFactor,e.detail == nil ? 0 : 1)
         }
     }
 }

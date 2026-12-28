@@ -146,6 +146,16 @@ struct SourceIVPRigState {
         let part: Part
         let half: V
         var body: Body
+        let localBounds: SourceCollisionProperty?
+
+        init(part: Part, half: V, body: Body) {
+            self.part = part
+            self.half = half
+            self.body = body
+            // Shape vertices are immutable. NPC vision and the context
+            // cursor can query every bone several times in the same tick.
+            localBounds = try? SourceCanonicalPhysicsObjectSnapshot.bounds(of: body.creation.shape)
+        }
     }
     struct Link {
         let parent, child: ID

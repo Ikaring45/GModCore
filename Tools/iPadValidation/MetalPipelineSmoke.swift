@@ -92,6 +92,9 @@ enum MetalPipelineSmoke {
                 pixels[13] = float4(padPupilUV(float2(0.4f,0.5f),0.25f),
                                     padIrisResponse(float3(0,0,1),float3(0,0,1)),
                                     padIrisResponse(float3(0,0,1),float3(0,0,-1)));
+                pixels[14] = float4(padTeethAttenuation(float3(0,0,1),float3(0,0,0.5f),0.75f),
+                                    padTeethAttenuation(float3(0,1,0),float3(0,-1,0),1.0f),
+                                    padTeethExponent(0.0f,0.5f), padTeethExponent(100.0f,0.25f));
             }
             """
             let library = try device.makeLibrary(source: shaderSource + "\n" + probeVertex, options: nil)
@@ -526,7 +529,8 @@ enum MetalPipelineSmoke {
             .init(0.2734375,0.515625,0.03125,1),
             .init(0.53125,0.75,0.25,0.03125), .init(0,0.03125,0.25,1),
             .init(0.4375,0.28125,0.9375,0.25), .init(0.6875,0.5,1.125,0.21875),
-            .init(-0.0625,-0.03125,0.56875,0.5), .init(0.36875,0.5,0.5,0)
+            .init(-0.0625,-0.03125,0.56875,0.5), .init(0.36875,0.5,0.5,0),
+            .init(0.375,0,75.5,100)
         ]
         let kernel = try function(named:"probeWorldMath",in:library)
         let pipeline = try device.makeComputePipelineState(function:kernel)

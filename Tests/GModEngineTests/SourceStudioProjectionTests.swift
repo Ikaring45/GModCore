@@ -3,6 +3,30 @@ import XCTest
 @testable import GModEngine
 
 final class SourceStudioProjectionTests: XCTestCase {
+    func testTeethUsesForwardOcclusionAndOptionalNormalAlphaPower() throws {
+        let defaults = SourceStudioMaterialBindings(try .parse(source: #"Teeth { "$basetexture" "mouth" }"#))
+        let teeth = try XCTUnwrap(defaults.effects().teeth)
+        XCTAssertTrue(teeth.usesModelForward)
+        XCTAssertEqual(teeth.illumination, 1)
+        XCTAssertEqual(teeth.exponent, 100)
+        let material = SourceStudioMaterialBindings(try .parse(source: """
+            Teeth_DX9 {
+                "$forward" "[0 -1 0]"
+                "$illumfactor" "0.65"
+                "$bumpmap" "models/mouth_normal"
+                "$phongexponent" "0"
+            }
+            """))
+        let custom = try XCTUnwrap(material.effects().teeth)
+        XCTAssertFalse(custom.usesModelForward)
+        XCTAssertEqual(custom.forward, SourceVector3(0,-1,0))
+        XCTAssertEqual(custom.illumination, 0.65)
+        XCTAssertEqual(custom.exponent, 0)
+        XCTAssertEqual(material.bump, "models/mouth_normal")
+        XCTAssertNil(material.effects().eye)
+        XCTAssertNil(SourceStudioEffects(shader: "VertexLitGeneric").teeth)
+    }
+
     private func vtf(_ frames: [UInt8], signed: Bool = false) -> Data {
         var data = Data(repeating:0,count:80)
         data.replaceSubrange(0..<4,with:[86,84,70,0])

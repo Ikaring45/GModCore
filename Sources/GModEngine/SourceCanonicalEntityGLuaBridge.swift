@@ -837,9 +837,11 @@ public enum SourceCanonicalEntityGLuaBridge {
         }
         try setMethod("Entity:GetPhysicsObjectCount", on: entityMetatable) { arguments in
             let entity = try requiredSnapshot(arguments.first, function: "Entity:GetPhysicsObjectCount")
-            // Canonical prop_physics currently represents one rigid body,
-            // irrespective of how many convex pieces its collision has.
             let active = entity.lifecycle == .active || entity.lifecycle == .spawned
+            if active, !entity.isNotSolid, let adapter = hostBox.value as? GMLuaSourceRuntimeAdapter {
+                let count = adapter.studioPhysicsObjectCount(for: entity.identity)
+                if count > 0 { return [.number(Double(count))] }
+            }
             let hasBody = entity.kind == .propPhysics && entity.solidType == .vPhysics &&
                 entity.moveType == .vPhysics && active && !entity.isNotSolid
             return [.number(hasBody ? 1 : 0)]

@@ -1261,6 +1261,107 @@ public final class SourceDeterministicPhysicsEnvironment:
         return snapshot
     }
 
+    // Rigs use private solver handles. Only expose their owner's full EHANDLE
+    // and the PHY solid ordinal to game code. A chassis is a single body.
+    private func studioSlot(_ owner: SourceCanonicalEntityIdentity) -> (index: Int, car: Bool, count: Int)? {
+        guard let ivp else { return nil }
+        for (index, rig) in ivp.rigs.enumerated() {
+            if rig.carEntity == owner, rig.car != nil { return (index, true, 1) }
+            if rig.figureEntity == owner, !rig.figure.isEmpty { return (index, false, rig.figure.count) }
+        }
+        return nil
+    }
+
+    func studioBodyCount(for owner: SourceCanonicalEntityIdentity) -> Int {
+        studioSlot(owner)?.count ?? 0
+    }
+
+    private func studioSnapshot(_ body: BodyState, as id: SourcePhysicsBodyID)
+        -> SourceCanonicalPhysicsObjectSnapshot? {
+        try? SourceCanonicalPhysicsObjectSnapshot(body: SourcePhysicsBodySnapshot(
+            bodyID: id,
+            shape: body.creation.shape,
+            massProperties: body.massProperties,
+            transform: body.transform,
+            linearVelocity: body.linearVelocity,
+            angularVelocity: body.angularVelocity,
+            damping: body.damping,
+            motionType: body.motionType,
+            materialIndex: body.materialIndex,
+            isMotionEnabled: body.isMotionEnabled,
+            isGravityEnabled: body.isGravityEnabled,
+            isCollisionEnabled: body.isCollisionEnabled,
+            isSleeping: body.isSleeping,
+            simulationTick: body.simulationTick,
+            isDragEnabled: body.isDragEnabled,
+            buoyancyRatio: body.buoyancyRatio
+        ))
+    }
+
+    func studioPhysicsObject(_ id: SourcePhysicsBodyID) -> SourceCanonicalPhysicsObjectSnapshot? {
+        guard let ivp, let slot = studioSlot(id.entityIdentity),
+              (0..<slot.count).contains(id.solidIndex) else { return nil }
+        let rig = ivp.rigs[slot.index]
+        if slot.car { return rig.car.flatMap { studioSnapshot($0.body, as: id) } }
+        return studioSnapshot(rig.figure[id.solidIndex].body, as: id)
+    }
+
+    /// nil means no rig. An empty list means this rig has no enabled solids
+    /// and must never fall back to a static bind-pose hitbox.
+    public func studioTraceHulls(for owner: SourceCanonicalEntityIdentity) -> [GMLuaDynamicHullCollision]? {
+        guard let ivp, let slot = studioSlot(owner) else { return nil }
+        let rig = ivp.rigs[slot.index]
+        if slot.car, let car = rig.car {
+            return GMLuaDynamicHullCollision(segment: car, ordinal: 0).map { [$0] } ?? []
+        }
+        return rig.figure.enumerated().compactMap { index, segment in
+            GMLuaDynamicHullCollision(segment: segment, ordinal: index)
+        }
+    }
+
+    public func studioPhysicsObjects(for owner: SourceCanonicalEntityIdentity)
+        -> [SourceCanonicalPhysicsObjectSnapshot] {
+        guard let ivp, let slot = studioSlot(owner) else { return [] }
+        let rig = ivp.rigs[slot.index]
+        return (0..<slot.count).compactMap { index in
+            guard let id = try? SourcePhysicsBodyID(entityIdentity: owner, solidIndex: index) else { return nil }
+            if slot.car { return rig.car.flatMap { studioSnapshot($0.body, as: id) } }
+            return studioSnapshot(rig.figure[index].body, as: id)
+        }
+    }
+
+    // Called from the server mutation boundary, before solveArticulation.
+    // Mutate a copy so a rejected command cannot leave a half-updated link.
+    func mutateStudioPhysicsObject(_ command: SourcePhysicsBodyMutationCommand) throws {
+        let id = command.bodyID
+        guard let ivp, let slot = studioSlot(id.entityIdentity),
+              (0..<slot.count).contains(id.solidIndex) else { throw Error.missingBody(id) }
+        var rig = ivp.rigs[slot.index]
+        guard var body = slot.car ? rig.car?.body : rig.figure[id.solidIndex].body else {
+            throw Error.missingBody(id)
+        }
+        try apply(command.mutation, to: &body, physgun: command.isPhysgunMotor)
+        if slot.car {
+            rig.car?.body = body
+            #if !canImport(PADIVP)
+            if case .setMotionEnabled(false) = command.mutation {
+                // Preserve wheel angles and suspension pose while frozen, but
+                // do not reapply the old drive torque when released.
+                rig.driver = .init()
+                rig.controls = (0, 0, 0, false)
+                rig.rpm = 0
+                for i in rig.wheels.indices {
+                    rig.wheels[i].angularSpeed = 0
+                    rig.wheels[i].normalForce = 0
+                }
+            }
+            #endif
+        } else {
+            rig.figure[id.solidIndex].body = body
+        }
+        ivp.rigs[slot.index] = rig
+    }
+
     private func apply(
         _ mutation: SourcePhysicsBodyMutation,
         to body: inout BodyState,

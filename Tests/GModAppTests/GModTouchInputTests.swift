@@ -179,6 +179,22 @@ final class GModTouchInputTests: XCTestCase {
         XCTAssertNil(state.consume(sample(x: 14, y: 18, phase: .moved)))
     }
 
+    func testContextPressDisambiguatesTapHoldDragAndScroll() {
+        var gate = GModContextPress()
+        let down = sample(x: 30, y: 40, phase: .began)
+        gate.begin(down)
+        XCTAssertEqual(gate.resolve(sample(x: 31, y: 40, phase: .ended))?.button, .primary)
+        gate.begin(down)
+        XCTAssertNil(gate.resolve(sample(x: 33, y: 41, phase: .moved)))
+        XCTAssertEqual(gate.resolve(down, held: true)?.button, .secondary)
+        XCTAssertNil(gate.resolve(down, held: true))
+        gate.begin(down)
+        XCTAssertEqual(gate.resolve(sample(x: 45, y: 40, phase: .moved)), down)
+        gate.begin(down)
+        XCTAssertNil(gate.resolve(sample(x: 30, y: 40, phase: .cancelled)))
+        XCTAssertNil(gate.resolve(down, held: true))
+    }
+
     private func sample(
         x: Double,
         y: Double,

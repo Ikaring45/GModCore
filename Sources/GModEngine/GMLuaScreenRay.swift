@@ -7,6 +7,21 @@ extension GMLuaRuntime {
     public func installClientScreenRay(
         provider: @escaping () throws -> (angles: SourceQAngle, horizontalFOV: Float)
     ) throws {
+        // Sandbox forwards its world panel's OnMousePressed to
+        // GUIMousePressed with gui.ScreenToVector. Keep the property trace
+        // on that exact ray, filtering the current local view entity.
+        try execute("""
+            local player = FindMetaTable("Player")
+            if not player.GetViewEntity then
+                function player:GetViewEntity() return self end
+            end
+            if not MainEyePos then
+                function MainEyePos() return LocalPlayer():EyePos() end
+            end
+            if motionsensor and not motionsensor.IsAvailable then
+                function motionsensor.IsAvailable() return false end
+            end
+            """, sourceName: "=(client view and motion sensor capabilities)")
         let state = self.state
         guard case let .table(gui) = state.getGlobal("gui") else {
             throw LuaError.runtime("CLIENT gui table is unavailable")
