@@ -12,7 +12,7 @@ import zipfile
 families = [
     ("lightmappedgeneric|worldvertextransition|lightmappedreflective|worldtwotexture", "worldTexturedLightmappedFragmentMain"),
     ("vertexlitgeneric|skin(_|$)|phong|vertexlit_and_unlit", "padStudioFragmentMain"),
-    ("refract|^core_|^rift_", "padStudioRefractFragmentMain"),
+    ("^refract|^core_|^rift_|^aftershock|^monitorscreen", "padStudioRefractFragmentMain"),
     ("water", "worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain"),
     ("sky", "worldSkyboxFragmentMain"),
     ("flashlight", "padProjectedLight"),

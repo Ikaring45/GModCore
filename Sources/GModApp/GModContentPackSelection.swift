@@ -391,6 +391,12 @@ struct GModPackLibrary: View {
                 isOn: Binding(
                     get: { settings.menuBackgroundsEnabled },
                     set: { settings.setMenuBackgroundsEnabled($0) }))
+            Toggle(
+                language.phrase("garryspad.options.water-copies"),
+                isOn: Binding(
+                    get: { settings.waterFrameCopies },
+                    set: { settings.setWaterFrameCopies($0) }))
+            .accessibilityIdentifier("garryspad.content.water-copies")
         }
         Section {
             Button(role: .destructive) {

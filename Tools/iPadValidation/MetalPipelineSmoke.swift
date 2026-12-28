@@ -554,7 +554,8 @@ enum MetalPipelineSmoke {
         targetDesc.usage = .renderTarget
         guard let target = device.makeTexture(descriptor:targetDesc) else { throw SmokeError.studioRefraction }
         func sample(_ mode: Float, _ maps: Float, blur: Float = 0, skinned: Bool = false,
-                    cutoff: Float = 0) throws -> Int {
+                    cutoff: Float = 0, origin: Float = 0, width: Float = 16, named: Bool = false,
+                    waterAlpha: Bool? = nil) throws -> Int {
             let pass = MTLRenderPassDescriptor()
             pass.colorAttachments[0].texture = target
             pass.colorAttachments[0].loadAction = .clear
@@ -563,6 +564,13 @@ enum MetalPipelineSmoke {
             else { throw SmokeError.studioRefraction }
             encoder.setRenderPipelineState(skinned ? skinnedPipeline : pipeline)
             var world = [SIMD4<Float>](repeating:.zero,count:16)
+            for i in 0..<4 { world[i][i] = 1 }
+            if waterAlpha != nil {
+                // Camera 215 units above the sample, half that path under water.
+                world[12] = .init(5492.5,1 / 428,1,0)
+                world[13] = .init(-12139,5600,-2688,0)
+                world[14] = .init(0,-1,0,0)
+            }
             if skinned {
                 // Joint translations of -2 and -6 must average to -4. The test pixel
                 // is outside both unblended triangles and inside their weighted pose.
@@ -574,7 +582,6 @@ enum MetalPipelineSmoke {
                 }
                 let bones = [V(1,0,0,0),V(0,1,0,-2),V(0,0,1,0),
                              V(1,0,0,0),V(0,1,0,-6),V(0,0,1,0)]
-                for i in 0..<4 { world[i][i] = 1 }
                 vertices.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!,length:$0.count,index:0) }
                 world.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!,length:$0.count,index:1) }
                 bones.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!,length:$0.count,index:2) }
@@ -584,10 +591,14 @@ enum MetalPipelineSmoke {
             }
             world.withUnsafeBytes { encoder.setFragmentBytes($0.baseAddress!,length:$0.count,index:1) }
             let env: Float = mode == 3 ? 1 : 0
+            encoder.setViewport(MTLViewport(originX:Double(origin),originY:0,width:Double(width),height:1,
+                                            znear:0,zfar:1))
+            let rect = named ? SIMD4<Float>(0,0,1,1) : SIMD4<Float>(origin/16,0,width/16,1)
+            let flow = mode == 6 ? SIMD4<Float>(0,0,1,1) : SIMD4<Float>(-0.3,-0.1,0,0)
             let fx: [SIMD4<Float>] = [
-                .init(1,1,1,0.125),.init(env,env,env,0),.init(-12139,5600,-2688,1),.zero,
-                .init(1,0,0,0),.init(0,1,0,0),.init(1,0,0,cutoff),.init(0,1,0,0),
-                .init(1/16,1,0,0),.init(repeating:1),.init(mode,maps,0,blur)
+                .init(1,1,1,0.125),.init(env,env,env,0),.init(-12139,5600,-2688,1),flow,
+                .init(1,0,0,origin),.init(0,1,0,0),.init(1,0,0,cutoff),.init(0,1,0,waterAlpha == true ? 1 : 0),
+                .init(1/width,1,0,0),.init(repeating:1),.init(mode,maps,0,blur),rect
             ]
             fx.withUnsafeBytes { encoder.setFragmentBytes($0.baseAddress!,length:$0.count,index:4) }
             let inputs: [MTLTexture] = [scene,cutoff > 0 ? halfNormal : normal,normal,normal,cube,tint,tint,color]
@@ -606,15 +617,26 @@ enum MetalPipelineSmoke {
             bytes.withUnsafeMutableBytes {
                 target.getBytes($0.baseAddress!,bytesPerRow:64,from:MTLRegionMake2D(0,0,16,1),mipmapLevel:0)
             }
-            return Int(bytes[32])
+            return Int(bytes[waterAlpha == nil ? 32 : 35])
         }
         let tests: [(Float,Float,Float,Int)] = [
             (0,0,0,128), (0,2,0,160), (0,6,0,151), (0,34,1,80),
-            (1,34,0,160), (2,194,0,210), (3,2,0,64), (4,32,0,32)
+            (1,34,0,160), (2,194,0,210), (3,2,0,64), (4,32,0,32), (5,2,0,176), (6,32,0,30)
         ]
         for (mode,maps,blur,expected) in tests {
             let red = try sample(mode,maps,blur:blur)
             guard abs(red-expected) <= 2 else { throw SmokeError.studioRefraction }
+        }
+        let cropped = try sample(0,2,origin:4,width:6)
+        let clamped = try sample(0,2,blur:1,origin:4,width:5)
+        let named = try sample(0,0,origin:4,width:6,named:true)
+        guard abs(cropped-140) <= 2, abs(clamped-128) <= 2, abs(named-184) <= 2 else {
+            throw SmokeError.studioRefraction
+        }
+        let depthAlpha = try sample(0,2,cutoff:0.25,waterAlpha:false)
+        let materialAlpha = try sample(0,2,cutoff:0.25,waterAlpha:true)
+        guard abs(depthAlpha-64) <= 2, abs(materialAlpha-128) <= 2 else {
+            throw SmokeError.studioRefraction
         }
         let skinnedRed = try sample(0,2,skinned:true)
         let clipped = try sample(0,2,cutoff:0.75)
@@ -622,7 +644,7 @@ enum MetalPipelineSmoke {
         guard abs(skinnedRed-160) <= 2, clipped == 0, abs(retained-144) <= 2 else {
             throw SmokeError.studioRefraction
         }
-        print("Studio Refract, Core and Rift fragment and skinned readback passed")
+        print("Studio projected materials, subviews and skinned readback passed")
     }
 
     private static func checkWaterPixels(

@@ -294,8 +294,14 @@ final class GModMetalLuaRenderer {
             pass.depthAttachment.storeAction = .store
             pass.depthAttachment.clearDepth = 1
             if case .view(let request) = command.action {
+                // A Metal depth clear covers the whole attachment, even for a
+                // small viewport. Keep the main scene for subsequent depth
+                // reads, tests and the projected Studio pass.
+                if s.destination == nil {
+                    guard let scratch = texture("viewZ",c.width,c.height,.depth32Float,buffer) else { continue }
+                    pass.depthAttachment.texture = scratch
+                }
                 view(request,viewport,pass)
-                resolvedDepth = nil
                 continue
             }
             let clearStencil: Bool

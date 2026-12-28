@@ -392,6 +392,88 @@ final class GModMetalStudioSurfaceTests: XCTestCase {
         XCTAssertEqual(try reader.resolveStudioMaterialCandidate(named:"models/regular"),.baseTextureMissing)
     }
 
+    func testAftershockSilhouetteGroundMaskAndSourceTimeWrap() throws {
+        let effect = GModMetalStudioRefract(try .parse(source:"""
+            Aftershock_DX9 {
+              "$normalmap" "models/props_combine/aftershock-normal" "$colortint" "[1 1.3 1.6]"
+              "$refractamount" ".02" "$groundmin" "-.4" "$groundmax" "-.15"
+              "$bluramount" ".015" "$silhouettecolor" "[.3 .3 .5]" "$silhouettethickness" ".25"
+            }
+            """),signedDuDv:false)
+        XCTAssertTrue(effect.isAftershock && effect.requestsFrameCopy && effect.usesSceneColor)
+        XCTAssertFalse(effect.writeDepth)
+        let block = GModMetalStudioRefractionPass(effect:effect,effects:.init(),environment:.zero,
+            resident:2,eye:.zero,time:2001.25,width:640,height:480,foreground:false,color:.init(repeating:1))
+        XCTAssertEqual(block.options.x,5)
+        XCTAssertEqual(block.flowTime,.init(-0.4,-0.15,1.25,0.015))
+        XCTAssertEqual(block.environmentContrast,.init(0.3,0.3,0.5,0.25))
+        XCTAssertEqual(block.tintAmount,.init(1,1.3,1.6,0.02))
+    }
+
+    func testMonitorUsesCameraTwiceWithIndependentTransformsAndLinearTint() throws {
+        let effect = GModMetalStudioRefract(try .parse(source:"""
+            MonitorScreen {
+              "$basetexture" "_rt_Camera" "$texture2" "_rt_Camera"
+              "srgb?$tint" "[3 3 3]" "$saturation" ".08" "$contrast" ".375"
+              "$texture2transform" "center 0 0 scale 2 3 rotate 0 translate .25 .75"
+            }
+            """),signedDuDv:false)
+        XCTAssertTrue(effect.isMonitor)
+        XCTAssertFalse(effect.requestsFrameCopy)
+        XCTAssertEqual(effect.renderTarget,"_rt_Camera")
+        XCTAssertEqual(effect.monitorLayerTarget,"_rt_Camera")
+        let rect = SIMD4<Float>(0.25,0,0.5,1)
+        let block = GModMetalStudioRefractionPass(effect:effect,effects:.init(),environment:.zero,
+            resident:32,eye:.zero,time:0,width:640,height:480,foreground:false,color:.init(repeating:1),
+            monitorLayerRect:rect,blended:true)
+        XCTAssertEqual(block.secondary1.w,1)
+        XCTAssertEqual(block.options.x,6)
+        XCTAssertEqual(block.primary0,.init(1,0,0,0))
+        XCTAssertEqual(block.secondary0,.init(2,0,0.25,0))
+        XCTAssertEqual(block.environmentContrast.w,0.375)
+        XCTAssertEqual(block.eyeSaturation.w,0.08)
+        XCTAssertEqual(block.tintAmount.x,3)
+        XCTAssertEqual(block.flowTime,rect)
+    }
+
+    func testWaterFlagsLimitCopiesPerRenderableWhileGlassAndRenderViewUseTheCurrentView() {
+        typealias View = GModMetalStudioView
+        XCTAssertFalse(View.eligibleOnWater([nil, nil]))
+        XCTAssertFalse(View.eligibleOnWater([false, nil, true]))
+        XCTAssertTrue(View.eligibleOnWater([nil, false, false]))
+        XCTAssertFalse(View.eligibleOnWater([true]))
+        for name in ["Refract", "Refract_DX9", "Refract_DX90", "Aftershock"] {
+            XCTAssertTrue(View.requestsFrameCopy(name,hasBaseTexture:true))
+            XCTAssertTrue(View.requestsFrameCopy(name,hasBaseTexture:false))
+        }
+        XCTAssertTrue(View.requestsFrameCopy("Core",hasBaseTexture:false))
+        XCTAssertFalse(View.requestsFrameCopy("Core_DX9",hasBaseTexture:true))
+        XCTAssertFalse(View.requestsFrameCopy("Rift_DX6",hasBaseTexture:true))
+        for pass in [View.waterReflection,.waterRefraction] {
+            XCTAssertTrue(pass.excludesFrameCopies(allowWaterCopies:false))
+            XCTAssertFalse(pass.excludesFrameCopies(allowWaterCopies:true))
+        }
+        for pass in [View.main,.glass,.underwaterExit,.lua] {
+            XCTAssertFalse(pass.excludesFrameCopies(allowWaterCopies:false))
+            XCTAssertEqual(pass.countsDraws,pass == .main)
+            XCTAssertEqual(pass.preserveDepth,pass == .lua)
+        }
+    }
+
+    func testPaddedSnapshotAndNamedTargetsHaveIndependentProjectionWindows() throws {
+        let view = GModMetalStudioRegion(origin:.init(64,48),extent:.init(128,96),snapshotSize:.init(512,256))
+        XCTAssertEqual(view.sampleRect,.init(0.125,0.1875,0.25,0.375))
+        let full = GModMetalStudioRegion(origin:view.origin,extent:view.extent)
+        XCTAssertEqual(full.sampleRect,.init(0,0,1,1))
+        let effect = GModMetalStudioRefract(try .parse(source:"Refract { }"), signedDuDv:false)
+        let pass = GModMetalStudioRefractionPass(effect:effect,effects:.init(),environment:.zero,
+            resident:0,eye:.zero,time:0,width:512,height:256,foreground:false,color:.init(repeating:1),region:view)
+        XCTAssertEqual(pass.primary0.w,64)
+        XCTAssertEqual(pass.primary1.w,48)
+        XCTAssertEqual(pass.sampleRect,view.sampleRect)
+        XCTAssertEqual(pass.viewport,.init(1/128,1/96,0,0))
+    }
+
     func testRefractAlphaCutoffAndModulationAreIndependentOfSecondaryUV() throws {
         for enabled in [false,true] {
             let vmt = """
@@ -517,7 +599,7 @@ final class GModMetalStudioSurfaceTests: XCTestCase {
                   width:2048,height:1024,foreground:false,color:SIMD4(0,0,0,1),reflection:reflection)
         }
         let block = constants(false)
-        XCTAssertEqual(MemoryLayout<GModMetalStudioRefractionPass>.stride,176)
+        XCTAssertEqual(MemoryLayout<GModMetalStudioRefractionPass>.stride,192)
         XCTAssertEqual(block.options,SIMD4(2,194,0,0))
         XCTAssertEqual(constants(true).options.x,3)
         XCTAssertEqual(block.flowTime,SIMD4(0.0475,0.133,1.5,0.75))

@@ -427,18 +427,26 @@ extension SourceSwiftDynamics {
             }
             // IVP_3D_Solver::calc_nullstelle brackets the projection
             // using a secant and biases every fourth step to the midpoint.
-            var low = projection(0), high = projection(end)
+            // IVP_3D_Solver::find_first_t_for_value_max_dev samples at
+            // least one grid interval (20 steps per 0.1 s). Even when
+            // the queued impact is earlier, refine the root against the
+            // sampled endpoint first, then check it against the deadline.
+            let minimumStep: Float = 1 / (20 * 10)
+            var right = max(end,minimumStep/fa.duration)
+            var low = projection(0), high = projection(right)
             guard low > threshold, high <= threshold else { return }
             var left: Float = 0
             for step in 0..<64 {
                 let ratio = (low-threshold)/(low-high)
                 let fraction: Float = step % 4 == 3 ? 0.375 + 0.25*ratio : ratio
-                let m = left+(end-left)*fraction
-                guard m > left && m < end else { break }
+                let m = left+(right-left)*fraction
+                guard m > left && m < right else { break }
                 let value = projection(m)
-                if abs(value - threshold)*inch < 1e-8 { end = m; break }
-                if value > threshold { left = m; low = value } else { end = m; high = value }
+                if abs(value - threshold)*inch < 1e-8 { right = m; break }
+                if value > threshold { left = m; low = value } else { right = m; high = value }
             }
+            guard right <= end else { return }
+            end = right
             leftFirstEdge = first
             changed = true
         }

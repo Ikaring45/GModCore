@@ -628,6 +628,12 @@ final class SourceSwiftIVPTests: XCTestCase {
                         XCTAssertEqual(p.x,19.24046,accuracy:0.001)
                         XCTAssertEqual(v.x,279.9159,accuracy:0.2)
                     case (5,2,3): XCTAssertEqual(v.x,430.56894,accuracy:0.3)
+                    case (5,_,4):
+                        // systems.cpp: the second impact sends spin back
+                        // down the chain. Compare all three angular velocities.
+                        let spin = [V(0,-322.68042,322.68042), V(0,146.771866,-146.771866),
+                                    V(0,-96.862,96.862)]
+                        XCTAssertLessThan((w-spin[k]).length,0.004)
                     case (6,_,_):
                         XCTAssertEqual(b.isSleeping,frame.bodies.first?.isSleeping)
                         XCTAssertEqual(p.z,8.5+16.5*Float(k),accuracy:1)
@@ -665,8 +671,15 @@ final class SourceSwiftIVPTests: XCTestCase {
                         if k == 2 { XCTAssertEqual(p.x,46.06207,accuracy:0.001) }
                     case (13,_,7):
                         XCTAssertEqual(v.x,[Float(400.01196),401.00705,434.3057,664.67554][k],accuracy:0.01)
-                    case (13,0,120):
-                        XCTAssertLessThan((p-V(725.3083,-37.26346,10.73654)).length,0.04)
+                    case (13,_,120):
+                        // systems.cpp: four bodies struck within one PSI.
+                        // The sector deadline controls the later drift.
+                        let end = [V(725.308289,-37.263458,10.736541), V(742.841187,19.976238,67.976242),
+                                   V(820.967407,76.645660,124.64566), V(1250.41504,-59.395889,-11.395888)]
+                        let speed = [V(400.011963,-20.69447,-20.69447), V(401.00705,10.95167,10.95167),
+                                     V(434.305695,42.9067,42.9067), V(664.675537,-33.16388,-33.16388)]
+                        XCTAssertLessThan((p-end[k]).length,0.0028)
+                        XCTAssertLessThan((v-speed[k]).length,0.0018)
                     case (12,0,1): XCTAssertEqual(v.x,12.524318,accuracy:0.001)
                     case (8,0,_): XCTAssertEqual(p,V(0,0,48))
                     case (8,1,120), (8,2,120):

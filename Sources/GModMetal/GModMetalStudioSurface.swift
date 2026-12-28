@@ -6,19 +6,28 @@ import GModEngine
 struct GModMetalStudioRefract: Sendable, Equatable {
     let isCore, isRift, masked, writeDepth, forceAlphaWrite, usesSceneColor, usesSignedDuDv: Bool
     let vertexColorModulate, fadeOutOnSilhouette: Bool
+    let isAftershock, isMonitor: Bool
+    let monitorLayerTarget: String?
+    let silhouette: SIMD4<Float>
+    let groundBlur: SIMD3<Float>
+    let aftershockTime: Float
     let renderTarget: String?
+    let requestsFrameCopy: Bool
     let amount, fresnelReflection, contrast, saturation: Float
     let blur: Int
     let tint, probeTint: SIMD3<Float>
     let flowRate: SIMD2<Float>
     private let normal, secondary: GModMetalWorldUVTransform
     private let scroll, scroll2: GMLuaSourceTextureScroll?
+    private let monitorProxies: SourceStudioRig.MonitorProxies?
     private let authoredOffset: Float
     private let sine: FlowSine?
 
     static func supports(_ shader: String) -> Bool {
         switch shader.lowercased() {
-        case "refract", "refract_dx9", "core", "core_dx9", "rift_dx6", "rift_dx8": return true
+        case "refract", "refract_dx9", "refract_dx90", "core", "core_dx9", "core_dx90", "rift_dx6", "rift_dx8",
+             "aftershock", "aftershock_dx9", "aftershock_dx90",
+             "monitorscreen", "monitorscreen_dx9", "monitorscreen_dx90": return true
         default: return false
         }
     }
@@ -27,8 +36,15 @@ struct GModMetalStudioRefract: Sendable, Equatable {
         (try? document.string(named:"$basetexture"))?.trimmingCharacters(in:.whitespacesAndNewlines)
     }
 
+    static func needsFrameCopy(_ document: SourceVMTDocument) -> Bool {
+        let hasBase = source(document).map { !$0.isEmpty } ?? false
+        return GModMetalStudioView.requestsFrameCopy(document.shader,hasBaseTexture:hasBase)
+    }
+
     static func readsScene(_ document: SourceVMTDocument) -> Bool {
-        guard let name = source(document), !name.isEmpty else { return true }
+        let kind = document.shader.lowercased()
+        if kind.hasPrefix("aftershock") { return true }
+        guard let name = source(document), !name.isEmpty else { return !kind.hasPrefix("monitorscreen") }
         return name.lowercased().hasPrefix("_rt_")
     }
 
@@ -43,31 +59,53 @@ struct GModMetalStudioRefract: Sendable, Equatable {
         }
         let core = doc.shader.lowercased().hasPrefix("core")
         let rift = doc.shader.lowercased().hasPrefix("rift_")
+        // Both shaders pass their RGB constants directly to the pixel shader.
+        func rgb(_ key: String, _ fallback: SIMD3<Float>) -> SIMD3<Float> {
+            guard let v = try? doc.vector(named:key,componentCount:3...4),
+                  v.allSatisfy({ Float($0).isFinite }) else { return fallback }
+            let raw = (try? doc.string(named:key))?.trimmingCharacters(in:.whitespacesAndNewlines)
+            return SIMD3<Float>(Float(v[0]),Float(v[1]),Float(v[2])) / (raw?.hasPrefix("{") == true ? 255 : 1)
+        }
+        let shock = doc.shader.lowercased().hasPrefix("aftershock")
+        let monitor = doc.shader.lowercased().hasPrefix("monitorscreen")
+        let layer = (try? doc.string(named:"$texture2"))?.trimmingCharacters(in:.whitespacesAndNewlines)
+        isAftershock = shock
+        isMonitor = monitor
+        monitorProxies = monitor && !doc.proxies.isEmpty ? .init(doc) : nil
+        monitorLayerTarget = monitor && layer?.lowercased().hasPrefix("_rt_") == true ? layer : nil
+        silhouette = .init(rgb("$silhouettecolor",.init(0.3,0.3,0.5)),number("$silhouettethickness",0.2))
+        groundBlur = .init(number("$groundmin",-0.3),number("$groundmax",-0.1),number("$bluramount",0.01))
+        aftershockTime = number("$time")
         isRift = rift
+        requestsFrameCopy = Self.needsFrameCopy(doc)
         isCore = core
         usesSignedDuDv = signedDuDv
         usesSceneColor = Self.readsScene(doc)
-        renderTarget = usesSceneColor ? Self.source(doc) : nil
-        amount = number("$refractamount",2)
-        tint = GModMetalSurfaceSourceMaterialResolver.linearTint(doc,"$refracttint") ?? .init(repeating:1)
+        renderTarget = usesSceneColor && !shock ? Self.source(doc) : nil
+        amount = number("$refractamount",shock ? 0.1 : 2)
+        if shock { tint = rgb("$colortint",.init(repeating:1)) }
+        else if monitor { tint = rgb("srgb?$tint",rgb("$tint",.init(repeating:1))) }
+        else { tint = GModMetalSurfaceSourceMaterialResolver.linearTint(doc,"$refracttint") ?? .init(repeating:1) }
         probeTint = GModMetalSurfaceSourceMaterialResolver.linearTint(doc,"$envmaptint") ?? .init(repeating:1)
-        contrast = number("$envmapcontrast")
-        saturation = number("$envmapsaturation",1)
+        contrast = number(monitor ? "$contrast" : "$envmapcontrast")
+        saturation = number(monitor ? "$saturation" : "$envmapsaturation",1)
         fresnelReflection = number("$fresnelreflection",1)
         // InitParamsRefract_DX9 overrides the advertised blur and silhouette
         // defaults. MAXBLUR is one on this branch.
-        blur = core ? 0 : Int(min(1,max(0,number("$bluramount"))))
-        masked = !core && number("$masked") != 0
-        writeDepth = core || number("$nowritez") == 0
-        forceAlphaWrite = !core && number("$forcealphawrite") != 0
-        vertexColorModulate = !core && number("$vertexcolormodulate") != 0
-        fadeOutOnSilhouette = !core && number("$fadeoutonsilhouette") != 0
-        let uv = rift ? "$texture2transform" : "$bumptransform"
+        let refractive = !core && !shock && !monitor
+        blur = !refractive ? 0 : Int(min(1,max(0,number("$bluramount"))))
+        masked = refractive && number("$masked") != 0
+        writeDepth = !shock && (core || monitor || number("$nowritez") == 0)
+        forceAlphaWrite = refractive && number("$forcealphawrite") != 0
+        vertexColorModulate = refractive && number("$vertexcolormodulate") != 0
+        fadeOutOnSilhouette = refractive && number("$fadeoutonsilhouette") != 0
+        let uv = monitor ? "$basetexturetransform" : (rift ? "$texture2transform" : "$bumptransform")
+        let uv2 = monitor ? "$texture2transform" : "$bumptransform2"
         normal = matrix(uv)
-        secondary = matrix("$bumptransform2")
+        secondary = matrix(uv2)
         let scrolls = GMLuaSourceTextureScroll.bindings(in:doc)
         scroll = scrolls.last { $0.targetVariable == uv }
-        scroll2 = scrolls.last { $0.targetVariable == "$bumptransform2" }
+        scroll2 = scrolls.last { $0.targetVariable == uv2 }
         if core, let v = try? doc.vector(named:"$flowmapscrollrate",componentCount:2...2),
            v.allSatisfy({ Float($0).isFinite }) {
             flowRate = .init(Float(v[0]),Float(v[1]))
@@ -77,10 +115,13 @@ struct GModMetalStudioRefract: Sendable, Equatable {
     }
 
     func normalUV(at time: Float) -> GModMetalWorldUVTransform {
-        scroll.map { .init(scroll:$0,time:time) } ?? normal
+        (monitorProxies?.result(at:time).base ?? scroll).map { .init(scroll:$0,time:time) } ?? normal
     }
     func secondaryUV(at time: Float) -> GModMetalWorldUVTransform {
-        scroll2.map { .init(scroll:$0,time:time) } ?? secondary
+        (monitorProxies?.result(at:time).layer ?? scroll2).map { .init(scroll:$0,time:time) } ?? secondary
+    }
+    func monitorModulation(at time: Float) -> SIMD3<Float> {
+        monitorProxies?.result(at:time).modulation ?? .init(repeating:1)
     }
 
     /// CSineProxy reads literal values or VMT variables, as used by core_sheet.
@@ -206,23 +247,27 @@ public struct GModMetalStudioSurface: Sendable, Equatable {
                 return value.isEmpty || value == "0" ? nil : value
             }
             let core = doc.shader.lowercased().hasPrefix("core")
-            let primary = path("$normalmap")
+            let monitor = doc.shader.lowercased().hasPrefix("monitorscreen")
+            let shock = doc.shader.lowercased().hasPrefix("aftershock")
+            let primary = monitor ? nil : path("$normalmap")
             attach(.normal, primary, frameVariable:"$bumpframe")
             let normalFlags = bindings.first?.bitmap.sourceTextureFlags ?? []
             // These slots are mutually exclusive with the generic/Skin path.
             // 2 = secondary normal, 3 = legacy DuDv, 5 = tint, 6/7 = flow/core.
-            if doc.shader.lowercased().hasPrefix("rift_") {
-                attach(.emission, path("$texture2"), srgb:true, frameVariable:"$frame2")
+            if monitor || doc.shader.lowercased().hasPrefix("rift_") {
+                if let layer = path("$texture2"), !layer.lowercased().hasPrefix("_rt_") {
+                    attach(.emission, layer, srgb:true, frameVariable:"$frame2")
+                }
             } else if core {
                 attach(.detail, path("$flowmap"), frameVariable:"$flowmapframe")
                 attach(.diffuseRamp, path("$corecolortexture"), frameVariable:"$corecolortextureframe")
-            } else {
+            } else if !shock {
                 attach(.exponent, path("$normalmap2"), frameVariable:"$bumpframe2")
                 attach(.emission, path("$refracttinttexture"), srgb:true, frameVariable:"$refracttinttextureframe")
             }
             var signed = false
             let explicit = path("$dudvmap")
-            if let map = explicit ?? (bindings.contains { $0.slot == .normal } ? nil : primary),
+            if !monitor, !shock, let map = explicit ?? (bindings.contains { $0.slot == .normal } ? nil : primary),
                let duDv = resolver.studioDuDv(named:map, document:doc,
                    frameVariable:explicit != nil ? "$dudvframe" : "$bumpframe", budget:&budget) {
                 signed = duDv.signed
@@ -236,11 +281,13 @@ public struct GModMetalStudioSurface: Sendable, Equatable {
             // Non-environment normals store opacity in alpha. When an envmap
             // is bound, the same component instead controls reflection.
             let normalAlpha = !normalFlags.intersection([.oneBitAlpha,.eightBitAlpha]).isEmpty
-            let layerAlpha = optics.isRift && bindings.contains { map in
+            let layerAlpha = (monitor || optics.isRift) && bindings.contains { map in
                 let flags = map.bitmap.sourceTextureFlags ?? []
                 return map.slot == .emission && !flags.intersection([.oneBitAlpha,.eightBitAlpha]).isEmpty
             }
-            translucent = shader.translucent || optics.masked || layerAlpha || (env == .zero && normalAlpha)
+            let baseAlpha = !(baseFlags ?? []).intersection([.oneBitAlpha,.eightBitAlpha]).isEmpty
+            translucent = shock || shader.translucent || optics.masked || layerAlpha
+                || (monitor && baseAlpha) || (env == .zero && normalAlpha)
             maps = bindings
             return
         }

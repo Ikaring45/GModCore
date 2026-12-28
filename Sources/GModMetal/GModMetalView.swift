@@ -75,6 +75,7 @@ public struct GModMetalView:
     private let preferredFramesPerSecond: Int
     private let transparentBackground: Bool
     private let cameraCapture: GModCameraCapture?
+    private let waterFrameCopies: Bool
     private let onFrame: @Sendable (GModMetalFrameRequest) -> Void
     private let onWorldFrameEvent: @Sendable (GModMetalWorldFrameEvent) -> Void
     private let onWorldFramePresented: @Sendable (String) -> Void
@@ -88,6 +89,7 @@ public struct GModMetalView:
             GModMetalFirstPersonViewModelScene? = nil,
         surfaceScene: GModMetalSurfaceScene? = nil,
         cameraCapture: GModCameraCapture? = nil,
+        waterFrameCopies: Bool = false,
         preferredFramesPerSecond: Int = 120,
         transparentBackground: Bool = false,
         onFrame: @escaping @Sendable (GModMetalFrameRequest) -> Void = { _ in },
@@ -96,6 +98,7 @@ public struct GModMetalView:
         onWorldFramePresented: @escaping @Sendable (String) -> Void = { _ in }
     ) {
         self._stats = stats
+        self.waterFrameCopies = waterFrameCopies
         self.worldScene = worldScene
         self.dynamicEntityScene = dynamicEntityScene
         self.dynamics = dynamics
@@ -211,6 +214,7 @@ public struct GModMetalView:
         _ uiView: MTKView,
         context: Context
     ) {
+        context.coordinator.waterFrameCopies = waterFrameCopies
         let requestedFrameRate = preferredFramesPerSecond <= 60 ? 60 : 120
         uiView.isOpaque = !transparentBackground
         uiView.layer.isOpaque = !transparentBackground
@@ -731,6 +735,7 @@ public struct GModMetalView:
             }
         }
         private var modelRefraction, viewRefraction, rigRefraction: RefractionPipelines?
+        fileprivate var waterFrameCopies = false
         private var refractionSnapshot: MTLTexture?
 
         private struct DynamicEntityPipelinePair {
@@ -3200,6 +3205,9 @@ public struct GModMetalView:
         }
 
         private struct WorldDrawResult {
+            let eye: SIMD3<Float>
+            let uniforms: WorldUniforms
+            let drawsDynamicEntities: Bool
             let uploadedTextureCount: Int
             let requiredTextureCount: Int
             let failureReason: GModMetalWorldRendererFailureReason?
@@ -3509,8 +3517,8 @@ public struct GModMetalView:
                       mesh.indexCount == scene.indices.count else { return nil }
                 return (scene, mesh)
             }()
-            // Queue the projected materials only once, after opaque geometry
-            // and all water planes have finished writing the main HDR target.
+            // Each participating view snapshots its own completed opaque scene.
+            // Skip the depth store and HDR blit on water when no model qualifies.
             let needsRefraction = worldPair != nil && (
                 activeDynamicEntityScene?.resources.contains {
                     $0.drawRanges.contains { $0.studioSurface?.refract != nil }
@@ -3519,6 +3527,29 @@ public struct GModMetalView:
                 }
             )
             if !needsRefraction { refractionSnapshot = nil }
+            let replayOnWater = needsRefraction && (waterFrameCopies ||
+                activeDynamicEntityScene?.resources.contains { resource in
+                    GModMetalStudioView.eligibleOnWater(resource.drawRanges.lazy.map {
+                        $0.studioSurface?.refract?.requestsFrameCopy
+                    })
+                } == true || activeDynamics.studio.contains { pose in
+                    GModMetalStudioView.eligibleOnWater(pose.model.materials.lazy.map { material in
+                        material.projection.map { GModMetalStudioRefract.needsFrameCopy($0.document) }
+                    })
+                })
+            func needsReplay(_ view: GModMetalStudioView) -> Bool {
+                view.excludesFrameCopies(allowWaterCopies:waterFrameCopies) ? replayOnWater : needsRefraction
+            }
+            func replayStudio(_ result: WorldDrawResult, in pass: MTLRenderPassDescriptor,
+                              view: GModMetalStudioView, viewport: MTLViewport? = nil) -> Bool {
+                guard needsReplay(view), result.drawsDynamicEntities else { return true }
+                guard let color = pass.colorAttachments[0].texture, let depth = pass.depthAttachment.texture else {
+                    return false
+                }
+                return self.drawRefractiveModels(result,view:view,color:color,depth:depth,viewport:viewport,
+                    pipelines:dynamicEntityPipelines,opaque:depthState,
+                    translucent:waterDepthState,command:commandBuffer)
+            }
             var worldUploadBudget = WorldUploadBudget()
             prepareSandbox(device:device)
             prepareFlashlight(device:device, command:commandBuffer, depth:depthState, pair:worldPair,
@@ -3632,12 +3663,13 @@ public struct GModMetalView:
                             skyboxSampler:skyboxSamplerState,encoder:sky)
                         sky.endEncoding()
                         pass.colorAttachments[0].loadAction = .load
+                        if needsRefraction { pass.depthAttachment.storeAction = .store }
                         guard let viewEncoder = commandBuffer.makeRenderCommandEncoder(descriptor:pass) else {
                             throw ProjectorError.allocation
                         }
                         viewEncoder.label = reflection ? "CReflectiveGlassView" : "CRefractiveGlassView"
                         viewEncoder.setCullMode(.none)
-                        _ = drawWorld(scene:pair.scene,mesh:pair.mesh,viewport:glassSize,
+                        let glassResult = drawWorld(scene:pair.scene,mesh:pair.mesh,viewport:glassSize,
                             metalCameraEye:eye,metalCameraForward:forward,metalCameraUp:up,
                             clipPlane:reflection ? glass.reflectionClip : glass.refractionClip,
                             rendersWater:false,drawsDynamicEntities:true,usesWorldVisibility:false,
@@ -3652,6 +3684,7 @@ public struct GModMetalView:
                             worldSampler:worldSamplerState,lightmapSampler:worldLightmapSamplerState,
                             skyboxSampler:skyboxSamplerState,encoder:viewEncoder)
                         viewEncoder.endEncoding()
+                        guard replayStudio(glassResult,in:pass,view:.glass) else { throw ProjectorError.allocation }
                     }
                     for surface in glass.surfaces {
                         glassPasses[surface.rangeStart,default:[]].append(.init(surface:surface,targets:rt))
@@ -3766,6 +3799,7 @@ public struct GModMetalView:
             encoder.setDepthStencilState(depthState)
             encoder.setCullMode(.none)
 
+            var mainView: WorldDrawResult?
             var encodedWorldIdentifier: String?
             if let pair = worldPair {
                 let mainClipPlane = submergedPlan.map {
@@ -3803,6 +3837,7 @@ public struct GModMetalView:
                     skyboxSampler: skyboxSamplerState,
                     encoder: encoder
                 )
+                mainView = drawResult
                 worldFramePresentationSink.publishProgress(
                     GModMetalWorldTextureUploadProgress(
                         meshIdentifier: pair.scene.meshIdentifier,
@@ -3882,6 +3917,8 @@ public struct GModMetalView:
                         reflecting: false, clearColor: descriptor.colorAttachments[0].clearColor,
                         loadColor: eyeIsBelowWater
                     )
+                    let refractionView: GModMetalStudioView = eyeIsBelowWater ? .underwaterExit : .waterRefraction
+                    if needsReplay(refractionView) { refractionWorldDescriptor.depthAttachment.storeAction = .store }
                     guard let refractionEncoder =
                         commandBuffer.makeRenderCommandEncoder(
                             descriptor: refractionWorldDescriptor
@@ -3893,7 +3930,7 @@ public struct GModMetalView:
                         return
                     }
                     refractionEncoder.setCullMode(.none)
-                    _ = drawWorld(
+                    let refractionResult = drawWorld(
                         scene: pair.scene,
                         mesh: pair.mesh,
                         viewport: waterViewport,
@@ -3905,6 +3942,7 @@ public struct GModMetalView:
                             sourceCameraZ: pair.scene.cameraEye.z
                         ),
                         waterRefractionFog: waterPlan.refractionFog,
+                        studioView: refractionView,
                         rendersWater: false,
                         drawsDynamicEntities: true,
                         usesWorldVisibility: false,
@@ -3930,6 +3968,12 @@ public struct GModMetalView:
                         encoder: refractionEncoder
                     )
                     refractionEncoder.endEncoding()
+                    guard replayStudio(refractionResult,in:refractionWorldDescriptor,
+                                       view:refractionView) else {
+                        worldFramePresentationSink.fail(meshIdentifier:pair.scene.meshIdentifier,
+                                                        reason:.renderEncoderCreationFailed)
+                        return
+                    }
                 }
 
                 if waterPlan.requiresReflection {
@@ -4002,6 +4046,9 @@ public struct GModMetalView:
                     let reflectionWorldDescriptor = waterTargets.clippedPass(
                         reflecting: true, clearColor: descriptor.colorAttachments[0].clearColor, loadColor: true
                     )
+                    if needsReplay(.waterReflection) && waterPlan.drawsReflectedDynamicEntities {
+                        reflectionWorldDescriptor.depthAttachment.storeAction = .store
+                    }
                     guard let reflectionEncoder =
                         commandBuffer.makeRenderCommandEncoder(
                             descriptor: reflectionWorldDescriptor
@@ -4013,7 +4060,7 @@ public struct GModMetalView:
                         return
                     }
                     reflectionEncoder.setCullMode(.none)
-                    _ = drawWorld(
+                    let reflectionResult = drawWorld(
                         scene: pair.scene,
                         mesh: pair.mesh,
                         viewport: waterViewport,
@@ -4025,6 +4072,7 @@ public struct GModMetalView:
                                 sourceSurfaceZ: waterPlan.sourceSurfaceZ,
                                 sourceCameraZ: pair.scene.cameraEye.z
                         ),
+                        studioView: .waterReflection,
                         rendersWater: false,
                         drawsDynamicEntities:
                             waterPlan.drawsReflectedDynamicEntities,
@@ -4051,6 +4099,12 @@ public struct GModMetalView:
                         encoder: reflectionEncoder
                     )
                     reflectionEncoder.endEncoding()
+                    guard replayStudio(reflectionResult,in:reflectionWorldDescriptor,
+                                       view:.waterReflection) else {
+                        worldFramePresentationSink.fail(meshIdentifier:pair.scene.meshIdentifier,
+                                                        reason:.renderEncoderCreationFailed)
+                        return
+                    }
                 }
 
                 let compositeDescriptor = MTLRenderPassDescriptor()
@@ -4091,6 +4145,7 @@ public struct GModMetalView:
             }
 
 
+            var viewReplayFailed = false
             if let pair = worldPair, let linearScene, let z = descriptor.depthAttachment.texture,
                !luaFrame.commands.isEmpty {
                 let scene = pair.scene
@@ -4142,7 +4197,7 @@ public struct GModMetalView:
                         world.setViewport(viewport)
                         world.setCullMode(.none)
                         world.setDepthStencilState(depthState)
-                        _ = self.drawWorld(scene:scene,mesh:pair.mesh,viewport:size,
+                        let luaResult = self.drawWorld(scene:scene,mesh:pair.mesh,viewport:size,
                             metalCameraEye:eye,metalCameraForward:forward,metalCameraUp:up,
                             verticalOverride:vertical,nearOverride:request.near,farOverride:request.far,
                             clipPlane:GModMetalWaterClipPlaneContract.disabled,
@@ -4158,21 +4213,17 @@ public struct GModMetalView:
                             worldSampler:worldSamplerState,lightmapSampler:worldLightmapSamplerState,
                             skyboxSampler:skyboxSamplerState,encoder:world)
                         world.endEncoding()
+                        if !replayStudio(luaResult,in:pass,view:.lua,viewport:viewport) {
+                            viewReplayFailed = true
+                        }
                     })
             }
 
-            if needsRefraction, let pair = worldPair,
-               let linearScene, let z = descriptor.depthAttachment.texture {
-                let clip = submergedPlan.map {
-                    GModMetalWaterClipPlaneContract.underwaterMain(sourceSurfaceZ:$0.sourceSurfaceZ)
-                } ?? GModMetalWaterClipPlaneContract.disabled
-                guard drawRefractiveModels(activeDynamicEntityScene,world:pair.scene,color:linearScene,depth:z,
-                    clip:clip,pipelines:dynamicEntityPipelines,opaque:depthState,
-                    translucent:waterDepthState,command:commandBuffer) else {
-                    worldFramePresentationSink.fail(meshIdentifier:pair.scene.meshIdentifier,
-                                                    reason:.renderEncoderCreationFailed)
-                    return
-                }
+            if let pair = worldPair, let mainView,
+               viewReplayFailed || !replayStudio(mainView,in:worldDescriptor,view:.main) {
+                worldFramePresentationSink.fail(meshIdentifier:pair.scene.meshIdentifier,
+                                                reason:.renderEncoderCreationFailed)
+                return
             }
 
             let hdr: GModMetalPostProcess.Result?
@@ -4821,6 +4872,7 @@ public struct GModMetalView:
             verticalOverride: Float? = nil, nearOverride: Float = 1, farOverride: Float = 65_536,
             clipPlane: SIMD4<Float>,
             waterRefractionFog: GModMetalWaterRefractionFog? = nil,
+            studioView: GModMetalStudioView = .main,
             glassPasses: [Int:[GlassDraw]] = [:],
             rendersWater: Bool,
             drawsDynamicEntities: Bool,
@@ -4889,7 +4941,7 @@ public struct GModMetalView:
                     !appliesWorldVisibility
             }
 
-            func setUniforms(eye: SIMD3<Float>) {
+            func makeUniforms(eye: SIMD3<Float>) -> WorldUniforms {
                 let worldToClip = Self.makeWorldToClip(
                     eye: eye, forward: metalCameraForward, up: metalCameraUp,
                     vertical: verticalOverride ?? scene.verticalFieldOfViewRadians, aspect: aspect,
@@ -4898,7 +4950,7 @@ public struct GModMetalView:
                 let lightDirection = lighting?.metalDirectionToLight ?? .zero
                 let direct = lighting?.directLinearRGB ?? .zero
                 let ambient = lighting?.ambientLinearRGB ?? .zero
-                var uniforms = WorldUniforms(
+                return WorldUniforms(
                     viewProjection: worldToClip,
                     lightDirection: SIMD4<Float>(
                         lightDirection.x,
@@ -4927,7 +4979,12 @@ public struct GModMetalView:
                     waterFogCameraEye: eye,
                     waterFogCameraForward: metalCameraForward
                 )
-                withUnsafeBytes(of: &uniforms) { bytes in
+            }
+            // Geometry and projected materials must agree on the exact reflected
+            // basis, near/far, clip plane and both fog paths for this view.
+            let viewUniforms = makeUniforms(eye:metalCameraEye)
+            func setUniforms() {
+                withUnsafeBytes(of: viewUniforms) { bytes in
                     guard let address = bytes.baseAddress else { return }
                     encoder.setVertexBytes(
                         address,
@@ -4956,7 +5013,7 @@ public struct GModMetalView:
                 draw(firstIndex: range.firstIndex, indexCount: range.indexCount)
             }
 
-            setUniforms(eye: metalCameraEye)
+            setUniforms()
             encoder.setDepthStencilState(worldDepthState)
             encoder.setFragmentSamplerState(worldSampler, index: 0)
             let lightmapTexture: MTLTexture?
@@ -5182,9 +5239,13 @@ public struct GModMetalView:
                 encoder.setVertexBuffer(mesh.vertexBuffer,offset:0,index:0)
             }
 
+            // The water exclusion applies to the renderable, including its
+            // standard materials in this pass, not only the replay below.
+            let excludeCopies = studioView.excludesFrameCopies(allowWaterCopies:waterFrameCopies)
             if drawsDynamicEntities && (!activeDynamics.studio.isEmpty || !rigMeshes.isEmpty) {
                 drawDynamics(device: device, pipelines: dynamicEntityPipelines, eye: metalCameraEye,
-                             opaque: worldDepthState, translucent: waterDepthState, encoder: encoder)
+                             opaque: worldDepthState, translucent: waterDepthState, encoder: encoder,
+                             excludeCopies: excludeCopies)
                 encoder.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
             }
 
@@ -5201,7 +5262,7 @@ public struct GModMetalView:
                     pipelines: dynamicEntityPipelines,
                     opaqueDepthState: worldDepthState,
                     translucentDepthState: waterDepthState,
-                    encoder: encoder
+                    encoder: encoder, excludeCopies: excludeCopies
                 )
                 uploadBudget.uploadedDynamicEntities = true
                 // Water ranges are indexed against the BSP-local buffers.
@@ -5213,7 +5274,7 @@ public struct GModMetalView:
             }
 
             if drawsDynamicEntities {
-                setUniforms(eye: metalCameraEye)
+                setUniforms()
                 drawToolEffects(scene, encoder: encoder, eye: metalCameraEye, device: device,
                                 pipelines: dynamicEntityPipelines, depth: waterDepthState)
                 encoder.setVertexBuffer(mesh.vertexBuffer, offset: 0, index: 0)
@@ -5230,7 +5291,7 @@ public struct GModMetalView:
             // Source translucent brush pass. Restore the BSP bindings after
             // Studio rendering and only test depth. Sort in this view's space.
             if !translucent.isEmpty {
-                setUniforms(eye:metalCameraEye)
+                setUniforms()
                 bindFlashlight(encoder,enabled:true)
                 encoder.setDepthStencilState(waterDepthState)
                 encoder.setFragmentTexture(lightmapTexture,index:1)
@@ -5425,6 +5486,7 @@ public struct GModMetalView:
                 }
             }
             return WorldDrawResult(
+                eye:metalCameraEye, uniforms:viewUniforms, drawsDynamicEntities:drawsDynamicEntities,
                 uploadedTextureCount: uploadedTextureCount,
                 requiredTextureCount: requiredTextures.count,
                 failureReason: worldTextureUploadFailureReason
@@ -5747,7 +5809,7 @@ public struct GModMetalView:
                     )
                     encoder.setFragmentBytes(&appearance, length: MemoryLayout<DynamicEntityAppearanceUniforms>.stride, index: 2)
                     if range.studioSurface?.refract != nil {
-                        if let linearScene, drawStudioRefraction(range,background:linearScene,
+                        if let linearScene, drawStudioRefraction(range,background:StudioInput(linearScene),
                             foreground:true,blend:blend,eye:.zero,color:SIMD4(multiplier,1),
                             probe:nil,base:baseTexture,device:device,encoder:encoder,
                             depth:depthState,noWrite:waterDepthState ?? depthState,indices:geometry.indexBuffer) {
@@ -6748,7 +6810,7 @@ public struct GModMetalView:
         private func drawDynamics(
             device: MTLDevice, pipelines: DynamicEntityRenderPipelines, eye: SIMD3<Float>,
             opaque: MTLDepthStencilState, translucent: MTLDepthStencilState, encoder: MTLRenderCommandEncoder,
-            refractionSource: MTLTexture? = nil
+            excludeCopies: Bool = false, refractionSource: StudioInput? = nil
         ) {
             let poses = activeDynamics.studio
             studioCubes.removeAll { cube in
@@ -6774,6 +6836,8 @@ public struct GModMetalView:
                     let key = ObjectIdentifier(model)
                     if rigMeshes[key] == nil { rigMeshes[key] = RigResource(device: device, model: model) }
                     guard let resource = rigMeshes[key] else { continue }
+                    if (excludeCopies || refractionSource?.excludesFrameCopies == true) &&
+                        resource.textures.contains(where: { $0.projection?.effect.requestsFrameCopy == true }) { continue }
                     encoder.setVertexBuffer(resource.vertices, offset: 0, index: 0)
                     guard GModMetalStudioRig.bindPalette(pose, encoder: encoder) else { continue }
                     for (i,m) in model.materials.enumerated() where visible(m) {
@@ -6833,7 +6897,7 @@ public struct GModMetalView:
         /// the immutable copy, a distinct Lua render target, or an authored
         /// base texture. The viewmodel pass already has a different destination.
         private func drawStudioRefraction(
-            _ range: GModMetalDynamicEntityDrawRange, background: MTLTexture,
+            _ range: GModMetalDynamicEntityDrawRange, background: StudioInput,
             foreground: Bool, blend: GModMetalDynamicEntityBlendMode,
             eye: SIMD3<Float>, color: SIMD4<Float>, probe: SourceStudioCube?,
             base: MTLTexture, device: MTLDevice, encoder: MTLRenderCommandEncoder,
@@ -6854,19 +6918,35 @@ public struct GModMetalView:
 
         private func encodeProjectedMaterial(
             effect: GModMetalStudioRefract, effects: SourceStudioEffects, environment: SourceVector3,
-            shaders: RefractionPipelines, resident: UInt32, background: MTLTexture, base: MTLTexture,
+            shaders: RefractionPipelines, resident: UInt32, background: StudioInput, base: MTLTexture,
             foreground: Bool, blend: GModMetalDynamicEntityBlendMode, eye: SIMD3<Float>, color: SIMD4<Float>,
             encoder: MTLRenderCommandEncoder, depth: MTLDepthStencilState, noWrite: MTLDepthStencilState,
             indices: MTLBuffer, first: Int, count: Int
         ) {
-            let named = effect.renderTarget.flatMap { luaRenderer?.colorTarget(named:$0) }
-            let source = effect.usesSceneColor ? (named ?? background) : base
+            // A RenderView can be writing _rt_Camera itself. Both MonitorScreen
+            // inputs must observe the completed copy, never a writable attachment.
+            func resolve(_ name: String?) -> MTLTexture {
+                guard let name, let image = luaRenderer?.colorTarget(named:name),
+                      image !== background.destination else { return background.background }
+                return image
+            }
+            let source = effect.usesSceneColor ? resolve(effect.renderTarget) : base
+            var slots = resident
+            var layerRect = SIMD4<Float>(0,0,1,1)
+            if let target = effect.monitorLayerTarget {
+                let layer = resolve(target)
+                layerRect = background.region(for:layer).sampleRect
+                encoder.setFragmentTexture(layer,index:5)
+                slots |= 1 << 5
+            }
             encoder.setFragmentTexture(source,index:0)
             func block(_ reflection: Bool) -> GModMetalStudioRefractionPass {
                 GModMetalStudioRefractionPass(
-                    effect:effect,effects:effects,environment:environment,resident:resident,eye:eye,
-                time:activeWorldScene?.sourceFixedTime ?? 0,
-                width:background.width,height:background.height,foreground:foreground,color:color,reflection:reflection)
+                    effect:effect,effects:effects,environment:environment,resident:slots,eye:eye,
+                    time:activeWorldScene?.sourceFixedTime ?? 0,
+                    width:source.width,height:source.height,foreground:foreground,color:color,
+                    reflection:reflection,region:background.region(for:source),monitorLayerRect:layerRect,
+                    blended:blend != .opaque)
             }
             func draw(_ pipeline: MTLRenderPipelineState, _ state: MTLDepthStencilState, reflection: Bool = false) {
                 var constants = block(reflection)
@@ -6882,14 +6962,44 @@ public struct GModMetalView:
             }
         }
 
+        private struct StudioInput {
+            let background: MTLTexture
+            let destination: MTLTexture?
+            let viewport: MTLViewport
+            let view: GModMetalStudioView
+            let excludesFrameCopies: Bool
+
+            init(_ source: MTLTexture, destination: MTLTexture? = nil, viewport: MTLViewport? = nil,
+                 view: GModMetalStudioView = .main, allowWaterCopies: Bool = false) {
+                self.background = source
+                self.destination = destination
+                self.view = view
+                self.viewport = viewport ?? MTLViewport(originX:0,originY:0,
+                    width:Double(destination?.width ?? source.width),
+                    height:Double(destination?.height ?? source.height),znear:0,zfar:1)
+                excludesFrameCopies = view.excludesFrameCopies(allowWaterCopies:allowWaterCopies)
+            }
+
+            func region(for image: MTLTexture) -> GModMetalStudioRegion {
+                .init(origin:.init(Float(viewport.originX),Float(viewport.originY)),
+                      extent:.init(Float(viewport.width),Float(viewport.height)),
+                      snapshotSize:image === background ? SIMD2(image.width,image.height) : nil)
+            }
+        }
+
+        /// Called only after the producing encoder has ended. The copy is consumed
+        /// by this view before another plane can overwrite the scratch texture.
+        /// No world recursion, Lua hook or simulation step is executed here.
         private func drawRefractiveModels(
-            _ models: GModMetalDynamicEntityScene?, world: GModMetalWorldScene,
-            color: MTLTexture, depth: MTLTexture, clip: SIMD4<Float>,
+            _ result: WorldDrawResult, view: GModMetalStudioView,
+            color: MTLTexture, depth: MTLTexture, viewport: MTLViewport?,
             pipelines: DynamicEntityRenderPipelines, opaque: MTLDepthStencilState,
             translucent: MTLDepthStencilState, command: MTLCommandBuffer
         ) -> Bool {
-            if refractionSnapshot?.width != color.width || refractionSnapshot?.height != color.height ||
-               refractionSnapshot?.pixelFormat != color.pixelFormat {
+            guard result.drawsDynamicEntities else { return true }
+            if (refractionSnapshot?.width ?? 0) < color.width ||
+                (refractionSnapshot?.height ?? 0) < color.height ||
+                refractionSnapshot?.pixelFormat != color.pixelFormat {
                 let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat:color.pixelFormat,
                     width:color.width,height:color.height,mipmapped:false)
                 d.storageMode = .private
@@ -6901,8 +7011,8 @@ public struct GModMetalView:
                   let copy = command.makeBlitCommandEncoder() else { return false }
             let origin = MTLOrigin(x:0,y:0,z:0)
             copy.copy(from:color,sourceSlice:0,sourceLevel:0,sourceOrigin:origin,
-                      sourceSize:MTLSize(width:color.width,height:color.height,depth:1),
-                      to:snapshot,destinationSlice:0,destinationLevel:0,destinationOrigin:origin)
+                sourceSize:MTLSize(width:color.width,height:color.height,depth:1),
+                to:snapshot,destinationSlice:0,destinationLevel:0,destinationOrigin:origin)
             copy.endEncoding()
             let pass = MTLRenderPassDescriptor()
             pass.colorAttachments[0].texture = color
@@ -6910,28 +7020,24 @@ public struct GModMetalView:
             pass.colorAttachments[0].storeAction = .store
             pass.depthAttachment.texture = depth
             pass.depthAttachment.loadAction = .load
-            pass.depthAttachment.storeAction = .dontCare
+            pass.depthAttachment.storeAction = view.preserveDepth ? .store : .dontCare
             guard let encoder = command.makeRenderCommandEncoder(descriptor:pass) else { return false }
             defer { encoder.endEncoding() }
-            let eye = world.metalCameraEye, forward = world.metalCameraForward
-            var uniforms = WorldUniforms(
-                viewProjection:Self.makeWorldToClip(eye:eye,forward:forward,up:world.metalCameraUp,
-                    vertical:world.verticalFieldOfViewRadians,aspect:Float(color.width)/Float(color.height)),
-                lightDirection:.zero,directLinearRGB:.zero,ambientLinearRGB:.zero,clipPlane:clip,
-                fog:world.worldFog.flatMap { GModMetalSky3DFogContract.uniforms(fog:$0,
-                    sourceCameraForward:SIMD3(-forward.z,-forward.x,forward.y),
-                    metalCameraEye:eye,metalCameraForward:forward) },
-                waterFogCameraEye:eye,waterFogCameraForward:forward)
+            encoder.label = "Studio projected materials (\(view))"
+            let input = StudioInput(snapshot,destination:color,viewport:viewport,
+                                    view:view,allowWaterCopies:waterFrameCopies)
+            encoder.setViewport(input.viewport)
+            var uniforms = result.uniforms
             encoder.setVertexBytes(&uniforms,length:MemoryLayout<WorldUniforms>.stride,index:1)
             encoder.setFragmentBytes(&uniforms,length:MemoryLayout<WorldUniforms>.stride,index:1)
             if !activeDynamics.studio.isEmpty {
-                drawDynamics(device:color.device,pipelines:pipelines,eye:eye,opaque:opaque,
-                             translucent:translucent,encoder:encoder,refractionSource:snapshot)
+                drawDynamics(device:color.device,pipelines:pipelines,eye:result.eye,opaque:opaque,
+                             translucent:translucent,encoder:encoder,refractionSource:input)
             }
-            if let models {
+            if let models = activeDynamicEntityScene {
                 drawDynamicEntities(scene:models,uploadResources:false,recordsDiagnostics:false,
-                    device:color.device,eye:eye,pipelines:pipelines,opaqueDepthState:opaque,
-                    translucentDepthState:translucent,encoder:encoder,refractionSource:snapshot)
+                    device:color.device,eye:result.eye,pipelines:pipelines,opaqueDepthState:opaque,
+                    translucentDepthState:translucent,encoder:encoder,refractionSource:input)
             }
             return true
         }
@@ -6946,7 +7052,7 @@ public struct GModMetalView:
             opaqueDepthState: MTLDepthStencilState,
             translucentDepthState: MTLDepthStencilState,
             encoder: MTLRenderCommandEncoder,
-            refractionSource: MTLTexture? = nil
+            excludeCopies: Bool = false, refractionSource: StudioInput? = nil
         ) {
             let renderableInstances: [(
                 instance: GModMetalDynamicEntityInstance,
@@ -7032,6 +7138,8 @@ public struct GModMetalView:
                         continue
                     }
 
+                    if (excludeCopies || refractionSource?.excludesFrameCopies == true) &&
+                        resource.drawRanges.contains(where: { $0.studioSurface?.refract?.requestsFrameCopy == true }) { continue }
                     guard resource.drawRanges.contains(where: {
                         item.fragmentMode == .constantColor ? item.blendMode == blendMode :
                             $0.blendMode(for: item.blendMode) == blendMode
@@ -7173,11 +7281,11 @@ public struct GModMetalView:
                             indexBuffer:geometry.indexBuffer,indexBufferOffset:0)
                         encoder.setDepthStencilState(opaqueDepthState)
                     }
-                    if drewInstance && (recordsDiagnostics || refractionSource != nil) { drawnPropIDs.insert(instance.identity) }
+                    if drewInstance && (recordsDiagnostics || refractionSource?.view.countsDraws == true) { drawnPropIDs.insert(instance.identity) }
                 }
             }
 
-            if refractionSource != nil {
+            if refractionSource?.view.countsDraws == true {
                 lastDynamicEntityRangeDrawCount += rangeDrawCount
                 lastDynamicEntityCheckerRangeCount += checkerRangeCount
                 lastDynamicEntityInstanceDrawCount = drawnPropIDs.count
@@ -9878,7 +9986,7 @@ public struct GModMetalView:
         struct PADStudioRefraction {
             float4 tintAmount, environmentContrast, eyeSaturation, flowTime;
             float4 primary0, primary1, secondary0, secondary1;
-            float4 viewport, modulation, options;
+            float4 viewport, modulation, options, sampleRect;
         };
 
         // Core DX9 traces the camera ray through its map-space sphere.
@@ -9903,14 +10011,30 @@ public struct GModMetalView:
             return mix(float3(gray),light,saturation);
         }
 
-        inline float3 padRefractBackground(texture2d<float> background, float2 p, bool blur) {
+        // Map view-local UVs into the portion copied by this pass. Clamp each
+        // linear tap to the first/last texel center so blur and displacement
+        // cannot read another viewport or a previous, larger render target.
+        inline float4 padRefractTap(texture2d<float> image, float2 uv, float4 rect) {
             constexpr sampler screen(coord::normalized,address::clamp_to_edge,filter::linear);
-            if (!blur) return background.sample(screen,p).rgb;
+            float2 texel = 0.5f / float2(image.get_width(),image.get_height());
+            float2 margin = min(texel,rect.zw * 0.5f);
+            return image.sample(screen,rect.xy + clamp(uv * rect.zw,margin,rect.zw-margin));
+        }
+
+        inline float3 padRefractBackground(texture2d<float> image, float2 p, float4 rect, bool blur) {
+            if (!blur) return padRefractTap(image,p,rect).rgb;
             float2 d = float2(-0.5f,1.0f) / 512.0f;
-            return (4.0f * background.sample(screen,p+d.xx).rgb +
-                    2.0f * background.sample(screen,p+d.yx).rgb +
-                    2.0f * background.sample(screen,p+d.xy).rgb +
-                           background.sample(screen,p+d.yy).rgb) / 9.0f;
+            return (4.0f * padRefractTap(image,p+d.xx,rect).rgb +
+                    2.0f * padRefractTap(image,p+d.yx,rect).rgb +
+                    2.0f * padRefractTap(image,p+d.xy,rect).rgb +
+                           padRefractTap(image,p+d.yy,rect).rgb) / 9.0f;
+        }
+
+        inline float4 padProjectedFog(WorldVertexOutput input, constant WorldUniforms &uniforms,
+                                      constant PADStudioRefraction &fx, float3 rgb, float alpha) {
+            float4 color = gmodWorldFogOutput(input,uniforms,rgb,alpha);
+            if (fx.secondary1.w > 0.5f) color.a = saturate(alpha);
+            return color;
         }
 
         fragment float4 padStudioRefractFragmentMain(
@@ -9928,7 +10052,6 @@ public struct GModMetalView:
         {
             gmodApplyWorldClip(input,uniforms);
             constexpr sampler repeatMap(coord::normalized,address::repeat,filter::linear,mip_filter::linear);
-            constexpr sampler screen(coord::normalized,address::clamp_to_edge,filter::linear);
             constexpr sampler probeSampler(coord::normalized,address::clamp_to_edge,filter::linear,mip_filter::linear);
             uint mode = uint(fx.options.x);
             uint maps = uint(fx.options.y);
@@ -9936,15 +10059,67 @@ public struct GModMetalView:
             bool flow = core && (maps & 64u) != 0u;
             float alphaTest = fx.secondary0.w;
             bool foreground = fx.viewport.z > 0.5f;
-            float2 projected = input.position.xy * fx.viewport.xy;
+            float2 projected = (input.position.xy - float2(fx.primary0.w,fx.primary1.w)) * fx.viewport.xy;
             float2 st = padStudioUV(input.uv,fx.primary0,fx.primary1);
+            if (mode == 6u) {
+                // MonitorScreen uses two independent model-space transforms.
+                float4 composite = padRefractTap(background,fract(st),fx.sampleRect) * fx.modulation;
+                if ((maps & 32u) != 0u) {
+                    float2 otherUV = padStudioUV(input.uv,fx.secondary0,fx.secondary1);
+                    composite *= padRefractTap(tintMap,fract(otherUV),fx.flowTime);
+                }
+                if (composite.a < alphaTest) discard_fragment();
+                float3 enhanced = mix(composite.rgb,composite.rgb*composite.rgb,fx.environmentContrast.w);
+                float intensity = dot(enhanced,float3(0.33333f));
+                float3 rgb = mix(float3(intensity),enhanced,fx.eyeSaturation.w) * fx.tintAmount.rgb;
+                return foreground ? gmodWorldOutput(rgb,composite.a) : padProjectedFog(input,uniforms,fx,rgb,composite.a);
+            }
+            if (mode == 5u) {
+                // Aftershock uses two scrolling, dependent normal reads and a
+                // view-dependent silhouette. Source world Z is Metal world Y.
+                float3 n = padStudioUnit(input.normal);
+                float3 eye = padStudioUnit(fx.eyeSaturation.xyz-input.worldPosition);
+                float mask = saturate(dot(eye,n) * (2.0f-fx.environmentContrast.w));
+                float span = fx.flowTime.y-fx.flowTime.x;
+                float ground = abs(span) > 1.0e-6f ? saturate((n.y-fx.flowTime.x)/span)
+                                                     : (n.y >= fx.flowTime.x ? 1.0f : 0.0f);
+                mask *= ground*ground*(3.0f-2.0f*ground);
+                mask *= mask;
+                if (mask < alphaTest) discard_fragment();
+                float rim = saturate(4.0f*mask*(1.0f-mask));
+                float3 normal = n;
+                if ((maps & 2u) != 0u) {
+                    float2 scroll = float2(0.0f,-fx.flowTime.z * 0.1f);
+                    float2 a = normalMap.sample(repeatMap,input.uv * 3.0f + scroll).rg;
+                    float2 b = normalMap.sample(repeatMap,input.uv * 16.0f + scroll).rg;
+                    float3 axis = normalMap.sample(repeatMap,input.uv + a*0.03f).xyz * 2.0f - 1.0f;
+                    axis += normalMap.sample(repeatMap,input.uv * 8.0f + b*0.03f).xyz - 0.5f;
+                    normal = axis.x*input.studioTangent + axis.y*input.studioBinormal + axis.z*n;
+                }
+                float2 shift = (uniforms.viewProjection * float4(normal,0.0f)).xy;
+                float2 center = projected + shift * (fx.tintAmount.w*mask);
+                float blur = fx.flowTime.w*mask;
+                constexpr float2 taps[] = {
+                    float2(-0.0876f,0.9703f), float2(0.4802f,0.5651f),
+                    float2(0.1851f,0.1580f), float2(-0.2616f,-0.0617f),
+                    float2(-0.5477f,-0.6603f), float2(-0.5325f,0.0711f),
+                    float2(-0.0751f,-0.8954f), float2(0.6384f,0.4054f)
+                };
+                float3 rgb = padRefractTap(background,center,fx.sampleRect).rgb;
+                for (uint i=0; i<8; ++i) {
+                    rgb += padRefractTap(background,center+taps[i]*blur,fx.sampleRect).rgb;
+                }
+                rgb *= mix(float3(1.0f),fx.tintAmount.rgb,mask) / 9.0f;
+                rgb *= 1.0f + fx.environmentContrast.rgb * (rim*rim*rim);
+                return foreground ? gmodWorldOutput(rgb,mask) : float4(rgb,mask);
+            }
             if (mode == 4u) {
                 // Rift DX6/8 projects the camera but animates the overlay in model UV.
                 if ((maps & 32u) == 0u) discard_fragment();
                 float4 layer = tintMap.sample(repeatMap,st) * fx.modulation;
                 if (layer.a < alphaTest) discard_fragment();
-                float3 rgb = background.sample(screen,projected).rgb * layer.rgb;
-                return foreground ? gmodWorldOutput(rgb,layer.a) : gmodWorldFogOutput(input,uniforms,rgb,layer.a);
+                float3 rgb = padRefractTap(background,projected,fx.sampleRect).rgb * layer.rgb;
+                return foreground ? gmodWorldOutput(rgb,layer.a) : padProjectedFog(input,uniforms,fx,rgb,layer.a);
             }
             float2 thickness = float2(1.0f);
             float3 view = padStudioUnit(fx.eyeSaturation.xyz-input.worldPosition);
@@ -9977,9 +10152,9 @@ public struct GModMetalView:
             float2 offset = tangent.xy * (fx.tintAmount.w * alpha * thickness.x * fx.modulation.w);
             float2 displaced = projected + offset;
             if (mode == 1u) {
-                float4 masked = background.sample(screen,displaced);
+                float4 masked = padRefractTap(background,displaced,fx.sampleRect);
                 if (masked.a < alphaTest) discard_fragment();
-                return foreground ? gmodWorldOutput(masked.rgb,masked.a) : gmodWorldFogOutput(input,uniforms,masked.rgb,masked.a);
+                return foreground ? gmodWorldOutput(masked.rgb,masked.a) : padProjectedFog(input,uniforms,fx,masked.rgb,masked.a);
             }
             float3 geometricNormal = padStudioUnit(input.normal);
             float3 result = float3(0.0f);
@@ -9988,10 +10163,10 @@ public struct GModMetalView:
             if (mode != 3u) {
                 float3 tint = fx.tintAmount.rgb * fx.modulation.rgb;
                 if (!core && (maps & 32u) != 0u) tint *= 2.0f * tintMap.sample(repeatMap,st).rgb;
-                result = padRefractBackground(background,displaced,fx.options.w > 0.5f) * tint;
+                result = padRefractBackground(background,displaced,fx.sampleRect,fx.options.w > 0.5f) * tint;
                 if (!core && fx.options.z > 0.5f) {
                     float face = saturate(dot(view,geometricNormal));
-                    result = mix(background.sample(screen,projected).rgb,result,face*face*face);
+                    result = mix(padRefractTap(background,projected,fx.sampleRect).rgb,result,face*face*face);
                 }
                 if (flow && (maps & 128u) != 0u) {
                     float4 color = coreColor.sample(repeatMap,offset+float2(thickness.x,fx.flowTime.w));
@@ -10010,7 +10185,7 @@ public struct GModMetalView:
             }
             if (foreground) return gmodWorldOutput(result,outputAlpha);
             if (mode == 3u) return float4(result * (1.0f-gmodWorldFogFactor(input,uniforms)),0.0f);
-            return gmodWorldFogOutput(input,uniforms,result,outputAlpha);
+            return padProjectedFog(input,uniforms,fx,result,outputAlpha);
         }
 
         fragment float4 firstPersonViewModelTexturedFragmentMain(

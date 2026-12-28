@@ -46,6 +46,9 @@ public final class GModContentPackAssetSource: @unchecked Sendable {
             "sourceengine/hl2_textures_dir.vpk",
             "sourceengine/content_hl2_dir.vpk",
             "sourceengine/hl2_sound_misc_dir.vpk",
+            // CompleteBase may include this optional family. Keep all
+            // existing GAME assets ahead of its overlapping logical paths.
+            "sourceengine/content_cstrike_dir.vpk",
         ]
         archives = try priority.compactMap { path in
             guard pack.contains(path) else { return nil }

@@ -510,6 +510,13 @@ struct GModOptionsWindow: View {
                     )
                 )
                 Toggle(
+                    text("garryspad.options.water-copies"),
+                    isOn: Binding(
+                        get: { contentSettings.waterFrameCopies },
+                        set: { contentSettings.setWaterFrameCopies($0) }
+                    )
+                )
+                Toggle(
                     text("garryspad.options.backgrounds"),
                     isOn: Binding(
                         get: { contentSettings.menuBackgroundsEnabled },

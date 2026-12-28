@@ -20,7 +20,7 @@ public final class GModInstalledStudioReader: SourceStudioBoundedAssetReading, @
         do {
             var result: [GMLuaVPKArchive] = []
             for path in ["garrysmod/garrysmod", "sourceengine/hl2_misc", "sourceengine/hl2_textures",
-                         "sourceengine/content_hl2", "garrysmod/fallbacks"] {
+                         "sourceengine/content_hl2", "garrysmod/fallbacks", "sourceengine/content_cstrike"] {
                 let url = directory.appendingPathComponent(path + "_dir.vpk")
                 if FileManager.default.fileExists(atPath: url.path) {
                     result.append(try GMLuaVPKArchive(directoryFileURL: url))

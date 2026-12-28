@@ -90,4 +90,58 @@ final class SourceStudioProjectionTests: XCTestCase {
         budget = 128
         XCTAssertThrowsError(try loader.material(missing,firstIndex:0,count:3,using:resolver,remaining:&budget))
     }
+
+    func testAftershockIgnoresBaseAndMonitorDistinguishesCameraFromAuthoredLayer() throws {
+        let pixels = vtf([12,34])
+        let resolver = GMLuaSourceMaterialResolver { $0 == "materials/effects/map.vtf" ? pixels : nil }
+        var loader = SourceStudioRig.ProjectionLoader()
+        var budget = 12
+        for suffix in ["","_dx9","_dx90"] {
+            let shock = SourceStudioMaterialBindings(try .parse(source:
+                "Aftershock\(suffix) { $basetexture effects/absent $normalmap effects/map $bumpframe 1 }"))
+            let sphere = try loader.material(shock,firstIndex:0,count:3,using:resolver,remaining:&budget)
+            XCTAssertEqual(sphere.base.rgbaBytes,Data([0,0,0,255]))
+            XCTAssertTrue(sphere.translucent)
+            XCTAssertEqual(sphere.projection?.images.keys.sorted(),[1])
+            XCTAssertEqual(sphere.projection?.images[1]?.rgbaBytes.first,34)
+            let camera = SourceStudioMaterialBindings(try .parse(source:
+                "MonitorScreen\(suffix) { $basetexture _rt_Camera $texture2 _rt_Camera }"))
+            let display = try loader.material(camera,firstIndex:3,count:3,using:resolver,remaining:&budget)
+            XCTAssertTrue(try XCTUnwrap(display.projection).images.isEmpty)
+            XCTAssertFalse(display.translucent)
+        }
+        let layered = SourceStudioMaterialBindings(try .parse(source:#"""
+        MonitorScreen {
+            "$basetexture" "effects/map" "$texture2" "effects/map" "$frame2" "1"
+            Proxies { AnimatedTexture { animatedTextureVar "$texture2" animatedTextureFrameNumVar "$frame2" } }
+        }
+        """#))
+        var materials = [try loader.material(layered,firstIndex:0,count:3,using:resolver,remaining:&budget)]
+        XCTAssertEqual(budget,0)
+        XCTAssertTrue(materials[0].translucent)
+        XCTAssertEqual(materials[0].base.rgbaBytes.first,12)
+        XCTAssertEqual(materials[0].projection?.images[5]?.rgbaBytes.first,34)
+        SourceStudioRig.bindAnimatedTextures([layered],to:&materials,using:resolver,maximumAdditionalBytes:4)
+        XCTAssertEqual(materials[0].projection?.animations[5]?.images.count,2)
+    }
+
+    func testMonitorProxyOutputsFeedLaterScrollAndColorInFileOrder() throws {
+        let program = SourceStudioRig.MonitorProxies(try .parse(source:#"""
+        MonitorScreen {
+            "$basetexture" "_rt_Camera" "$rate" "0"
+            Proxies {
+                GaussianNoise { mean "0.1" halfwidth "0" resultVar "$bias" }
+                Sine { sineperiod "1" sinemin "0" sinemax "0.3" resultVar "$wave" }
+                Add { srcVar1 "$wave" srcVar2 "$bias" resultVar "$Rate" }
+                TextureScroll { textureScrollVar "$basetexturetransform" textureScrollRate "$rate" }
+                TextureScroll { textureScrollVar "$texture2transform" textureScrollRate "-1" }
+                Sine { sinemin "0.9" sinemax "0.9" resultVar "$color[0]" }
+            }
+        }
+        """#))
+        let state = program.result(at:0.25)
+        XCTAssertEqual(try XCTUnwrap(state.base).offset(at:0.25).x,0.1,accuracy:0.000001)
+        XCTAssertEqual(try XCTUnwrap(state.layer).offset(at:0.25).x,0.75,accuracy:0.000001)
+        XCTAssertEqual(state.modulation,.init(0.9,1,1))
+    }
 }

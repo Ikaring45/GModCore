@@ -26,7 +26,9 @@ public final class SourceStudioRig: Sendable, Equatable {
 
         public static func supports(_ shader: SourceStudioMaterialBindings) -> Bool {
             switch shader.document.shader.lowercased() {
-            case "refract", "refract_dx9", "core", "core_dx9", "rift_dx6", "rift_dx8": return true
+            case "refract", "refract_dx9", "refract_dx90", "core", "core_dx9", "core_dx90", "rift_dx6", "rift_dx8",
+                 "aftershock", "aftershock_dx9", "aftershock_dx90",
+                 "monitorscreen", "monitorscreen_dx9", "monitorscreen_dx90": return true
             default: return false
             }
         }
@@ -40,8 +42,13 @@ public final class SourceStudioRig: Sendable, Equatable {
                 let path = raw.trimmingCharacters(in:.whitespacesAndNewlines)
                 if !path.isEmpty && path != "0" { maps.append((slot,path,frame)) }
             }
-            add(1,"$normalmap","$bumpframe")
             let shader = doc.shader.lowercased()
+            if shader.hasPrefix("monitorscreen") {
+                add(5,"$texture2","$frame2")
+                return maps.filter { !$0.1.lowercased().hasPrefix("_rt_") }
+            }
+            add(1,"$normalmap","$bumpframe")
+            if shader.hasPrefix("aftershock") { return maps }
             if shader.hasPrefix("rift_") {
                 add(5,"$texture2","$frame2")
             } else if shader.hasPrefix("core") {
@@ -144,7 +151,9 @@ public final class SourceStudioRig: Sendable, Equatable {
                       _ path: String?, _ image: SourceVTFDecodedImage?) {
                 if let value = sequence(variable,path,image) { materials[index].animations[slot] = value }
             }
-            bind(.base, "$frame", shader.base, m.base)
+            if m.projection?.document.shader.lowercased().hasPrefix("aftershock") != true {
+                bind(.base, "$frame", shader.base, m.base)
+            }
             if let projection = m.projection {
                 var animations = [Int:AnimatedTexture]()
                 for (slot,path,frame) in Projection.samplers(projection.document) {
@@ -317,7 +326,11 @@ extension SourceStudioRig {
             let doc = shader.document
             guard Projection.supports(shader) else { throw Failure.unsupported(doc.shader) }
             let base: Map
-            if let path = shader.base, !path.lowercased().hasPrefix("_rt_") {
+            let kind = doc.shader.lowercased()
+            let monitor = kind.hasPrefix("monitorscreen")
+            let shock = kind.hasPrefix("aftershock")
+            if monitor && shader.base == nil { throw Failure.missing("$basetexture") }
+            if let path = shader.base, !shock, !path.lowercased().hasPrefix("_rt_") {
                 guard let map = load(path,frame:shader.textureFrame("$frame"),duDv:false,
                                      resolver:resolver,remaining:&remaining) else { throw Failure.missing(path) }
                 base = map
@@ -344,10 +357,10 @@ extension SourceStudioRig {
                 guard let flags = maps[slot]?.flags else { return false }
                 return !flags.intersection([.oneBitAlpha,.eightBitAlpha]).isEmpty
             }
-            let kind = doc.shader.lowercased()
-            let masked = !kind.hasPrefix("core") && ((try? doc.vector(named:"$masked"))?.first ?? 0) != 0
-            let translucent = shader.translucent || masked || (kind.hasPrefix("rift_") && alpha(5))
-                || (env == .zero && alpha(1))
+            let masked = !kind.hasPrefix("core") && !monitor && ((try? doc.vector(named:"$masked"))?.first ?? 0) != 0
+            let baseAlpha = !base.flags.intersection([.oneBitAlpha,.eightBitAlpha]).isEmpty
+            let translucent = shock || shader.translucent || masked || (kind.hasPrefix("rift_") && alpha(5))
+                || (monitor && (baseAlpha || alpha(5))) || (env == .zero && alpha(1))
             return Material(firstIndex:firstIndex, count:count, base:base.image, bump:nil, exponent:nil,
                 boost:shader.boost, power:shader.power, fresnel:shader.fresnel, translucent:translucent,
                 halfLambert:shader.halfLambert, tint:shader.tint,
@@ -355,6 +368,113 @@ extension SourceStudioRig {
                 environmentNormalAlpha:false, baseAlphaPhong:false, rimMask:false,
                 rimPower:shader.rimPower, rimBoost:shader.rimBoost,
                 effects:shader.effects(baseFlags:base.flags,environmentProbe:environmentProbe), projection:projection)
+        }
+    }
+}
+
+extension SourceStudioRig {
+    /// MonitorScreen binds its scalar proxies in VMT order. Compile variable
+    /// names once so that Sine and Add can feed either TextureScroll matrix.
+    public struct MonitorProxies: Sendable, Equatable {
+        public struct Result: Sendable {
+            public fileprivate(set) var base, layer: GMLuaSourceTextureScroll?
+            public fileprivate(set) var modulation = SIMD3<Float>(repeating:1)
+        }
+        private enum Op: Sendable, Equatable {
+            case add(Int,Int)
+            case sine(Int,Int,Int,Int)
+            case noise(Int,Int,Int,Int)
+            case scroll(String,Int,Int,Int)
+        }
+        private let values: [Float]
+        private let ops: [Op]
+        private let colors: [Int?]
+
+        public init(_ doc: SourceVMTDocument) {
+            var registers = [String:Int]()
+            var constants = [Float]()
+            var steps = [Op]()
+            for proxy in doc.proxies {
+                let kind = proxy.name.lowercased()
+                func text(_ key: String) -> String? {
+                    guard let pair = proxy.parameters.first(where:{ $0.key.lowercased() == key }),
+                          case let .string(raw) = pair.value else { return nil }
+                    return raw.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+                }
+                func input(_ key: String, _ fallback: Float = 0) -> Int {
+                    let token = text(key) ?? ""
+                    if let index = registers[token] { return index }
+                    let number = token.hasPrefix("$") ? (try? doc.number(named:token)).map(Float.init) : Float(token)
+                    let index = constants.count
+                    constants.append(number.flatMap { $0.isFinite ? $0 : nil } ?? fallback)
+                    return index
+                }
+                guard let dst = text(kind == "texturescroll" ? "texturescrollvar" : "resultvar") else { continue }
+                let operation: Op
+                switch kind {
+                case "sine":
+                    operation = .sine(input("sineperiod",1),input("sinemin"),input("sinemax",1),input("timeoffset"))
+                case "gaussiannoise":
+                    operation = .noise(input("mean"),input("halfwidth",1),
+                                       input("minval",-.greatestFiniteMagnitude),input("maxval",.greatestFiniteMagnitude))
+                case "add":
+                    operation = .add(input("srcvar1"),input("srcvar2"))
+                case "texturescroll" where dst == "$basetexturetransform" || dst == "$texture2transform":
+                    operation = .scroll(dst,input("texturescrollrate",1),input("texturescrollangle"),input("texturescale",1))
+                default: continue
+                }
+                // Negative indices point to the outputs of preceding instructions.
+                steps.append(operation)
+                registers[dst] = -steps.count
+            }
+            colors = (0..<3).map { registers["$color[\($0)]"] }
+            values = constants
+            ops = steps
+        }
+
+        public func result(at time: Float) -> Result {
+            var result = Result()
+            guard time.isFinite, !ops.isEmpty else { return result }
+            var outputs = [Float]()
+            outputs.reserveCapacity(ops.count)
+            func read(_ index: Int) -> Float { index < 0 ? outputs[-index-1] : values[index] }
+            // The Metal path has no client-global random stream. Seeding a
+            // local stream per frame keeps both UVs and modulation in sync.
+            var random = SourceCanonicalUniformRandomStream(seed:Int32(time.bitPattern & 0x7fff_ffff))
+            var spare: Float?
+            func gaussian() -> Float {
+                if let value = spare { spare = nil; return value }
+                var x: Float, y: Float, radius: Float
+                repeat {
+                    x = random.randomFloat(minimum:-1,maximum:1)
+                    y = random.randomFloat(minimum:-1,maximum:1)
+                    radius = x*x + y*y
+                } while radius >= 1 || radius == 0
+                let scale = sqrt(-2 * log(radius) / radius)
+                spare = x * scale
+                return y * scale
+            }
+            for step in ops {
+                let value: Float
+                switch step {
+                case let .add(a,b): value = read(a) + read(b)
+                case let .sine(period,lo,hi,offset):
+                    let duration = read(period) == 0 ? 1 : read(period)
+                    let phase = (Double(time) - Double(read(offset))) * (2 * Double.pi) / Double(duration)
+                    value = read(lo) + (read(hi) - read(lo)) * Float(0.5 + 0.5 * sin(phase))
+                case let .noise(mean,width,lo,hi):
+                    value = max(min(read(lo),read(hi)),min(max(read(lo),read(hi)),read(mean) + read(width)*gaussian()))
+                case let .scroll(name,rate,angle,scale):
+                    let row = GMLuaSourceTextureScroll(targetVariable:name,rate:read(rate),angleDegrees:read(angle),scale:read(scale))
+                    if name == "$texture2transform" { result.layer = row } else { result.base = row }
+                    value = 0
+                }
+                outputs.append(value.isFinite ? value : 0)
+            }
+            for (i,index) in colors.enumerated() {
+                if let index { result.modulation[i] = read(index) }
+            }
+            return result
         }
     }
 }

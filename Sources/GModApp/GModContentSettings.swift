@@ -12,6 +12,9 @@ final class GModContentSettingsStore: ObservableObject {
     static let menuBackgroundsEnabledKey =
         "GarrysPAD.Home.BackgroundsEnabled.v1"
 
+    static let waterFrameCopiesKey = "GarrysPAD.Graphics.WaterFrameCopies.v1"
+
+    @Published private(set) var waterFrameCopies: Bool
     @Published private(set) var automaticallyReloadsLastPack: Bool
     @Published private(set) var menuBackgroundsEnabled: Bool
 
@@ -19,6 +22,7 @@ final class GModContentSettingsStore: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        waterFrameCopies = defaults.bool(forKey: Self.waterFrameCopiesKey)
         automaticallyReloadsLastPack = Self.bool(
             defaults,
             key: Self.automaticallyReloadKey,
@@ -35,6 +39,12 @@ final class GModContentSettingsStore: ObservableObject {
         guard enabled != automaticallyReloadsLastPack else { return }
         automaticallyReloadsLastPack = enabled
         defaults.set(enabled, forKey: Self.automaticallyReloadKey)
+    }
+
+    func setWaterFrameCopies(_ enabled: Bool) {
+        guard enabled != waterFrameCopies else { return }
+        waterFrameCopies = enabled
+        defaults.set(enabled, forKey: Self.waterFrameCopiesKey)
     }
 
     func setMenuBackgroundsEnabled(_ enabled: Bool) {
