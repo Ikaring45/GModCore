@@ -6,7 +6,11 @@ final class SourceBrushHierarchyTests: XCTestCase {
     // Modify only the in-memory entity lump, leaving the real bmodels,
     // CM planes, hulls and the VPhysics solids of the room intact.
     private func room() throws -> SourceBSP {
-        var bytes = try GModGameAssets.data(for:.construct,kind:.bsp)
+        // Bundled maps can be mapped read-only. On iOS, Data.replaceSubrange
+        // on that mapping faults before the controller is even constructed.
+        // Copy the bytes to owned writable storage for these fixture edits.
+        let map = try GModGameAssets.data(for: .construct, kind: .bsp)
+        var bytes = map.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in Data(buffer) }
         func configure(_ id: Int, _ text: String) throws {
             let prefix = "\"model\" \"*\(id)\""
             let model = try XCTUnwrap(bytes.range(of:Data(prefix.utf8)))

@@ -531,6 +531,8 @@ jobs:
             -only-testing:GModAppTests/GModOptionBindingsTests \
             -only-testing:GModAppTests/GModMenuAudioTests \
             -only-testing:GModEngineTests/GModOptionsRuntimeTests \
+            -only-testing:GModEngineTests/LuaStateHostCallTests/testPanelLookupAndCoroutinesKeepSeparateDebugStacks \
+            -only-testing:GModEngineTests/SourceBrushHierarchyTests \
             -only-testing:GModEngineTests/SourceNetworkTests \
             -only-testing:GModEngineTests/SourceWorkshopTests \
             -only-testing:GModEngineTests/GModFootstepPlaybackTests \

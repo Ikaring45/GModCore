@@ -2,6 +2,40 @@ import XCTest
 import GModLua
 
 final class LuaStateHostCallTests: XCTestCase {
+    func testPanelLookupAndCoroutinesKeepSeparateDebugStacks() throws {
+        let lua = LuaState(output: { _ in })
+        defer { _ = lua.close() }
+        try lua.execute("""
+            local hits, calls = 0, 0
+            local panel = setmetatable({}, {__index=function(_, key)
+                local caller = debug.getinfo(2, "S")
+                assert(caller and caller.source == "@panel.lua")
+                hits = hits + 1
+                return key == "size" and 9 or false
+            end})
+            debug.sethook(function(event) if event == "call" then calls = calls + 1 end end, "c")
+            for i = 1, 20 do assert(panel.size == 9 and not panel.missing) end
+            debug.sethook()
+            assert(hits == 40 and calls > 0)
+            local function draw(id)
+                for i = 1, 40 do
+                    local name, value = debug.getlocal(1, 1)
+                    assert(name == "id" and value == id)
+                    assert(coroutine.yield(i + id + panel.size) == id)
+                end
+            end
+            local a, b = coroutine.create(draw), coroutine.create(draw)
+            for i = 1, 40 do
+                local ok1, x = coroutine.resume(a, 20)
+                local ok2, y = coroutine.resume(b, 60)
+                assert(ok1 and ok2 and x == i + 29 and y == i + 69)
+            end
+            assert(coroutine.resume(a, 20) and coroutine.resume(b, 60))
+            assert(coroutine.status(a) == "dead" and coroutine.status(b) == "dead")
+            assert(hits == 120)
+            """, sourceName: "@panel.lua")
+    }
+
     func testMethodResultsAndCallerLineStayLiveAcrossNestedCalls() throws {
         let lua = LuaState(output: { _ in })
         defer { _ = lua.close() }

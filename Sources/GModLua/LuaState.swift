@@ -1907,12 +1907,26 @@ public final class LuaState {
         return Double(mantissa) / Double(UInt64(1) << 53)
     }
 
+    // Panel layout and paint hit this path on every nested Lua call. Keep
+    // just the last thread's box. On a coroutine or worker switch always
+    // consult the new thread's dictionary. Never cache functions or frames.
+    private let currentStackLock = NSLock()
+    private weak var lastThread: Thread?
+    private var lastStack: LuaCallStackBox?
+
     func currentCallStack() -> LuaCallStackBox {
-        if let existing = Thread.current.threadDictionary[callStackKey] as? LuaCallStackBox {
+        let thread = Thread.current
+        currentStackLock.lock()
+        defer { currentStackLock.unlock() }
+        if lastThread === thread, let lastStack { return lastStack }
+        lastThread = thread
+        if let existing = thread.threadDictionary[callStackKey] as? LuaCallStackBox {
+            lastStack = existing
             return existing
         }
         let box = LuaCallStackBox()
-        Thread.current.threadDictionary[callStackKey] = box
+        thread.threadDictionary[callStackKey] = box
+        lastStack = box
         return box
     }
 
