@@ -3171,6 +3171,21 @@ final class GModGameSessionModel: ObservableObject {
             guard let name = range.materialName, baseMaterials[name] == nil else { continue }
             baseMaterials[name] = resolveWorldMaterial(named: name)
         }
+        // A SkyPaint proxy replaces only the authored painted cube. Other
+        // skybox names keep their own six VTFs, even on maps with a spare
+        // env_skypaint entity. Missing optional cloud data leaves a gradient.
+        let skyPaint: GModMetalSkyPaint?
+        if let paint = mesh.skyPaint, mesh.skybox?.name.lowercased() == "painted" {
+            var texture: GModMetalSurfaceBitmap?
+            if paint.drawStars, paint.starFade > 0,
+               let bitmap = try? textureResolver.resolveSkyPaintTexture(named: paint.starTexture) {
+                texture = retainWorldResolution(.resolved(bitmap)).bitmap
+            }
+            skyPaint = GModMetalSkyPaint(settings: paint, starTexture: texture)
+        } else {
+            skyPaint = nil
+        }
+
         func resolveWorldWaterMaterial(
             named name: String
         ) -> (
@@ -3296,6 +3311,7 @@ final class GModGameSessionModel: ObservableObject {
                 terrainMaterial: terrainMaterial,
                 renderLayer: renderLayer,
                 isDisplacement: range.isDisplacement,
+                isSkyStaticProp: range.isSkyStaticProp,
                 glass: glass,
                 movingModel: range.movingModel
             )
@@ -3483,6 +3499,7 @@ final class GModGameSessionModel: ObservableObject {
             environmentLighting: environmentLighting,
             sunSprites: sunSprites,
             worldFog: metalSky3DFog(mesh.worldFog),
+            skyPaint: skyPaint,
             sky3D: mesh.sky3D.map {
                 GModMetalWorldSky3D(
                     sourceOrigin: SIMD3<Float>(

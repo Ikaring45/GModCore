@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 import GModEngine
 import GModGameAssets
@@ -41,6 +42,133 @@ final class GModWorldSky3DVisibilityTests: XCTestCase {
             }
             print("Sky terrain spawn \(map): eye=\(eye) selected=\(counts)")
             XCTAssertTrue(counts.allSatisfy { $0 > 1_000 }, "authored terrain must survive in every cardinal view")
+        }
+    }
+
+    func testSkyPropLeafTableAndCameraStayIndependentOfPlayerPVS() throws {
+        for map in GModBundledMap.allCases {
+            let bsp = try SourceBSP(data: GModGameAssets.data(for: map, kind: .bsp))
+            let mesh = try GModWorldRenderMesh.build(from: bsp)
+            let sky = try XCTUnwrap(mesh.sky3D)
+            XCTAssertEqual(mesh.skyPaint, try bsp.skyPaint())
+            XCTAssertNotNil(mesh.skyPaint)
+            XCTAssertEqual(sky.sourceStaticPropCount, map == .construct ? 157 : 0)
+            XCTAssertEqual(sky.renderedStaticPropCount, 0, "No mounted Studio assets in this fixture")
+            let props = GModWorldSkyStaticProp.read(in: bsp, area: sky.area)
+            XCTAssertEqual(props.count, sky.sourceStaticPropCount)
+            if map == .construct {
+                XCTAssertEqual(Set(props.map(\.modelPath)).count, 12)
+                XCTAssertEqual(props.filter {
+                    $0.modelPath == "models/props_foliage/tree_springers_card_01_skybox.mdl"
+                }.count, 105)
+                XCTAssertTrue(props.allSatisfy { $0.clusters == [sky.cluster] })
+            } else {
+                // The miniature-camera leaf is SKY2D here. Using it to gate
+                // the 3D pass would remove the terrain for all 56 starts.
+                XCTAssertEqual(mesh.skyVisibility?.visibility(at: sky.origin), .sky2D)
+            }
+            let visibility = try XCTUnwrap(mesh.sky3DVisibility)
+            let starts = try bsp.entities.parsedEntities().filter {
+                $0.value(forKey: "classname") == "info_player_start"
+            }
+            XCTAssertEqual(starts.count, map == .construct ? 33 : 56)
+            for start in starts {
+                func values(_ key: String) throws -> [Float] {
+                    let text = try XCTUnwrap(start.value(forKey: key))
+                    let numbers = text.split(whereSeparator: \.isWhitespace).compactMap { Float($0) }
+                    return try XCTUnwrap(numbers.count == 3 ? numbers : nil)
+                }
+                let p = try values("origin"), angles = try values("angles")
+                let eye = SourceVector3(p[0], p[1], p[2] + 64)
+                let basis = SourceQAngle(pitch: angles[0], yaw: angles[1], roll: angles[2]).sourceBasis
+                XCTAssertEqual(mesh.skyVisibility?.visibility(at: eye), .sky3D)
+                XCTAssertNotEqual(visibility.bspVisibility.cameraCluster(at: eye), sky.cluster)
+                let selection = try XCTUnwrap(visibility.selectionMetrics(
+                    worldCameraEye: eye, cameraForward: basis.forward, cameraUp: basis.up,
+                    verticalFieldOfViewRadians: 2 * atan(Float(0.75)), aspectRatio: 4 / 3,
+                    nearPlane: 2 * sky.scale, farPlane: Float(3).squareRoot() * 32_768 * sky.scale))
+                XCTAssertGreaterThan(selection.visibleIndexCount, 0)
+            }
+        }
+    }
+
+    func testMountedSkyPropsUseStudioGeometryInBakedSkySpans() throws {
+        guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
+            throw XCTSkip("Requires the mounted playable ZIP for the Studio model companions")
+        }
+        let pack = try GarrysPADContentPack(url: URL(fileURLWithPath: path))
+        let repository = GModStudioModelRepository(reader: try GModContentPackAssetSource(pack: pack))
+        let bsp = try SourceBSP(data: pack.data(for: "garrysmod/maps/gm_construct.bsp", maximumByteCount: 96 * 1024 * 1024))
+        let mesh = try GModWorldRenderMesh.build(from: bsp, studioRepository: repository)
+        let sky = try XCTUnwrap(mesh.sky3D)
+        XCTAssertEqual(sky.sourceStaticPropCount, 157)
+        XCTAssertEqual(sky.renderedStaticPropCount, 157)
+        let ranges = mesh.materialRanges.filter(\.isSkyStaticProp)
+        XCTAssertEqual(ranges.count, 13)
+        XCTAssertTrue(ranges.allSatisfy { $0.renderLayer == .sky3D && !$0.isDisplacement })
+        XCTAssertEqual(ranges.reduce(0) { $0 + $1.indexCount }, 177_120)
+        let foliage = try XCTUnwrap(ranges.first { $0.materialName == "models/props_foliage/tree_springers_cards_01" })
+        XCTAssertEqual(foliage.indexCount, 105 * 690)
+        let first = mesh.vertices[Int(mesh.indices[foliage.firstIndex])]
+        XCTAssertNil(first.lightmapCoordinate)
+        XCTAssertEqual(first.position.x, -8_169.13, accuracy: 0.1)
+        XCTAssertEqual(first.position.y, 13_544.16, accuracy: 0.1)
+        XCTAssertEqual(first.position.z, 191.16, accuracy: 0.1)
+        XCTAssertEqual(first.textureCoordinate.u, 0.51364, accuracy: 0.0001)
+        XCTAssertEqual(first.textureCoordinate.v, 0.49525, accuracy: 0.0001)
+        let visibility = try XCTUnwrap(mesh.sky3DVisibility).bspVisibility
+        let spans = visibility.spans.filter { mesh.materialRanges[$0.materialRangeIndex].isSkyStaticProp }
+        XCTAssertEqual(spans.reduce(0) { $0 + $1.indexCount }, 177_120)
+        XCTAssertTrue(spans.allSatisfy {
+            $0.clusterCount == 1 && visibility.spanClusters[$0.clusterStartIndex] == sky.cluster
+        })
+        XCTAssertTrue(try XCTUnwrap(mesh.worldVisibility).spans.allSatisfy {
+            !mesh.materialRanges[$0.materialRangeIndex].isSkyStaticProp
+        })
+        for range in mesh.materialRanges where range.renderLayer == .sky2D {
+            let slice = mesh.indices[range.firstIndex..<(range.firstIndex + range.indexCount)]
+            XCTAssertTrue(slice.allSatisfy { Int($0) >= mesh.vertices.count - 24 })
+        }
+    }
+
+    func testPVSHiddenSkyFacesNeverBecomeOrdinaryWorldFaces() throws {
+        // The bundled BSP can be a read-only memory mapping on Apple platforms.
+        let asset = try GModGameAssets.data(for: .construct, kind: .bsp)
+        var bytes = asset.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in Data(buffer) }
+        let original = try SourceBSP(data: bytes)
+        let lump = original.lumps[4]
+        let visibility = try XCTUnwrap(GModWorldPotentialVisibility(data: lump.data))
+        // Construct's miniature area occupies cluster zero. Redirect just
+        // the first PVS bit to a different cluster, keeping the RLE length.
+        let offset = bytes.startIndex + lump.descriptor.fileOffset + visibility.pvsOffsets[0]
+        XCTAssertEqual(bytes[offset], 1)
+        bytes[offset] = 2
+        let changed = try SourceBSP(data: bytes)
+        let mesh = try GModWorldRenderMesh.build(from: changed)
+        let sky = try XCTUnwrap(mesh.sky3DVisibility)
+        let skyRanges = mesh.materialRanges.filter { $0.renderLayer == .sky3D }
+        XCTAssertTrue(skyRanges.contains { $0.materialName == "gm_construct/flatgrass" })
+        XCTAssertFalse(mesh.materialRanges.contains {
+            $0.renderLayer == .world && $0.materialName == "gm_construct/flatgrass"
+        })
+        let selection = try XCTUnwrap(sky.selectionMetrics(
+            worldCameraEye: .init(704, 132, -79), cameraForward: .init(-1, 0, 0),
+            cameraUp: .init(0, 0, 1), verticalFieldOfViewRadians: .pi / 2,
+            aspectRatio: 4 / 3, nearPlane: 32, farPlane: 908_093))
+        XCTAssertGreaterThan(selection.sourceIndexCount, 0)
+        XCTAssertEqual(selection.visibleIndexCount, 0)
+    }
+
+    func testInvalidStaticPropLumpOffsetsAndVersionsProduceNoPlacements() throws {
+        let original = try GModGameAssets.data(for: .construct, kind: .bsp)
+        let bsp = try SourceBSP(data: original)
+        let game = bsp.lumps[35].descriptor
+        // The first game-lump entry is sprp. Keep the main BSP valid.
+        for offset in [game.fileOffset + 4 + 6, game.fileOffset + 4 + 8 + 3] {
+            var bytes = original.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in Data(buffer) }
+            bytes[bytes.startIndex + offset] = 0xff
+            let damaged = try SourceBSP(data: bytes)
+            XCTAssertTrue(GModWorldSkyStaticProp.read(in: damaged, area: 1).isEmpty)
         }
     }
 

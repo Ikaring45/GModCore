@@ -77,10 +77,12 @@ private struct GModWorldMaterialBucketKey: Hashable {
     var isReflectiveGlass: Bool = false
     var movingModel: Int? = nil
     var probePatch: String? = nil
+    var isSkyStaticProp: Bool = false
 }
 
 private struct GModWorldPendingVisibilitySpan {
-    let sourceFaceIndex: Int
+    let sourceFaceIndex: Int?
+    var propClusters: [Int16]? = nil
     let localFirstIndex: Int
     let indexCount: Int
     let minimum: SourceVector3
@@ -153,6 +155,8 @@ public struct GModWorldSky3D: Sendable, Equatable {
     public let area: UInt16
     public let cluster: Int16
     public let sourceFaceCount: Int
+    public let sourceStaticPropCount: Int
+    public let renderedStaticPropCount: Int
     public let fogStatus: GModWorldSky3DFogStatus
 
     public init(
@@ -161,6 +165,8 @@ public struct GModWorldSky3D: Sendable, Equatable {
         area: UInt16,
         cluster: Int16,
         sourceFaceCount: Int,
+        sourceStaticPropCount: Int = 0,
+        renderedStaticPropCount: Int = 0,
         fogStatus: GModWorldSky3DFogStatus = .disabled
     ) {
         self.origin = origin
@@ -168,6 +174,8 @@ public struct GModWorldSky3D: Sendable, Equatable {
         self.area = area
         self.cluster = cluster
         self.sourceFaceCount = sourceFaceCount
+        self.sourceStaticPropCount = sourceStaticPropCount
+        self.renderedStaticPropCount = renderedStaticPropCount
         self.fogStatus = fogStatus
     }
 }
@@ -678,6 +686,8 @@ public struct GModWorldMaterialRange: Sendable, Equatable {
     /// displacement face. Ranges are split at mesh construction so this never
     /// reclassifies ordinary brushes, water, or a sky render layer.
     public let isDisplacement: Bool
+    /// Bind-pose Studio geometry baked into the miniature sky layer.
+    public let isSkyStaticProp: Bool
     public let isReflectiveGlass: Bool
     public let movingModel: Int?
 
@@ -689,6 +699,7 @@ public struct GModWorldMaterialRange: Sendable, Equatable {
         waterSurface: GModWorldWaterSurface? = nil,
         renderLayer: GModWorldRenderLayer = .world,
         isDisplacement: Bool = false,
+        isSkyStaticProp: Bool = false,
         isReflectiveGlass: Bool = false,
         movingModel: Int? = nil
     ) {
@@ -699,6 +710,7 @@ public struct GModWorldMaterialRange: Sendable, Equatable {
         self.waterSurface = waterSurface
         self.renderLayer = renderLayer
         self.isDisplacement = isDisplacement
+        self.isSkyStaticProp = isSkyStaticProp
         self.isReflectiveGlass = isReflectiveGlass
         self.movingModel = movingModel
     }
@@ -1000,6 +1012,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
     public let maximum: SourceVector3
     public let materialRanges: [GModWorldMaterialRange]
     public let skybox: GModWorldSkybox?
+    public let skyPaint: SourceSkyPaint?
     public let worldFog: GModWorldSky3DFogStatus
     public let sky3D: GModWorldSky3D?
     public let skyVisibility: GModWorldSkyVisibility?
@@ -1019,6 +1032,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
         maximum: SourceVector3,
         materialRanges: [GModWorldMaterialRange] = [],
         skybox: GModWorldSkybox? = nil,
+        skyPaint: SourceSkyPaint? = nil,
         worldFog: GModWorldSky3DFogStatus = .disabled,
         sky3D: GModWorldSky3D? = nil,
         skyVisibility: GModWorldSkyVisibility? = nil,
@@ -1037,6 +1051,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
         self.maximum = maximum
         self.materialRanges = materialRanges
         self.skybox = skybox
+        self.skyPaint = skyPaint
         self.worldFog = worldFog
         self.sky3D = sky3D
         self.skyVisibility = skyVisibility
@@ -1054,7 +1069,8 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
 
     public static func build(
         from bsp: SourceBSP,
-        allocationPolicy: GModMapAllocationPolicy = .iPadValidated
+        allocationPolicy: GModMapAllocationPolicy = .iPadValidated,
+        studioRepository: GModStudioModelRepository? = nil
     ) throws -> Self {
         guard let world = bsp.models.first else {
             throw GModWorldRenderMeshError.missingWorldModel
@@ -1101,7 +1117,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
         let displacementLeaves = try Self.displacementLeafMembership(in: bsp)
         let sky3DContext = try Self.sky3DContext(
             in: bsp,
-            potentialVisibility: potentialVisibility,
+            entities: mapEntities,
             displacementLeaves: displacementLeaves
         )
 
@@ -1500,6 +1516,60 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             maximum = .zero
         }
 
+        let skyProps = sky3DContext.map {
+            GModWorldSkyStaticProp.read(in: bsp, area: $0.area)
+        } ?? []
+        var renderedStaticPropCount = 0
+        if let sky = sky3DContext, let studioRepository, !skyProps.isEmpty {
+            // Include the BSP preflight totals (including the final six sky
+            // quads) in the same allocation bounds as the incoming instances.
+            var vertexCount = UInt64(allocationEstimate.worldVertexCount)
+            var indexCount = UInt64(allocationEstimate.worldIndexCount)
+            try GModWorldSkyStaticProp.emit(skyProps, repository: studioRepository) { prop, model, names in
+                vertexCount += UInt64(model.vertices.count)
+                indexCount += UInt64(model.indices.count)
+                _ = try Self.allocationBytes(count: vertexCount, stride: Self.worldVertexWorkingStride,
+                    resource: .worldVertexWorkingBytes, policy: allocationPolicy)
+                _ = try Self.allocationBytes(count: indexCount, stride: Self.worldIndexWorkingStride,
+                    resource: .worldIndexWorkingBytes, policy: allocationPolicy)
+                guard vertexCount <= UInt32.max else { throw GModWorldRenderMeshError.indexCapacityExceeded }
+                let base = vertices.count
+                let basis = prop.angles.sourceBasis
+                func rotate(_ v: SourceVector3) -> SourceVector3 {
+                    basis.forward * v.x - basis.right * v.y + basis.up * v.z
+                }
+                for vertex in model.vertices {
+                    let position = sky.transform(prop.origin + rotate(vertex.position))
+                    vertices.append(.init(position: position, normal: rotate(vertex.normal),
+                        textureCoordinate: .init(u: vertex.textureCoordinate.u, v: vertex.textureCoordinate.v)))
+                }
+                guard let bounds = Self.visibilityBounds(vertices[base...]) else {
+                    vertices.removeLast(vertices.count - base)
+                    return
+                }
+                pendingLightmapCoordinates.append(contentsOf: repeatElement(nil, count: model.vertices.count))
+                minimum.x = min(minimum.x, bounds.minimum.x)
+                minimum.y = min(minimum.y, bounds.minimum.y)
+                minimum.z = min(minimum.z, bounds.minimum.z)
+                maximum.x = max(maximum.x, bounds.maximum.x)
+                maximum.y = max(maximum.y, bounds.maximum.y)
+                maximum.z = max(maximum.z, bounds.maximum.z)
+                for (draw, name) in zip(model.drawRanges, names) where draw.indexCount > 0 {
+                    let key = GModWorldMaterialBucketKey(material: name, renderLayer: .sky3D,
+                        isDisplacement: false, isSkyStaticProp: true)
+                    if materialIndices[key] == nil { materialOrder.append(key) }
+                    sourceMaterialNames[key, default: []].insert(name)
+                    let first = materialIndices[key]?.count ?? 0
+                    let slice = model.indices[draw.firstIndex..<(draw.firstIndex + draw.indexCount)]
+                    materialIndices[key, default: []].append(contentsOf: slice.lazy.map { UInt32(base) + $0 })
+                    sky3DMaterialVisibilitySpans[key, default: []].append(.init(
+                        sourceFaceIndex: nil, propClusters: prop.clusters, localFirstIndex: first,
+                        indexCount: draw.indexCount, minimum: bounds.minimum, maximum: bounds.maximum))
+                }
+                renderedStaticPropCount += 1
+            }
+        }
+
         let skybox: GModWorldSkybox?
         if let skyName, skySurfaceFaces > 0 {
             var names: [String] = []
@@ -1654,12 +1724,15 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             spanClusters: inout [Int16]
         ) {
             for pending in pendingSpans {
-                let localFaceIndex = pending.sourceFaceIndex - firstFace
-                guard faceClusters.indices.contains(localFaceIndex) else {
-                    continue
+                let clusters: [Int16]
+                if let sourceFaceIndex = pending.sourceFaceIndex {
+                    let localFaceIndex = sourceFaceIndex - firstFace
+                    guard faceClusters.indices.contains(localFaceIndex) else { continue }
+                    clusters = inline[sourceFaceIndex].flatMap { inlineClusters[$0.modelIndex] }
+                        ?? faceClusters[localFaceIndex]
+                } else {
+                    clusters = pending.propClusters ?? []
                 }
-                let clusters = inline[pending.sourceFaceIndex].flatMap { inlineClusters[$0.modelIndex] }
-                    ?? faceClusters[localFaceIndex]
                 let clusterStartIndex = spanClusters.count
                 spanClusters.append(contentsOf: clusters)
                 spans.append(GModWorldVisibilitySpan(
@@ -1691,6 +1764,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                     waterSurface: waterSurfaces[key],
                     renderLayer: key.renderLayer,
                     isDisplacement: key.isDisplacement,
+                    isSkyStaticProp: key.isSkyStaticProp,
                     isReflectiveGlass: key.isReflectiveGlass,
                     movingModel: key.movingModel
                 )
@@ -1743,6 +1817,8 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                 area: $0.area,
                 cluster: $0.cluster,
                 sourceFaceCount: $0.faceIndices.count,
+                sourceStaticPropCount: skyProps.count,
+                renderedStaticPropCount: renderedStaticPropCount,
                 fogStatus: $0.fogStatus
             )
         }
@@ -1792,6 +1868,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             maximum: maximum,
             materialRanges: materialRanges,
             skybox: skybox,
+            skyPaint: try SourceSkyPaint.compile(parsedEntities: mapEntities),
             worldFog: worldFog,
             sky3D: sky3D,
             skyVisibility: skyVisibility,
@@ -2301,13 +2378,6 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             )
         }
 
-        // Peak world construction retains the original/remapped vertex arrays
-        // plus one pending lightmap coordinate, and grouped/final index arrays.
-        let worldVertexWorkingStride =
-            MemoryLayout<GModWorldRenderVertex>.stride * 2 +
-            MemoryLayout<PendingLightmapCoordinate?>.stride
-        let worldIndexWorkingStride = MemoryLayout<UInt32>.stride * 2
-
         // One displacement face temporarily retains generated render vertices,
         // positions, UVs, optional lightmap UVs, accumulated normals/counts,
         // plus generated and filtered index arrays. Total-map counts are a
@@ -2366,6 +2436,13 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             displacementIndexWorkingByteCount: displacementIndexBytes
         )
     }
+
+    // Peak world construction retains the original/remapped vertex arrays
+    // plus one pending lightmap coordinate, and grouped/final index arrays.
+    private static let worldVertexWorkingStride =
+        MemoryLayout<GModWorldRenderVertex>.stride * 2 +
+        MemoryLayout<PendingLightmapCoordinate?>.stride
+    private static let worldIndexWorkingStride = MemoryLayout<UInt32>.stride * 2
 
     private static func allocationAdd(
         _ value: UInt64,
@@ -2763,10 +2840,9 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
     /// from the ordinary world's per-view PVS/frustum metadata.
     private static func sky3DContext(
         in bsp: SourceBSP,
-        potentialVisibility: GModWorldPotentialVisibility?,
+        entities: [SourceBSPParsedEntity],
         displacementLeaves: [Int: [Int]]
     ) throws -> GModWorldSky3DContext? {
-        let entities = try bsp.entities.parsedEntities()
         guard let entity = entities.first(where: {
             $0.value(forKey: "classname")?
                 .caseInsensitiveCompare("sky_camera") == .orderedSame
@@ -2781,17 +2857,10 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
         let leafIndex = try bsp.leafIndex(containing: origin)
         guard bsp.leaves.indices.contains(leafIndex) else { return nil }
         let cameraLeaf = bsp.leaves[leafIndex]
-        let visibleClusters = cameraLeaf.cluster >= 0
-            ? potentialVisibility?.visibleClusters(from: Int(cameraLeaf.cluster))
-            : nil
+        // PVS restricts draws, not ownership. A hidden part of the
+        // miniature world must never fall through into the ordinary layer.
         var faceIndices = Set<Int>()
         for leaf in bsp.leaves where leaf.area == cameraLeaf.area {
-            if let visibleClusters {
-                guard leaf.cluster >= 0,
-                      visibleClusters.contains(Int(leaf.cluster)) else {
-                    continue
-                }
-            }
             let first = Int(leaf.firstLeafFace)
             let count = Int(leaf.leafFaceCount)
             let (end, overflow) = first.addingReportingOverflow(count)
@@ -2805,11 +2874,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
         // VBSP displacement faces need not occur in LUMP_LEAFFACES. Their
         // spatial membership is recovered separately from the deformed bounds.
         for (face, leaves) in displacementLeaves {
-            if leaves.contains(where: {
-                let leaf = bsp.leaves[$0]
-                return leaf.area == cameraLeaf.area &&
-                    (visibleClusters?.contains(Int(leaf.cluster)) ?? true)
-            }) {
+            if leaves.contains(where: { bsp.leaves[$0].area == cameraLeaf.area }) {
                 faceIndices.insert(face)
             }
         }
@@ -3076,10 +3141,12 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             right: SourceVector3,
             down: SourceVector3
         )] = [
-            ("rt", SourceVector3(0, -1, 0), SourceVector3(-1, 0, 0), SourceVector3(0, 0, -1)),
-            ("bk", SourceVector3(-1, 0, 0), SourceVector3(0, 1, 0), SourceVector3(0, 0, -1)),
-            ("lf", SourceVector3(0, 1, 0), SourceVector3(1, 0, 0), SourceVector3(0, 0, -1)),
-            ("ft", SourceVector3(1, 0, 0), SourceVector3(0, -1, 0), SourceVector3(0, 0, -1)),
+            // gl_warp.cpp: st_to_vec composed with skytexorder 0,2,1,3,4,5.
+            // Material suffixes are not camera-relative compass directions.
+            ("rt", SourceVector3(1, 0, 0), SourceVector3(0, -1, 0), SourceVector3(0, 0, -1)),
+            ("bk", SourceVector3(0, 1, 0), SourceVector3(1, 0, 0), SourceVector3(0, 0, -1)),
+            ("lf", SourceVector3(-1, 0, 0), SourceVector3(0, 1, 0), SourceVector3(0, 0, -1)),
+            ("ft", SourceVector3(0, -1, 0), SourceVector3(-1, 0, 0), SourceVector3(0, 0, -1)),
             ("up", SourceVector3(0, 0, 1), SourceVector3(0, -1, 0), SourceVector3(1, 0, 0)),
             ("dn", SourceVector3(0, 0, -1), SourceVector3(0, -1, 0), SourceVector3(-1, 0, 0)),
         ]

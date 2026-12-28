@@ -4,6 +4,35 @@ import GModGameAssets
 @testable import GModMetal
 
 final class GModMetalSky3DVisibilityTests: XCTestCase {
+    func testPaintedSkyBindsSourceAuthoredValuesAndFreezesWithGameClock() throws {
+        let map = try SourceBSP(data: GModGameAssets.data(for: .flatgrass, kind: .bsp))
+        let settings = try XCTUnwrap(map.skyPaint())
+        let cloud = try GModMetalSurfaceBitmap(resourceIdentifier: settings.starTexture,
+            width: 1, height: 1, premultipliedRGBA8: Data([18,18,18,255]))
+        let paint = GModMetalSkyPaint(settings: settings, starTexture: cloud)
+        let scene = GModMetalWorldScene(meshIdentifier: "paint", sourcePositions: [],
+            sourceNormals: [], indices: [], skyPaint: paint, skyboxVisibility: .sky3D,
+            cameraEye: .zero, cameraForward: .init(1,0,0), sourceFixedTime: 5)
+        let moved = scene.updatingCamera(eye: .init(-100,10,600), forward: .init(0,1,0))
+        func sky(_ view: GModMetalWorldScene) -> GModMetalSkyPaintUniforms {
+            .init(paint: view.skyPaint, time: view.sourceFixedTime, hasTexture: true, hdr: true)
+        }
+        let before = sky(scene)
+        XCTAssertEqual(MemoryLayout<GModMetalSkyPaintUniforms>.stride, 7 * 16)
+        XCTAssertEqual(before, sky(moved))
+        XCTAssertEqual(before.topFade, SIMD4<Float>(0,0.6,1,0.5))
+        XCTAssertEqual(before.bottomHDR, SIMD4<Float>(0.9,0.95,1,0.6))
+        XCTAssertEqual(before.starParameters.z, cos(Float(0.1)), accuracy: 0.00001)
+        let later = moved.updatingCamera(eye: moved.cameraEye, forward: moved.cameraForward, sourceFixedTime: 10)
+        XCTAssertNotEqual(sky(later).starParameters, before.starParameters)
+        let noCloud = GModMetalSkyPaintUniforms(paint: paint, time: 1, hasTexture: false, hdr: false)
+        XCTAssertEqual(noCloud.starParameters.y, 0)
+        XCTAssertEqual(noCloud.controls.y, 0)
+        XCTAssertEqual(noCloud.bottomHDR.w, 1)
+        XCTAssertEqual(noCloud.sunColorEnabled.w, 1)
+        XCTAssertEqual(GModMetalSkyPaintUniforms(paint: nil, time: 0, hasTexture: false, hdr: false).sunColorEnabled.w, 0)
+    }
+
     func testDryCameraBelowRemoteWaterDoesNotHideSky() {
         let scene = GModMetalWorldScene(
             meshIdentifier: "dry", sourcePositions: [], sourceNormals: [], indices: [],

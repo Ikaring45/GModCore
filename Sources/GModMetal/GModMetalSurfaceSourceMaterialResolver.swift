@@ -124,6 +124,27 @@ public final class GModMetalSurfaceSourceMaterialResolver:
         try resolveTexture(named: logicalName, retainingAuthoredMipChain: true)
     }
 
+    /// SkyPaint's $startexture is an ITexture path supplied by env_skypaint.
+    /// It need not have an accompanying VMT. Keep the original channel values
+    /// (I8 expands to RGB with opaque alpha) for the sky shader's data sampler.
+    public func resolveSkyPaintTexture(
+        named textureName: String
+    ) throws -> GModMetalSurfaceBitmap? {
+        var name = textureName
+            .replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !name.isEmpty else { return nil }
+        if !name.hasPrefix("materials/") { name = "materials/" + name }
+        if !name.hasSuffix(".vtf") { name += ".vtf" }
+        guard let bitmap = try resolveWorldSourceTexture(named: name) else { return nil }
+        // The projected layer accepts a repeating 2D texture, never the first
+        // face of a reflection probe or a dynamic render-target placeholder.
+        let flags = bitmap.sourceTextureFlags ?? []
+        guard !flags.contains(.environmentMap), !flags.contains(.renderTarget) else { return nil }
+        return bitmap
+    }
+
     /// Resolves secondary terrain bindings only when the real VMT declares
     /// them. Defaults are the values authored by Valve's Source shaders:
     /// detail scale 4, blend factor 1, and combine mode 0.
@@ -274,6 +295,19 @@ public final class GModMetalSurfaceSourceMaterialResolver:
                 ? .authoredChain
                 : .mipZeroOnly
         )
+        // Some Source skies (e.g. sky_fog) specify only $color. Represent
+        // that constant as one texel for the existing 2D sky sampler without
+        // making it an ITexture or masking a missing authored base map.
+        if retainingAuthoredMipChain, let rgb = resolved.untexturedSkyColor {
+            let bitmap = try GModMetalSurfaceBitmap(
+                resourceIdentifier: "sky-color:" + resolved.metadata.materialPath.utf8String.lowercased(),
+                width: 1, height: 1,
+                premultipliedRGBA8: Data([rgb.x, rgb.y, rgb.z, 255]),
+                alphaRepresentation: .straight
+            )
+            store(.bitmap(bitmap), for: key)
+            return bitmap
+        }
         guard let dimensions = resolved.metadata.dimensions,
               let rgbaBytes = resolved.rgbaBytes,
               let baseTextureName = resolved.metadata.baseTextureName else {

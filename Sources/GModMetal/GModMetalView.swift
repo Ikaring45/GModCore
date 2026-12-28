@@ -1190,6 +1190,8 @@ public struct GModMetalView:
         private var lastSkyboxMissingFaceCount = 0
 
         private var lastSkyboxPendingFaceCount = 0
+        private var lastSky3DTriangles = 0
+        private var lastSkyPropTriangles = 0
 
         private var lastWaterRenderedRangeCount = 0
 
@@ -2268,6 +2270,8 @@ public struct GModMetalView:
                 lastSkyboxRenderedFaceCount = 0
                 lastSkyboxMissingFaceCount = 0
                 lastSkyboxPendingFaceCount = 0
+                lastSky3DTriangles = 0
+                lastSkyPropTriangles = 0
                 lastWaterRenderedRangeCount = 0
                 lastWaterNormalMappedRangeCount = 0
                 lastWaterMissingMaterialRangeCount = 0
@@ -3076,6 +3080,10 @@ public struct GModMetalView:
                     guard GModMetalSkyVisibilityRenderContract.draws2D(
                         scene.skyboxVisibility
                     ) else { continue }
+                    if let stars = scene.skyPaint?.starTexture, range.skyboxName == "painted" {
+                        required[Self.worldTextureKey(for: stars, isSRGB: false)] = stars
+                        continue
+                    }
                 case .sky3D:
                     guard GModMetalSkyVisibilityRenderContract.draws3D(
                         scene.skyboxVisibility
@@ -3524,6 +3532,7 @@ public struct GModMetalView:
                     metalCameraUp: pair.scene.metalCameraUp,
                     draws2DSky: !eyeIsBelowPlannedWater,
                     draws3DSky: !eyeIsBelowPlannedWater,
+                    recordsSkyDiagnostics: true,
                     rendersWater: waterTargets == nil,
                     device: device,
                     uploadBudget: &worldUploadBudget,
@@ -3797,7 +3806,9 @@ public struct GModMetalView:
                         metalCameraForward: reflected.forward,
                         metalCameraUp: reflected.up,
                         draws2DSky: true,
-                        draws3DSky: false,
+                        // Draw the miniature world from the mirrored eye too.
+                        // Do not recurse into a second water pass.
+                        draws3DSky: true,
                         rendersWater: false,
                         device: device,
                         uploadBudget: &worldUploadBudget,
@@ -4135,6 +4146,7 @@ public struct GModMetalView:
             verticalOverride: Float? = nil,
             draws2DSky: Bool,
             draws3DSky: Bool,
+            recordsSkyDiagnostics: Bool = false,
             rendersWater: Bool,
             device: MTLDevice,
             uploadBudget: inout WorldUploadBudget,
@@ -4222,34 +4234,56 @@ public struct GModMetalView:
             var rendered = 0
             var missing = 0
             var pending = 0
-            for range in skyboxRanges {
-                guard let bitmap = range.bitmap else {
-                    missing += 1
-                    continue
+            var skyTriangles = 0
+            var propTriangles = 0
+            // Mirror, refraction and RenderView must not overwrite the
+            // diagnostics for the player's own eye.
+            defer {
+                if recordsSkyDiagnostics {
+                    lastSkyboxRenderedFaceCount = rendered
+                    lastSkyboxMissingFaceCount = missing
+                    lastSkyboxPendingFaceCount = pending
+                    lastSky3DTriangles = skyTriangles
+                    lastSkyPropTriangles = propTriangles
                 }
-                guard let texture = worldTexture(
-                    for: bitmap,
-                    device: device,
-                    uploadBudget: &uploadBudget
-                ) else {
-                    pending += 1
+            }
+            let paint = includes2DSky && skyboxRanges.first?.skyboxName == "painted"
+                ? scene.skyPaint : nil
+            let starMap = paint?.starTexture.flatMap {
+                worldTexture(for: $0, device: device, uploadBudget: &uploadBudget, isSRGB: false)
+            }
+            var skyUniforms = GModMetalSkyPaintUniforms(
+                paint: paint, time: scene.sourceFixedTime, hasTexture: starMap != nil,
+                hdr: scene.toneMap != nil
+            )
+            encoder.setFragmentBytes(&skyUniforms, length: MemoryLayout<GModMetalSkyPaintUniforms>.stride, index: 2)
+            for range in skyboxRanges {
+                // A painted sky uses a single tiling intensity map across
+                // all faces. Ordinary skies retain their six clamped VTFs.
+                var texture = starMap
+                if texture == nil, let bitmap = range.bitmap {
+                    texture = worldTexture(for: bitmap, device: device, uploadBudget: &uploadBudget)
+                }
+                // Until the overlay arrives the gradient uses no samples.
+                // Metal still needs a legal resource bound at texture(0).
+                if texture == nil, paint != nil { texture = emptyCookie }
+                guard let texture else {
+                    if range.bitmap == nil { missing += 1 } else { pending += 1 }
                     continue
                 }
                 encoder.setRenderPipelineState(skyboxPipeline)
                 encoder.setFragmentTexture(texture, index: 0)
-                if let configuration = range.samplerConfiguration,
-                   let sampler = samplerStateForWorldTexture(
-                       for: configuration,
-                       device: device
-                   ) {
+                if paint != nil {
+                    encoder.setFragmentSamplerState(worldSampler, index: 0)
+                } else if let configuration = range.samplerConfiguration,
+                          let sampler = samplerStateForWorldTexture(for: configuration, device: device) {
                     encoder.setFragmentSamplerState(sampler, index: 0)
+                } else {
+                    encoder.setFragmentSamplerState(skyboxSampler, index: 0)
                 }
                 draw(range)
                 rendered += 1
             }
-            lastSkyboxRenderedFaceCount = rendered
-            lastSkyboxMissingFaceCount = missing
-            lastSkyboxPendingFaceCount = pending
 
             guard draws3DSky,
                   GModMetalSkyVisibilityRenderContract.draws3D(
@@ -4280,7 +4314,7 @@ public struct GModMetalView:
                     metalCameraForward: metalCameraForward,
                     metalCameraUp: metalCameraUp,
                     verticalFieldOfViewRadians:
-                        scene.verticalFieldOfViewRadians,
+                        verticalOverride ?? scene.verticalFieldOfViewRadians,
                     aspectRatio: aspect,
                     nearPlane: clipPlanes.near,
                     farPlane: clipPlanes.far
@@ -4291,7 +4325,7 @@ public struct GModMetalView:
             let sky3DFog = sky3D.fog.flatMap {
                 GModMetalSky3DFogContract.uniforms(
                     fog: $0,
-                    sourceCameraForward: scene.cameraForward,
+                    sourceCameraForward: SIMD3<Float>(-metalCameraForward.z, -metalCameraForward.x, metalCameraForward.y),
                     metalCameraEye: metalCameraEye,
                     metalCameraForward: metalCameraForward
                 )
@@ -4349,11 +4383,13 @@ public struct GModMetalView:
                        uploadBudget: &uploadBudget
                    ) {
                     encoder.setRenderPipelineState(
-                        lightmapTexture == nil
+                        lightmapTexture == nil || range.isSkyStaticProp
                             ? texturedPipeline
                             : texturedLightmappedPipeline
                     )
                     encoder.setFragmentTexture(texture, index: 0)
+                    // Never inherit a previous range's clamp or wrap mode.
+                    encoder.setFragmentSamplerState(worldSampler, index: 0)
                     if let configuration = range.samplerConfiguration,
                        let sampler = samplerStateForWorldTexture(
                            for: configuration,
@@ -4369,6 +4405,10 @@ public struct GModMetalView:
                         defaultSampler: worldSampler,
                         encoder: encoder
                     )
+                } else if range.isSkyStaticProp {
+                    // An alpha-tested tree card without its VTF would be an
+                    // opaque rectangle hiding the rest of the skyline.
+                    continue
                 } else if range.bitmap != nil {
                     encoder.setRenderPipelineState(
                         lightmapTexture == nil
@@ -4390,6 +4430,8 @@ public struct GModMetalView:
                 if appliesSky3DVisibility {
                     for index in firstVisibleDrawSpan..<visibleDrawSpanCursor {
                         let span = sky3DVisibilityWorkspace.visibleDrawSpans[index]
+                        skyTriangles += span.indexCount / 3
+                        if range.isSkyStaticProp { propTriangles += span.indexCount / 3 }
                         encoder.drawIndexedPrimitives(
                             type: .triangle,
                             indexCount: span.indexCount,
@@ -4400,6 +4442,8 @@ public struct GModMetalView:
                         )
                     }
                 } else {
+                    skyTriangles += range.indexCount / 3
+                    if range.isSkyStaticProp { propTriangles += range.indexCount / 3 }
                     draw(range)
                 }
             }
@@ -7684,6 +7728,7 @@ public struct GModMetalView:
                     "\(diagnostics.skyboxFaceRangeCount), " +
                     "sky missing \(lastSkyboxMissingFaceCount), " +
                     "sky pending \(lastSkyboxPendingFaceCount); " +
+                    "3D sky \(lastSky3DTriangles) triangles (props \(lastSkyPropTriangles)); " +
                     "water \(lastWaterRenderedRangeCount)/" +
                     "\(diagnostics.waterMaterialRangeCount), normal " +
                     "\(lastWaterNormalMappedRangeCount), missing " +
@@ -9553,16 +9598,55 @@ public struct GModMetalView:
             );
         }
 
+        struct PADSkyPaint {
+            float4 topFade;
+            float4 bottomHDR;
+            float4 sunDirectionSize;
+            float4 sunColorEnabled;
+            float4 duskColorScale;
+            float4 starParameters;
+            float4 controls;
+        };
+
         fragment float4 worldSkyboxFragmentMain(
             WorldVertexOutput input [[stage_in]],
+            constant PADSkyPaint &paint [[buffer(2)]],
 
             texture2d<float> skyTexture [[texture(0)]],
 
             sampler skySampler [[sampler(0)]]
         )
         {
-            float4 sample = skyTexture.sample(skySampler, input.uv);
-            return float4(sample.rgb,1.0f);
+            if (paint.sunColorEnabled.w < 0.5f) {
+                return float4(skyTexture.sample(skySampler, input.uv).rgb, 1.0f);
+            }
+            // The cube is centred at the origin. Project its interpolated ray,
+            // never the separate UVs of the six faces, into Source Z-up space.
+            float3 ray = normalize(float3(-input.worldPosition.z, -input.worldPosition.x,
+                                          input.worldPosition.y));
+            float elevation = saturate(abs(ray.z));
+            float fade = pow(elevation, max(0.05f, paint.topFade.w));
+            float3 color = mix(paint.bottomHDR.rgb, paint.topFade.rgb, fade);
+            float alignment = saturate(dot(ray, paint.sunDirectionSize.xyz));
+            float dusk = paint.duskColorScale.w * pow(alignment, max(0.01f, paint.controls.x))
+                       * (1.0f - elevation);
+            color = mix(color, paint.duskColorScale.rgb, saturate(dusk));
+            if (paint.sunDirectionSize.w > 0.0f) {
+                float edge = cos(paint.sunDirectionSize.w * 0.01745329252f);
+                color += paint.sunColorEnabled.rgb * smoothstep(edge, 1.0f, alignment);
+            }
+            // The authored overlay can be an I8 cloud layer or an RGB star
+            // field. Map continuously across face edges, including the pole.
+            float2 uv = ray.xy * paint.starParameters.x / (1.0f + elevation);
+            float2 cs = paint.starParameters.zw;
+            float weight = paint.starParameters.y * smoothstep(0.0f, 0.18f, elevation);
+            for (int layer = 0; layer < int(paint.controls.y); ++layer) {
+                uv = float2(uv.x*cs.x - uv.y*cs.y, uv.y*cs.x + uv.x*cs.y);
+                color += weight * skyTexture.sample(skySampler, uv + 0.5f).rgb;
+                uv *= 2.0f;
+                weight *= 0.5f;
+            }
+            return float4(max(float3(0.0f), color * paint.bottomHDR.w), 1.0f);
         }
 
         struct WorldSunSpriteVertexOutput

@@ -701,6 +701,27 @@ final class GModWorldRenderMeshTests: XCTestCase {
             $0.materialName?.hasPrefix("skybox/painted") == true
         }
         XCTAssertEqual(skyRanges.count, 6, file: file, line: line)
+        let directions: [String: SourceVector3] = [
+            "rt": .init(1, 0, 0), "lf": .init(-1, 0, 0),
+            "bk": .init(0, 1, 0), "ft": .init(0, -1, 0),
+            "up": .init(0, 0, 1), "dn": .init(0, 0, -1)
+        ]
+        for range in skyRanges {
+            guard let name = range.materialName, let axis = directions[String(name.suffix(2))] else {
+                XCTFail("Missing Source sky face binding", file: file, line: line)
+                continue
+            }
+            for index in mesh.indices[range.firstIndex..<(range.firstIndex + range.indexCount)] {
+                let vertex = mesh.vertices[Int(index)]
+                XCTAssertEqual(vertex.normal, -axis, file: file, line: line)
+                XCTAssertEqual(vertex.position.dot(axis), 1024, accuracy: 0.001, file: file, line: line)
+                if axis.z == 0 {
+                    let right = SourceVector3(axis.y, -axis.x, 0)
+                    let u = vertex.textureCoordinate.u * 2 - 1
+                    XCTAssertEqual(vertex.position.dot(right), 1024 * u, accuracy: 0.001, file: file, line: line)
+                }
+            }
+        }
         XCTAssertTrue(
             skyRanges.allSatisfy {
                 $0.indexCount == 6 && $0.renderLayer == .sky2D

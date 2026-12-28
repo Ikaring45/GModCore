@@ -1090,7 +1090,8 @@ public final class GModPlayableSession {
         reportProgress(.init(stage: .buildingWorldGeometry))
         let loadedWorldMesh = try GModWorldRenderMesh.build(
             from: loadedBSP,
-            allocationPolicy: mapAllocationPolicy
+            allocationPolicy: mapAllocationPolicy,
+            studioRepository: loadedStudioModelRepository
         )
         reportProgress(.init(stage: .preparingCollision))
         let loadedStaticWorldPhysicsAsset = try

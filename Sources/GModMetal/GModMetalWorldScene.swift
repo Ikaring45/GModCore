@@ -1284,6 +1284,7 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
     public let terrainMaterial: GModMetalWorldTerrainMaterial?
     public let renderLayer: GModMetalWorldRenderLayer
     public let isDisplacement: Bool
+    public let isSkyStaticProp: Bool
     public let glass: GModMetalReflectiveGlass?
     public let movingModel: Int?
     /// A real BSP displacement in the normal world is the only range allowed
@@ -1314,6 +1315,7 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
         terrainMaterial: GModMetalWorldTerrainMaterial? = nil,
         renderLayer: GModMetalWorldRenderLayer = .world,
         isDisplacement: Bool = false,
+        isSkyStaticProp: Bool = false,
         glass: GModMetalReflectiveGlass? = nil,
         movingModel: Int? = nil
     ) {
@@ -1325,6 +1327,7 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
         self.terrainMaterial = terrainMaterial
         self.renderLayer = renderLayer
         self.isDisplacement = isDisplacement
+        self.isSkyStaticProp = isSkyStaticProp && renderLayer == .sky3D
         self.glass = glass
         self.movingModel = movingModel
         if let bitmap {
@@ -1351,6 +1354,7 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
         terrainMaterial: GModMetalWorldTerrainMaterial? = nil,
         renderLayer: GModMetalWorldRenderLayer = .world,
         isDisplacement: Bool = false,
+        isSkyStaticProp: Bool = false,
         glass: GModMetalReflectiveGlass? = nil,
         movingModel: Int? = nil
     ) {
@@ -1363,6 +1367,7 @@ public struct GModMetalWorldMaterialRange: Sendable, Equatable {
         self.terrainMaterial = terrainMaterial
         self.renderLayer = renderLayer
         self.isDisplacement = isDisplacement
+        self.isSkyStaticProp = isSkyStaticProp && renderLayer == .sky3D
         self.glass = glass
         self.movingModel = movingModel
         let skybox = renderLayer == .sky2D
@@ -2180,6 +2185,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
     public let environmentLighting: GModMetalWorldEnvironmentLighting?
     public let sunSprites: [GModMetalWorldSunSprite]
     public let worldFog: GModMetalWorldSky3DFog?
+    public let skyPaint: GModMetalSkyPaint?
     public let sky3D: GModMetalWorldSky3D?
     public let worldVisibility: GModMetalWorldVisibility?
     public let sky3DVisibility: GModMetalSky3DVisibility?
@@ -2231,6 +2237,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         environmentLighting: GModMetalWorldEnvironmentLighting? = nil,
         sunSprites: [GModMetalWorldSunSprite] = [],
         worldFog: GModMetalWorldSky3DFog? = nil,
+        skyPaint: GModMetalSkyPaint? = nil,
         sky3D: GModMetalWorldSky3D? = nil,
         worldVisibility: GModMetalWorldVisibility? = nil,
         sky3DVisibility: GModMetalSky3DVisibility? = nil,
@@ -2268,6 +2275,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         self.environmentLighting = environmentLighting
         self.sunSprites = sunSprites
         self.worldFog = worldFog
+        self.skyPaint = skyPaint
         self.sky3D = sky3D
         self.worldVisibility = worldVisibility
         self.sky3DVisibility = sky3DVisibility
@@ -2312,6 +2320,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
             environmentLighting: environmentLighting,
             sunSprites: sunSprites,
             worldFog: worldFog,
+            skyPaint: skyPaint,
             sky3D: sky3D,
             worldVisibility: worldVisibility,
             sky3DVisibility: sky3DVisibility,
@@ -2352,6 +2361,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         environmentLighting: GModMetalWorldEnvironmentLighting?,
         sunSprites: [GModMetalWorldSunSprite],
         worldFog: GModMetalWorldSky3DFog?,
+        skyPaint: GModMetalSkyPaint?,
         sky3D: GModMetalWorldSky3D?,
         worldVisibility: GModMetalWorldVisibility?,
         sky3DVisibility: GModMetalSky3DVisibility?,
@@ -2381,6 +2391,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         self.environmentLighting = environmentLighting
         self.sunSprites = sunSprites
         self.worldFog = worldFog
+        self.skyPaint = skyPaint
         self.sky3D = sky3D
         self.worldVisibility = worldVisibility
         self.sky3DVisibility = sky3DVisibility

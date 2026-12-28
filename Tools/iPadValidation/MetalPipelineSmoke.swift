@@ -26,7 +26,22 @@ enum MetalPipelineSmoke {
             }
 
 
-            let library = try device.makeLibrary(source: shaderSource, options: nil)
+            // A single constant view ray exercises the production sky fragment
+            // without requiring a BSP or shipping a map texture to the runner.
+            let probeVertex = """
+
+            vertex WorldVertexOutput probeSkyVertex(uint id [[vertex_id]],
+                                                     constant float4 &ray [[buffer(0)]]) {
+                WorldVertexOutput result = {};
+                result.position = float4(id == 1u ? 3.0f : -1.0f,
+                                         id == 2u ? 3.0f : -1.0f, 0.5f, 1.0f);
+                result.worldPosition = ray.xyz;
+                result.uv = float2(0.5f);
+                return result;
+            }
+            """
+            let library = try device.makeLibrary(source: shaderSource + probeVertex, options: nil)
+            try checkSkyPixels(device: device, queue: commandQueue, library: library)
             try checkWaterPixels(device: device, queue: commandQueue, library: library)
             let worldVertex = try function(named: "worldVertexMain", in: library)
             let dynamicEntityVertex = try function(
@@ -336,6 +351,82 @@ enum MetalPipelineSmoke {
         case straightAdditive
     }
 
+    private static func checkSkyPixels(
+        device: MTLDevice, queue: MTLCommandQueue, library: MTLLibrary
+    ) throws {
+        let pipeline = MTLRenderPipelineDescriptor()
+        pipeline.vertexFunction = try function(named: "probeSkyVertex", in: library)
+        pipeline.fragmentFunction = try function(named: "worldSkyboxFragmentMain", in: library)
+        pipeline.colorAttachments[0].pixelFormat = .rgba8Unorm
+        let state = try device.makeRenderPipelineState(descriptor: pipeline)
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm, width: 1, height: 1, mipmapped: false
+        )
+        desc.storageMode = device.hasUnifiedMemory ? .shared : .managed
+        desc.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: desc),
+              let sampler = device.makeSamplerState(descriptor: MTLSamplerDescriptor()) else {
+            throw SmokeError.skyPixels
+        }
+        let area = MTLRegionMake2D(0, 0, 1, 1)
+        let pixel: [UInt8] = [32, 64, 96, 255]
+        pixel.withUnsafeBytes {
+            texture.replace(region: area, mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: 4)
+        }
+        desc.usage = .renderTarget
+        guard let target = device.makeTexture(descriptor: desc) else { throw SmokeError.skyPixels }
+        typealias Row = SIMD4<Float>
+        func check(_ direction: Row, painted: Float = 1, layers: Float = 0,
+                   hdr: Float = 1, expected: [Int]) throws {
+            let uniforms: [Row] = [
+                Row(0, 0.25, 0.5, 0.5), Row(0.75, 0.5, 0.25, hdr),
+                Row(0, 0, 1, 0), Row(0, 0, 0, painted), .zero,
+                Row(1, 0.5, 1, 0), Row(1, layers, 0, 0)
+            ]
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = target
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].storeAction = .store
+            guard let command = queue.makeCommandBuffer(),
+                  let encoder = command.makeRenderCommandEncoder(descriptor: pass) else {
+                throw SmokeError.skyPixels
+            }
+            var ray = direction
+            encoder.setRenderPipelineState(state)
+            encoder.setVertexBytes(&ray, length: MemoryLayout<Row>.stride, index: 0)
+            uniforms.withUnsafeBytes {
+                encoder.setFragmentBytes($0.baseAddress!, length: $0.count, index: 2)
+            }
+            encoder.setFragmentTexture(texture, index: 0)
+            encoder.setFragmentSamplerState(sampler, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            encoder.endEncoding()
+            if target.storageMode == .managed {
+                guard let sync = command.makeBlitCommandEncoder() else { throw SmokeError.skyPixels }
+                sync.synchronize(resource: target)
+                sync.endEncoding()
+            }
+            command.commit()
+            command.waitUntilCompleted()
+            guard command.status == .completed else { throw SmokeError.skyPixels }
+            var bytes = [UInt8](repeating: 0, count: 4)
+            bytes.withUnsafeMutableBytes {
+                target.getBytes($0.baseAddress!, bytesPerRow: 4, from: area, mipmapLevel: 0)
+            }
+            for i in expected.indices where abs(Int(bytes[i]) - expected[i]) > 2 {
+                print("Sky readback mismatch", direction, layers, bytes, expected)
+                throw SmokeError.skyPixels
+            }
+        }
+        let zenith = Row(0, 1, 0, 0)
+        try check(zenith, painted: 0, expected: [32, 64, 96, 255])
+        try check(zenith, expected: [0, 64, 128, 255])
+        try check(Row(0, 0, -1, 0), layers: 1, expected: [191, 128, 64, 255])
+        try check(zenith, layers: 1, expected: [16, 96, 176, 255])
+        try check(zenith, layers: 2, hdr: 0.5, expected: [12, 56, 100, 255])
+        print("Sky pixel readback passed: static VTF, zenith, horizon, overlay, two layers and HDR")
+    }
+
     /// Render the production Refract pass. Compare against its own unwarped
     /// output so the test remains independent of the display transfer curve.
     private static func checkWaterPixels(
@@ -435,6 +526,7 @@ enum MetalPipelineSmoke {
     }
 
     private enum SmokeError: Error, CustomStringConvertible {
+        case skyPixels
         case waterPixels
         case invalidArguments
         case commandQueueCreationFailed
@@ -443,6 +535,7 @@ enum MetalPipelineSmoke {
 
         var description: String {
             switch self {
+            case .skyPixels: return "Sky GPU readback failed"
             case .waterPixels: return "Refract GPU readback failed"
             case .invalidArguments:
                 return "expected the extracted Metal source path"

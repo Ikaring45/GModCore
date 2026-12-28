@@ -533,6 +533,10 @@ jobs:
             -only-testing:GModEngineTests/GModOptionsRuntimeTests \
             -only-testing:GModEngineTests/LuaStateHostCallTests/testPanelLookupAndCoroutinesKeepSeparateDebugStacks \
             -only-testing:GModEngineTests/SourceBrushHierarchyTests \
+            -only-testing:GModEngineTests/SourceSkyPaintTests \
+            -only-testing:GModEngineTests/GModWorldSky3DVisibilityTests \
+            -only-testing:GModAppTests/GModMetalSkyPaintTextureTests \
+            -only-testing:GModAppTests/GModMetalSky3DVisibilityTests/testPaintedSkyBindsSourceAuthoredValuesAndFreezesWithGameClock \
             -only-testing:GModEngineTests/SourceNetworkTests \
             -only-testing:GModEngineTests/SourceWorkshopTests \
             -only-testing:GModEngineTests/GModFootstepPlaybackTests \

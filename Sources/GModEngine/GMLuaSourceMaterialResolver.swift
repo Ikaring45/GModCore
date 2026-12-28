@@ -217,6 +217,9 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
 
 public struct GMLuaResolvedSourceMaterial: Sendable, Equatable {
     public let surfaceLighting: GMLuaSourceSurfaceLighting?
+    /// Authored display RGB from a color-only UnlitGeneric sky face. Keep
+    /// metadata and rgbaBytes truthful: there is no VTF behind this material.
+    public let untexturedSkyColor: SIMD3<UInt8>?
     public let metadata: GMLuaMaterialMetadata
     /// Tightly packed, top-left-origin, straight-alpha RGBA8 mip zero pixels.
     public let rgbaBytes: Data?
@@ -240,6 +243,7 @@ public struct GMLuaResolvedSourceMaterial: Sendable, Equatable {
         mipImages: [SourceVTFDecodedImage] = [],
         entityColorProxies: [GMLuaSourceEntityColorProxy] = [],
         surfaceLighting: GMLuaSourceSurfaceLighting? = nil,
+        untexturedSkyColor: SIMD3<UInt8>? = nil,
         detailParameters: GMLuaSourceDetailMaterialParameters? = nil,
         worldVertexTransitionParameters:
             GMLuaSourceWorldVertexTransitionParameters? = nil
@@ -250,6 +254,7 @@ public struct GMLuaResolvedSourceMaterial: Sendable, Equatable {
         self.sourceTextureFlags = sourceTextureFlags
         self.entityColorProxies = entityColorProxies
         self.surfaceLighting = surfaceLighting
+        self.untexturedSkyColor = untexturedSkyColor
         self.detailParameters = detailParameters
         self.worldVertexTransitionParameters =
             worldVertexTransitionParameters
@@ -768,6 +773,22 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         }
     }
 
+    private static func untexturedSkyColor(
+        in document: SourceVMTDocument, path: String
+    ) -> SIMD3<UInt8>? {
+        guard path.lowercased().hasPrefix("materials/skybox/"),
+              document.shader.lowercased() == "unlitgeneric",
+              let value = try? document.string(named: "$color"),
+              let channels = try? document.vector(named: "$color", componentCount: 3...3)
+        else { return nil }
+        // Source's brace notation is RGB255. Bracket notation is normalized.
+        let byteValues = value.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{")
+        func byte(_ channel: Double) -> UInt8 {
+            UInt8(min(255, max(0, byteValues ? channel : channel * 255)).rounded())
+        }
+        return SIMD3(byte(channels[0]), byte(channels[1]), byte(channels[2]))
+    }
+
     private func resolveVMT(
         logicalPath: String,
         mipPolicy: GMLuaSourceTextureMipPolicy
@@ -793,6 +814,7 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
                 ),
                 rgbaBytes: nil,
                 entityColorProxies: entityColorProxies,
+                untexturedSkyColor: Self.untexturedSkyColor(in: document, path: logicalPath),
                 detailParameters: detailParameters,
                 worldVertexTransitionParameters:
                     worldVertexTransitionParameters
