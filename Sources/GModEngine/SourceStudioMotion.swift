@@ -26,22 +26,20 @@ extension SourceIVPRigState {
         return Body.fresh(creation, tick: 0)
     }
 
-    mutating func installStudioCar(_ model: SourceStudioRig, at pose: SourceEntityTransform) throws {
-        guard let engine = model.config.blocks("engine").first,
-              let chassis = model.config.blocks("body").first,
-              let steering = model.config.blocks("steering").first else { throw SourceStudioRig.Failure.malformed("vehicle") }
-        let axles = model.config.blocks("axle")
+    mutating func configureWheels(_ config: KV, centers: [V], travelLengths: [Float]) throws {
+        let axles = config.blocks("axle")
+        guard axles.count == 2, centers.count == 4, travelLengths.count == 4,
+              let engine = config.blocks("engine").first, let chassis = config.blocks("body").first,
+              let steering = config.blocks("steering").first else { throw SourceStudioRig.Failure.malformed("vehicle") }
         let gears = engine.strings("gear").compactMap { Float($0) }
         guard gears.count == 5, gears.allSatisfy({ $0 > 0 && $0.isFinite }) else {
             throw SourceStudioRig.Failure.malformed("gears")
         }
-        guard let animation = model.vehicle else { throw SourceStudioRig.Failure.missing("vehicle poses") }
-        let centers = animation.hardpoints
         func axle(_ i: Int) throws -> PADIVPAxle {
             guard let wheel = axles[i].blocks("wheel").first, let spring = axles[i].blocks("suspension").first
                 else { throw SourceStudioRig.Failure.malformed("axle") }
             let k = try spring.scalar("springConstant")
-            let travel = animation.travel[2*i]
+            let travel = travelLengths[2*i]
             return try .init(left: centers[2*i].ivp, right: centers[2*i+1].ivp,
                 radius: wheel.scalar("radius"), travel: travel, spring: k,
                 damping: spring.scalar("springDamping"), compression: spring.scalar("springDampingCompression"),
@@ -67,9 +65,6 @@ extension SourceIVPRigState {
             addGravity: chassis.scalar("addgravity",default:0),
             counterTorqueFactor: chassis.scalar("counterTorqueFactor",default:0),
             tiltForceHeight: chassis.scalar("tiltForceHeight",default:0))
-        let body = try modelBody(model, 0, model.physics.blocks("solid")[0], pose, .zero, override: chassis)
-        car = Segment(part: .chassis, half: .zero, body: body)
-        carModel = model
         carSetup = params
         #if !canImport(PADIVP)
         carSetup?.controller = try SourceSwiftDynamics.VehicleSettings(
@@ -80,6 +75,16 @@ extension SourceIVPRigState {
         rpm = 0
         controls = (0,0,0,false)
         wheels = []
+    }
+
+    mutating func installStudioCar(_ model: SourceStudioRig, at pose: SourceEntityTransform) throws {
+        guard let animation = model.vehicle, let chassis = model.config.blocks("body").first else {
+            throw SourceStudioRig.Failure.missing("vehicle poses")
+        }
+        try configureWheels(model.config, centers: animation.hardpoints, travelLengths: animation.travel)
+        let body = try modelBody(model, 0, model.physics.blocks("solid")[0], pose, .zero, override: chassis)
+        car = Segment(part: .chassis, half: .zero, body: body)
+        carModel = model
     }
 
     mutating func installStudioRagdoll(_ model: SourceStudioRig, at pose: SourceEntityTransform, velocity: V) throws {

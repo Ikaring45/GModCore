@@ -485,7 +485,7 @@ final class SourceNativeWeaponGameplay {
         if object.combat.takeDamageMode == 0 {
             if let physics = host as? any SourceCanonicalPhysicsObjectLuaHost {
                 _ = try SourceCanonicalDamagePhysicsImpulse.enqueue(target:object,impulse:force,
-                                      worldPosition:hit.endPosition,physicsHost:physics)
+                                      worldPosition:hit.endPosition,physicsHost:physics,physicsBone:Int(hit.physicsBone))
             }
             return
         }
@@ -495,6 +495,7 @@ final class SourceNativeWeaponGameplay {
         info.damageType = attackerClass == "weapon_crowbar" || attackerClass == "weapon_stunstick" ? 128 : 2
         info.force = force
         info.position = hit.endPosition
+        info.physicsBone = Int(hit.physicsBone)
         info.attacker = attacker
         info.weapon = host?.canonicalSnapshot(for:weapon) == nil ? nil : weapon
         info.inflictor = info.weapon ?? attacker

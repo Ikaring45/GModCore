@@ -118,7 +118,7 @@ public final class SourceStudioRig: Sendable, Equatable {
             self.boost = boost
             self.power = power
             self.fresnel = fresnel
-            self.translucent = translucent || effects.additive || effects.opacity < 1
+            self.translucent = translucent || effects.modulationBlend != nil || effects.additive || effects.opacity < 1
             self.halfLambert = halfLambert
             self.tint = tint
             self.environmentTint = environmentTint

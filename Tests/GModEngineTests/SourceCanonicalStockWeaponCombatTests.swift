@@ -11,7 +11,7 @@ private struct StockWeaponWorldMissProvider: GMLuaTraceProvider {
     }
 }
 
-private final class StockWeaponTargetTraceProvider:
+final class StockWeaponTargetTraceProvider:
     GMLuaDynamicTraceCandidateProvider, @unchecked Sendable
 {
     private let lock = NSLock()

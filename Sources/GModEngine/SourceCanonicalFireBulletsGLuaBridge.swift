@@ -25,6 +25,8 @@ private struct SourceCanonicalBulletRequest {
     let spread: SourceVector3
     let count: Int32
     let distance: Float
+    let hullSize: Float
+    let callback: LuaValue?
     let tracerFrequency: Int32
     let tracerName: LuaString?
     let damage: Float
@@ -182,12 +184,12 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
                 guard let shooterValue = arguments.first,
                       let shooter = registry.canonicalSnapshot(
                         for: shooterValue
-                      ), shooter.kind == .player,
+                      ),
                       let authoritativeShooter = host.canonicalSnapshot(
                         for: shooter.identity
-                      ), authoritativeShooter.kind == .player else {
+                      ), authoritativeShooter.lifecycle == .active || authoritativeShooter.lifecycle == .spawned else {
                     throw LuaError.runtime(
-                        "bad self to 'Entity:FireBullets' (live canonical Player expected)"
+                        "bad self to 'Entity:FireBullets' (live canonical Entity expected)"
                     )
                 }
                 guard arguments.indices.contains(1),
@@ -268,16 +270,17 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
                         source: request.source,
                         direction: direction,
                         distance: request.distance,
+                        hullSize: request.hullSize,
                         shooter: shooter.identity,
                         additionalIgnore: request.ignoreEntity,
                         runtime: runtime,
                         registry: registry,
                         host: host
                     )
-                    if let handle = trace.entityHandle,
-                       trace.didHit, handle.entryIndex != 0 {
-                        try Self.applyDamage(
-                            request.damage,
+                    var effects = true
+                    if request.callback != nil || trace.didHitNonWorldEntity {
+                        effects = try Self.applyDamage(
+                            request.damage, callback: request.callback,
                             trace: trace,
                             bulletDirection: direction,
                             forceScale: request.forceScale,
@@ -297,7 +300,8 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
                         trace: trace,
                         emitsTracer: bridge.nextTracerDisposition(
                             frequency: request.tracerFrequency
-                        )
+                        ),
+                        emitsEffects: effects
                     ))
                 }
 
@@ -573,10 +577,8 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
             state: state,
             function: function
         )
-        guard hullSize == 0 else {
-            throw LuaError.runtime(
-                "Entity:FireBullets HullSize requires the unattested bullet hull trace path; line Studio hitboxes remain active"
-            )
+        guard hullSize >= 0 else {
+            throw LuaError.runtime("Entity:FireBullets HullSize must be nonnegative")
         }
 
         let ammoName = try stringField(
@@ -586,9 +588,9 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
             state: state,
             function: function
         )
-        guard let ammoType = SourceCanonicalDefaultAmmoCatalog.type(
-            name: ammoName
-        ) else {
+        let resolvedAmmo = ammoName.isEmpty ? SourceCanonicalDefaultAmmoType(id: -1, name: "") :
+            SourceCanonicalDefaultAmmoCatalog.type(name: ammoName)
+        guard let ammoType = resolvedAmmo else {
             throw LuaError.runtime(
                 "Entity:FireBullets AmmoType '\(ammoName)' is not in the canonical default ammo catalog; custom game.AddAmmoType is unavailable"
             )
@@ -607,10 +609,9 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
         }
 
         let callback = try field("Callback", in: table, state: state)
-        if !isNil(callback) {
-            throw LuaError.runtime(
-                "Entity:FireBullets Callback damage/effect arbitration is not implemented"
-            )
+        switch callback {
+        case .nilValue, .luaFunction, .nativeFunction: break
+        default: throw LuaError.runtime("Entity:FireBullets Callback must be a function or nil")
         }
 
         let attacker = try entityField(
@@ -625,7 +626,7 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
         let inflictor = try entityField(
             "Inflictor",
             in: table,
-            defaultValue: nil,
+            defaultValue: shooter,
             state: state,
             registry: registry,
             function: function,
@@ -649,6 +650,8 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
             spread: spread,
             count: count,
             distance: distance,
+            hullSize: hullSize,
+            callback: isNil(callback) ? nil : callback,
             tracerFrequency: tracer,
             tracerName: tracerName,
             damage: damage,
@@ -725,6 +728,7 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
         source: SourceVector3,
         direction: SourceVector3,
         distance: Float,
+        hullSize: Float,
         shooter: SourceCanonicalEntityIdentity,
         additionalIgnore: SourceCanonicalEntityIdentity?,
         runtime: GMLuaRuntime,
@@ -753,9 +757,18 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
         if let additionalIgnore, additionalIgnore != shooter {
             excluded.append(additionalIgnore.handle)
         }
+        let ray: SourceRay
+        if hullSize > 0 {
+            let radius = SourceVector3(hullSize, hullSize, hullSize)
+            try GMLuaUtilTrace.validateHullGeometry(start: source, end: end,
+                mins: -radius, maxs: radius, function: "Entity:FireBullets")
+            ray = SourceRay(start: source, end: end, mins: -radius, maxs: radius)
+        } else {
+            ray = SourceRay(start: source, end: end)
+        }
         let request = GMLuaTraceRequest(
-            kind: .line,
-            ray: SourceRay(start: source, end: end),
+            kind: hullSize > 0 ? .hull : .line,
+            ray: ray,
             mask: SourceMasks.shot,
             worldIdentity: worldIdentity,
             collisionGroup: 0,
@@ -800,8 +813,10 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
         return result
     }
 
+    /// Callbacks see the same trace and mutable DamageInfo as the damage
+    /// pipeline, including misses. The return value governs per-shot effects.
     private static func applyDamage(
-        _ damage: Float,
+        _ damage: Float, callback: LuaValue?,
         trace: SourceGameTrace,
         bulletDirection: SourceVector3,
         forceScale: Float,
@@ -812,21 +827,26 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
         typeSystem: GMLuaTypeSystem,
         registry: GMLuaEntityRegistry,
         host: any SourceCanonicalEntityLuaHost
-    ) throws {
-        guard let targetHandle = trace.entityHandle else { return }
-        let targetIdentity = SourceCanonicalEntityIdentity(handle: targetHandle)
-        guard let target = host.canonicalSnapshot(for: targetIdentity),
-              target.combat.takeDamageMode != 0 || target.kind == .propPhysics else { return }
+    ) throws -> Bool {
+        let identity = trace.entityHandle.map { SourceCanonicalEntityIdentity(handle: $0) }
+        let target = identity.flatMap { host.canonicalSnapshot(for: $0) }
+        if callback == nil, target == nil { return true }
 
         let physicsPushScale = try sourcePhysicsPushScale(state: state)
         let damageForce: SourceVector3
         do {
-            damageForce = try SourceCanonicalBulletDamageForce.impulse(
+            // A bullet with no ammo entry still has damage and a callback,
+            // but no catalog impulse. A callback can supply an explicit force.
+            damageForce = ammoType.id < 0 ? .zero : try SourceCanonicalBulletDamageForce.impulse(
                 ammoTypeName: ammoType.name,
                 direction: bulletDirection,
                 forceScale: forceScale,
                 physicsPushScale: physicsPushScale
             )
+        } catch SourceCanonicalBulletDamageForceError.unavailableAmmoForce {
+            // Valid ammo entries without an impulse (for example HL1 ammo)
+            // still report hits and allow Callback to provide its own force.
+            damageForce = .zero
         } catch {
             throw LuaError.runtime(
                 "Entity:FireBullets damage force failed: " +
@@ -834,23 +854,7 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
             )
         }
 
-        // A prop without a health pool can still receive a VPhysics impulse.
-        // Damageable entities get this impulse once through TakeDamageInfo below.
-        if target.combat.takeDamageMode == 0 {
-            if let physics = host as? any SourceCanonicalPhysicsObjectLuaHost {
-                _ = try SourceCanonicalDamagePhysicsImpulse.enqueue(
-                    target: target, impulse: damageForce, worldPosition: trace.endPosition,
-                    physicsHost: physics
-                )
-            }
-            return
-        }
-
-        let targetValue = try liveEntityValue(
-            targetIdentity,
-            registry: registry,
-            function: "Entity:FireBullets target"
-        )
+        let targetValue = identity.map { registry.entity(at: $0.entryIndex) } ?? state.getGlobal("NULL")
         let attackerValue = try liveEntityValue(
             attacker,
             registry: registry,
@@ -936,6 +940,34 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
                 )
             }
         }
+        let info = GMLuaTypeSystem.typedObject(from: damageInfo)?.payload as? SourceCanonicalDamageInfoValue
+        info?.ammoType = ammoType.id
+        info?.physicsBone = Int(trace.physicsBone)
+        var effects = true
+        if let callback {
+            let result = LuaTable()
+            try GMLuaUtilTrace.writeResult(trace, hitEntityValue: targetValue,
+                result: result, state: state, typeSystem: typeSystem)
+            let response = try state.call(callback, arguments: [attackerValue, .table(result), damageInfo])
+            if case let .table(options)? = response.first {
+                if case .boolean(false) = try field("effects", in: options, state: state) { effects = false }
+                if case .boolean(false) = try field("damage", in: options, state: state) { return effects }
+            }
+        }
+        // A callback may delete the target or reuse its index.
+        guard trace.didHitNonWorldEntity, let target,
+              registry.canonicalIdentity(for: targetValue) == target.identity,
+              let live = host.canonicalSnapshot(for: target.identity),
+              live.lifecycle == .active || live.lifecycle == .spawned else { return effects }
+        if live.combat.takeDamageMode == 0 {
+            if live.kind == .propPhysics, let physics = host as? any SourceCanonicalPhysicsObjectLuaHost {
+                _ = try SourceCanonicalDamagePhysicsImpulse.enqueue(
+                    target: live, impulse: info?.force ?? damageForce,
+                    worldPosition: info?.position ?? trace.endPosition,
+                    physicsHost: physics, physicsBone: Int(trace.physicsBone))
+            }
+            return effects
+        }
         try callMethod(
             "TakeDamageInfo",
             on: entityMetatable,
@@ -943,6 +975,7 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
             arguments: [damageInfo],
             state: state
         )
+        return effects
     }
 
     /// Source's calculator reads the live replicated ConVar. Missing or

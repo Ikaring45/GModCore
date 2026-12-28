@@ -1,6 +1,29 @@
 import Foundation
 import GModLua
 
+/// VPhysics passes absolute spring constants to IVP_Actuator_Spring.
+/// Positions and velocities at the PhysObj boundary use inches. Evaluating
+/// in metres and returning an impulse in kg·in/s keeps ApplyForceOffset
+/// responsible for the moment arm and the body's inverse inertia.
+enum SourceSandboxSpring {
+    static func impulse(delta: SourceVector3, relativeVelocity: SourceVector3,
+                        length: Float, stiffness: Float, damping: Float,
+                        relativeDamping: Float, stretchOnly: Bool, dt: Float) -> SourceVector3 {
+        let inch: Float = 0.0254
+        let separation = delta * inch
+        let distance = separation.length
+        let rest = length * inch
+        guard distance.isFinite, distance >= 1e-10, !stretchOnly || distance > rest else { return .zero }
+        let axis = separation / distance
+        let speed = relativeVelocity * inch
+        let tension = (distance - rest) * stiffness + speed.dot(axis) * damping
+        // IVP's "manhattan" damping applies to the full difference of the
+        // two surface velocities, including tangential motion at the anchors.
+        let push = (axis * (tension * dt) + speed * (relativeDamping * dt)) / inch
+        return push.lengthSquared.isFinite ? push : .zero
+    }
+}
+
 /// Session-local support for the mounted Sandbox STools. Their own Lua still
 /// handles traces, stages, model choice, undo, limits, welds and key bindings.
 /// Only SERVER can allocate constraint handles and queue body impulses.
@@ -36,7 +59,23 @@ public final class GMLuaSandboxDevices {
             .nativeFunction(LuaNativeFunctionBox({ [weak self] args in
                 self?.render(args)
                 return []
-            }, debugName: "Sandbox.ProjectDevice"))
+            }, debugName: "Sandbox.ProjectDevice")),
+            .nativeFunction(LuaNativeFunctionBox({ [weak runtime] args in
+                guard args.count == 8, let types = runtime?.typeSystem else { return [] }
+                func scalar(_ i: Int) throws -> Float {
+                    guard case let .number(v) = args[i], Float(v).isFinite else {
+                        throw LuaError.runtime("Invalid spring parameter")
+                    }
+                    return Float(v)
+                }
+                let impulse = try SourceSandboxSpring.impulse(
+                    delta: GMLuaGameplayUtilities.vector(args[0], "spring separation"),
+                    relativeVelocity: GMLuaGameplayUtilities.vector(args[1], "spring velocity"),
+                    length: scalar(2), stiffness: scalar(3), damping: scalar(4),
+                    relativeDamping: scalar(5), stretchOnly: args[6].isTruthy, dt: scalar(7))
+                if impulse == .zero { return [] }
+                return [try GMLuaGameplayUtilities.lua(impulse, types)]
+            }, debugName: "Sandbox.SpringImpulse"))
         ])
         runtime.state.registerGarbageCollectionRootProvider { [callbacks] in callbacks }
     }
@@ -67,26 +106,32 @@ public final class GMLuaSandboxDevices {
     }
 
     private func makeSpring(_ args: [LuaValue]) throws -> [LuaValue] {
-        guard args.count == 2, let registry = runtime.entityRegistry, let host,
+        guard args.count == 3, let registry = runtime.entityRegistry, let host,
               let a = registry.canonicalIdentity(for: args[0]),
               let b = registry.canonicalIdentity(for: args[1]),
               let record = try? graph.insert(entities: [a,b]) else { return [.boolean(false)] }
-        var created: SourceCanonicalEntityIdentity?
-        do {
+        var created = [SourceCanonicalEntityIdentity]()
+        func makeHandle() throws -> LuaValue {
             let id = try host.createCanonicalEntity(kind: .physicsConstraint, at: nil, state: nil,
                                                     playerUserID: nil).identity
-            created = id
+            created.append(id)
             let entity = registry.entity(at: id.entryIndex)
             guard registry.canonicalIdentity(for: entity) == id else {
                 throw LuaError.runtime("Failed to publish spring entity")
             }
             _ = try host.spawnCanonicalEntity(id)
             _ = try host.activateCanonicalEntity(id)
-            springs[id] = record
-            return [entity, .number(Double(record.identifier))]
+            return entity
+        }
+        do {
+            let entity = try makeHandle()
+            // A point controller owns no prop model, body or extra graph edge.
+            let controller: LuaValue = args[2].isTruthy ? try makeHandle() : .nilValue
+            springs[created[0]] = record
+            return [entity, .number(Double(record.identifier)), controller]
         } catch {
             _ = graph.remove(identifier: record.identifier)
-            if let created {
+            for created in created.reversed() {
                 if let rollback = host as? any SourceCanonicalUnpublishedEntityRollbackHost {
                     _ = try? rollback.rollbackUnpublishedCanonicalEntity(created)
                 } else {
@@ -144,7 +189,7 @@ public final class GMLuaSandboxDevices {
     }
 
     private static let source = #"""
-    return function(springEntity,draw)
+    return function(springEntity,draw,springImpulse)
         local toolClasses = {
             gmod_balloon = true, gmod_thruster = true, gmod_button = true,
             gmod_light = "models/maxofs2d/light_tubular.mdl",
@@ -334,6 +379,7 @@ public final class GMLuaSandboxDevices {
         end
         local function release(c,record)
             if valid(record.slider) then record.slider:Remove() end
+            if valid(record.controller) then record.controller:Remove() end
             for _,e in ipairs(record) do
                 if valid(e) and e.Constraints then
                     for i,entry in pairs(e.Constraints) do
@@ -358,19 +404,70 @@ public final class GMLuaSandboxDevices {
             if down then c.drive=dir c.elapsed=0 elseif c.drive==dir then c.drive=0 end
             wake(c.Ent1) wake(c.Ent2)
         end)
+        -- Keep the mounted controller's length, phase and toggle logic.
+        -- Its point entity has no model: run it on the controller handle
+        -- instead of routing Spawn through the scripted prop factory.
+        local function springInput(c,input,value)
+            local n=tonumber(value)
+            if not n or n~=n or math.abs(n)==math.huge then return false end
+            input=string.lower(input)
+            if input=="setspringlength" then
+                if math.abs(n-c.length)<0.001 then return true end
+                c.length=n
+            elseif input=="setspringconstant" then c.constant=n
+            elseif input=="setspringdamping" then c.damping=n
+            else return false end
+            wake(c.Ent1) wake(c.Ent2)
+            return true
+        end
+        local function bind(c,key,down,up,dir)
+            if not valid(c.pl) or type(key)~="number" or key<=0 then return end
+            local function keep(token) if token then table.insert(c.keys,token) end end
+            keep(numpad.OnDown(c.pl,key,down,c.controller,dir))
+            if up then keep(numpad.OnUp(c.pl,key,up,c.controller,-1)) end
+        end
         local function spring(fields,a,b,i,j,l1,l2,width,material,color)
             if not isvector(l1) or not isvector(l2) or (a==b and i==j) then return false end
-            local from,to=point(a,i,l1),point(b,j,l2)
-            if not from or not to then return false end
-            local c,id=springEntity(a,b)
+            local from,p=point(a,i,l1)
+            local to,q=point(b,j,l2)
+            if not from or not to or (not p and not q) then return false end
+            local controlled=fields.Type~="Elastic"
+            local definition=controlled and scripted_ents.GetStored("gmod_winch_controller")
+            if controlled and (not definition or not definition.t.Think) then return false end
+            local c,id,controller=springEntity(a,b,controlled)
             if not valid(c) then return false end
             for k,v in pairs(fields) do c[k]=v end
             c.Ent1=a c.Ent2=b c.Bone1=i c.Bone2=j c.LPos1=l1 c.LPos2=l2 c.ConstraintID=id
             c.width=num(width,1,0,64) c.material=material or "cable/cable2" c.color=color
-            c.drive=0 c.elapsed=0 c.length=(to-from):Length()
+            c.Phys1=p c.Phys2=q c.controller=controller c.Fire=springInput
+            c.length=(to-from):Length()
+            c.keys={}
+            springs[c]={a,b,controller=controller,keys=c.keys}
+            if controlled then
+                -- constraint.lua CalcElasticConsts uses the lighter body,
+                -- ignoring the static world, once at construction time.
+                local mass=math.min(p and p:GetMass() or math.huge,q and q:GetMass() or math.huge)
+                c.constant=mass*(flag(c.fixed) and 100 or 50)
+                c.damping=c.constant*(flag(c.fixed) and 0.2 or 0.1)
+                c.rdamping=0
+                local data=controller:GetTable()
+                for k,v in pairs(definition.t) do if type(v)=="function" then data[k]=v end end
+                data.NextThink=function(self,time) self.nextSpringThink=time end
+                if c.Type~="Winch" then
+                    controller:KeyValue("minlength",math.min(c.Length1,c.Length2))
+                    controller:KeyValue("maxlength",math.max(c.Length1,c.Length2))
+                end
+                if c.Type=="Muscle" then controller:KeyValue("type",1) end
+                controller:SetConstraint(c)
+                controller:Initialize()
+                if c.Type=="Muscle" and flag(c.starton) then controller:SetDirection(1) end
+            end
             if flag(fields.fixed) then
-                c.slider=constraint.Slider(a,b,i,j,l1,l2,0)
-                if valid(c.slider) then c.slider.Type=nil end
+                local slider=constraint.Slider(a,b,i,j,l1,l2,0)
+                if not valid(slider) then stop(c) return false end
+                c.slider=slider
+                springs[c].slider=slider
+                slider.Type=nil
             end
             for _,e in ipairs({a,b}) do
                 if valid(e) then
@@ -379,8 +476,6 @@ public final class GMLuaSandboxDevices {
                     wake(e)
                 end
             end
-            springs[c]={a,b,slider=c.slider,keys={}}
-            c.keys=springs[c].keys
             return c
         end
         function constraint.Elastic(a,b,i,j,l1,l2,constant,damping,rdamping,material,width,stretchonly,color)
@@ -389,22 +484,34 @@ public final class GMLuaSandboxDevices {
             return c,nil
         end
         function constraint.Winch(p,a,b,i,j,l1,l2,width,fwd,bwd,fwdSpeed,bwdSpeed,material,toggle,color)
-            local c=spring({Type="Winch",fwd_bind=fwd,bwd_bind=bwd,fwd_speed=fwdSpeed,
-                bwd_speed=bwdSpeed,toggle=toggle},a,b,i,j,l1,l2,width,material,color)
-            if valid(c) then onKey(c,p,fwd,1) onKey(c,p,bwd,-1) end
-            return c,nil,nil
+            local c=spring({Type="Winch",pl=p,fwd_bind=fwd,bwd_bind=bwd,fwd_speed=num(fwdSpeed,0,0,10000),
+                bwd_speed=num(bwdSpeed,0,0,10000),toggle=flag(toggle),stretchonly=true},
+                a,b,i,j,l1,l2,width,material,color)
+            if not valid(c) then return false end
+            if c.toggle then
+                bind(c,fwd,"WinchToggle",nil,1) bind(c,bwd,"WinchToggle",nil,-1)
+            else
+                bind(c,fwd,"WinchOn","WinchOff",1) bind(c,bwd,"WinchOn","WinchOff",-1)
+            end
+            return c,nil,c.controller
         end
         function constraint.Hydraulic(p,a,b,i,j,l1,l2,minimum,maximum,width,key,fixed,speed,material,toggle,color)
-            local c=spring({Type="Hydraulic",lengthMin=minimum,lengthMax=maximum,key=key,
-                Length1=minimum,Length2=maximum,fwd_speed=speed,fixed=fixed,speed=speed,toggle=toggle},a,b,i,j,l1,l2,width,material,color)
-            if valid(c) then onKey(c,p,key,1) end
-            return c,nil,nil,c and c.slider
+            speed=num(speed,100,0,10000)
+            local c=spring({Type="Hydraulic",pl=p,key=key,Length1=minimum,Length2=maximum,
+                fwd_speed=speed,bwd_speed=speed,fixed=fixed,toggle=toggle==nil or flag(toggle)},
+                a,b,i,j,l1,l2,width,material,color)
+            if not valid(c) then return false end
+            if c.toggle then bind(c,key,"HydraulicToggle")
+            else bind(c,key,"HydraulicDir","HydraulicDir",1) end
+            return c,nil,c.controller,c.slider
         end
         function constraint.Muscle(p,a,b,i,j,l1,l2,first,second,width,key,fixed,period,amp,starton,material,color)
-            local c=spring({Type="Muscle",Length1=first,Length2=second,key=key,fixed=fixed,period=period,
-                amplitude=amp,starton=starton},a,b,i,j,l1,l2,width,material,color)
-            if valid(c) then c.drive=flag(starton) and 1 or 0 onKey(c,p,key,1) end
-            return c,nil,nil,c and c.slider
+            if not amp or amp==0 or not period or period<=0 then return false end
+            local c=spring({Type="Muscle",pl=p,Length1=first,Length2=second,key=key,fixed=fixed,period=period,
+                amplitude=amp,toggle=true,starton=starton},a,b,i,j,l1,l2,width,material,color)
+            if not valid(c) then return false end
+            bind(c,key,"MuscleToggle")
+            return c,nil,c.controller,c.slider
         end
         function constraint.Motor(a,b,i,j,l1,l2,friction,torque,time,nocollide,toggle,p,limit,fwd,bwd,direction,axis)
             local c=constraint.Axis(a,b,i,j,l1,l2,limit or 0,0,friction or 0,nocollide or 0,axis)
@@ -443,39 +550,23 @@ public final class GMLuaSandboxDevices {
             local a,p=point(c.Ent1,c.Bone1,c.LPos1)
             local b,q=point(c.Ent2,c.Bone2,c.LPos2)
             if not a or not b then stop(c) return end
-            if c.Type=="Winch" then
-                local speed=c.drive>0 and c.fwd_speed or c.bwd_speed
-                c.length=math.Clamp(c.length-c.drive*num(speed,0,0,10000)*dt,1,65536)
-            elseif c.Type=="Hydraulic" then
-                local goal=c.drive==0 and c.lengthMin or c.lengthMax
-                c.length=math.Approach(c.length,num(goal,c.length,0,65536),num(c.speed,100,0,10000)*dt)
-            elseif c.Type=="Muscle" and c.drive~=0 then
-                c.elapsed=c.elapsed+dt
-                local phase=math.pi*2*c.elapsed/num(c.period,1,0.1,3600)
-                c.length=math.max(0,c.Length1+(1-math.cos(phase))*0.5*c.amplitude)
+            if c.controller then
+                if not valid(c.controller) then stop(c) return end
+                if (c.controller.nextSpringThink or 0)<=CurTime() then c.controller:Think() end
             end
-            local delta=b-a
-            local length=delta:Length()
             if c.width>0 then
                 local col=c.color or {}
                 draw(1,a.x,a.y,a.z,b.x,b.y,b.z,c.width,c.material,col.r,col.g,col.b,col.a)
             end
-            if length<0.001 or flag(c.stretchonly) and length<c.length then return end
-            local axis=delta/length
-            local inv1=p and p:IsMotionEnabled() and 1/p:GetMass() or 0
-            local inv2=q and q:IsMotionEnabled() and 1/q:GetMass() or 0
-            if inv1+inv2==0 then return end
-            local mass=1/(inv1+inv2)
-            local speed=((q and q:GetVelocityAtPoint(b) or Vector())-(p and p:GetVelocityAtPoint(a) or Vector())):Dot(axis)
-            local k=num(c.constant,1800*mass,0,1e8)
-            local damping=num(c.damping,80*mass,0,1e8)+num(c.rdamping,0,0,1e8)
-            -- Backward Euler on relative motion, with an immovable world endpoint.
-            local d=damping+dt*k
-            local impulse=dt*(k*(length-c.length)+d*speed)/(1+dt*d/mass)
-            if math.abs(impulse)<0.00001 then return end
-            local force=axis*math.Clamp(impulse,-mass*2000,mass*2000)
-            if inv1>0 then p:ApplyForceOffset(force,a) end
-            if inv2>0 then q:ApplyForceOffset(-force,b) end
+            local movingA=p and p:IsMotionEnabled()
+            local movingB=q and q:IsMotionEnabled()
+            if not movingA and not movingB then return end
+            local speed=(q and q:GetVelocityAtPoint(b) or Vector())-(p and p:GetVelocityAtPoint(a) or Vector())
+            local push=springImpulse(b-a,speed,c.length,num(c.constant,0,0,1e8),
+                num(c.damping,0,0,1e8),num(c.rdamping,0,0,1e8),flag(c.stretchonly),dt)
+            if not push then return end
+            if movingA then p:ApplyForceOffset(push,a) end
+            if movingB then q:ApplyForceOffset(-push,b) end
         end
         local function torque(p,axis,impulse)
             if not p or not p:IsMotionEnabled() then return end

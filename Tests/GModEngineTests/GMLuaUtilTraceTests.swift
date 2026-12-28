@@ -8,6 +8,7 @@ private final class SyntheticWorldTraceProvider: GMLuaTraceProvider, @unchecked 
     enum Mode {
         case miss
         case hit
+        case sky(UInt16)
         case startSolid(allSolid: Bool)
         case staleWorld
         case nonWorld
@@ -39,6 +40,12 @@ private final class SyntheticWorldTraceProvider: GMLuaTraceProvider, @unchecked 
         var result = SourceGameTrace(ray: request.ray)
         switch mode {
         case .miss:
+            return result
+        case let .sky(flags):
+            result.fraction = 0.5
+            result.endPosition = request.ray.actualStart + request.ray.delta * 0.5
+            result.surface = SourceTraceSurface(name: "sky", surfaceProperties: 0, flags: flags)
+            result.entityHandle = request.worldIdentity.handle
             return result
         case .hit:
             result.fraction = 0.25
@@ -83,6 +90,17 @@ private final class SyntheticWorldTraceProvider: GMLuaTraceProvider, @unchecked 
 }
 
 final class GMLuaUtilTraceTests: XCTestCase {
+    func testSkyFlagsOnBothKindsOfSkySurface() throws {
+        for bits: UInt16 in [2,4,6] {
+            let (runtime, adapter) = try runtimeWithWorld(provider: SyntheticWorldTraceProvider(mode:.sky(bits)))
+            defer { withExtendedLifetime(adapter) {} }
+            try runtime.execute("""
+                local tr = util.TraceLine({start=Vector(0,0,10),endpos=Vector(0,0,80)})
+                assert(tr.HitWorld and tr.HitSky and tr.HitNoDraw==false)
+                """, sourceName: "@SkyTrace.lua")
+        }
+    }
+
     func testTraceLineMapsExactCoreHitFieldsAndOutputIdentity() throws {
         let provider = SyntheticWorldTraceProvider(mode: .hit)
         let (runtime, adapter) = try runtimeWithWorld(provider: provider)
@@ -112,6 +130,7 @@ final class GMLuaUtilTraceTests: XCTestCase {
             assert(not tr.StartSolid and not tr.AllSolid)
             assert(tr.Contents == 1)
             assert(tr.Entity == Entity(0) and tr.Entity ~= NULL)
+            assert(tr.HitSky == false and tr.HitNoDraw == true)
             assert(tr.SurfaceFlags == 128 and tr.DispFlags == 3)
             assert(tr.HitBox == 7 and tr.HitGroup == 2 and tr.PhysicsBone == 4)
             assert(tr.HitTexture == nil and tr.SurfaceProps == nil and tr.MatType == nil)
@@ -155,6 +174,7 @@ final class GMLuaUtilTraceTests: XCTestCase {
             assert(not tr.Hit and not tr.HitWorld and not tr.HitNonWorld)
             assert(not tr.StartSolid and not tr.AllSolid)
             assert(tr.Contents == 0 and tr.Entity == NULL)
+            assert(tr.HitSky == false and tr.HitNoDraw == false)
             assert(tr.SurfaceFlags == 0 and tr.DispFlags == 0)
             assert(tr.HitBox == -1 and tr.HitGroup == 0 and tr.PhysicsBone == 0)
             """,

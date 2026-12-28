@@ -751,7 +751,7 @@ public enum GMLuaUtilTrace {
         }
     }
 
-    private static func validateHullGeometry(
+    static func validateHullGeometry(
         start: SourceVector3,
         end: SourceVector3,
         mins: SourceVector3,
@@ -1006,7 +1006,7 @@ public enum GMLuaUtilTrace {
         }
     }
 
-    private static func writeResult(
+    static func writeResult(
         _ trace: SourceGameTrace,
         hitEntityValue: LuaValue,
         result: LuaTable,
@@ -1030,6 +1030,9 @@ public enum GMLuaUtilTrace {
             ("FractionLeftSolid", .number(Double(trace.fractionLeftSolid))),
             ("Hit", .boolean(hit)),
             ("HitWorld", .boolean(trace.didHitWorld)),
+            // bspflags.h SURF_SKY2D | SURF_SKY, and SURF_NODRAW.
+            ("HitSky", .boolean(hit && trace.surface.flags & 0x0006 != 0)),
+            ("HitNoDraw", .boolean(hit && trace.surface.flags & 0x0080 != 0)),
             ("HitNonWorld", .boolean(trace.didHitNonWorldEntity)),
             ("StartSolid", .boolean(trace.startSolid)),
             ("AllSolid", .boolean(trace.allSolid)),

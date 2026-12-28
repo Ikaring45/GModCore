@@ -77,24 +77,32 @@ extension SourceSwiftDynamics {
     }
 
     func advanceVehicle(_ body: inout Body, in bodies: [ID: Body], dt: Float, slot: Int) throws {
-        let rig = rigs[slot]
+        var controller = rigs[slot]
+        try advanceVehicle(&body, in: bodies, dt: dt, controller: &controller, forwardX: false)
+        rigs[slot] = controller
+    }
+
+    // A vehicle backed by a canonical prop already has a body in the world.
+    // Reuse the wheel/engine solve without adding a second colliding chassis.
+    func advanceVehicle(_ body: inout Body, in bodies: [ID: Body], dt: Float,
+                        controller rig: inout SourceIVPRigState, forwardX: Bool) throws {
         let setup = rig.carSetup ?? Self.fixtureVehicle()
         let pose = body.transform
         let up = pose.transformDirectionFromLocal(V(0,0,1))
-        let forward = pose.transformDirectionFromLocal(V(0,1,0))
+        let forward = pose.transformDirectionFromLocal(forwardX ? V(1,0,0) : V(0,1,0))
         let speed = body.linearVelocity.dot(forward)
         let controls = rig.controls
         var wheels = rig.wheels.count == 4 ? rig.wheels : Array(repeating: PADIVPWheel(), count: 4)
         var gear = rig.gear, rpm = rig.rpm
-        let boosting = rigs[slot].driver.advance(setup.controller, dt: dt,
+        let boosting = rig.driver.advance(setup.controller, dt: dt,
             braking: controls.2 > 0 || controls.3)
         let input = try drive(setup, speed: speed, gear: &gear, rpm: &rpm, wheels: wheels,
                               controls: controls, analog: rig.driver.analog, boosting: boosting)
         if let cap = setup.controller?.angularLimit, cap > 0, body.angularVelocity.length > cap {
             body.angularVelocity *= cap / body.angularVelocity.length
         }
-        rigs[slot].gear = gear
-        rigs[slot].rpm = rpm
+        rig.gear = gear
+        rig.rpm = rpm
         let mass = body.massProperties.massKilograms
         let gravity = host.configuration.gravity.length
         let stopping = min(abs(speed) * mass / dt, input.brake * gravity * (mass + setup.totalWheelMass))
@@ -171,7 +179,8 @@ extension SourceSwiftDynamics {
             let brake = stopping * 0.5 * share * (speed >= 0 ? 1 : -1)
             effort[i] = input.thrust * 0.5 * a.driveShare / total - brake * Self.inch
             let steer = wheels[i].steer * Float.pi / 180
-            axes[i] = pose.transformDirectionFromLocal(V(cos(steer), sin(steer), 0))
+            axes[i] = pose.transformDirectionFromLocal(forwardX
+                ? V(sin(steer), -cos(steer), 0) : V(cos(steer), sin(steer), 0))
             guard wheels[i].grounded != 0 && wheels[i].compression > 0 else { continue }
             let n = normals[i], tilt = n.dot(up)
             let vertical = snapshot.velocity(at: points[i]).dot(n) * tilt
@@ -186,7 +195,7 @@ extension SourceSwiftDynamics {
         // IVP_Simulation_Unit::sim_unit_ensure_cores_movement resets the
         // reference times even on an awake chassis. Brake torque depends on
         // speed and keeps changing after the player stops moving the pedals.
-        if rigs[slot].driver.updateController(
+        if rig.driver.updateController(
             steering: Float(Double(input.angle) * (Double.pi / 180)),
             frontTorque: Float(Double(effort[0] * setup.front.radius) * 0.0254),
             rearTorque: Float(Double(effort[2] * setup.rear.radius) * 0.0254)) {
@@ -253,7 +262,7 @@ extension SourceSwiftDynamics {
               wheels.allSatisfy({ $0.rotation.isFinite && $0.normalForce.isFinite }) else {
             throw Failure.invalidStep
         }
-        rigs[slot].wheels = wheels
+        rig.wheels = wheels
     }
 }
 #endif

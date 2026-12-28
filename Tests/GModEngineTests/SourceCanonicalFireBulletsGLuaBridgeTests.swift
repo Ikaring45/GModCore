@@ -76,6 +76,71 @@ private final class FireBulletsDynamicTargetProvider:
 }
 
 final class SourceCanonicalFireBulletsGLuaBridgeTests: XCTestCase {
+    func testHullGrazesPlayerAndCallbackControlsEachShotBeforeDamage() throws {
+        let session = try GModPlayableSession(configuration: .init(), textMeasurer: nil, logger: { _,_ in })
+        defer { _ = try? session.close() }
+        let target = try session.sourceAdapter.createCanonicalEntity(kind: .player, at: 2, playerUserID: 2)
+        _ = try session.sourceAdapter.spawnCanonicalEntity(target.identity)
+        _ = try session.sourceAdapter.activateCanonicalEntity(target.identity)
+        let dynamic = StockWeaponTargetTraceProvider()
+        dynamic.aim(at: target.identity, center: .init(40,6,0))
+        session.serverRuntime.traceBridge?.connect(provider: GMLuaCompositeTraceProvider(
+            world: FireBulletsWorldMissProvider(), dynamic: dynamic))
+        try session.serverRuntime.execute("""
+            local ply = Player(\(session.configuration.playerUserID))
+            local target = Entity(2)
+            local shots = 0
+            local bullet = {Src=Vector(0,0,0),Dir=Vector(1,0,0),Distance=90,Damage=10}
+            bullet.Callback = function(attacker,tr,info)
+                shots = shots + 1
+                assert(attacker == ply and info:GetAttacker() == ply and info:GetDamage() == 10)
+                assert(tr.StartPos.x == 0 and tr.StartPos.y == 0)
+                if shots == 1 then
+                    assert(not tr.Hit and tr.Entity == NULL and info:GetAmmoType() == -1)
+                    return
+                end
+                assert(tr.Hit and tr.Entity==target and tr.PhysicsBone==0)
+                assert(tr.HitPos.x>32 and tr.HitPos.x<34 and info:GetAmmoType()==3)
+                assert(target:Health()==100)
+                if shots == 2 then return {damage=false} end
+                info:SetDamage(7)
+                return {effects=false}
+            end
+            ply:FireBullets(bullet)
+            bullet.AmmoType="Pistol"
+            bullet.Num=2
+            bullet.HullSize=3
+            ply:FireBullets(bullet)
+            assert(shots==3 and target:Health()==93)
+            bullet.Num=1
+            bullet.HullSize=0
+            bullet.AmmoType="9mmRound"
+            bullet.Attacker=target
+            bullet.Callback=function(attacker,tr,info)
+                assert(not tr.Hit and info:GetAmmoType()==23)
+                assert(info:GetDamageForce():Length()==0)
+                assert(attacker==target and info:GetAttacker()==target and info:GetInflictor()==ply)
+                shots=shots+1
+            end
+            ply:FireBullets(bullet)
+            assert(shots==4)
+            bullet.HullSize=-1
+            assert(not pcall(function() ply:FireBullets(bullet) end))
+            bullet.HullSize=0
+            bullet.Callback=true
+            assert(not pcall(function() ply:FireBullets(bullet) end))
+            """, sourceName: "=(FireBullets hull and callback)")
+        _ = try session.runFixedTick()
+        let deliveries = try XCTUnwrap(session.clientToolActionBridge.clientEventState).capturedDeliveries
+        let shots = deliveries.compactMap { item -> GMLuaFireBulletsEvent? in
+            guard case let .fireBullets(event) = item.payload else { return nil }
+            return event
+        }.flatMap(\.pellets)
+        XCTAssertEqual(shots.map(\.emitsEffects),[true,true,false,true])
+        XCTAssertEqual(shots.map(\.emitsTracer),[true,true,false,true])
+        XCTAssertEqual(shots.map(\.trace.didHit),[false,true,true,false])
+    }
+
     func testOriginalBasePrimaryAttackConsumesClipTracesDamagesAndReplicatesEvent()
         throws
     {

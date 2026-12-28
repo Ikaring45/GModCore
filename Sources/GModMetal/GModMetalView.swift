@@ -692,7 +692,7 @@ public struct GModMetalView:
         private typealias DynamicEntityGPUVertex = GModMetalDynamicEntityVertex
 
         private struct DynamicEntityTransformUniforms {
-            let metalXAxis: SIMD4<Float>
+            var metalXAxis: SIMD4<Float>
             let metalYAxis: SIMD4<Float>
             let metalZAxis: SIMD4<Float>
             let metalTranslation: SIMD4<Float>
@@ -745,7 +745,18 @@ public struct GModMetalView:
             let missingMaterial: MTLRenderPipelineState
         }
 
+        private struct StudioModulatePipelines {
+            let multiply, doubleMultiply: MTLRenderPipelineState
+
+            func state(_ blend: SourceStudioModulation?, fallback: MTLRenderPipelineState)
+                -> MTLRenderPipelineState {
+                guard let blend else { return fallback }
+                return blend == .doubleMultiply ? doubleMultiply : multiply
+            }
+        }
+
         private struct DynamicEntityRenderPipelines {
+            let rigidModulate, rigModulate, foregroundModulate: StudioModulatePipelines
             let sandbox, sandboxBeam: MTLRenderPipelineState
             let toolAlpha, toolModulate, toolAdd: MTLRenderPipelineState
             let rigidEmissive, rigEmissive: MTLRenderPipelineState
@@ -1810,7 +1821,24 @@ public struct GModMetalView:
                 }
                 viewEmissivePipeline = try emissivePipeline(firstPersonViewModelVertexFunction,
                                                             emissiveFragment,colorPixelFormat)
+                func modulationPipelines(_ vertex: MTLFunction, _ fragment: MTLFunction,
+                                         _ format: MTLPixelFormat) throws -> StudioModulatePipelines {
+                    func make(_ twice: Bool) throws -> MTLRenderPipelineState {
+                        let d = Self.makeDynamicEntityPipelineDescriptor(
+                            vertexFunction: vertex, fragmentFunction: fragment, blendMode: .sourceAlpha,
+                            colorPixelFormat: format, depthPixelFormat: depthPixelFormat)
+                        let c = d.colorAttachments[0]!
+                        c.sourceRGBBlendFactor = .destinationColor
+                        c.destinationRGBBlendFactor = twice ? .sourceColor : .zero
+                        c.writeMask = [.red, .green, .blue]
+                        return try device.makeRenderPipelineState(descriptor: d)
+                    }
+                    return try StudioModulatePipelines(multiply: make(false), doubleMultiply: make(true))
+                }
                 dynamicEntityPipelines = try DynamicEntityRenderPipelines(
+                    rigidModulate: modulationPipelines(dynamicEntityVertexFunction, dynamicEntityTexturedFragmentFunction, sceneFormat),
+                    rigModulate: modulationPipelines(studioVertex, studioFragment, sceneFormat),
+                    foregroundModulate: modulationPipelines(firstPersonViewModelVertexFunction, firstPersonViewModelTexturedFragmentFunction, colorPixelFormat),
                     sandbox: sandboxPipeline(.opaque),
                     sandboxBeam: sandboxPipeline(.additive),
                     toolAlpha: toolPipeline(.sourceAlpha),
@@ -5828,7 +5856,7 @@ public struct GModMetalView:
                         // path never substitutes the dynamic-prop checker.
                         continue
                     }
-                    let key = Self.dynamicEntityTextureKey(bitmap: bitmap)
+                    let key = Self.dynamicEntityTextureKey(bitmap: bitmap, isSRGB: range.baseTextureIsSRGB)
                     guard let cached = cachedFirstPersonViewModelTextures[key],
                           cached.bitmap == bitmap else { continue }
                     let baseTexture = cached.frame(at:sourceFixedTime)
@@ -5856,6 +5884,8 @@ public struct GModMetalView:
                         encoder.setRenderPipelineState(pipeline)
                         continue
                     }
+                    encoder.setRenderPipelineState(dynamicEntityPipelines?.foregroundModulate.state(
+                        range.studioSurface?.effects.modulationBlend, fallback: pipeline) ?? pipeline)
                     guard bindStudioSurface(range, fallback: baseTexture, firstPerson: true,
                                             eye: .zero, modulation: multiplier, alpha: 1,
                                             playerColor: hands ? scene.playerColor : nil, device: device,
@@ -6254,6 +6284,7 @@ public struct GModMetalView:
                 encoder.setVertexBuffer(resource.vertices,offset:0,index:0)
                 guard GModMetalStudioRig.bindPalette(pose, encoder: encoder) else { return }
                 for (i,m) in pose.model.materials.enumerated() where !m.effects.noShadow && !m.translucent {
+                    bindStudioWarp(pose,m,encoder)
                     var uv = GModMetalStudioRig.Coordinates(m.effects, time: activeWorldScene?.sourceFixedTime ?? 0)
                     encoder.setFragmentBytes(&uv,length:MemoryLayout<GModMetalStudioRig.Coordinates>.stride,index:0)
                     encoder.setFragmentTexture(resource.textures[i].base.frame(at:activeWorldScene?.sourceFixedTime ?? 0),index:0)
@@ -6273,9 +6304,10 @@ public struct GModMetalView:
                 else { return }
                 for range in resource.drawRanges where range.blendMode(for: .opaque) == .opaque &&
                     range.studioSurface?.effects.noShadow != true {
+                    bindPropWarp(range,&transform,encoder)
                     if let effects = range.studioSurface?.effects, effects.alphaTest != nil {
                         guard let bitmap = range.materialResolution.bitmap,
-                              let cached = cachedDynamicEntityTextures[Self.dynamicEntityTextureKey(bitmap: bitmap)],
+                              let cached = cachedDynamicEntityTextures[Self.dynamicEntityTextureKey(bitmap: bitmap, isSRGB: range.baseTextureIsSRGB)],
                               cached.bitmap == bitmap else { continue }
                         encoder.setRenderPipelineState(pipelines.propCutout)
                         var uv = GModMetalStudioRig.Coordinates(effects, time: activeWorldScene?.sourceFixedTime ?? 0)
@@ -6387,7 +6419,7 @@ public struct GModMetalView:
                       let ib = upload(model.indices) else { return nil }
                 var maps: [StudioTextures] = []
                 for m in model.materials {
-                    guard let base = texture(m.base, srgb: true) else { return nil }
+                    guard let base = texture(m.base, srgb: m.effects.modulationBlend == nil) else { return nil }
                     // Bind a valid texture even when the shader branch is disabled.
                     var normal = base, exponent = base
                     if let bump = m.bump {
@@ -6425,7 +6457,7 @@ public struct GModMetalView:
                     guard m.projection == nil || projection != nil else { return nil }
                     let glow = m.emissiveLayer.flatMap { layer -> EmissiveTextures? in
                         guard let a = texture(layer.base,srgb:true), let b = texture(layer.flow,srgb:false),
-                              let c = texture(layer.texture,srgb:true) else { return nil }
+                              let c = texture(layer.texture,srgb:!layer.effect.linearLightMap) else { return nil }
                         return EmissiveTextures(base:a,flow:b,light:c)
                     }
                     maps.append(.init(blend:glow,projection:projection,base:RigSampler(base,m.animations[.base]),
@@ -6899,6 +6931,24 @@ public struct GModMetalView:
             }
         }
 
+        // The same vertex deformation has to run for depth, lighting, glow and shadows.
+        private func bindStudioWarp(_ pose: SourceStudioRigPose, _ material: SourceStudioRig.Material,
+                                    _ encoder: MTLRenderCommandEncoder) {
+            let origin = pose.origin
+            var warp = SIMD4<Float>(-origin.y,origin.z,-origin.x,material.effects.warpParameter ?? 1)
+            encoder.setVertexBytes(&warp,length:MemoryLayout<SIMD4<Float>>.stride,index:3)
+        }
+
+        private func bindPropWarp(_ range: GModMetalDynamicEntityDrawRange,
+                                  _ transform: inout DynamicEntityTransformUniforms,
+                                  _ encoder: MTLRenderCommandEncoder) {
+            // Pack the displacement weight into the unused fourth axis component.
+            let t = 1 - (range.studioSurface?.effects.warpParameter ?? 1)
+            guard transform.metalXAxis.w != t else { return }
+            transform.metalXAxis.w = t
+            encoder.setVertexBytes(&transform,length:MemoryLayout<DynamicEntityTransformUniforms>.stride,index:2)
+        }
+
         private func drawDynamics(
             device: MTLDevice, pipelines: DynamicEntityRenderPipelines, eye: SIMD3<Float>,
             opaque: MTLDepthStencilState, translucent: MTLDepthStencilState, encoder: MTLRenderCommandEncoder,
@@ -6933,6 +6983,7 @@ public struct GModMetalView:
                     encoder.setVertexBuffer(resource.vertices, offset: 0, index: 0)
                     guard GModMetalStudioRig.bindPalette(pose, encoder: encoder) else { continue }
                     for (i,m) in model.materials.enumerated() where visible(m) {
+                        bindStudioWarp(pose,m,encoder)
                         let sample = m.effects.environmentProbe ?? pose.reflection
                         if !studioCubes.contains(where: { $0.sample == sample }),
                            let cube = StudioCubeTexture(device: device, sample: sample) {
@@ -6956,7 +7007,8 @@ public struct GModMetalView:
                         }
                         let basePipeline = m.effects.additive ? pipelines.studioAdditive :
                             (blended ? pipelines.studioAlpha : pipelines.studioOpaque)
-                        encoder.setRenderPipelineState(basePipeline)
+                        let surfacePipeline = pipelines.rigModulate.state(m.effects.modulationBlend, fallback: basePipeline)
+                        encoder.setRenderPipelineState(surfacePipeline)
                         encoder.setFragmentTexture(t.emission, index: 5)
                         encoder.setFragmentTexture(t.detail.frame(at:time), index: 6)
                         encoder.setFragmentTexture(t.lightWarp, index: 7)
@@ -6981,6 +7033,7 @@ public struct GModMetalView:
                     if refractionSource == nil, !blended, let shadowPipelines, bindShadows(encoder, excluding:studioLayers[key]) {
                         encoder.setRenderPipelineState(shadowPipelines.studioReceiver)
                         for m in model.materials where visible(m) {
+                            bindStudioWarp(pose,m,encoder)
                             encoder.drawIndexedPrimitives(type:.triangle,indexCount:m.count,indexType:.uint32,
                                 indexBuffer:resource.indices,indexBufferOffset:m.firstIndex * MemoryLayout<UInt32>.stride)
                         }
@@ -7303,13 +7356,14 @@ public struct GModMetalView:
                         if item.fragmentMode == .material, range.blendMode(for: item.blendMode) != blendMode { continue }
                         let refractive = item.fragmentMode == .material && range.studioSurface?.refract != nil
                         if refractive != (refractionSource != nil) { continue }
+                        bindPropWarp(range,&transformUniforms,encoder)
                         var drawsChecker = item.fragmentMode == .material
                         if drawsChecker,
                            case let .resolved(_, bitmap) =
                             range.materialResolution,
                            bitmap.alphaRepresentation == .straight {
                             let key = Self.dynamicEntityTextureKey(
-                                bitmap: bitmap
+                                bitmap: bitmap, isSRGB: range.baseTextureIsSRGB
                             )
                             if let cached = cachedDynamicEntityTextures[key],
                                cached.bitmap == bitmap {
@@ -7324,7 +7378,8 @@ public struct GModMetalView:
                                     }
                                     continue
                                 }
-                                encoder.setRenderPipelineState(pipelinePair.textured)
+                                encoder.setRenderPipelineState(pipelines.rigidModulate.state(
+                                    range.studioSurface?.effects.modulationBlend, fallback: pipelinePair.textured))
                                 encoder.setFragmentTexture(baseTexture,index:0)
                                 let configuration =
                                     GModMetalWorldSamplerConfiguration(
@@ -7382,8 +7437,16 @@ public struct GModMetalView:
                     if refractionSource == nil && drewInstance && blendMode == .opaque, let shadowPipelines,
                        bindShadows(encoder,excluding:propLayers[instance.identity.handle.rawValue]) {
                         encoder.setRenderPipelineState(shadowPipelines.propReceiver)
-                        encoder.drawIndexedPrimitives(type:.triangle,indexCount:geometry.indexCount,indexType:.uint32,
-                            indexBuffer:geometry.indexBuffer,indexBufferOffset:0)
+                        if resource.drawRanges.contains(where: { $0.studioSurface?.effects.warpParameter != nil }) {
+                            for range in resource.drawRanges where range.blendMode(for:item.blendMode) == .opaque {
+                                bindPropWarp(range,&transformUniforms,encoder)
+                                encoder.drawIndexedPrimitives(type:.triangle,indexCount:range.indexCount,indexType:.uint32,
+                                    indexBuffer:geometry.indexBuffer,indexBufferOffset:range.firstIndex * MemoryLayout<UInt32>.stride)
+                            }
+                        } else {
+                            encoder.drawIndexedPrimitives(type:.triangle,indexCount:geometry.indexCount,indexType:.uint32,
+                                indexBuffer:geometry.indexBuffer,indexBufferOffset:0)
+                        }
                         encoder.setDepthStencilState(opaqueDepthState)
                     }
                     if drewInstance && (recordsDiagnostics || refractionSource?.view.countsDraws == true) { drawnPropIDs.insert(instance.identity) }
@@ -8791,6 +8854,19 @@ public struct GModMetalView:
             return sqrt(saturate(1.0f - distance2 / (265.0f*265.0f)));
         }
 
+        // vortwarp_vs20_helper: the horizontal cubic has control points (0,1,0,0).
+        // The original parameterization uses absolute Source Z (Metal Y).
+        inline float3 padVortWarp(float3 p, float3 origin, float inversePhase) {
+            if (inversePhase <= 0.0f) return p;
+            float t = saturate(p.y / 72.0f);
+            float width = 3.0f*t*(1.0f-t)*(1.0f-t);
+            float3 target = origin + (p-origin) * float3(width,1,width);
+            target.y += 5.0f*(1.0f+sin(p.y));
+            float k = inversePhase*inversePhase;
+            k *= k;
+            return mix(p,target,k*k);
+        }
+
         vertex WorldVertexOutput dynamicEntityVertexMain(
             const device DynamicEntityVertex *vertices
                 [[buffer(0)]],
@@ -8810,6 +8886,7 @@ public struct GModMetalView:
                 + model.metalXAxis.xyz * sourceVertex.positionSign.x
                 + model.metalYAxis.xyz * sourceVertex.positionSign.y
                 + model.metalZAxis.xyz * sourceVertex.positionSign.z;
+            worldPosition = padVortWarp(worldPosition,model.metalTranslation.xyz,model.metalXAxis.w);
             float3 worldNormal = normalize(
                 model.metalXAxis.xyz * sourceVertex.normalTangentZ.x
                 + model.metalYAxis.xyz * sourceVertex.normalTangentZ.y
@@ -10035,9 +10112,13 @@ public struct GModMetalView:
             const device PADStudioVertex *src [[buffer(0)]],
             constant WorldUniforms &uniforms [[buffer(1)]],
             constant float4 *bones [[buffer(2)]],
+            constant float4 &warp [[buffer(3)]],
             uint index [[vertex_id]])
         {
-            return padSkinStudioVertex(src,uniforms,bones,index);
+            PADStudioOutput result = padSkinStudioVertex(src,uniforms,bones,index);
+            result.worldPosition = padVortWarp(result.worldPosition,warp.xyz,1.0f-warp.w);
+            result.position = uniforms.viewProjection * float4(result.worldPosition,1);
+            return result;
         }
         vertex WorldVertexOutput padStudioRefractVertexMain(
             const device PADStudioVertex *src [[buffer(0)]],
@@ -10059,6 +10140,12 @@ public struct GModMetalView:
         }
         // eye_refract_ps2x: the cornea map occupies twice the width of
         // the iris UVs. The blue channel drives the signed parallax offset.
+        inline float3 padModulateColor(float4 sampleColor, float4 vertexColor, float fog, bool twice) {
+            float4 c = saturate(sampleColor * vertexColor);
+            // The supplied DX9 shader uploads grey for both MOD2X permutations.
+            float3 tint = mix(float3(0.5f),c.rgb,c.a);
+            return mix(tint,float3(twice ? 0.5f : 1.0f),saturate(fog));
+        }
         inline float padTeethAttenuation(float3 geometricNormal, float3 forward, float factor) {
             return factor * saturate(dot(geometricNormal,forward));
         }
@@ -10113,6 +10200,13 @@ public struct GModMetalView:
             // diffuse modulation. Its output alpha is one on DX9.
             bool twoTexture = params.coordinates.detail1.w > 0.5f;
             float4 detailColor = float4(1);
+            if (params.detailTint.w == 5.0f) {
+                // Modulate uses raw texture and vertex multipliers in both passes.
+                float4 tint = float4(params.tint.rgb * appearance.displayRGBAndAlpha.rgb, params.surfaceFlags.y);
+                if (base.a * tint.a < params.surfaceFlags.x) discard_fragment();
+                float fog = params.detailParams.y > 0.5f ? 0.0f : gmodWorldFogFactor(input,uniforms);
+                return float4(padModulateColor(base,tint,fog,params.detailParams.x > 1.5f),1);
+            }
             bool teeth = params.detailTint.w > 3.5f;
             bool eye = params.detailTint.w > 0.5f && !teeth;
             if (!eye && params.detailParams.w > 0.5f) {
@@ -10656,6 +10750,7 @@ public struct GModMetalView:
             float4 shaded = padShadeStudio(surface, projector, flashCookie, flashDepth, studio,
                 uniforms, appearance, params, albedo, bump, gloss, envMask, envCube,
                 selfIllumMap, detailMap, diffuseRamp, phongRamp);
+            if (params.detailTint.w == 5.0f) return shaded;
             return gmodWorldOutput(shaded.rgb,shaded.a);
         }
 

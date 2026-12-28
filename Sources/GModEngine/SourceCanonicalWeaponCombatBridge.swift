@@ -79,6 +79,7 @@ final class SourceCanonicalDamageInfoValue: @unchecked Sendable {
     var maxDamage: Float = 0
     var bonus: Float = 0
     var reportedPosition: SourceVector3 = .zero
+    var physicsBone: Int?
     var force: SourceVector3 = .zero
     var position: SourceVector3 = .zero
     var attacker: SourceCanonicalEntityIdentity?
@@ -1303,7 +1304,8 @@ public enum SourceCanonicalWeaponCombatBridge {
                             target: damagedEntity,
                             impulse: info.force,
                             worldPosition: info.position,
-                            physicsHost: physicsHost
+                            physicsHost: physicsHost,
+                            physicsBone: info.physicsBone
                         )
                     } catch {
                         throw LuaError.runtime(

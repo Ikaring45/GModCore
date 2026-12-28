@@ -124,7 +124,7 @@ struct SourceStudioVehicle: Sendable {
     }
 
     // studiohdr_t::pLocalAttachment, mstudioattachment_t::local.
-    private static func attachments(_ data: Data, bones: Int) throws -> [String:Attachment] {
+    static func attachments(_ data: Data, bones: Int) throws -> [String:Attachment] {
         try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             func int(_ at: Int) -> Int {
                 Int(Int32(littleEndian:raw.loadUnaligned(fromByteOffset:at,as:Int32.self)))

@@ -1,9 +1,106 @@
 import Foundation
 import XCTest
-import GModEngine
+@testable import GModEngine
 @testable import GModGameSession
 
 final class GModMountedDeviceTests: XCTestCase {
+    func testSourceSpringImpulseSeparatesAxialAndRelativeDamping() {
+        func impulse(_ distance: Float, onlyStretch: Bool = false) -> SourceVector3 {
+            SourceSandboxSpring.impulse(delta: .init(distance,0,0), relativeVelocity: .init(-4,6,-2),
+                length: 10, stiffness: 50, damping: 3, relativeDamping: 2, stretchOnly: onlyStretch, dt: 0.015)
+        }
+        let pulling = impulse(12)
+        XCTAssertEqual(pulling.x, (100 - 12 - 8) * 0.015, accuracy: 0.00001)
+        XCTAssertEqual(pulling.y, 12 * 0.015, accuracy: 0.00001)
+        XCTAssertEqual(pulling.z, -4 * 0.015, accuracy: 0.00001)
+        XCTAssertEqual(impulse(8).x, -120 * 0.015, accuracy: 0.00001)
+        XCTAssertEqual(impulse(10, onlyStretch: true), .zero)
+        XCTAssertEqual(impulse(8, onlyStretch: true), .zero)
+        XCTAssertEqual(impulse(0), .zero)
+        XCTAssertEqual(impulse(12, onlyStretch: true), pulling)
+    }
+
+    func testMountedSpringControllerDirectionsPhaseAndRemoval() throws {
+        guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
+            throw XCTSkip("Requires the mounted playable ZIP")
+        }
+        let session = try GModPlayableSession(configuration: .init(
+            map: .flatgrass, contentPackURL: URL(fileURLWithPath: path)), logger: { _, _ in })
+        defer { _ = try? session.close() }
+        func step() throws {
+            let frame = try session.runFixedTick(movementInput: .init(viewAngles: .init(pitch: 25), buttons: []))
+            XCTAssertEqual(frame.actionFailures, [])
+        }
+        func check(_ code: String) throws {
+            try session.serverRuntime.execute(code, sourceName: "=(controller regression)")
+        }
+        func key(_ code: Int, _ down: Bool) throws {
+            try session.executeClientConsoleCommandLine("pad_key \(code) \(down ? 1 : 0)")
+        }
+        try step()
+        try session.executeClientConsoleCommandLine("gm_spawn models/props_junk/wood_crate001a.mdl 0")
+        for _ in 0..<4 { try step() }
+        try check("""
+            local p=Player(\(session.configuration.playerUserID))
+            local a=assert(ents.FindByClass("prop_physics")[1])
+            local b=game.GetWorld()
+            local body=a:GetPhysicsObject()
+            body:EnableMotion(false)
+            local from,to=Vector(),body:GetPos()+Vector(100,0,0)
+            local mat="cable/cable2"
+            local w,_,cw=constraint.Winch(p,a,b,0,0,from,to,2,44,41,30,60,mat,false)
+            local h,_,ch=constraint.Hydraulic(p,a,b,0,0,from,to,102,98,2,40,0,30,mat,true)
+            local m,_,cm=constraint.Muscle(p,a,b,0,0,from,to,100,110,2,38,0,3,10,true,mat)
+            assert(IsValid(cw) and IsValid(ch) and IsValid(cm))
+            assert(w.constant==body:GetMass()*50 and w.damping==w.constant*0.1 and w.stretchonly)
+            assert(ch.min_length==98 and ch.max_length==102)
+            assert(ch:GetDirection()==0 and not ch:IsExpanded())
+            assert(math.abs(h.length-100)<0.001)
+            assert(cm:GetDirection()==1)
+            machines={w=w,h=h,m=m,cw=cw,ch=ch,cm=cm,body=body}
+            """)
+        try step()
+        try check("""
+            local d=machines
+            assert(d.h.length==100 and d.w.length==100)
+            d.phase=d.cm.ctime
+            """)
+        try key(40,true)
+        try key(41,true)
+        try step()
+        try check("""
+            local d=machines
+            assert(d.ch:GetDirection()==1 and d.h.length>100)
+            assert(d.cw:GetDirection()==-1 and d.w.length<100)
+            assert(math.abs(d.m.length-(100+(1+math.sin(d.phase*math.pi*3))*5))<0.0011)
+            d.last=d.w.length
+            """)
+        try key(40,false)
+        try key(41,false)
+        try key(38,true)
+        try step()
+        try check("""
+            local d=machines
+            assert(d.cm:GetDirection()==0 and d.cw:GetDirection()==0)
+            assert(d.w.length==d.last)
+            d.phase=d.cm.ctime
+            """)
+        try key(38,false)
+        try key(38,true)
+        try key(40,true)
+        try key(44,true)
+        try step()
+        try check("""
+            local d=machines
+            assert(d.w.length>d.last and d.ch:GetDirection()==-1)
+            assert(d.cm.ctime>d.phase)
+            d.w:Remove()
+            """)
+        try step()
+        try step()
+        try check("assert(not IsValid(machines.cw))")
+    }
+
     func testMountedToolgunDevicesKeysAndSpringLifecycle() throws {
         guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
             throw XCTSkip("Requires the mounted playable ZIP")
@@ -105,7 +202,7 @@ final class GModMountedDeviceTests: XCTestCase {
         try session.executeClientConsoleCommandLine("pad_key 44 1")
         let lines = try step().dynamics.sandbox.lines
         XCTAssertGreaterThanOrEqual(lines.filter { $0.kind == .rope }.count, 4)
-        try check("assert(winch.length<startingLength)")
+        try check("assert(winch.length>startingLength)")
         try session.executeClientConsoleCommandLine("pad_key 44 0")
         try check("assert(constraint.RemoveConstraints(devices.hoverball,'Winch'))")
         try step()

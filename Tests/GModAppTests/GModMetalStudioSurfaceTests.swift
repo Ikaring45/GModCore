@@ -91,6 +91,34 @@ final class GModMetalStudioSurfaceTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GModMetalDynamicEntityVertex>.stride,48)
     }
 
+    func testVortWarpBindsLinearIndirectMapsAndIgnoresGenericBlendControls() throws {
+        let data: [String:Data] = [
+            "materials/models/light.vmt": Data(#"""
+                VortWarp {
+                    "$basetexture" "models/base"
+                    "$flowmap" "models/a"
+                    "$selfillummap" "models/b"
+                    "$selfillumtint" "[10 9 8]"
+                    "$warpparam" ".25"
+                    "$time" "14"
+                    "$emissiveblendstrength" "0"
+                }
+                """#.utf8),
+            "materials/models/base.vtf":texture(0), "materials/models/a.vtf":texture(1),
+            "materials/models/b.vtf":texture(2)
+        ]
+        let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount:4096)
+        let model = try resource(reader,candidate:"materials/models/light.vmt",budget:&budget)
+        let surface = try XCTUnwrap(model.drawRanges[0].studioSurface)
+        let fx = try XCTUnwrap(surface.emissiveBlend)
+        XCTAssertEqual(surface.effects.warpParameter,0.25)
+        XCTAssertEqual(fx.tint,SIMD3<Float>(10,9,8))
+        XCTAssertEqual(fx.weight(at:2,actor:nil),1)
+        XCTAssertEqual(fx.scroll(at:2),SIMD2<Float>(0.22,0.248))
+        XCTAssertEqual(surface.maps.filter { $0.slot.rawValue >= 17 }.map(\.isSRGB),[true,false,false])
+    }
+
     func testEmissivePassKeepsLinearFlowSeparateAndUsesEntityDetailWeight() throws {
         let data: [String:Data] = [
             "materials/models/light.vmt": Data(#"""
@@ -176,6 +204,33 @@ final class GModMetalStudioSurfaceTests: XCTestCase {
         XCTAssertEqual(complete.rim.y,1)
         XCTAssertEqual(complete.rim.z,1)
         XCTAssertEqual(complete.tint.w,1)
+    }
+
+    func testStudioModulateSelectsDestinationColorAndUnlitRegisters() throws {
+        for twice in [false,true] {
+            let data: [String:Data] = [
+                "materials/models/mod.vmt": Data("""
+                    Modulate {
+                        "$basetexture" "models/base" "$mod2x" "\(twice ? 1 : 0)" "$nofog" "1"
+                        "$color" "[0.5 1 2]" "$color2" "[0.5 0.05 0.75]"
+                    }
+                    """.utf8),
+                "materials/models/base.vtf": texture(15)
+            ]
+            let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+            var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount: 4)
+            let range = try resource(reader,candidate:"models/mod",budget:&budget).drawRanges[0]
+            XCTAssertFalse(range.baseTextureIsSRGB)
+            let effects = try XCTUnwrap(range.studioSurface?.effects)
+            XCTAssertTrue(effects.unlit && effects.noShadow)
+            XCTAssertEqual(effects.modulationBlend, twice ? .doubleMultiply : .multiply)
+            XCTAssertEqual(range.blendMode(for: .opaque),.sourceAlpha)
+            let params = GModMetalStudioRig.Parameters(range:range,resident:0,eye:.zero,
+                                                      modulation:.init(repeating:1),alpha:1)
+            XCTAssertEqual(params.tint, .init(0.25,0.05,1.5,0))
+            XCTAssertEqual(params.detailTint.w,5)
+            XCTAssertEqual(params.detailParams,.init(twice ? 2 : 1,1,0,0))
+        }
     }
 
     func testOptionalTexturesRespectBudgetAndExplicitMaterialBlend() throws {
@@ -931,6 +986,7 @@ final class GModMetalStudioSurfaceTests: XCTestCase {
         let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
         var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount: 8)
         let range = try resource(reader,candidate:"models/unit",budget:&budget).drawRanges[0]
+        XCTAssertTrue(range.baseTextureIsSRGB)
         XCTAssertEqual(range.studioSurface?.maps.map(\.slot), [.diffuseRamp])
         let p = GModMetalStudioRig.Parameters(range: range, resident: 128, eye: .zero,
                                              modulation: .init(repeating: 1), alpha: 1)

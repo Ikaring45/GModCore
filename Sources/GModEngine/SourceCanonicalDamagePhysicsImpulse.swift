@@ -189,7 +189,8 @@ public enum SourceCanonicalDamagePhysicsImpulse {
         target: SourceCanonicalEntitySnapshot,
         impulse: SourceVector3,
         worldPosition: SourceVector3,
-        physicsHost: any SourceCanonicalPhysicsObjectLuaHost
+        physicsHost: any SourceCanonicalPhysicsObjectLuaHost,
+        physicsBone: Int? = nil
     ) throws -> SourceCanonicalDamagePhysicsImpulseResult {
         guard isFinite(impulse) else {
             throw SourceCanonicalDamagePhysicsImpulseError.nonFiniteImpulse
@@ -209,14 +210,22 @@ public enum SourceCanonicalDamagePhysicsImpulse {
                 lifecycle: target.lifecycle
             )
         }
+        let rigCount = (physicsHost as? GMLuaSourceRuntimeAdapter)?
+            .studioPhysicsObjectCount(for: target.identity) ?? 0
         guard target.solidType == .vPhysics,
-              target.moveType == .vPhysics,
+              target.moveType == .vPhysics || rigCount > 0,
               !target.isNotSolid else {
             return .ignoredNonVPhysicsProp(target.identity)
         }
-        guard let body = physicsHost.primaryCanonicalPhysicsObject(
-            for: target.identity
-        ) else {
+        let selected: SourceCanonicalPhysicsObjectSnapshot?
+        if rigCount > 0, let index = physicsBone {
+            guard (0..<rigCount).contains(index) else { return .noPhysicsBody(target.identity) }
+            selected = physicsHost.canonicalPhysicsObject(for:
+                try SourcePhysicsBodyID(entityIdentity: target.identity, solidIndex: index))
+        } else {
+            selected = physicsHost.primaryCanonicalPhysicsObject(for: target.identity)
+        }
+        guard let body = selected else {
             return .noPhysicsBody(target.identity)
         }
         guard body.bodyID.entityIdentity == target.identity else {

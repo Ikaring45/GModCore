@@ -111,19 +111,22 @@ public struct GMLuaFiredBulletTrace: Equatable, Sendable {
     public let direction: SourceVector3
     public let trace: SourceGameTrace
     public let emitsTracer: Bool
+    public let emitsEffects: Bool
 
     public init(
         pelletIndex: Int32,
         predictionSeed: Int32,
         direction: SourceVector3,
         trace: SourceGameTrace,
-        emitsTracer: Bool
+        emitsTracer: Bool,
+        emitsEffects: Bool = true
     ) {
         self.pelletIndex = pelletIndex
         self.predictionSeed = predictionSeed
         self.direction = direction
         self.trace = trace
-        self.emitsTracer = emitsTracer
+        self.emitsEffects = emitsEffects
+        self.emitsTracer = emitsEffects && emitsTracer
     }
 }
 

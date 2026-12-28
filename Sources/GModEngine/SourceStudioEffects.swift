@@ -27,17 +27,22 @@ public struct SourceStudioEmissiveBlend: Sendable, Equatable {
     public let velocity: SIMD2<Float>
     public let strength, fixedTime: Float
     public let usesVortProxy: Bool
+    public let linearLightMap: Bool
 
     init?(_ doc: SourceVMTDocument) {
-        guard ["vertexlitgeneric", "vertexlitgeneric_dx9"].contains(doc.shader.lowercased()),
-              (try? doc.boolean(named:"$emissiveblendenabled")) == true else { return nil }
+        let shader = doc.shader.lowercased()
+        let warp = shader == "vortwarp" || shader == "vortwarp_dx9"
+        guard warp || (["vertexlitgeneric", "vertexlitgeneric_dx9"].contains(shader) &&
+              (try? doc.boolean(named:"$emissiveblendenabled")) == true) else { return nil }
         func path(_ name: String) -> String? {
             guard let text = try? doc.string(named:name) else { return nil }
             let value = text.trimmingCharacters(in:.whitespacesAndNewlines)
             return value.isEmpty || value == "0" ? nil : value
         }
-        guard let base = path("$emissiveblendbasetexture"), let flow = path("$emissiveblendflowtexture"),
-              let texture = path("$emissiveblendtexture") else { return nil }
+        // VortWarp uses the albedo itself and two linear, dependent reads.
+        guard let base = path(warp ? "$basetexture" : "$emissiveblendbasetexture"),
+              let flow = path(warp ? "$flowmap" : "$emissiveblendflowtexture"),
+              let texture = path(warp ? "$selfillummap" : "$emissiveblendtexture") else { return nil }
         self.base = base
         self.flow = flow
         self.texture = texture
@@ -46,22 +51,23 @@ public struct SourceStudioEmissiveBlend: Sendable, Equatable {
             return Float(x)
         }
         let proxies = doc.proxies
-        usesVortProxy = proxies.contains { $0.name.lowercased() == "vortemissive" }
+        linearLightMap = warp
+        usesVortProxy = !warp && proxies.contains { $0.name.lowercased() == "vortemissive" }
         let live = proxies.contains { proxy in
             proxy.name.lowercased() == "currenttime" && proxy.parameters.contains {
                 guard $0.key.lowercased() == "resultvar", case let .string(key) = $0.value else { return false }
                 return key.lowercased() == "$time"
             }
         }
-        fixedTime = live ? 0 : value("$time")
-        strength = min(1,max(0,value("$emissiveblendstrength")))
-        if let v = try? doc.vector(named:"$emissiveblendscrollvector",componentCount:2...4),
+        fixedTime = warp || live ? 0 : value("$time")
+        strength = warp ? 1 : min(1,max(0,value("$emissiveblendstrength")))
+        if !warp, let v = try? doc.vector(named:"$emissiveblendscrollvector",componentCount:2...4),
            v.prefix(2).allSatisfy({ Float($0).isFinite }) {
             velocity = .init(Float(v[0]),Float(v[1]))
         } else { velocity = .init(0.11,0.124) }
-        if let c = try? doc.vector(named:"$emissiveblendtint",componentCount:3...4),
+        if let c = try? doc.vector(named:warp ? "$selfillumtint" : "$emissiveblendtint",componentCount:3...4),
            c.prefix(3).allSatisfy({ Float($0).isFinite }) {
-            let bytes = path("$emissiveblendtint")?.hasPrefix("{") == true
+            let bytes = path(warp ? "$selfillumtint" : "$emissiveblendtint")?.hasPrefix("{") == true
             tint = SIMD3<Float>(Float(c[0]),Float(c[1]),Float(c[2])) / (bytes ? 255 : 1)
         } else { tint = .init(repeating:1) }
     }
@@ -115,10 +121,18 @@ public struct SourceStudioTeeth: Equatable, Sendable {
     public let illumination, exponent: Float
 }
 
+public enum SourceStudioModulation: Int, Equatable, Sendable {
+    case multiply = 1
+    case doubleMultiply = 2
+}
+
 /// Constant and texture inputs for the DX9 generic and skin shader branches.
 public struct SourceStudioEffects: Sendable, Equatable {
     public let eye: SourceStudioEye?
     public let teeth: SourceStudioTeeth?
+    public let modulationBlend: SourceStudioModulation?
+    /// Displacement also applies to unlit meshes with no emissive maps.
+    public let warpParameter: Float?
     public let alphaTest: Float?
     public let opacity: Float
     public let additive, unlit, noShadow, baseAlphaEnvironment, invertPhongMask: Bool
@@ -178,10 +192,14 @@ public struct SourceStudioEffects: Sendable, Equatable {
         let threshold = number("$alphatestreference")
         alphaTest = flag("$alphatest") ? (threshold > 0 ? min(1,threshold) : 0.5) : nil
         opacity = min(1,max(0,number("$alpha",1)))
-        additive = flag("$additive")
-        noShadow = additive || flag("$noshadow") || flag("$nodraw") || opacity <= 0
+        let modulates = ["modulate","modulate_dx9","modulate_dx8"].contains(shader.lowercased())
+        modulationBlend = modulates ? (flag("$mod2x") ? .doubleMultiply : .multiply) : nil
+        additive = !modulates && flag("$additive")
+        noShadow = modulates || additive || flag("$noshadow") || flag("$nodraw") || opacity <= 0
         twoTexture = Self.isTwoTexture(shader)
-        unlit = twoTexture || shader.lowercased() == "unlitgeneric"
+        let warp = ["vortwarp","vortwarp_dx9"].contains(shader.lowercased())
+        warpParameter = warp ? min(1,max(0,number("$warpparam"))) : nil
+        unlit = modulates || twoTexture || (warp && flag("$unlit")) || shader.lowercased() == "unlitgeneric"
         baseAlphaEnvironment = flag("$basealphaenvmapmask")
         invertPhongMask = flag("$invertphongmask")
         emissionFromEnvironmentAlpha = !flag("$phong") && flag("$selfillum_envmapmask_alpha") &&

@@ -165,7 +165,16 @@ return function(create,sequence,navigate)
     local tools={gmod_button=true,gmod_balloon=true,gmod_cameraprop=true,gmod_hoverball=true,gmod_emitter=true,
         gmod_light=true,gmod_lamp=true,gmod_thruster=true,gmod_wheel=true,gmod_dynamite=true}
     local instance, actor = {}, {}
-    local teamof
+    local teamof,report
+    local function squad(e)
+        local name=e.SandboxKeys and e.SandboxKeys.squadname
+        if type(name)=="string" and name~="" then return string.lower(name) end
+    end
+    local function release(e)
+        e.SandboxSlot=nil
+        e.SandboxWaiting=nil
+        e.SandboxSlotUntil=nil
+    end
     local createOther = ents.Create
     local meta = FindMetaTable("Entity")
     local originalSpawn, originalKeys = meta.Spawn, meta.SetKeyValue
@@ -173,6 +182,12 @@ return function(create,sequence,navigate)
         if not self.SandboxKeys then return originalKeys(self,k,v) end
         k=string.lower(k)
         if k=="targetname" or k=="name" then return originalKeys(self,k,tostring(v)) end
+        if k=="squadname" then
+            release(self)
+            self.SandboxTactic=nil
+            self.SandboxRestUntil=nil
+            if self.SandboxInformer then self:ClearEnemyMemory() end
+        end
         self.SandboxKeys[k]=v
         if k=="model" then self:SetModel(tostring(v)) end
         if k=="health" then self:SetHealth(tonumber(v)) end
@@ -354,9 +369,30 @@ return function(create,sequence,navigate)
             if teamof(s)==0 or teamof(target)==0 then return D_NU or 4 end
             return teamof(s)==teamof(target) and (D_LI or 3) or (D_HT or 1)
         end
+        ent.GetSquad=function(s) return squad(s) or "" end
+        ent.SetSquad=function(s,name) s:SetKeyValue("squadname",name or "") end
+        ent.GetSquadLeader=function(s)
+            local name=squad(s)
+            if not name then return NULL end
+            local leader,count=nil,0
+            for _,member in ipairs(ai.GetSquadMembers(name)) do
+                if teamof(member)==teamof(s) then
+                    count=count+1
+                    if not leader then leader=member end
+                end
+            end
+            if count>1 then return leader end
+            return NULL
+        end
+        ent.IsSquadLeader=function(s) return s:GetSquadLeader()==s end
         ent.GetEnemy=function(s) return IsValid(s.SandboxEnemy) and s.SandboxEnemy or NULL end
         ent.ClearEnemyMemory=function(s,enemy)
             if enemy and enemy~=s.SandboxEnemy then return end
+            release(s)
+            s.SandboxRestUntil=nil
+            s.SandboxTactic=nil
+            s.SandboxInformer=nil
+            s.SandboxReportTime=nil
             s.SandboxEnemy=nil
             s.SandboxLastSeen=nil
             s.SandboxForget=nil
@@ -364,12 +400,18 @@ return function(create,sequence,navigate)
             s.SandboxSight=false
             s.SandboxDecision=0
         end
-        ent.UpdateEnemyMemory=function(s,enemy,pos)
-            if not IsValid(enemy) then return end
+        ent.UpdateEnemyMemory=function(s,enemy,pos,informer)
+            if not IsValid(enemy) or enemy==s then return end
             if enemy~=s.SandboxEnemy then s:ClearEnemyMemory() end
             s.SandboxEnemy=enemy
             s.SandboxLastSeen=Vector(pos.x,pos.y,pos.z)
-            s.SandboxForget=CurTime()+6
+            local now=CurTime()
+            s.SandboxForget=now+6
+            s.SandboxReportTime=informer and now or nil
+            s.SandboxInformer=informer
+            -- Only the original observer broadcasts. A report carries the
+            -- observed position, not permission to track or shoot the enemy.
+            if not informer and actor[s] and squad(s) then report(s,enemy,pos) end
         end
         ent.SetEnemy=function(s,enemy)
             s:ClearEnemyMemory()
@@ -397,11 +439,17 @@ return function(create,sequence,navigate)
     end
 
     ai=ai or {}
-    ai.GetSquadMemberCount=function(squad)
-        local count=0
-        for e in pairs(actor) do if IsValid(e) and e.SandboxKeys.squadname==squad then count=count+1 end end
-        return count
+    ai.GetSquadMembers=function(name)
+        local members={}
+        if type(name)~="string" or name=="" then return members end
+        name=string.lower(name)
+        for e in pairs(actor) do
+            if IsValid(e) and squad(e)==name and e:Health()>0 then members[#members+1]=e end
+        end
+        table.sort(members,function(a,b) return a:EntIndex()<b:EntIndex() end)
+        return members
     end
+    ai.GetSquadMemberCount=function(name) return #ai.GetSquadMembers(name) end
     local function clear(e)
         if instance[e] then
             actor[e]=nil
@@ -452,6 +500,23 @@ return function(create,sequence,navigate)
         if string.find(c,"zomb") or string.find(c,"headcrab") then return 3 end
         if string.find(c,"antlion") then return 4 end
         return 2
+    end
+    -- CAI_Squad::UpdateEnemyMemory. Respect the named squads generated
+    -- by Sandbox, including their overflow suffixes and allegiance changes.
+    report=function(observer,enemy,pos)
+        local name,side=squad(observer),teamof(observer)
+        if not name or side==0 or side==teamof(enemy) then return end
+        local now=CurTime()
+        for e in pairs(actor) do
+            if e~=observer and e~=enemy and IsValid(e) and squad(e)==name
+                and not e.SandboxBot and not e.SandboxSight
+                and (e.SandboxEnemy~=enemy or e.SandboxReportTime~=now)
+                and teamof(e)==side and e:Health()>0
+                and (e.SandboxEnemy==enemy or not IsValid(e.SandboxEnemy)
+                    or (e.SandboxForget or 0)<=now) then
+                e:UpdateEnemyMemory(enemy,pos,observer)
+            end
+        end
     end
     local function moveToward(e,pos,speed)
         local delta=pos-e:GetPos()
@@ -694,6 +759,114 @@ return function(create,sequence,navigate)
         local var=GetConVar(name)
         return var and var:GetBool()
     end
+    -- Attack slots are scoped to a single enemy within a named squad.
+    -- Keep a reservation for a short burst. If another member is waiting,
+    -- yield the next burst to it rather than keeping the slot indefinitely.
+    local function reserve(e,enemy,now,side)
+        local name=squad(e)
+        if not name then return true end
+        if e.SandboxSlot and (e.SandboxSlotUntil or 0)>now then return true end
+        if (e.SandboxRestUntil or 0)>now then return false end
+        local used,waiting={},false
+        for member in pairs(actor) do
+            if member~=e and IsValid(member) and member.SandboxEnemy==enemy
+                and squad(member)==name and teamof(member)==side and member:Health()>0 then
+                if member.SandboxSlot and (member.SandboxSlotUntil or 0)>now then
+                    used[member.SandboxSlot]=true
+                elseif member.SandboxWaiting then waiting=true end
+            end
+        end
+        if e.SandboxSlot and waiting then
+            release(e)
+            e.SandboxRestUntil=now+0.45
+            return false
+        end
+        release(e)
+        for i=1,2 do
+            if not used[i] then
+                e.SandboxSlot=i
+                e.SandboxSlotUntil=now+0.9
+                return true
+            end
+        end
+        return false
+    end
+
+    -- PointInSpread also protects allies that are close to the line but
+    -- missed by the center ray, or not yet in the physics snapshot.
+    local function friendlyPositions(e,ply,side,origin,distance)
+        local friends={}
+        local function add(other)
+            if other==e or not IsValid(other) or teamof(other)~=side or other:Health()<=0 then return end
+            local p=other:GetPos()
+            if (p-origin):Length()>distance+320 then return end
+            local small=string.find(other:GetClass(),"headcrab")
+            friends[#friends+1]={pos=p+Vector(0,0,small and 9 or 36),width=small and 18 or 32}
+        end
+        if side==1 then add(ply) end
+        for other in pairs(actor) do add(other) end
+        return friends
+    end
+    local function inSpread(start,finish,friends)
+        local d=finish-start
+        local flat=d.x*d.x+d.y*d.y
+        if flat<1 then return false end
+        local length=d:Length()
+        for _,friend in ipairs(friends) do
+            local a=friend.pos-start
+            local along=a.x*d.x+a.y*d.y
+            local at=along/flat
+            if at>0 and at<1 then
+                local x,y=a.x-at*d.x,a.y-at*d.y
+                local sq=x*x+y*y
+                local dist=a:Length()
+                if sq<96*96 and dist<length and (along>0.99145*dist*length
+                    or sq+(a.z-at*d.z)^2<2*friend.width*friend.width) then return true end
+            end
+        end
+        return false
+    end
+
+    -- FindLateralLos / FindLateralCover use five 48-unit increments.
+    -- Test floor, swept hull and line of fire before committing to a side.
+    local function lateral(e,pos,threat,enemy,friends,cover,now)
+        local cached=e.SandboxTactic
+        if cached and cached.cover==cover and now<cached.untilTime
+            and (cached.threat-threat):Length()<72 then return cached.point end
+        local dir=threat-pos
+        dir.z=0
+        local side=Vector(-dir.y,dir.x,0):GetNormalized()
+        local sign=e:EntIndex()%2==0 and 1 or -1
+        local function probe(offset)
+            local dest=pos+side*offset
+            local ground=floorAt(dest,36)
+            if not ground or math.abs(ground.z-pos.z)>18 then return end
+            local tr=util.TraceHull({start=pos,endpos=ground,mins=Vector(-15,-15,4),
+                maxs=Vector(15,15,68),mask=MASK_NPCSOLID,filter=e})
+            if tr.Hit or tr.StartSolid then return end
+            local eye=ground+Vector(0,0,28)
+            local ray=util.TraceLine({start=eye,endpos=threat,mask=MASK_SHOT,filter=e})
+            if ray.StartSolid then return end
+            if ray.Hit and ray.Entity~=enemy then
+                if ray.HitWorld then return ground,true end
+                return
+            end
+            if not inSpread(eye,threat,friends) then return ground,false end
+        end
+        local point,fallback
+        for i=1,5 do
+            for _,turn in ipairs({sign,-sign}) do
+                local candidate,hidden=probe(turn*i*48)
+                if candidate and hidden==cover then point=candidate break end
+                if candidate and not hidden and not fallback then fallback=candidate end
+            end
+            if point then break end
+        end
+        local result=point or fallback
+        e.SandboxTactic={point=result,threat=threat,cover=cover,protected=point~=nil and cover,
+            untilTime=now+(result and 1.2 or 0.5)}
+        return result
+    end
     local function behave(e,ply,now)
         if e:Health()<=0 then
             local ok,why=pcall(hook.Run,"OnNPCKilled",e,e.SandboxLastAttacker or game.GetWorld(),e.SandboxLastInflictor or game.GetWorld())
@@ -792,20 +965,58 @@ return function(create,sequence,navigate)
         -- position. Never steer using a hidden target's current transform.
         local dest=e.SandboxLastSeen
         if not dest or (not target and (pos-dest):Length()<24) then
+            release(e)
             stop(e)
             return
         end
         local reach=range[c] or (e.Equipment and e.Equipment~="none" and 800) or 62
         local attack=target and dist<=reach
         local aim=dest
-        if not stationary[c] and not attack then
+        local goal=dest
+        local tactical=false
+        if reach>100 and not e.SandboxFlying and not stationary[c] then
+            local threat=dest+Vector(0,0,24)
+            local friends=friendlyPositions(e,ply,side,pos,(dest-pos):Length())
+            local blocked=inSpread(eye,threat,friends)
+            if not attack or blocked then
+                release(e)
+                attack=false
+            elseif not reserve(e,target,now,side) then
+                e.SandboxWaiting=true
+                attack=false
+            else
+                e.SandboxWaiting=nil
+            end
+            if attack then
+                e.SandboxTactic=nil
+            elseif blocked or e.SandboxWaiting then
+                goal=lateral(e,pos,threat,e.SandboxEnemy,friends,e.SandboxWaiting==true,now) or pos
+                tactical=true
+            elseif not target and e.SandboxTactic and e.SandboxTactic.protected
+                and now<e.SandboxTactic.untilTime then
+                goal=e.SandboxTactic.point
+                tactical=true
+            else
+                e.SandboxTactic=nil
+            end
+        else
+            release(e)
+            -- Turrets and aircraft have no walking cover schedule. They
+            -- must still withhold fire when a friend crosses the muzzle.
+            if attack and reach>100 and inSpread(eye,impact,friendlyPositions(e,ply,side,pos,dist)) then
+                stop(e)
+                return
+            end
+        end
+        if not stationary[c] and not attack and (not tactical or (goal-pos):Length()>12) then
             local route=e.SandboxRoute
             if not e.SandboxFlying then
-                if not route or now>=route.next or (route.goal-dest):Length()>96 then
-                    route=plan(pos,dest,now,route)
+                if not route or route.tactical~=tactical or now>=route.next or (route.goal-goal):Length()>48 then
+                    route=tactical and {points={},index=1,goal=goal,next=now+0.5} or plan(pos,goal,now,route)
+                    route.tactical=tactical
                     e.SandboxRoute=route
                 end
-                aim=steer(e,dest,route,target)
+                aim=steer(e,goal,route,target)
             end
             e.SandboxSpeed=(string.find(c,"fast") or string.find(c,"antlion")) and 215 or 90
             e.SandboxHeading=aim

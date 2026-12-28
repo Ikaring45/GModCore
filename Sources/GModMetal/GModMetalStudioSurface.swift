@@ -319,7 +319,7 @@ public struct GModMetalStudioSurface: Sendable, Equatable {
             let start = bindings.count
             attach(.blendBase,fx.base,srgb:true)
             attach(.blendFlow,fx.flow)
-            attach(.blendLight,fx.texture,srgb:true)
+            attach(.blendLight,fx.texture,srgb:!fx.linearLightMap)
             if bindings.count != start + 3 {
                 bindings.removeSubrange(start...)
                 budget = checkpoint
@@ -343,8 +343,15 @@ public struct GModMetalStudioSurface: Sendable, Equatable {
 }
 
 extension GModMetalDynamicEntityDrawRange {
+    // Modulate_DX9 leaves sampler 0's sRGB read disabled. Filter the
+    // byte-normalized multipliers directly, including across mip levels.
+    var baseTextureIsSRGB: Bool { studioSurface?.effects.modulationBlend == nil }
+
     func blendMode(for instance: GModMetalDynamicEntityBlendMode) -> GModMetalDynamicEntityBlendMode {
         guard let studioSurface else { return instance }
+        // Modulate draws in the translucent phase with its own destination
+        // colour blend factors. Keep it out of the opaque depth prepass.
+        if studioSurface.effects.modulationBlend != nil { return .sourceAlpha }
         if studioSurface.effects.additive { return .additive }
         if instance == .opaque && (studioSurface.translucent || studioSurface.effects.opacity < 1) {
             return .sourceAlpha
@@ -398,7 +405,7 @@ extension GModMetalDynamicEntityResource {
     var studioUploads: [(bitmap: GModMetalSurfaceBitmap, isSRGB: Bool)] {
         var uploads: [(bitmap: GModMetalSurfaceBitmap, isSRGB: Bool)] = []
         for range in drawRanges {
-            if let base = range.materialResolution.bitmap { uploads.append((base,true)) }
+            if let base = range.materialResolution.bitmap { uploads.append((base,range.baseTextureIsSRGB)) }
         }
         for range in drawRanges {
             guard let surface = range.studioSurface else { continue }

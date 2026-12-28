@@ -2122,6 +2122,8 @@ public final class GModPlayableSession {
     private var examinedRigs = Set<SourceCanonicalEntityIdentity>()
     private var occupiedVehicle: SourceCanonicalEntityIdentity?
     private var vehicleUseHeld = false
+    private var vehicleControllers = [SourceCanonicalEntityIdentity:SourceSandboxVehicleDrive]()
+    private var vehicleAxes: (gas:Float, turn:Float, brake:Bool, handbrake:Bool, analog:Bool, boost:Bool)?
     private var lastMovementLoadRevision: UInt64 = 0
     public private(set) var sandboxRigWarnings = [String]()
 
@@ -2131,8 +2133,9 @@ public final class GModPlayableSession {
         let all = sourceAdapter.canonicalEntitySnapshots
         let live = all.filter { $0.kind == .propPhysics && !$0.isNotSolid && ($0.lifecycle == .active || $0.lifecycle == .spawned) &&
             ($0.className == "prop_ragdoll" || $0.className.hasPrefix("prop_vehicle_")) }
-        guard !live.isEmpty || !actorRigs.isEmpty || occupiedVehicle != nil || !examinedRigs.isEmpty else { return }
+        guard !live.isEmpty || !actorRigs.isEmpty || occupiedVehicle != nil || !examinedRigs.isEmpty || !vehicleControllers.isEmpty else { return }
         let ids = Set(live.map(\.identity))
+        vehicleControllers = vehicleControllers.filter { ids.contains($0.key) }
         examinedRigs.formIntersection(ids)
         if let id = occupiedVehicle, !ids.contains(id) { try exitSandboxVehicle() }
         for (id,kind) in actorRigs where !ids.contains(id) {
@@ -2142,6 +2145,32 @@ public final class GModPlayableSession {
         guard let studioModelRepository else { return }
         for ent in live {
             guard let path = ent.model?.path.lowercased() else { continue }
+            if ent.className == "prop_vehicle_airboat" || ent.className == "prop_vehicle_apc" {
+                if examinedRigs.insert(ent.identity).inserted {
+                    do {
+                        let names = ent.className == "prop_vehicle_airboat" ? ["airboat"] : ["apc_gmod","apc"]
+                        guard let reader = studioModelRepository.studioReader,
+                              let asset = studioModelRepository.renderAssetWithOpaquePHY(for:.init(path)).asset else {
+                            throw SourceStudioRig.Failure.missing(path)
+                        }
+                        var script: Data?
+                        for name in names {
+                            if case let .data(data) = reader.read(path:"scripts/vehicles/"+name+".txt",pathID:"GAME",maximumBytes:131_072) {
+                                script = data
+                                break
+                            }
+                        }
+                        guard let script else { throw SourceStudioRig.Failure.missing(names[0]) }
+                        vehicleControllers[ent.identity] = try SourceSandboxVehicleDrive(
+                            className:ent.className,payload:asset.renderPayload,script:script)
+                    } catch {
+                        if sandboxRigWarnings.count >= 16 { sandboxRigWarnings.removeFirst() }
+                        sandboxRigWarnings.append(path + " " + String(describing:error))
+                    }
+                }
+                try driveSandboxBody(ent)
+                continue
+            }
             let kind:SourceStudioRig.Kind = ent.className == "prop_ragdoll" ? .ragdoll : .vehicle
             guard kind == .ragdoll || path == "models/vehicle.mdl" || path == "models/buggy.mdl",
                   actorRigs[ent.identity] == nil, examinedRigs.insert(ent.identity).inserted else { continue }
@@ -2243,22 +2272,18 @@ public final class GModPlayableSession {
         cockpit = false
     }
 
-    private func driveSandboxBody(_ car:SourceCanonicalEntitySnapshot, throttle:Float, steer:Float, brake:Bool) throws {
-        guard car.className != "prop_vehicle_prisoner_pod",
+    private func driveSandboxBody(_ car:SourceCanonicalEntitySnapshot) throws {
+        guard let controller = vehicleControllers[car.identity],
               let body = sourceAdapter.primaryCanonicalPhysicsObject(for:car.identity) else { return }
-        let flat = SourceQAngle(yaw:car.transform.angles.yaw)
-        let forward = car.className == "prop_vehicle_apc" ? flat.sourceBasis.forward : -flat.sourceBasis.right
-        let old = car.motion.linearVelocity
-        var velocity = old
-        let maxSpeed:Float = car.className == "prop_vehicle_airboat" ? 670 : 480
-        let speed = old.dot(forward)
-        let desired = maxSpeed * throttle
-        let change = min(9,max(-9,desired-speed))
-        velocity = forward * (brake ? speed*0.7 : speed + change)
-        velocity.z = old.z
-        try sourceAdapter.enqueueCanonicalPhysicsObjectMutation(.init(bodyID:body.bodyID,mutation:.setLinearVelocity(velocity)))
-        try sourceAdapter.enqueueCanonicalPhysicsObjectMutation(.init(bodyID:body.bodyID,
-            mutation:.setAngularVelocity(.init(0,0,-steer*80*(speed < -1 ? -1 : 1)))))
+        let axes = occupiedVehicle == car.identity ? vehicleAxes : nil
+        let commands = try controller.step(body, environment:physicsEnvironment, world:projectorWorld,
+            throttle:axes?.gas ?? 0, turn:axes?.turn ?? 0, brake:axes?.brake ?? false,
+            handbrake:axes?.handbrake ?? false, analog:axes?.analog ?? false, boost:axes?.boost ?? false,
+            time:Float(sourceAdapter.serverGlobals.tickCount)*SourceGlobalVars.intervalPerTick,
+            occupied:occupiedVehicle == car.identity)
+        for command in commands {
+            try sourceAdapter.enqueueCanonicalPhysicsObjectMutation(.init(bodyID:body.bodyID,mutation:command))
+        }
     }
 
 
@@ -2266,6 +2291,7 @@ public final class GModPlayableSession {
     /// Route only the movement axes to the IVP controller while piloting.
     /// The local player's authoritative position remains independent of the car.
     private func routedInput(_ input: GModPlayableMovementInput, speed: Float) throws -> GModPlayableMovementInput {
+        vehicleAxes = nil
         guard piloting || occupiedVehicle != nil else { return input }
         let scale: Float = input.normalizedAxes ? 1 : max(speed,1)
         func axis(_ value: Float, _ positive: SourceInputButtons, _ negative: SourceInputButtons) throws -> Float {
@@ -2276,8 +2302,8 @@ public final class GModPlayableSession {
         let gas = try axis(input.forwardMove, .forward, .back)
         let turn = try axis(input.sideMove, .moveRight, .moveLeft)
         let brake = input.buttons.contains(.jump)
-        if let occupiedVehicle, !piloting, let car = sourceAdapter.canonicalSnapshot(for:occupiedVehicle) {
-            try driveSandboxBody(car,throttle:gas,steer:turn,brake:brake)
+        if occupiedVehicle != nil, !piloting {
+            vehicleAxes = (gas,turn,brake,input.buttons.contains(.duck),input.normalizedAxes,input.buttons.contains(.speed))
             return .init(viewAngles:input.viewAngles)
         }
         try physicsEnvironment.driveSourceVehicle(throttle: gas, steering: turn, brake: brake ? 1 : 0,
@@ -2289,7 +2315,7 @@ public final class GModPlayableSession {
 
     private func chaseCamera(_ frame: SourceDynamicsFrame) throws -> SourceEntityTransform? {
         if let occupiedVehicle, !piloting, let body = sourceAdapter.canonicalSnapshot(for:occupiedVehicle) {
-            let yaw = body.transform.angles.yaw + (body.className == "prop_vehicle_apc" ? 0 : 90)
+            let yaw = body.transform.angles.yaw + (vehicleControllers[occupiedVehicle]?.forwardX == true ? 0 : 90)
             let seat = body.className == "prop_vehicle_prisoner_pod"
             let angles = SourceQAngle(pitch:seat ? 0 : 16,yaw:yaw)
             let focus = body.transform.origin + SourceVector3(0,0,seat ? 50 : 58)

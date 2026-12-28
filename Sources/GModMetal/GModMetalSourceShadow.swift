@@ -133,6 +133,9 @@ extension GModMetalStudioRig {
         // the original 288-byte block for rigid and skinned surfaces.
         private static func faceRegisters(_ effects: SourceStudioEffects?, cornea: Bool, layer: Bool)
             -> (SIMD4<Float>, SIMD4<Float>)? {
+            if let effects, let mode = effects.modulationBlend {
+                return (.init(0,0,0,5),.init(Float(mode.rawValue),effects.noFog ? 1 : 0,0,0))
+            }
             if let teeth = effects?.teeth {
                 let f = teeth.forward
                 return (.init(-f.y,f.z,-f.x,4),
@@ -145,9 +148,12 @@ extension GModMetalStudioRig {
 
         // CBaseShader::ComputeModulationColor multiplies the material's
         // color and color2 before conversion to linear light.
-        private static func linearTint(_ e: SourceStudioEffects?, _ color2: SIMD3<Float>) -> SIMD3<Float> {
+        private static func studioTint(_ e: SourceStudioEffects?, _ color2: SIMD3<Float>) -> SIMD3<Float> {
             let c = e?.baseModulation ?? .init(1,1,1)
             let product = SIMD3<Float>(c.x,c.y,c.z) * color2
+            // Modulate_DX9 uploads the product directly through
+            // SetModulationVertexShaderDynamicState, including values > 1.
+            if e?.modulationBlend != nil { return product }
             func channel(_ v: Float) -> Float { v > 1 ? v : pow(max(v,0),2.2) }
             return .init(channel(product.x), channel(product.y), channel(product.z))
         }
@@ -173,7 +179,7 @@ extension GModMetalStudioRig {
             var rgb = range.usesPlayerWeaponColor ? modulation : SIMD3<Float>(c.x,c.y,c.z) * modulation
             var spec = e?.specularTint ?? .init(1,1,1)
             if let playerColor { s?.applyPlayerColor(playerColor, to: &rgb, specular: &spec) }
-            tint = .init(Self.linearTint(e, rgb), s?.normalAlphaEnvironment == true && has(.normal) ? 1 : 0)
+            tint = .init(Self.studioTint(e, rgb), s?.normalAlphaEnvironment == true && has(.normal) ? 1 : 0)
             let env = s?.environmentTint ?? .zero
             let maskMode: Float = s?.legacySphere == true ? -1 : 1
             environment = .init(env.x,env.y,env.z,has(.environmentMask) ? maskMode : 0)
@@ -213,7 +219,7 @@ extension GModMetalStudioRig {
             eyeAndAlpha = SIMD4<Float>(eye, m.translucent && !alphaConsumed ? 1 : 0)
             phong = .init(m.boost,m.power,m.bump == nil ? 0 : 1,m.exponent == nil ? 0 : 1)
             fresnel = .init((f.y-f.x)*2,f.y,(f.z-f.y)*2,m.baseAlphaPhong ? 1 : 0)
-            let rgb = Self.linearTint(e, .init(m.tint.x,m.tint.y,m.tint.z))
+            let rgb = Self.studioTint(e, .init(m.tint.x,m.tint.y,m.tint.z))
             tint = .init(rgb,m.environmentNormalAlpha && m.bump != nil ? 1 : 0)
             environment = .init(m.environmentTint.x,m.environmentTint.y,m.environmentTint.z,
                                 m.environmentSphere != nil ? -1 : (m.environmentMask == nil ? 0 : 1))
