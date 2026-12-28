@@ -16,7 +16,7 @@ parser.add_argument("--ipad-host", type=Path, help="Use a Garry's PAD app ZIP sa
 args = parser.parse_args()
 p = args.output.resolve()
 p.mkdir(exist_ok=True, parents=True)
-name = "Garry's PAD Local.swiftpm" if args.ipad_host else "GarrysPAD-0.1.88-Sources.swiftpm"
+name = "Garry's PAD Local.swiftpm" if args.ipad_host else "GarrysPAD-0.2.0-Sources.swiftpm"
 dest = p/name
 if dest.exists() or (p/(name+".zip")).exists():
     raise SystemExit("Pick a new destination for this build")
@@ -29,8 +29,8 @@ let app: Product = .iOSApplication(
     name: "GarrysPAD",
     targets: ["AppModule"],
     bundleIdentifier: "org.example.GarrysPAD.SwiftIVP",
-    displayVersion: "0.1.88",
-    bundleVersion: "88",
+    displayVersion: "0.2.0",
+    bundleVersion: "200",
     appIcon: .asset("AppIcon"),
     accentColor: .presetColor(.blue),
     supportedDeviceFamilies: [.pad],
@@ -99,8 +99,8 @@ let package = Package(
         .iOSApplication(
             name: "Garry’s PAD Local",
             targets: ["AppModule"],
-            displayVersion: "0.1.88",
-            bundleVersion: "88",
+            displayVersion: "0.2.0",
+            bundleVersion: "200",
             appIcon: .asset("AppIcon"),
             accentColor: .presetColor(.blue),
             supportedDeviceFamilies: [
