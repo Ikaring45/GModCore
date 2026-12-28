@@ -106,6 +106,7 @@ extension SourceSwiftDynamics {
     struct SimulationUnit {
         var ids: [ID]
         var check: Bool
+        var lastPSI: [ID:MovementSample]
     }
 
     func beginUnits(_ bodies: inout [ID:Body], ids: [ID],
@@ -148,7 +149,15 @@ extension SourceSwiftDynamics {
                 if slowed { body.ivpCalm?.resetTime(movementClock.time) }
                 bodies[k] = body
             }
-            units.append(.init(ids:group,check:movementClock.due()))
+            let check = movementClock.due()
+            var lastPSI = [ID:MovementSample]()
+            if check {
+                for k in group {
+                    guard let body = bodies[k], body.ivpPhase?.sampled == body.transform else { continue }
+                    lastPSI[k] = body.ivpMovement
+                }
+            }
+            units.append(.init(ids:group,check:check,lastPSI:lastPSI))
         }
         return units
     }
@@ -166,6 +175,14 @@ extension SourceSwiftDynamics {
             if !allCalm { continue }
             for id in unit.ids {
                 guard var b = bodies[id] else { continue }
+                // IVP_Core::calc_next_PSI_matrix_zero_speed freezes at the
+                // last core matrix and discards the predicted pose. Gravity
+                // and friction have already run here, so restore that matrix
+                // before clearing the interpolation data.
+                if let pose = unit.lastPSI[id] {
+                    b.transform.origin = pose.point-pose.start.rotate(b.massProperties.massCenterLocal)
+                    b.transform.angles = pose.start.sourceAngles
+                }
                 b.isSleeping = true
                 b.linearVelocity = .zero
                 b.angularVelocity = .zero

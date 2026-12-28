@@ -42,6 +42,7 @@ public struct GModMetalStudioSurface: Sendable, Equatable {
     let colorProxies: [ColorProxy]
     let maps: [Map]
     let effects: SourceStudioEffects
+    let legacySphere: Bool
     let fresnel, tint, environmentTint: SourceVector3
     let halfLambert, translucent, baseAlphaPhong, normalAlphaEnvironment, rimMask: Bool
     let boost, power, rimPower, rimBoost: Float
@@ -50,14 +51,17 @@ public struct GModMetalStudioSurface: Sendable, Equatable {
          budget: inout GModMetalWorldBitmapRetentionBudget, baseFlags: SourceVTFTextureFlags? = nil) {
         colorProxies = doc.proxies.compactMap(ColorProxy.init)
         let shader = SourceStudioMaterialBindings(doc)
-        let e = shader.effects(baseFlags:baseFlags)
+        let cube = budget.studioCube(for: shader, resolver: resolver.sourceMaterialResolver)
+        let e = shader.effects(baseFlags:baseFlags, environmentProbe:cube)
         effects = e
         tint = shader.tint
         translucent = shader.translucent
         halfLambert = shader.halfLambert
         baseAlphaPhong = shader.baseAlphaPhong
         normalAlphaEnvironment = shader.normalAlphaEnvironment
-        environmentTint = shader.environmentTint
+        // Keep an unresolved literal cube distinct from env_cubemap. A
+        // missing asset must never silently pick the player's BSP probe.
+        environmentTint = shader.authoredEnvironment != nil && cube == nil ? .zero : shader.environmentTint
         fresnel = shader.fresnel
         boost = shader.boost
         power = shader.power
@@ -76,9 +80,19 @@ public struct GModMetalStudioSurface: Sendable, Equatable {
         }
         attach(.normal, shader.bump, frame:doc.textureFrame(named:"$bumpframe"))
         attach(.exponent, shader.exponent)
-        attach(.environmentMask, shader.environmentMask, frame:doc.textureFrame(named:"$envmapmaskframe"))
+        // CUBEMAP_SPHERE_LEGACY samples a 2D texture instead of applying
+        // envmapmask. Share its sampler only on this non-bump generic branch.
+        if cube == nil, !e.phong, shader.bump == nil, !e.emissionFromEnvironmentAlpha,
+           let named = shader.authoredEnvironment,
+           let path = try? resolver.sourceMaterialResolver.authoredProbePath(named) {
+            attach(.environmentMask, path, srgb:true, frame:shader.textureFrame("$envmapframe"))
+        }
+        legacySphere = bindings.contains { $0.slot == .environmentMask }
+        if !legacySphere {
+            attach(.environmentMask, shader.environmentMask, frame:doc.textureFrame(named:"$envmapmaskframe"))
+        }
         attach(.emission, shader.emissionMask)
-        attach(.detail, shader.detail, srgb: e.detailMode != 0, frame:doc.textureFrame(named:"$detailframe"))
+        attach(.detail, shader.detail, srgb: e.detailIsSRGB, frame: shader.textureFrame(shader.detailFrameVariable))
         attach(.diffuseRamp, shader.lightWarp)
         attach(.specularRamp, shader.phongWarp)
         maps = bindings

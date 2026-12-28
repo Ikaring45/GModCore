@@ -109,13 +109,16 @@ extension GModMetalStudioRig {
                 return GModMetalSurfaceSourceMaterialResolver.makeUVTransform(matrix, scale: 1) ?? fallback
             }
             let base = rows(effects?.baseTransform, effects?.baseScroll, fallback: .identity)
-            let detail = rows(effects?.detailTransform, effects?.detailScroll, fallback: base)
+            // UnlitTwoTexture always has a separate matrix for sampler 1.
+            // Its default is identity even with a scrolling base.
+            let second = effects?.twoTexture == true
+            let detail = rows(effects?.detailTransform, effects?.detailScroll, fallback: second ? .identity : base)
             // The detail scale multiplies translation as well as the basis.
             // It remains in detailParams.x so it only runs once.
             base0 = .init(base.row0, effects?.alphaTest ?? -1)
             base1 = .init(base.row1, effects?.noFog == true ? 1 : 0)
             detail0 = .init(detail.row0, effects?.flashlightNoLambert == true ? 1 : 0)
-            detail1 = .init(detail.row1, 0)
+            detail1 = .init(detail.row1, second ? 1 : 0)
         }
     }
 
@@ -158,7 +161,8 @@ extension GModMetalStudioRig {
             if let playerColor { s?.applyPlayerColor(playerColor, to: &rgb, specular: &spec) }
             tint = .init(Self.linearTint(e, rgb), s?.normalAlphaEnvironment == true && has(.normal) ? 1 : 0)
             let env = s?.environmentTint ?? .zero
-            environment = .init(env.x,env.y,env.z,has(.environmentMask) ? 1 : 0)
+            let maskMode: Float = s?.legacySphere == true ? -1 : 1
+            environment = .init(env.x,env.y,env.z,has(.environmentMask) ? maskMode : 0)
             rim = .init(s?.rimBoost ?? 0,s?.rimPower ?? 4,s?.rimMask == true && has(.exponent) ? 1 : 0,
                         e?.fastPhongNoBump == true ? 1 : 0)
             surfaceFlags = .init(e?.alphaTest ?? -1, (e?.opacity ?? 1) * alpha, range.usesUnlitShader ? 1 : 0,
@@ -196,7 +200,7 @@ extension GModMetalStudioRig {
             let rgb = Self.linearTint(e, .init(m.tint.x,m.tint.y,m.tint.z))
             tint = .init(rgb,m.environmentNormalAlpha && m.bump != nil ? 1 : 0)
             environment = .init(m.environmentTint.x,m.environmentTint.y,m.environmentTint.z,
-                                m.environmentMask == nil ? 0 : 1)
+                                m.environmentSphere != nil ? -1 : (m.environmentMask == nil ? 0 : 1))
             rim = .init(m.rimBoost,m.rimPower,m.rimMask ? 1 : 0,e.fastPhongNoBump ? 1 : 0)
             surfaceFlags = .init(e.alphaTest ?? -1,e.opacity,e.unlit ? 1 : 0,e.tintReplacement == nil ? 0 : 1)
             let c = e.emissionTint ?? .zero

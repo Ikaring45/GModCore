@@ -92,6 +92,28 @@ final class GModWorldSky3DVisibilityTests: XCTestCase {
         }
     }
 
+    func testWorldFacesSplitOnlyLocalEnvironmentMaterialsByProbe() throws {
+        let bsp = try SourceBSP(data: GModGameAssets.data(for: .construct, kind: .bsp))
+        func build(_ environment: String) throws -> GModWorldRenderMesh {
+            let resolver = GMLuaSourceMaterialResolver { path in
+                guard path.hasSuffix(".vmt") else { return nil }
+                return Data(#"LightmappedGeneric { "$envmap" "\#(environment)" }"#.utf8)
+            }
+            return try GModWorldRenderMesh.build(from:bsp,materialResolver:resolver)
+        }
+        let local = try build("env_cubemap")
+        let explicit = try build("maps/test/c0_0_0")
+        XCTAssertEqual(local.vertices.count,explicit.vertices.count)
+        XCTAssertEqual(local.indices.count,explicit.indices.count)
+        XCTAssertGreaterThan(local.materialRanges.count,explicit.materialRanges.count)
+        let ranges = local.materialRanges.filter {
+            $0.renderLayer == .world && !$0.isDisplacement &&
+            $0.sourceMaterialNames.first?.lowercased().hasPrefix("maps/") == false
+        }
+        let groups = Dictionary(grouping:ranges,by:\.materialName)
+        XCTAssertTrue(groups.values.contains { Set($0.compactMap(\.localProbePath)).count > 1 })
+    }
+
     func testMountedSkyPropsUseStudioGeometryInBakedSkySpans() throws {
         guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
             throw XCTSkip("Requires the mounted playable ZIP for the Studio model companions")

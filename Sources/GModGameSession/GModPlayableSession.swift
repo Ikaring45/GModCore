@@ -1088,10 +1088,22 @@ public final class GModPlayableSession {
             loadedAttestedPropPhysicsAssetResolver = nil
         }
         reportProgress(.init(stage: .buildingWorldGeometry))
+        let clientFiles = try Self.makeMountedContentFileSystem(
+            mapPakFileSystem: loadedMapPakFileSystem,
+            contentPackFileSystem: loadedContentPackGameFileSystem,
+            addonMounts: addons,
+            populateMountedProps: useMountedProps,
+            saveDirectory: configuration.sandboxSaveDirectory
+        )
+        let loadedClientMaterialResolver = GMLuaVPKMaterialPixelResolver(
+            looseFileSystem: clientFiles,
+            archivesInPriorityOrder: []
+        )
         let loadedWorldMesh = try GModWorldRenderMesh.build(
             from: loadedBSP,
             allocationPolicy: mapAllocationPolicy,
-            studioRepository: loadedStudioModelRepository
+            studioRepository: loadedStudioModelRepository,
+            materialResolver: loadedClientMaterialResolver.sourceMaterialResolver
         )
         reportProgress(.init(stage: .preparingCollision))
         let loadedStaticWorldPhysicsAsset = try
@@ -1139,13 +1151,6 @@ public final class GModPlayableSession {
             mapPakFileSystem: loadedMapPakFileSystem,
             contentPackFileSystem: loadedContentPackGameFileSystem,
             addonMounts: addons
-        )
-        let clientFiles = try Self.makeMountedContentFileSystem(
-            mapPakFileSystem: loadedMapPakFileSystem,
-            contentPackFileSystem: loadedContentPackGameFileSystem,
-            addonMounts: addons,
-            populateMountedProps: useMountedProps,
-            saveDirectory: configuration.sandboxSaveDirectory
         )
         let environment = try GMLuaGameEnvironmentConfiguration(
             maxPlayers: configuration.maxPlayers,
@@ -1261,10 +1266,6 @@ public final class GModPlayableSession {
                 }
                 return .handled
             }
-            let loadedClientMaterialResolver = GMLuaVPKMaterialPixelResolver(
-                looseFileSystem: clientFiles,
-                archivesInPriorityOrder: []
-            )
             client.resourceRegistry?.setMaterialPixelResolver(
                 loadedClientMaterialResolver
             )

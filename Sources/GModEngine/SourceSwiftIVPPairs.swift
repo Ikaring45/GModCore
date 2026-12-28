@@ -842,11 +842,8 @@ extension SourceSwiftDynamics {
             let saved = active[i].spring
             let frame = active[i].owner == 1 ? qa : qb
             let offset = axes.map { $0.0 * saved.x + $0.1 * saved.y } ?? frame.rotate(saved)
-            let offsetNext = row.pretension(offset,incomingA,incomingB,active[i].elapsed ?? dt,limit:.infinity)
-            // IVP_Contact_Point::calc_pretension sets recheck when the
-            // spring is clipped to the available slide distance.
-            active[i].needsRecheck = offsetNext.lengthSquared > slide*slide + 1e-6
-            let spring = active[i].needsRecheck ? row.unitVector(offsetNext)*slide : offsetNext
+            let (spring,clipped) = row.limitedSpring(offset,incomingA,incomingB,active[i].elapsed ?? dt,limit:slide)
+            active[i].needsRecheck = clipped
             active[i].elapsed = nil
             active[i].spring = axes.map { V(spring.dot($0.0),spring.dot($0.1),0) } ?? frame.inverse.rotate(spring)
             _ = row.friction(&va,&vb,pressure:active[i].pressure * dt,spring:spring,

@@ -16,6 +16,7 @@ public final class SourceStudioRig: Sendable, Equatable {
         public let translucent, halfLambert: Bool
         public let tint, environmentTint: SourceVector3
         public let environmentMask: SourceVTFDecodedImage?
+        public let environmentSphere: SourceVTFDecodedImage?
         public let environmentNormalAlpha, baseAlphaPhong, rimMask: Bool
         public let rimPower, rimBoost: Float
         public init(firstIndex: Int, count: Int, base: SourceVTFDecodedImage,
@@ -23,7 +24,8 @@ public final class SourceStudioRig: Sendable, Equatable {
                     power: Float, fresnel: SourceVector3, translucent: Bool, halfLambert: Bool,
                     tint: SourceVector3, environmentTint: SourceVector3, environmentMask: SourceVTFDecodedImage?,
                     environmentNormalAlpha: Bool, baseAlphaPhong: Bool, rimMask: Bool, rimPower: Float, rimBoost: Float,
-                    effects: SourceStudioEffects = .init()) {
+                    effects: SourceStudioEffects = .init(), environmentSphere: SourceVTFDecodedImage? = nil) {
+            self.environmentSphere = environmentSphere
             self.effects = effects
             self.firstIndex = firstIndex
             self.count = count

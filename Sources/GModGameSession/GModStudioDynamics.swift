@@ -143,9 +143,36 @@ extension GModStudioModelRepository {
             return (decoded,file.flags)
         }
         let resolver = GMLuaSourceMaterialResolver(maximumEncodedMaterialByteCount: 131_072) { logicalPath in
-            guard case let .data(data) = reader.read(path: logicalPath, pathID: "GAME", maximumBytes: 131_072)
+            guard case let .data(data) = reader.read(path: logicalPath, pathID: "GAME", maximumBytes: logicalPath.hasSuffix(".vtf") ? 8_388_608 : 131_072)
             else { return nil }
             return data
+        }
+        var cubes = [String:SourceStudioCube]()
+        func cube(_ material: SourceStudioMaterialBindings) -> SourceStudioCube? {
+            guard let authored = material.authoredEnvironment,
+                  let path = try? resolver.authoredProbePath(authored) else { return nil }
+            let frame = material.textureFrame("$envmapframe")
+            let key = "\(frame):\(path)"
+            if let existing = cubes[key] { return existing }
+            guard let probe = try? resolver.worldProbe(path: path,frame: frame), probe.byteCount <= remaining
+            else { return nil }
+            cubes[key] = probe
+            remaining -= probe.byteCount
+            return probe
+        }
+        func sphere(_ material: SourceStudioMaterialBindings) -> SourceVTFDecodedImage? {
+            guard let authored = material.authoredEnvironment, material.bump == nil,
+                  !material.effects().phong, let path = try? resolver.authoredProbePath(authored)
+            else { return nil }
+            let frame = material.textureFrame("$envmapframe")
+            let key = "sphere:\(frame):\(path)"
+            if let existing = textures[key] { return existing.image }
+            guard let map = try? resolver.resolveTexture(named:path, mipPolicy:.authoredChain, frame:frame),
+                  let flags = map.flags, !flags.contains(.environmentMap), !flags.contains(.renderTarget),
+                  let image = map.mipImages.first, image.rgbaBytes.count <= remaining else { return nil }
+            textures[key] = (image,flags)
+            remaining -= image.rgbaBytes.count
+            return image
         }
         var materials: [SourceStudioRig.Material] = []
         for range in render.drawRanges {
@@ -163,16 +190,20 @@ extension GModStudioModelRepository {
                 guard let path else { return nil }
                 return try texture(path,frame:variable.map(m.textureFrame) ?? 0).image
             }
+            let environment = cube(m)
+            let missingCube = m.authoredEnvironment != nil && environment == nil
+            let legacy = missingCube ? sphere(m) : nil
             materials.append(try .init(firstIndex: range.firstIndex, count: range.indexCount,
                 base: albedo.image, bump: optionalMap(m.bump,"$bumpframe"), exponent: optionalMap(m.exponent),
                 boost: m.boost, power: m.power, fresnel: m.fresnel, translucent: m.translucent,
-                halfLambert: m.halfLambert, tint: m.tint, environmentTint: m.environmentTint,
-                environmentMask: optionalMap(m.environmentMask,"$envmapmaskframe"),
+                halfLambert: m.halfLambert, tint: m.tint, environmentTint: missingCube ? .zero : m.environmentTint,
+                environmentMask: legacy == nil ? optionalMap(m.environmentMask,"$envmapmaskframe") : nil,
                 environmentNormalAlpha: m.normalAlphaEnvironment,
                 baseAlphaPhong: m.baseAlphaPhong, rimMask: m.rimMask,
                 rimPower: m.rimPower, rimBoost: m.rimBoost,
-                effects: m.effects(emissionMask: optionalMap(m.emissionMask), detail: optionalMap(m.detail,"$detailframe"),
-                                   lightWarp: optionalMap(m.lightWarp), phongWarp: optionalMap(m.phongWarp), baseFlags:albedo.flags)))
+                effects: m.effects(emissionMask: optionalMap(m.emissionMask), detail: optionalMap(m.detail,m.detailFrameVariable),
+                                   lightWarp: optionalMap(m.lightWarp), phongWarp: optionalMap(m.phongWarp),
+                                   baseFlags:albedo.flags, environmentProbe: environment), environmentSphere:legacy))
         }
         return try SourceStudioRig(kind: kind, path: path, asset: asset, vertices: vertices,
             indices: render.indices, materials: materials, vehicleScript: script)

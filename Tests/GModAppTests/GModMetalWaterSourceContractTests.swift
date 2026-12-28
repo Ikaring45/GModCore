@@ -226,6 +226,102 @@ final class GModMetalWaterSourceContractTests: XCTestCase {
         ))
     }
 
+    func testMultipleWaterHeightsShareOnlyTheirOwnClippedViews() {
+        let lower = material(fogEnabled: true, fogStart: 8, fogEnd: 64,
+                             reflectionAmount: 0.4, refractionAmount: 1)
+        let upper = material(fogEnabled: true, fogStart: 32, fogEnd: 256,
+                             reflectionAmount: 0.2, refractionAmount: 0.7,
+                             reflectionEntityMode: .authored(true))
+        let ranges = [
+            range(material: upper, height: 128),
+            range(material: lower, height: 16),
+            range(material: upper, height: 128),
+            range(material: lower, height: 0, layer: .sky3D),
+            range(material: material(isAboveWater: false, reflectionAmount: 1, refractionAmount: 1))
+        ]
+        let batches = GModMetalWaterRenderTargetContract.batches(materialRanges: ranges, cameraZ: 192)
+        XCTAssertEqual(batches.map { $0.plan.sourceSurfaceZ }, [16, 128])
+        XCTAssertEqual(batches.map { $0.rangeIndices }, [[1], [0, 2]])
+        XCTAssertEqual(batches.map { $0.plan.drawsReflectedDynamicEntities }, [false, true])
+        XCTAssertEqual(batches.map { $0.plan.refractionFog?.fogEnd }, [64, 256])
+        XCTAssertTrue(batches.allSatisfy { $0.plan.requiresReflection && $0.plan.requiresRefraction })
+    }
+
+    func testFallbackSurfaceBetweenTwoWaterTargetsHasOneDrawAndNoTargetReads() {
+        let unsupported = material(reflectionAmount: 1, refractionAmount: nil,
+                                   reflectionTextureBinding: .unsupportedAuthoredTexture("custom"))
+        let target = material(reflectionAmount: 1, refractionAmount: 1)
+        let batches = GModMetalWaterRenderTargetContract.batches(materialRanges: [
+            range(material: unsupported, height: 32),
+            range(material: target, height: 64),
+            range(material: target, height: 0)
+        ], cameraZ: 96)
+        XCTAssertEqual(batches.map { $0.rangeIndices }, [[2], [0], [1]])
+        XCTAssertEqual(batches.map { $0.usesTargets }, [true, false, true])
+        XCTAssertEqual(batches.map { $0.plan.targetFlags(for: target) }, [3, 0, 3])
+    }
+
+    func testMultipleWaterHeightsUseContainingTriangleForMainUnderwaterClip() {
+        let beneath = material(isAboveWater: false, reflectionAmount: 1, refractionAmount: 1)
+        let top = material(reflectionAmount: 1, refractionAmount: 1)
+        let ranges = [
+            range(material: beneath, height: 64, firstIndex: 0),
+            range(material: beneath, height: 32, firstIndex: 3),
+            range(material: top, height: -16, firstIndex: 6)
+        ]
+        let positions: [SIMD3<Float>] = [
+            .init(-2, -2, 64), .init(4, -2, 64), .init(-2, 4, 64),
+            .init(10, 10, 32), .init(12, 10, 32), .init(10, 12, 32),
+            .init(10, 10, -16), .init(12, 10, -16), .init(10, 12, -16)
+        ]
+        let scene = GModMetalWorldScene(
+            meshIdentifier: "water", sourcePositions: positions,
+            sourceNormals: Array(repeating: .init(0, 0, 1), count: positions.count),
+            indices: Array(0...8), materialRanges: ranges, cameraIsInWater: true,
+            cameraEye: .zero, cameraForward: .init(1, 0, 0)
+        )
+        let batches = GModMetalWaterRenderTargetContract.batches(materialRanges: ranges, cameraZ: 0)
+        XCTAssertEqual(batches.map { $0.plan.sourceSurfaceZ }, [64, 32, -16])
+        XCTAssertEqual(batches.map { $0.plan.requiresReflection }, [false, false, true])
+        XCTAssertEqual(scene.submergedWaterPlan(in: batches)?.sourceSurfaceZ, 64)
+        let visible = scene.visibleWaterBatches(aspect: 1)
+        XCTAssertEqual(scene.submergedWaterPlan(in: visible)?.sourceSurfaceZ, 64)
+        let dry = scene.updatingCamera(eye: .zero, forward: scene.cameraForward, cameraIsInWater: false)
+        XCTAssertNil(dry.submergedWaterPlan(in: batches))
+    }
+
+    func testWaterTargetVisibilityUsesSharedMeshAndCurrentCamera() {
+        let target = material(reflectionAmount: 0.4, refractionAmount: 1)
+        let positions: [SIMD3<Float>] = [
+            .init(199, -1, 64), .init(201, -1, 64), .init(199, 1, 64),
+            .init(-199, -1, 32), .init(-201, -1, 32), .init(-199, 1, 32)
+        ]
+        let scene = GModMetalWorldScene(
+            meshIdentifier: "facing", sourcePositions: positions,
+            sourceNormals: Array(repeating: .init(0, 0, 1), count: positions.count),
+            indices: Array(0...5), materialRanges: [
+                range(material: target, height: 64), range(material: target, height: 32, firstIndex: 3)
+            ],
+            cameraEye: .init(0, 0, 128), cameraForward: .init(1, 0, 0),
+            verticalFieldOfViewRadians: .pi / 2
+        )
+        XCTAssertEqual(scene.visibleWaterBatches(aspect: 1).map { $0.plan.sourceSurfaceZ }, [64])
+        let reverse = scene.updatingCamera(eye: scene.cameraEye, forward: .init(-1, 0, 0))
+        XCTAssertEqual(reverse.visibleWaterBatches(aspect: 1).map { $0.plan.sourceSurfaceZ }, [32])
+        XCTAssertEqual(scene.visibleWaterBatches(aspect: 0).count, 2)
+    }
+
+    func testWaterPoolKeepsOneNativePairPixelBudget() {
+        let native = SIMD2<Int>(2732, 2048)
+        XCTAssertEqual(GModMetalWaterRenderTargetContract.viewport(native, targetPlaneCount: 1), native)
+        for count in [2, 3, 4, 10, 32] {
+            let size = GModMetalWaterRenderTargetContract.viewport(native, targetPlaneCount: count)
+            XCTAssertLessThanOrEqual(size.x * size.y * count, native.x * native.y)
+            XCTAssertEqual(Double(size.x) / Double(size.y), Double(native.x) / Double(native.y), accuracy: 0.005)
+        }
+        XCTAssertEqual(GModMetalWaterRenderTargetContract.viewport(.zero, targetPlaneCount: 4), .init(1, 1))
+    }
+
     func testWaterAdapterKeepsUV88AsDuDvDistortion() throws {
         let files: [String: Data] = [
             "materials/water/dudv_contract.vmt": Data(
@@ -391,18 +487,20 @@ final class GModMetalWaterSourceContractTests: XCTestCase {
     }
 
     private func range(
-        material: GModMetalWorldWaterMaterial
+        material: GModMetalWorldWaterMaterial, height: Float = 128,
+        firstIndex: Int = 0, layer: GModMetalWorldRenderLayer = .world
     ) -> GModMetalWorldMaterialRange {
         GModMetalWorldMaterialRange(
             materialName: "water/source_contract",
-            firstIndex: 0,
+            firstIndex: firstIndex,
             indexCount: 3,
             bitmap: nil,
             waterSurface: GModMetalWorldWaterSurface(
-                surfaceZ: 128,
+                surfaceZ: height,
                 minimumZ: -512
             ),
-            waterMaterial: material
+            waterMaterial: material,
+            renderLayer: layer
         )
     }
 

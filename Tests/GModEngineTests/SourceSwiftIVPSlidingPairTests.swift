@@ -114,13 +114,54 @@ final class SourceSwiftIVPSlidingPairTests: XCTestCase {
             transform:.init(origin:.zero),contents:.solid)
         // Native systems 60–62. After the top impact the lower pair changes
         // from a corner on a face to crossing edges before it reaches contact.
-        try check(objects.map(Action.createBody),counts:[2,5,6,6,6,6,6,6,8,8],scene:floor) { tick, _, frame in
+        let counts = (1...120).map { tick -> Int in
+            switch tick {
+            case 1: return 2
+            case 2: return 5
+            case 3...8: return 6
+            case 9...20: return 8
+            case 21...30: return 9
+            default: return 10
+            }
+        }
+        try check(objects.map(Action.createBody),counts:counts,scene:floor) { tick, _, frame in
+            for body in frame.bodies {
+                XCTAssertEqual(body.isSleeping,tick >= 57,"tick \(tick)")
+            }
             let bottom = try XCTUnwrap(frame.bodies.first { $0.bodyID == objects[0].bodyID })
             if tick == 9 {
                 XCTAssertEqual(bottom.transform.origin.z,8.32411575,accuracy:0.0001)
             }
             if tick == 10 {
                 XCTAssertLessThan((bottom.angularVelocity-V(-2.921501,-2.692225,6.291589)).length,0.01)
+            }
+            if tick == 13 {
+                let middle = try XCTUnwrap(frame.bodies.first { $0.bodyID == objects[1].bodyID })
+                XCTAssertLessThan((middle.linearVelocity-V(2.98214,2.84248,3.6114)).length,0.01)
+            }
+            if tick == 21 {
+                // IVP systems.cpp at 315 ms. The bottom contact transfers
+                // both translation and spin through the other two bodies.
+                let velocities = [V(0.307789,0.173530,0.180764), V(2.494257,2.014208,0.057420),
+                                  V(2.548561,2.712432,0.681094)]
+                let spins = [V(0.212531,0.083704,-4.850191), V(-1.642438,-0.665886,-5.746716),
+                             V(-1.900265,-0.674649,-8.345907)]
+                for i in objects.indices {
+                    let body = try XCTUnwrap(frame.bodies.first { $0.bodyID == objects[i].bodyID })
+                    XCTAssertLessThan((body.linearVelocity-velocities[i]).length,0.01)
+                    XCTAssertLessThan((body.angularVelocity-spins[i]).length,0.05)
+                }
+            }
+            if tick == 31 {
+                XCTAssertLessThan((bottom.linearVelocity-V(0.415661,-1.197567,-1.429581)).length,0.03)
+            }
+            if tick == 37 {
+                let middle = try XCTUnwrap(frame.bodies.first { $0.bodyID == objects[1].bodyID })
+                XCTAssertLessThan((middle.angularVelocity-V(0.971110,0.885197,0.413112)).length,0.05)
+            }
+            if tick == 57 || tick == 120 {
+                let top = try XCTUnwrap(frame.bodies.first { $0.bodyID == objects[2].bodyID })
+                XCTAssertLessThan((top.transform.origin-V(0.578123,0.296783,41.233082)).length,0.002)
             }
         }
     }

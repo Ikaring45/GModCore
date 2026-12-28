@@ -361,6 +361,23 @@ public struct GModMetalWorldBitmapRetentionBudget: Sendable, Equatable {
     public let maximumByteCount: Int
     public private(set) var retainedByteCount = 0
     private var retainedIdentifiers = Set<String>()
+    private var studioCubes: [String:SourceStudioCube] = [:]
+
+    /// Charge all six faces and every mip once per selected authored VTF frame.
+    mutating func studioCube(for material: SourceStudioMaterialBindings,
+                             resolver: GMLuaSourceMaterialResolver) -> SourceStudioCube? {
+        guard let authored = material.authoredEnvironment,
+              let path = try? resolver.authoredProbePath(authored) else { return nil }
+        let frame = material.textureFrame("$envmapframe")
+        let key = "\(frame):\(path)"
+        if let retained = studioCubes[key] { return retained }
+        guard retainedByteCount < maximumByteCount,
+              let cube = try? resolver.worldProbe(path: path, frame: frame),
+              cube.byteCount <= maximumByteCount - retainedByteCount else { return nil }
+        retainedByteCount += cube.byteCount
+        studioCubes[key] = cube
+        return cube
+    }
 
     public init(maximumByteCount: Int) {
         self.maximumByteCount = Swift.max(0, maximumByteCount)
@@ -897,10 +914,7 @@ enum GModMetalWaterSamplingContract {
     }
 }
 
-/// A single Source water plane can share one reflected view for every material
-/// range on that plane. Multiple visible heights require separate reflected
-/// views and therefore stay on the diagnosed fallback path instead of sampling
-/// a render target produced for the wrong plane.
+/// The alpha of a refracted view describes water depth for one surface height.
 struct GModMetalWaterRefractionFog: Sendable, Equatable {
     let sourceSurfaceZ: Float
     let fogStart: Float
@@ -933,7 +947,7 @@ struct GModMetalWaterRenderTargetPlan: Sendable, Equatable {
 
     func includes(surface: GModMetalWorldWaterSurface, material: GModMetalWorldWaterMaterial) -> Bool {
         // Standalone cube water never samples this plane's owned targets.
-        material.cubeOnly || surface.surfaceZ.bitPattern == sourceSurfaceZ.bitPattern
+        material.cubeOnly || surface.surfaceZ == sourceSurfaceZ
     }
 
     func targetFlags(for material: GModMetalWorldWaterMaterial) -> UInt32 {
@@ -943,7 +957,55 @@ struct GModMetalWaterRenderTargetPlan: Sendable, Equatable {
     }
 }
 
+/// A height owns only the matching material ranges. Cubemap-only and
+/// unsupported surfaces still composite in order but never read stale targets.
+struct GModMetalWaterBatch: Sendable, Equatable {
+    let plan: GModMetalWaterRenderTargetPlan
+    let rangeIndices: [Int]
+    var usesTargets: Bool { plan.requiresReflection || plan.requiresRefraction }
+}
+
 enum GModMetalWaterRenderTargetContract {
+    /// Water tests world depth without writing it. Along a view ray the
+    /// distance to each horizontal surface is proportional to abs(z - eyeZ).
+    /// Draw far to near, independently of BSP material ordering.
+    static func batches(
+        materialRanges: [GModMetalWorldMaterialRange],
+        cameraZ: Float,
+        includes: (Int) -> Bool = { _ in true }
+    ) -> [GModMetalWaterBatch] {
+        guard cameraZ.isFinite else { return [] }
+        var byHeight: [Float: [Int]] = [:]
+        for (index, range) in materialRanges.enumerated() where range.renderLayer == .world {
+            guard let surface = range.waterSurface, surface.surfaceZ.isFinite,
+                  let material = range.waterMaterial, material.hasSurfacePass,
+                  GModMetalWaterRenderContract.shouldRender(material, surface: surface, cameraZ: cameraZ),
+                  includes(index) else { continue }
+            byHeight[surface.surfaceZ, default: []].append(index)
+        }
+        return byHeight.map { z, indices in
+            let target = plan(materialRanges: indices.map { materialRanges[$0] }, cameraZ: cameraZ)
+            return GModMetalWaterBatch(
+                plan: target ?? .init(sourceSurfaceZ: z, requiresReflection: false, requiresRefraction: false),
+                rangeIndices: indices
+            )
+        }.sorted {
+            let a = abs($0.plan.sourceSurfaceZ - cameraZ)
+            let b = abs($1.plan.sourceSurfaceZ - cameraZ)
+            return a == b ? $0.plan.sourceSurfaceZ < $1.plan.sourceSurfaceZ : a > b
+        }
+    }
+
+    /// Keep one plane at native resolution. For additional heights bound
+    /// aggregate offscreen pixels to one full-size reflection/refraction pair.
+    /// The final composite always uses the drawable viewport.
+    static func viewport(_ drawable: SIMD2<Int>, targetPlaneCount: Int) -> SIMD2<Int> {
+        let scale = sqrt(Double(max(1, targetPlaneCount)))
+        return .init(max(1, Int(Double(drawable.x) / scale)),
+                     max(1, Int(Double(drawable.y) / scale)))
+    }
+
+    /// One pair of targets can only describe one clipped plane.
     static func plan(
         materialRanges: [GModMetalWorldMaterialRange],
         cameraZ: Float
@@ -959,16 +1021,11 @@ enum GModMetalWaterRenderTargetContract {
                     surface: surface,
                     cameraZ: cameraZ
                   ) else { return nil }
-            // Keep every target-dependent surface in the single-plane check,
-            // including a typed unsupported target. Otherwise one supported
-            // plane could suppress the ordinary fallback draw of a second
-            // unsupported plane when the composite pass takes ownership.
             guard material.hasSurfacePass, !material.cubeOnly else { return nil }
             return (surface, material)
         }
         guard let first = visible.first else { return nil }
-        let surfaceBits = Set(visible.map { $0.surface.surfaceZ.bitPattern })
-        guard surfaceBits.count == 1 else { return nil }
+        guard visible.allSatisfy({ $0.surface.surfaceZ == first.surface.surfaceZ }) else { return nil }
         // `CUnderWaterView` creates only an out-of-water refraction view;
         // Source's reflected view belongs to `CAboveWaterView`.
         let requestedReflection = cameraZ >= first.surface.surfaceZ &&
@@ -1909,7 +1966,7 @@ final class GModMetalWorldVisibilityWorkspace {
         return false
     }
 
-    private static func cameraBasis(
+    fileprivate static func cameraBasis(
         forward: SIMD3<Float>,
         up: SIMD3<Float>
     ) -> (forward: SIMD3<Float>, right: SIMD3<Float>, up: SIMD3<Float>)? {
@@ -2266,6 +2323,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
     public let metalNormals: [SIMD3<Float>]
     public let indices: [UInt32]
     public let materialRanges: [GModMetalWorldMaterialRange]
+    private let waterBounds: [Int: WaterBounds]
     public let materialDiagnostics: GModMetalWorldMaterialDiagnostics
     public let lightmapAtlas: GModMetalWorldLightmapAtlas?
     public let lightmapDiagnostics: GModMetalWorldLightmapDiagnostics
@@ -2354,6 +2412,13 @@ public struct GModMetalWorldScene: Sendable, Equatable {
             : sourceDisplacementAlphas
         self.metalPositions = sourcePositions.map(Self.convertSourceVector)
         self.metalNormals = sourceNormals.map(Self.convertSourceVector)
+        // Cache only static water bounds and share them across camera updates.
+        var bounds: [Int: WaterBounds] = [:]
+        for (index, range) in materialRanges.enumerated()
+            where range.renderLayer == .world && range.waterSurface != nil && range.movingModel == nil {
+            bounds[index] = WaterBounds(range, positions: sourcePositions, indices: indices)
+        }
+        self.waterBounds = bounds
         self.indices = indices
         self.materialRanges = materialRanges
         self.materialDiagnostics = Self.makeMaterialDiagnostics(materialRanges)
@@ -2400,6 +2465,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
             sourceDisplacementAlphas: sourceDisplacementAlphas,
             metalPositions: metalPositions,
             metalNormals: metalNormals,
+            waterBounds: waterBounds,
             indices: indices,
             materialRanges: materialRanges,
             lightmapAtlas: lightmapAtlas,
@@ -2441,6 +2507,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         sourceDisplacementAlphas: [Float],
         metalPositions: [SIMD3<Float>],
         metalNormals: [SIMD3<Float>],
+        waterBounds: [Int: WaterBounds],
         indices: [UInt32],
         materialRanges: [GModMetalWorldMaterialRange],
         lightmapAtlas: GModMetalWorldLightmapAtlas?,
@@ -2470,6 +2537,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         self.sourceDisplacementAlphas = sourceDisplacementAlphas
         self.metalPositions = metalPositions
         self.metalNormals = metalNormals
+        self.waterBounds = waterBounds
         self.indices = indices
         self.materialRanges = materialRanges
         self.materialDiagnostics = Self.makeMaterialDiagnostics(materialRanges)
@@ -2562,29 +2630,88 @@ public struct GModMetalWorldScene: Sendable, Equatable {
 
 
 extension GModMetalWorldScene {
-    /// A camera below the plane can also be on dry land. Restrict the
-    /// screen overlay to the actual triangles of the underwater surface.
-    func underwaterOverlay(at eye: SIMD3<Float>) -> GModMetalWaterOverlay? {
-        for range in materialRanges where range.renderLayer == .world {
-            guard let surface = range.waterSurface, let water = range.waterMaterial,
-                  !water.isAboveWater, let overlay = water.underwaterOverlay,
-                  eye.z < surface.surfaceZ, eye.z >= surface.minimumZ,
-                  range.firstIndex >= 0, range.indexCount >= 3,
-                  range.firstIndex <= indices.count - range.indexCount else { continue }
-            func side(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Float {
-                (b.x - a.x) * (eye.y - a.y) - (b.y - a.y) * (eye.x - a.x)
+    private struct WaterBounds: Equatable, Sendable {
+        let low: SourceVector3
+        let high: SourceVector3
+
+        init?(_ range: GModMetalWorldMaterialRange, positions: [SIMD3<Float>], indices: [UInt32]) {
+            guard range.firstIndex >= 0, range.indexCount >= 3,
+                  range.firstIndex <= indices.count - range.indexCount else { return nil }
+            var low = SourceVector3(.infinity, .infinity, .infinity)
+            var high = -low
+            for offset in range.firstIndex..<(range.firstIndex + range.indexCount) {
+                let vertex = Int(indices[offset])
+                guard positions.indices.contains(vertex) else { return nil }
+                let p = positions[vertex]
+                for axis in 0..<3 {
+                    guard p[axis].isFinite else { return nil }
+                    low[axis] = min(low[axis], p[axis])
+                    high[axis] = max(high[axis], p[axis])
+                }
             }
-            let end = range.firstIndex + range.indexCount
-            for i in stride(from: range.firstIndex, to: end - 2, by: 3) {
-                let a = Int(indices[i]), b = Int(indices[i + 1]), c = Int(indices[i + 2])
-                guard a < sourcePositions.count, b < sourcePositions.count, c < sourcePositions.count else { continue }
-                let u = side(sourcePositions[a], sourcePositions[b])
-                let v = side(sourcePositions[b], sourcePositions[c])
-                let w = side(sourcePositions[c], sourcePositions[a])
-                guard abs(u + v + w) > 1e-6 else { continue }
-                if (min(u,v,w) >= 0 || max(u,v,w) <= 0) { return overlay }
+            self.low = low
+            self.high = high
+        }
+    }
+
+    func visibleWaterBatches(aspect: Float) -> [GModMetalWaterBatch] {
+        func vector(_ p: SIMD3<Float>) -> SourceVector3 { .init(p.x, p.y, p.z) }
+        let basis = GModMetalWorldVisibilityWorkspace.cameraBasis(forward: cameraForward, up: cameraUp)
+        let frustum = basis.flatMap {
+            SourceNativeFrustum(eye: vector(cameraEye), forward: vector($0.forward), right: vector($0.right),
+                                up: vector($0.up), verticalRadians: verticalFieldOfViewRadians,
+                                aspect: aspect, near: 1, far: 65_536)
+        }
+        return GModMetalWaterRenderTargetContract.batches(materialRanges: materialRanges, cameraZ: cameraEye.z) {
+            guard let bounds = waterBounds[$0], let frustum else { return true }
+            if frustum.intersects(minimum: bounds.low, maximum: bounds.high) { return true }
+            // A submerged eye still needs the main clip when looking down.
+            return cameraIsInWater != false && waterContains(cameraEye, range: materialRanges[$0])
+        }
+    }
+
+    /// A higher pool in another part of the map must not clip the main
+    /// scene or apply its overlay to the camera. Test the projected BSP faces.
+    private func waterContains(_ eye: SIMD3<Float>, range: GModMetalWorldMaterialRange) -> Bool {
+        guard let surface = range.waterSurface,
+              eye.z < surface.surfaceZ, eye.z >= surface.minimumZ,
+              range.firstIndex >= 0, range.indexCount >= 3,
+              range.firstIndex <= indices.count - range.indexCount else { return false }
+        func side(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Float {
+            (b.x - a.x) * (eye.y - a.y) - (b.y - a.y) * (eye.x - a.x)
+        }
+        let end = range.firstIndex + range.indexCount
+        for i in stride(from: range.firstIndex, to: end - 2, by: 3) {
+            let a = Int(indices[i]), b = Int(indices[i + 1]), c = Int(indices[i + 2])
+            guard a < sourcePositions.count, b < sourcePositions.count, c < sourcePositions.count else { continue }
+            let u = side(sourcePositions[a], sourcePositions[b])
+            let v = side(sourcePositions[b], sourcePositions[c])
+            let w = side(sourcePositions[c], sourcePositions[a])
+            guard abs(u + v + w) > 1e-6 else { continue }
+            if min(u,v,w) >= 0 || max(u,v,w) <= 0 { return true }
+        }
+        return false
+    }
+
+    func submergedWaterPlan(in batches: [GModMetalWaterBatch]) -> GModMetalWaterRenderTargetPlan? {
+        // The batches are far to near. Only the containing surface can own
+        // the underwater clip plane, even with several overhead surfaces.
+        for batch in batches.reversed() where submergedBelow(surfaceZ: batch.plan.sourceSurfaceZ) {
+            if batch.rangeIndices.contains(where: { waterContains(cameraEye, range: materialRanges[$0]) }) {
+                return batch.plan.requiresRefraction ? batch.plan : nil
             }
         }
         return nil
+    }
+
+    func underwaterOverlay(at eye: SIMD3<Float>) -> GModMetalWaterOverlay? {
+        var nearest: (height: Float, overlay: GModMetalWaterOverlay?)?
+        for range in materialRanges where range.renderLayer == .world {
+            guard let surface = range.waterSurface, let water = range.waterMaterial,
+                  !water.isAboveWater, surface.surfaceZ < (nearest?.height ?? .infinity),
+                  waterContains(eye, range: range) else { continue }
+            nearest = (surface.surfaceZ, water.underwaterOverlay)
+        }
+        return nearest?.overlay
     }
 }

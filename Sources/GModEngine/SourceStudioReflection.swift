@@ -118,6 +118,27 @@ public final class SourceStudioReflectionLibrary {
     /// Keep the actual texture decode in the renderer's bounded map cache.
     public func nearestPath(to p: SourceVector3) -> String? { closest(p)?.path }
 
+    /// VBSP Cubemap_FindClosestCubemap. Keep lump order on ties. The
+    /// normalized direction has the same sign as the unscaled dot product.
+    static func faceProbe(_ samples: [Sample], center: SourceVector3, normal: SourceVector3) -> String? {
+        var front: Sample?, nearest: Sample?
+        var frontDistance = Float.infinity, distance = Float.infinity
+        for sample in samples {
+            let delta = sample.point - center
+            let d = delta.lengthSquared
+            if d < distance { nearest = sample; distance = d }
+            if d < frontDistance && delta.dot(normal) >= 0 {
+                front = sample
+                frontDistance = d
+            }
+        }
+        return (front ?? nearest)?.path
+    }
+
+    public func nearestPath(to center: SourceVector3, facing normal: SourceVector3) -> String? {
+        Self.faceProbe(samples,center:center,normal:normal)
+    }
+
     public func nearest(to p: SourceVector3) -> SourceStudioCube? {
         guard let s = closest(p), !unavailable.contains(s.path) else { return nil }
         if let existing = cache[s.path] {

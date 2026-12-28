@@ -104,6 +104,21 @@ final class SourceStudioDynamicsTests: XCTestCase {
         XCTAssertFalse(try load().isHDR)
     }
 
+    func testFaceProbePrefersTheVisibleSideAndPreservesLumpOrder() {
+        typealias Library = SourceStudioReflectionLibrary
+        let samples: [Library.Sample] = [
+            .init(point:.init(-1,0,0),path:"behind"),
+            .init(point:.init(5,0,0),path:"front"),
+            .init(point:.init(3,4,0),path:"tie")
+        ]
+        let axis = SourceVector3(1,0,0)
+        XCTAssertEqual(Library.faceProbe(samples,center:.zero,normal:axis),"front")
+        XCTAssertEqual(Library.faceProbe(samples,center:.zero,normal:axis * -1),"behind")
+        XCTAssertEqual(Library.faceProbe(samples,center:.init(10,0,0),normal:axis),"front")
+        XCTAssertEqual(Library.faceProbe(samples,center:.init(3,4,0),normal:axis),"tie")
+        XCTAssertNil(Library.faceProbe([],center:.zero,normal:axis))
+    }
+
     func testMountedReflectionProbes() throws {
         for map in [GModBundledMap.flatgrass,.construct] {
             let bsp = try SourceBSP(data:GModGameAssets.data(for:map,kind:.bsp))

@@ -1075,7 +1075,8 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
     public static func build(
         from bsp: SourceBSP,
         allocationPolicy: GModMapAllocationPolicy = .iPadValidated,
-        studioRepository: GModStudioModelRepository? = nil
+        studioRepository: GModStudioModelRepository? = nil,
+        materialResolver: GMLuaSourceMaterialResolver? = nil
     ) throws -> Self {
         guard let world = bsp.models.first else {
             throw GModWorldRenderMeshError.missingWorldModel
@@ -1132,6 +1133,18 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             guard let pak = try? SourceBSPPakFileSystem(bsp:bsp) else { return nil }
             return SourceStudioReflectionLibrary(map:bsp,pak:pak)
         }()
+        // Only split a draw when its material actually asks for env_cubemap.
+        // Resolve Patch includes once per VMT, without decoding any VTF here.
+        var usesLocalProbe = [String:Bool]()
+        func needsProbe(_ name: String, water: Bool) -> Bool {
+            guard let materialResolver, !name.isEmpty else { return false }
+            if let cached = usesLocalProbe[name] { return cached }
+            let document = try? materialResolver.studioMaterialDocument(named:name)
+            let env = try? document?.string(named:"$envmap")
+            let result = env?.lowercased() == "env_cubemap" || (water && env == nil)
+            usesLocalProbe[name] = result
+            return result
+        }
         var batchCenters: [GModWorldMaterialBucketKey:(sum:SourceVector3,count:Int)] = [:]
         var materialIndices: [GModWorldMaterialBucketKey: [UInt32]] = [:]
         var materialVisibilitySpans:
@@ -1285,6 +1298,15 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             } else {
                 bucketMaterial = resolverMaterialKey
             }
+            // Compiled brushes are already in BSP coordinates. Use the
+            // undeformed face winding, before transforming the 3D sky.
+            var faceProbe: String?
+            if fallbackMaterialName == nil, !basePoints.isEmpty,
+               needsProbe(resolverMaterialKey,water:matchedWaterSurface != nil), let library = probes {
+                var center = SourceVector3.zero
+                for p in basePoints { center = center + SourceVector3(p.x,p.y,p.z) }
+                faceProbe = library.nearestPath(to:center * (1 / Float(basePoints.count)),facing:normal)
+            }
             let materialKey = GModWorldMaterialBucketKey(
                 material: bucketMaterial,
                 renderLayer: renderLayer,
@@ -1293,15 +1315,15 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                 // Keep func_brush independently addressable if the console
                 // assigns it an angular mover later in this session.
                 movingModel: inline[faceIndex].flatMap { $0.kind != .vehicleClip ? $0.modelIndex : nil },
-                probePatch: fallbackMaterialName != nil ? sourceMaterialName?.lowercased() : nil
+                probePatch: fallbackMaterialName != nil ? sourceMaterialName?.lowercased() : nil,
+                localProbePath: faceProbe
             )
             if let matchedWaterSurface {
                 waterSurfaces[materialKey] = matchedWaterSurface
             }
-            // An unpatched env_cubemap has no compiled face-to-probe binding.
-            // Select once per batch in BSP space, before any sky transform.
-            // Keep patched faces independent even when their base VMT is shared.
-            if fallbackMaterialName == nil && !resolverMaterialKey.isEmpty {
+            // Preserve a fallback for mesh-only callers without a mounted
+            // VMT resolver. A patched face is never rebound to that fallback.
+            if faceProbe == nil && fallbackMaterialName == nil && !resolverMaterialKey.isEmpty {
                 var center = batchCenters[materialKey] ?? (.zero,0)
                 for p in basePoints {
                     center.sum = center.sum + SourceVector3(p.x,p.y,p.z)

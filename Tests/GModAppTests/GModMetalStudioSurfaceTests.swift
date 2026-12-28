@@ -202,6 +202,155 @@ final class GModMetalStudioSurfaceTests: XCTestCase {
         XCTAssertEqual(same.detail1, .init(0,2,0.5,0))
     }
 
+    func testLiteralStudioCubeIsFrameSpecificSharedAndBudgeted() throws {
+        // VTF 7.2 stores seven faces per frame, including the legacy spheremap.
+        var cube = texture(0)
+        cube[21] = 0x40
+        cube[24] = 2
+        for i in 1..<14 { cube.append(contentsOf: [UInt8(i),127,255,255]) }
+        let data: [String:Data] = [
+            "materials/shared/hall.vtf": cube,
+            "materials/models/base.vtf": texture(15),
+            "materials/models/steel.vmt": Data("""
+                VertexLitGeneric {
+                    "$basetexture" "models/base" "$envmap" "Shared/Hall" "$envmapframe" "1"
+                    "$envmaptint" "[0.3 0.2 0.1]"
+                }
+                """.utf8),
+            "materials/models/window.vmt": Data("""
+                VertexLitGeneric { "$basetexture" "models/base" "$envmap" "shared/hall" "$envmapframe" "1" }
+                """.utf8),
+            "materials/models/table.vmt": Data("""
+                VertexLitGeneric { "$basetexture" "models/base" "$envmap" "shared/hall" }
+                """.utf8),
+            "materials/models/absent.vmt": Data("""
+                VertexLitGeneric { "$basetexture" "models/base" "$envmap" "shared/missing" }
+                """.utf8)
+        ]
+        let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount: 28)
+        func read(_ candidate: String) throws -> GModMetalStudioSurface {
+            let input = try resource(reader, candidate:"models/" + candidate, budget:&budget)
+            return try XCTUnwrap(input.drawRanges[0].studioSurface)
+        }
+        let surface = try read("steel")
+        XCTAssertEqual(surface.environmentTint, .init(0.3,0.2,0.1))
+        let probe = try XCTUnwrap(surface.effects.environmentProbe)
+        XCTAssertEqual(probe.faces.map { $0.rgbaBytes[0] }, [7,8,9,10,11,12])
+        XCTAssertTrue(try read("window").effects.environmentProbe === probe)
+        XCTAssertEqual(budget.retainedByteCount,28)
+        XCTAssertEqual(try read("table").environmentTint, .zero)
+        budget = .init(maximumByteCount: 28)
+        XCTAssertEqual(try read("absent").environmentTint, .zero)
+        XCTAssertEqual(try read("table").effects.environmentProbe?.faces[0].rgbaBytes[0], 0)
+    }
+
+    func testEnvironmentOnlyGenericBindsBlackWithoutHidingMissingTextures() throws {
+        let data: [String:Data] = [
+            "materials/models/mirror.vmt": Data(#"VertexLitGeneric { "$envmap" "shared/sphere" }"#.utf8),
+            "materials/models/missing.vmt": Data(#"VertexLitGeneric { "$basetexture" "absent" "$envmap" "shared/sphere" }"#.utf8),
+            "materials/models/empty.vmt": Data(#"VertexLitGeneric { "$model" "1" }"#.utf8)
+        ]
+        let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+        guard case let .resolved(bitmap) = try reader.resolveStudioMaterialCandidate(named:"models/mirror")
+        else { return XCTFail("expected standard black for environment-only material") }
+        XCTAssertEqual(bitmap.premultipliedRGBA8, Data([0,0,0,255]))
+        XCTAssertEqual(bitmap.alphaRepresentation, .straight)
+        XCTAssertEqual(try reader.resolveStudioMaterialCandidate(named:"models/empty"), .materialWithoutBaseTexture)
+        XCTAssertEqual(try reader.resolveStudioMaterialCandidate(named:"models/missing"), .baseTextureMissing)
+    }
+
+    func testNonCubeEnvironmentUsesLegacySphereOnlyWhenResident() throws {
+        let data: [String:Data] = [
+            "materials/shared/sphere.vtf": texture(47),
+            "materials/models/base.vtf": texture(15),
+            "materials/models/cloth.vmt": Data("""
+                VertexLitGeneric {
+                    "$basetexture" "models/base" "$envmap" "shared/sphere"
+                    "$envmapmask" "models/base" "$envmaptint" "[0.3 0.2 0.1]"
+                }
+                """.utf8)
+        ]
+        let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount: 8)
+        let range = try resource(reader,candidate:"models/cloth",budget:&budget).drawRanges[0]
+        let surface = try XCTUnwrap(range.studioSurface)
+        XCTAssertTrue(surface.legacySphere)
+        XCTAssertNil(surface.effects.environmentProbe)
+        let sphere = try XCTUnwrap(surface.maps.first)
+        XCTAssertEqual(sphere.slot, .environmentMask)
+        XCTAssertTrue(sphere.isSRGB)
+        XCTAssertEqual(sphere.bitmap.premultipliedRGBA8[0],47)
+        func params(_ resident: UInt32) -> GModMetalStudioRig.Parameters {
+            .init(range: range, resident: resident, eye: .zero, modulation: .init(repeating:1), alpha:1)
+        }
+        XCTAssertEqual(params(0).environment,.zero)
+        XCTAssertEqual(params(1 << sphere.slot.rawValue).environment,.init(0,0,0,-1))
+    }
+
+    func testUnlitTwoTextureUsesSecondFrameAndIndependentScrollingSampler() throws {
+        var noise = texture(12)
+        noise[24] = 2
+        noise.append(contentsOf: [67,89,255,110])
+        let data: [String: Data] = [
+            "materials/models/screen.vmt": Data("""
+                UnlitTwoTexture {
+                    "$basetexture" "models/base" "$texture2" "models/noise" "$frame2" "1"
+                    "$detail" "models/base" "$detailframe" "0" "$detailscale" "8"
+                    "$bumpmap" "models/base" "$phong" "1" "$selfillum" "1" "$additive" "1"
+                    "Proxies" {
+                        "TextureScroll" { "texturescrollvar" "$basetexturetransform" "texturescrollrate" "0.25" }
+                        "TextureScroll" { "texturescrollvar" "$texture2transform"
+                                          "texturescrollrate" "-0.125" "texturescrollangle" "90" }
+                    }
+                }
+                """.utf8),
+            "materials/models/base.vtf": texture(15),
+            "materials/models/noise.vtf": noise
+        ]
+        let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount: 8)
+        let range = try resource(reader,candidate:"models/screen",budget:&budget).drawRanges[0]
+        let surface = try XCTUnwrap(range.studioSurface)
+        XCTAssertTrue(range.usesUnlitShader)
+        XCTAssertEqual(range.blendMode(for: .opaque), .additive)
+        XCTAssertFalse(surface.effects.phong)
+        XCTAssertNil(surface.effects.emissionTint)
+        XCTAssertEqual(surface.maps.map(\.slot), [.detail])
+        let second = try XCTUnwrap(surface.maps.first)
+        XCTAssertTrue(second.isSRGB)
+        XCTAssertEqual(second.bitmap.premultipliedRGBA8, Data([67,89,255,110]))
+        XCTAssertEqual(budget.retainedByteCount,8)
+        let p = GModMetalStudioRig.Parameters(range: range, resident: 1 << second.slot.rawValue,
+            eye: .zero, modulation: .init(repeating: 1), alpha: 1, time: 2)
+        XCTAssertEqual(p.detailParams, .init(1,0,1,1))
+        XCTAssertEqual(p.surfaceFlags.z, 1)
+        XCTAssertEqual(p.coordinates.base0.z, 0.5)
+        XCTAssertEqual(p.coordinates.detail1, .init(0,1,0.75,1))
+        let pending = GModMetalStudioRig.Parameters(range: range, resident: 0,
+            eye: .zero, modulation: .init(repeating: 1), alpha: 1, time: 2)
+        XCTAssertEqual(pending.detailParams.w, 0)
+    }
+
+    func testUnlitTwoTextureDefaultAndAuthoredMatricesAreIndependentOfBase() throws {
+        func coordinates(_ matrix: String) throws -> GModMetalStudioRig.Coordinates {
+            let shader = SourceStudioMaterialBindings(try .parse(source: """
+                UnlitTwoTexture {
+                    "$basetexturetransform" "center 0 0 scale 3 2 rotate 0 translate 0.1 0.5"
+                    \(matrix)
+                }
+                """))
+            return .init(shader.effects(), time: 0)
+        }
+        let identity = try coordinates("")
+        XCTAssertEqual(identity.base0, .init(3,0,0.1,-1))
+        XCTAssertEqual(identity.detail0, .init(1,0,0,0))
+        XCTAssertEqual(identity.detail1, .init(0,1,0,1))
+        let transformed = try coordinates(#""$texture2transform" "center 0 0 scale 2 5 rotate 0 translate 0.9 0.2""#)
+        XCTAssertEqual(transformed.detail0, .init(2,0,0.9,0))
+        XCTAssertEqual(transformed.detail1, .init(0,5,0.2,1))
+    }
+
     func testMaterialModulationTintAndGenericLightWarp() throws {
         let data: [String: Data] = [
             "materials/models/unit.vmt": Data("""
@@ -258,6 +407,10 @@ final class GModMetalStudioSurfaceTests: XCTestCase {
         XCTAssertEqual(result.vertices[0].textureCoordinate, .init(0.5,0.125))
         let packed = result.vertices.withUnsafeBytes { Array($0.bindMemory(to: Float.self).prefix(12)) }
         XCTAssertEqual(packed, [-2,3,-1,-1, 0,1,0,-1, 0.5,0.125,0,0])
+        // The authored zero on UV-collapsed faces has w=+1 in VVD. It must
+        // not supply a fabricated basis at the mixed triangle's zero corner.
+        let collapsed = try convert(0)
+        XCTAssertEqual(collapsed.vertices[1].metalLocalTangent, .zero)
         XCTAssertThrowsError(try convert(.nan))
     }
 

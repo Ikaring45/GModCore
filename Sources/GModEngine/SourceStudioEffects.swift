@@ -9,11 +9,21 @@ public struct SourceStudioEffects: Sendable, Equatable {
     public let detailTint: SourceVector3
     public let emissionTint, emissionFresnel: SourceVector3?
     public let emissionMask, detail, lightWarp, phongWarp: SourceVTFDecodedImage?
+    public let environmentProbe: SourceStudioCube?
     public let envMapFresnel: Float
     public let phong: Bool
     public let fastPhongNoBump: Bool
     public let detailScale, detailFactor, contrast, saturation: Float
     public let detailMode: Int
+    /// UnlitTwoTexture reuses the generic detail slot, with separate UV and frame semantics.
+    public let twoTexture: Bool
+    public var detailIsSRGB: Bool { twoTexture || detailMode != 0 }
+    fileprivate static func isTwoTexture(_ shader: String) -> Bool {
+        switch shader.lowercased() {
+        case "unlittwotexture", "unlittwotexture_dx9": return true
+        default: return false
+        }
+    }
     public let specularTint: SourceVector3
     public let tintReplacement: Float?
     public let baseTransform, detailTransform: SourceVMTMatrix?
@@ -24,7 +34,8 @@ public struct SourceStudioEffects: Sendable, Equatable {
     public init(shader: String = "VertexLitGeneric", flags: [String:String] = [:],
                 emissionMask: SourceVTFDecodedImage? = nil, detail: SourceVTFDecodedImage? = nil,
                 lightWarp: SourceVTFDecodedImage? = nil, phongWarp: SourceVTFDecodedImage? = nil,
-                document: SourceVMTDocument? = nil, baseFlags: SourceVTFTextureFlags? = nil) {
+                document: SourceVMTDocument? = nil, baseFlags: SourceVTFTextureFlags? = nil,
+                environmentProbe: SourceStudioCube? = nil) {
         func number(_ key: String, _ fallback: Float = 0) -> Float {
             guard let n = flags[key].flatMap({ Float($0) }), n.isFinite else { return fallback }
             return min(65536, max(-65536,n))
@@ -43,7 +54,8 @@ public struct SourceStudioEffects: Sendable, Equatable {
         opacity = min(1,max(0,number("$alpha",1)))
         additive = flag("$additive")
         noShadow = additive || flag("$noshadow") || flag("$nodraw") || opacity <= 0
-        unlit = shader.lowercased() == "unlitgeneric"
+        twoTexture = Self.isTwoTexture(shader)
+        unlit = twoTexture || shader.lowercased() == "unlitgeneric"
         baseAlphaEnvironment = flag("$basealphaenvmapmask")
         invertPhongMask = flag("$invertphongmask")
         emissionFromEnvironmentAlpha = !flag("$phong") && flag("$selfillum_envmapmask_alpha") &&
@@ -67,13 +79,14 @@ public struct SourceStudioEffects: Sendable, Equatable {
         self.phongWarp = phong ? phongWarp : nil
         envMapFresnel = number("$envmapfresnel")
         self.emissionMask = emissionMask
+        self.environmentProbe = environmentProbe
         self.detail = detail
         // VertexLitGeneric's c10 is gamma-decoded. The Skin shader samples
         // detail without a tint (skin_ps20b.fxc lines 174-176).
         let tint = vector("$detailtint",one)
         func linear(_ x: Float) -> Float { x > 1 ? x : pow(max(0,x),2.2) }
         detailTint = phong ? one : .init(linear(tint.x),linear(tint.y),linear(tint.z))
-        detailScale = number("$detailscale",4)
+        detailScale = twoTexture ? 1 : number("$detailscale",4)
         detailFactor = number("$detailblendfactor",1)
         detailMode = Int(number("$detailblendmode"))
         contrast = number("$envmapcontrast")
@@ -84,10 +97,11 @@ public struct SourceStudioEffects: Sendable, Equatable {
         tintReplacement = flag("$blendtintbybasealpha") && emissionTint == nil
             ? number("$blendtintcoloroverbase", number("$tintreplacefactor")) : nil
         baseTransform = try? document?.matrix(named: "$basetexturetransform")
-        detailTransform = try? document?.matrix(named: "$detailtexturetransform")
+        let detailVariable = twoTexture ? "$texture2transform" : "$detailtexturetransform"
+        detailTransform = try? document?.matrix(named: detailVariable)
         let scrolls = document.map { GMLuaSourceTextureScroll.bindings(in: $0) } ?? []
         baseScroll = scrolls.last { $0.targetVariable == "$basetexturetransform" }
-        detailScroll = scrolls.last { $0.targetVariable == "$detailtexturetransform" }
+        detailScroll = scrolls.last { $0.targetVariable == detailVariable }
         let scalar = number("$color",1)
         baseModulation = vector("$color", .init(scalar,scalar,scalar))
         noFog = flag("$nofog")
@@ -101,6 +115,9 @@ public struct SourceStudioEffects: Sendable, Equatable {
 public struct SourceStudioMaterialBindings: Sendable {
     private let document: SourceVMTDocument
     private let flags: [String: String]
+    public let detailFrameVariable: String
+    /// Literal VTF, distinct from the runtime env_cubemap lookup.
+    public let authoredEnvironment: String?
     public let base, bump, exponent, environmentMask, emissionMask, detail, lightWarp, phongWarp: String?
     public let fresnel, tint, environmentTint: SourceVector3
     public let halfLambert, translucent, baseAlphaPhong, normalAlphaEnvironment, rimMask: Bool
@@ -131,7 +148,14 @@ public struct SourceStudioMaterialBindings: Sendable {
                   x.isFinite, y.isFinite, z.isFinite else { return fallback }
             return SourceVector3(x,y,z) / (token.hasPrefix("{") ? 255 : 1)
         }
-        let unlit = document.shader.lowercased() == "unlitgeneric"
+        let twoTexture = SourceStudioEffects.isTwoTexture(document.shader)
+        let unlit = twoTexture || document.shader.lowercased() == "unlitgeneric"
+        if twoTexture {
+            // This shader has only two sRGB samplers. Generic overrides in a
+            // patched VMT must not bind bump, illumination or reflection maps.
+            for key in ["$bumpmap","$envmap","$basealphaenvmapmask","$selfillum_envmapmask_alpha",
+                        "$blendtintbybasealpha","$alphatest"] { vars[key] = nil }
+        }
         let hasNormal = map("$bumpmap") != nil
         lightWarp = unlit ? nil : map("$lightwarptexture")
         // WantsSkinShader, vertexlitgeneric_dx9_helper.cpp. The $phong
@@ -144,7 +168,8 @@ public struct SourceStudioMaterialBindings: Sendable {
         bump = baseAlphaPhong ? nil : map("$bumpmap")
         exponent = skin ? map("$phongexponenttexture") : nil
         phongWarp = skin ? map("$phongwarptexture") : nil
-        detail = map("$detail")
+        detail = map(twoTexture ? "$texture2" : "$detail")
+        detailFrameVariable = twoTexture ? "$frame2" : "$detailframe"
         let normalMask = hasNormal && !baseAlphaPhong && flag("$normalmapalphaenvmapmask")
         normalAlphaEnvironment = normalMask
         // Skin samples either base or normal alpha. On the generic bump path
@@ -163,8 +188,9 @@ public struct SourceStudioMaterialBindings: Sendable {
         if !skin && (hasNormal || lightWarp != nil) { vars["$selfillummask"] = nil }
         emissionMask = flag("$selfillum") ? map("$selfillummask") : nil
         let white = SourceVector3(1,1,1)
-        environmentTint = !conflict && vars["$envmap"]?.lowercased() == "env_cubemap"
-            ? vector("$envmaptint", white) : .zero
+        let environment = conflict ? nil : map("$envmap")?.lowercased()
+        environmentTint = environment != nil && environment != "0" ? vector("$envmaptint", white) : .zero
+        authoredEnvironment = environmentTint != .zero && environment != "env_cubemap" ? environment : nil
         environmentMask = environmentTint != .zero || flag("$selfillum_envmapmask_alpha")
             ? map("$envmapmask") : nil
         tint = vector("$color2", white)
@@ -185,8 +211,10 @@ public struct SourceStudioMaterialBindings: Sendable {
                         detail: SourceVTFDecodedImage? = nil,
                         lightWarp: SourceVTFDecodedImage? = nil,
                         phongWarp: SourceVTFDecodedImage? = nil,
-                        baseFlags: SourceVTFTextureFlags? = nil) -> SourceStudioEffects {
+                        baseFlags: SourceVTFTextureFlags? = nil,
+                        environmentProbe: SourceStudioCube? = nil) -> SourceStudioEffects {
         .init(shader: document.shader, flags: flags, emissionMask: emissionMask, detail: detail,
-              lightWarp: lightWarp, phongWarp: phongWarp, document: document, baseFlags:baseFlags)
+              lightWarp: lightWarp, phongWarp: phongWarp, document: document, baseFlags:baseFlags,
+              environmentProbe: environmentProbe)
     }
 }

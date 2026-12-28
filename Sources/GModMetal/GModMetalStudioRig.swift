@@ -14,10 +14,9 @@ enum GModMetalStudioRig {
             normal = .init(v.normal.x,v.normal.y,v.normal.z,0)
             if let t = v.tangent {
                 tangent = .init(t.x,t.y,t.z,t.w)
-            } else if abs(v.normal.z) < 0.99 {
-                tangent = .init(-v.normal.y,v.normal.x,0,1)
             } else {
-                tangent = .init(v.normal.z,0,-v.normal.x,1)
+                // A degenerate UV triangle carries no tangent-space direction.
+                tangent = .zero
             }
             var w = SIMD4<Float>.zero
             var bones = SIMD4<UInt32>(repeating: UInt32(v.boneInfluences[0].boneIndex))

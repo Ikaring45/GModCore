@@ -61,9 +61,13 @@ def condition_summary(folder, entries):
     """Report per-scene maxima, counting a contact discrepancy once per step."""
     conditions = {}
     for entry in entries:
-        if entry["file"] in ("mechanisms-swift.csv", "coupled-swift.csv"):
-            key = (entry["file"], entry["id"] // 10)
-            conditions.setdefault(key, []).append(entry)
+        if entry["file"] in ("mechanisms-swift.csv", "coupled-swift.csv", "systems-swift.csv"):
+            scene = entry["id"] // 10
+        elif entry["file"] == "world-swift.csv":
+            scene = entry["id"]
+        else:
+            continue
+        conditions.setdefault((entry["file"],scene), []).append(entry)
     with (folder / "conditions.csv").open("w", newline="", encoding="utf-8-sig") as out:
         writer = csv.writer(out)
         writer.writerow(["file", "scene", "group", "name", "bodies", "steps", "samples",
@@ -75,14 +79,15 @@ def condition_summary(folder, entries):
             def maximum(prefix):
                 return max(math.dist([r[prefix+k][0] for k in "xyz"],
                                      [r[prefix+k][1] for k in "xyz"]) for r in rows)
-            contacts = sum(r["contacts"][0] != r["contacts"][1] for r in first["rows"])
+            contacts = sum(any(r["contacts"][0] != r["contacts"][1] for r in step)
+                           for step in zip(*(item["rows"] for item in bodies)))
             sleeps = sum(r["sleep"][0] != r["sleep"][1] for r in rows)
             writer.writerow([name, scene, first["group"], first["name"].split(" ・ ")[0],
                              len(bodies), len(first["rows"]), len(rows),
                              *[f"{maximum(k):.9g}" for k in "pvw"],
                              f"{max(r['rotation'][1] for r in rows):.9g}", contacts, sleeps])
 
-def render(folder, baseline=None, impacts=None, sounds=None, sliding=None):
+def render(folder, baseline=None, impacts=None, sounds=None, sliding=None, focus_stack=False):
     sets = []
     for label,groupIDs in [("同時多点接触",range(7)),("球関節とヒンジ",range(7,18))]:
         sets += group(folder,"coupled","coupled-swift",label,
@@ -139,7 +144,8 @@ def render(folder, baseline=None, impacts=None, sounds=None, sliding=None):
             data = base64.b64encode((sounds/filename).read_bytes()).decode("ascii")
             preview += f'<label>{label}<audio controls preload="none" src="data:audio/wav;base64,{data}"></audio></label>'
         preview += "</details>"
-    output.write_text(PAGE.replace("__SAMPLES__",payload).replace("__AUDIO__",preview),encoding="utf-8")
+    page = PAGE.replace("__SAMPLES__",payload).replace("__AUDIO__",preview)
+    output.write_text(page.replace("__FOCUS_STACK__",json.dumps(focus_stack)),encoding="utf-8")
     print(output, len(sets), "traces,", sum(len(s["rows"]) for s in sets), "samples")
 
 PAGE = r"""<!doctype html>
@@ -187,18 +193,22 @@ __AUDIO__
 "use strict";
 const traces=__SAMPLES__;
 const el=id=>document.getElementById(id), g=el("group"), c=el("case"), m=el("metric"), slider=el("slider"), chart=el("chart");
-const metrics={pz:"高さ Z（インチ）",px:"位置 X（インチ）",py:"位置 Y（インチ）",vx:"速度 X（in/s）",vy:"速度 Y（in/s）",vz:"速度 Z（in/s）",wx:"角速度 X（度/s）",wy:"角速度 Y（度/s）",wz:"角速度 Z（度/s）",rotation:"姿勢差（度）",sleep:"静止フラグ",contacts:"接触点数",broken:"累計破断数",Fz:"車輪合計荷重（N）",rpm:"回転数（rpm）",gear:"ギア"};
+const metrics={velocityError:"速度差の大きさ（in/s）",spinError:"角速度差の大きさ（度/s）",pz:"高さ Z（インチ）",px:"位置 X（インチ）",py:"位置 Y（インチ）",vx:"速度 X（in/s）",vy:"速度 Y（in/s）",vz:"速度 Z（in/s）",wx:"角速度 X（度/s）",wy:"角速度 Y（度/s）",wz:"角速度 Z（度/s）",rotation:"姿勢差（度）",sleep:"静止フラグ",contacts:"接触点数",broken:"累計破断数",Fz:"車輪合計荷重（N）",rpm:"回転数（rpm）",gear:"ギア"};
 const groups=[...new Set(traces.map(t=>t.group))];
 const fmt=x=>Number(x.toPrecision(7)).toString();
 const colors=["#1152bc","#cf580f","#694293"];
 let series;
 function fill(s,items){s.replaceChildren();for(const [k,v] of items)s.add(new Option(v,k))}
-function difference(row,field){return Math.hypot(...["x","y","z"].map(k=>row[field+k][1]-row[field+k][0]))}
+function difference(row,field,idx=1){return Math.hypot(...["x","y","z"].map(k=>row[field+k][idx]-row[field+k][0]))}
 function refresh(){
  const trace=traces[Number(c.value)];series=trace.rows;
+ for(const row of series){
+  if(row.vx && row.vy && row.vz)row.velocityError=row.vx.map((_,i)=>difference(row,"v",i));
+  if(row.wx && row.wy && row.wz)row.spinError=row.wx.map((_,i)=>difference(row,"w",i));
+ }
  el("overlay").hidden=series[0].pz.length<3;
  el("range").hidden=trace.group!=="同時多点接触";
- el("paths").hidden=!(trace.file==="coupled-swift.csv" || trace.file==="mechanisms-swift.csv");
+ el("paths").hidden=!(trace.file==="coupled-swift.csv" || trace.file==="mechanisms-swift.csv" || trace.file==="systems-swift.csv");
  const options=Object.entries(metrics).filter(([k])=>k in series[0]);
  const prior=m.value;fill(m,options);if(prior in series[0])m.value=prior;
  const pos=series.map(r=>difference(r,"p")), speed=series.map(r=>difference(r,"v"));
@@ -226,11 +236,11 @@ function refresh(){
 }
 function category(){
  const list=traces.map((t,i)=>[i,t.name,t.group]).filter(t=>t[2]===g.value);fill(c,list);
- if(g.value==="連成・拘束")c.value=list[2][0];
+ if(g.value==="連成・拘束")c.value=list.find(([i])=>traces[i].id===62)[0];
  if(g.value==="床・水中" && sliding)c.value=list.find(([i])=>traces[i].id===15)[0];
  if(g.value==="同時多点接触")c.value=list.find(([i])=>traces[i].id===43)[0];
  refresh();
- m.value=({"同時多点接触":"contacts","床・水中":sliding?"contacts":"pz","スライダー":"px","AdvBallsocket":"wz"})[g.value] || "pz";
+ m.value=({"連成・拘束":focusStack?"contacts":"pz","同時多点接触":"contacts","床・水中":sliding?"contacts":"pz","スライダー":"px","AdvBallsocket":"wz"})[g.value] || "pz";
  draw()
 }
 function plotCenters(idx,limit,overlay){
@@ -238,7 +248,7 @@ function plotCenters(idx,limit,overlay){
  if(area.hidden || !area.open)return;
  const trace=traces[Number(c.value)],scene=Math.floor(trace.id/10);
  const bodies=traces.filter(t=>t.file===trace.file && Math.floor(t.id/10)===scene);
- const xy=trace.file==="coupled-swift.csv"?scene!==6:scene>=6&&scene<19;
+ const xy=trace.file==="coupled-swift.csv"?scene!==6:trace.file==="mechanisms-swift.csv"&&scene>=6&&scene<19;
  const yKey=xy?"py":"pz", canvas=el("map"),ctx=canvas.getContext("2d");
  const w=canvas.clientWidth,h=canvas.clientHeight,r=window.devicePixelRatio||1;
  canvas.width=w*r;canvas.height=h*r;ctx.scale(r,r);
@@ -307,8 +317,11 @@ fill(g,groups.map(x=>[x,x]));g.onchange=category;c.onchange=refresh;el("compare"
 el("early").onchange=draw;
 chart.onpointerdown=e=>{slider.value=Math.round(1+(Number(slider.max)-1)*(e.offsetX-70)/(chart.clientWidth-85));draw()};
 const sliding=traces.some(t=>t.file==="world-swift.csv" && t.rows[0].contacts?.length===3);
-if(sliding)g.value="床・水中";
+const focusStack=__FOCUS_STACK__;
+if(focusStack)g.value="連成・拘束";
+else if(sliding)g.value="床・水中";
 window.addEventListener("resize",draw);category();
+if(focusStack){slider.value=21;draw()}
 </script></body></html>"""
 
 if __name__ == "__main__":
@@ -318,5 +331,6 @@ if __name__ == "__main__":
     parser.add_argument("--baseline-impacts",type=Path,help="Earlier Swift CSV for simultaneous contacts")
     parser.add_argument("--sounds",type=Path,help="Directory written by the IVP_SOUND_DIR sound test")
     parser.add_argument("--baseline-sliding",type=Path,help="Previous Swift world and systems CSV directory")
+    parser.add_argument("--focus-stack",action="store_true",help="Open the three-body stack contact trace first")
     args = parser.parse_args()
-    render(args.folder,args.baseline_edges,args.baseline_impacts,args.sounds,args.baseline_sliding)
+    render(args.folder,args.baseline_edges,args.baseline_impacts,args.sounds,args.baseline_sliding,args.focus_stack)

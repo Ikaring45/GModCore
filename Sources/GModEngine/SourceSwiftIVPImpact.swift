@@ -422,9 +422,17 @@ extension SourceSwiftDynamics {
 
         func pretension(_ previous: V, _ a: ImpactCore, _ b: ImpactCore,
                         _ elapsed: Float, limit: Float) -> V {
+            limitedSpring(previous,a,b,elapsed,limit:limit).value
+        }
+
+        // IVP_Contact_Point::calc_pretension. Preserve the clip decision
+        // alongside the tangent for the next friction feature check.
+        func limitedSpring(_ previous: V, _ a: ImpactCore, _ b: ImpactCore,
+                           _ elapsed: Float, limit: Float) -> (value:V, clipped:Bool) {
             let offset = previous + velocity(a,b) * elapsed
             let tangent = offset - n * n.dot(offset)
-            return tangent.lengthSquared > limit*limit + 1e-6 ? unitVector(tangent) * limit : tangent
+            let clipped = tangent.lengthSquared > limit*limit + 1e-6
+            return (clipped ? unitVector(tangent) * limit : tangent, clipped)
         }
 
         // Accumulate a two-axis impulse. Solve the coupled tangent matrix

@@ -8,6 +8,88 @@ extension SourceSwiftDynamics {
         let anchor: PairAnchor
         let elapsed: Float?
         let point: FacePoint
+        var hull: PairHull?
+    }
+
+    // IVP_Mindist_Manager::insert_hull_mindist splits the distance left
+    // before the next exact check between the two moving cores. A contact
+    // can remain in the friction system throughout this interval.
+    struct PairHull: Equatable {
+        let axis: V
+        var projected: Float
+        var gap: Float
+        var turn: Float = 0
+        var first: Float
+        var second: Float
+    }
+
+    private enum PairCheck {
+        case exact
+        case deferred(PairHull)
+        case queued(Float,PairFeature)
+    }
+
+    private static func checkHull(_ previous: PairHull?, _ a: Ledge, _ b: Ledge,
+                                  _ fa: Trajectory, _ fb: Trajectory) -> PairCheck {
+        // IVP_Calc_Next_PSI_Solver::calc_psi_rotation_axis. Use the vector
+        // part of the quaternion here: acos(w) loses slow rotations.
+        func rotation(_ path: Trajectory) -> Float {
+            let q = path.pose.inverse * path.endPose
+            let square = q.x*q.x + q.y*q.y + q.z*q.z
+            guard square > 1e-10 else { return 0 }
+            let angle = square.squareRoot()
+            let cubic = angle*square
+            return 2*(angle + cubic/6 + 0.40414*cubic*square)
+        }
+        let va = fa.delta.length, vb = fb.delta.length
+        let sa = va + rotation(fa)*a.deviation, sb = vb + rotation(fb)*b.deviation
+        let travel = sa+sb
+        guard travel.isFinite, travel > 0 else { return .exact }
+        // IVP_Hull_Manager::increase_hull_by_x advances each surface a
+        // little faster than the centre to avoid lost low bits.
+        let xa = sa*1.00001, xb = sb*1.00001
+        let delta = fb.center-fa.center
+        var hull = previous
+        if var h = hull, h.first < xa || h.second < xb {
+            // mindist_hull_limit_exceeded_event projects the actual centre
+            // movement and bounds the angular sweep. Reuse the plane only
+            // if the remaining distance covers another six PSI steps.
+            let distance = delta.dot(h.axis)
+            let gap = h.gap-h.turn + (distance-h.projected)
+            let estimate = gap + min(h.first-xa,h.second-xb)
+            if estimate > 6*travel {
+                h.projected = distance
+                h.gap = gap
+                h.first = estimate*sa/travel
+                h.second = estimate*sb/travel
+                h.turn = 0
+                hull = h
+            } else {
+                hull = nil
+            }
+        }
+        if hull == nil {
+            let p = feature(a,b,fa,fb,time:0,reach:.infinity)
+            if p.gap > tolerance+travel*2.1 {
+                let k = (p.gap-tolerance)/(1.1*travel)
+                hull = PairHull(axis:p.n,projected:delta.dot(p.n),gap:p.gap,
+                                first:k*(sa+0.1*sb),second:k*(sb+0.1*sa))
+            } else if previous != nil && p.gap < tolerance {
+                // IVP_EH_SMALL_DELAY for an exact pair already inside the
+                // security distance when its hull expires at a PSI boundary.
+                let d = p.gap-tolerance*0.1
+                let time: Float = d > 0 ? 0.1*d/travel + 1e-7 : 1e-5
+                if time < 1 {
+                    let next = feature(a,b,fa,fb,time:time,reach:.infinity)
+                    if next.gap < p.gap { return .queued(time,next) }
+                }
+            }
+        }
+        guard var h = hull else { return .exact }
+        h.first -= xa
+        h.second -= xb
+        h.turn += xa+xb-va-vb
+        return .deferred(h)
     }
 
     struct FacePoint: Equatable {
@@ -359,7 +441,7 @@ extension SourceSwiftDynamics {
             let n = bodies[other].frame.rotate(f.normal)
             if let edge = f.edge {
                 return edge.contact(positions[i],positions[j],bodies[i].frame,bodies[j].frame,axis:n,
-                                    recheck:recheck && elapsed == nil)
+                                    recheck:recheck && f.needsRecheck && elapsed == nil)
             }
             if let v = f.oppositeVertex {
                 let separation = r-bodies[other].frame.rotate(v)
@@ -381,7 +463,8 @@ extension SourceSwiftDynamics {
         // basis. Update it whenever impact propagation reaches the contact,
         // including multiple updates within the same PSI.
         mutating func updateSpring(_ r: Impact, _ cores: [ImpactCore], duration: Float,
-                                   limit: Float = .infinity, adjustment: V = .zero) -> V {
+                                   limit: Float = .infinity, adjustment: V = .zero,
+                                   velocityA: ImpactCore? = nil, velocityB: ImpactCore? = nil) -> V {
             var offset = spring
             var x: V?, y: V?, face: Q?
             if let anchor = pair {
@@ -403,7 +486,11 @@ extension SourceSwiftDynamics {
                     offset = q.rotate(offset)
                 }
             }
-            let value = r.pretension(offset+adjustment,cores[i],cores[j],duration,limit:limit)
+            let (value,clipped) = r.limitedSpring(offset+adjustment,velocityA ?? cores[i],velocityB ?? cores[j],
+                                                  duration,limit:limit)
+            // A contact carrying shear may move past a segment end.
+            // Only a completed friction solve changes CPBS_NEEDS_RECHECK.
+            if limit.isFinite { pair?.needsRecheck = clipped }
             if let x, let y {
                 pair?.spring = V(value.dot(x),value.dot(y),0)
             } else if let face {
@@ -514,7 +601,12 @@ extension SourceSwiftDynamics {
                     info[k] = (r,point.distance)
                     let elapsed = (f.elapsed ?? dt)-remaining
                     if elapsed > 0 {
-                        _ = contacts[k].updateSpring(r,cores,duration:elapsed)
+                        // IVP_Contact_Point::recalc_friction_s_vals uses each core's
+                        // PSI matrix both for the arm above and for surface velocity.
+                        // The friction basis itself follows the live collision geometry.
+                        _ = contacts[k].updateSpring(r,cores,duration:elapsed,
+                            velocityA:touched.contains(f.i) ? cores[f.i] : original[f.i],
+                            velocityB:touched.contains(f.j) ? cores[f.j] : original[f.j])
                         contacts[k].elapsed = remaining
                         contacts[k].floor?.elapsed = remaining
                         contacts[k].pair?.gap = point.distance
@@ -816,6 +908,7 @@ extension SourceSwiftDynamics {
         var sampleLeft = dt
         var pushedCores = Set<Int>()
         var pending = [Int:(remaining:Float,hit:Support)]()
+        var hulls = [Int:PairHull]()
         for pass in 0..<32 {
             var event: Event?
             for j in 1..<count {
@@ -849,7 +942,27 @@ extension SourceSwiftDynamics {
                 let reschedule = affected
                 for a in geometry[i] {
                     for b in geometry[j] {
-                        let proposal = Self.pairEvent(a,b,paths[i],paths[j],previous:true,dt:dt,reschedule:reschedule)
+                        // A mindist belongs to two specific ledges. Retain the
+                        // budget only for a persistent unambiguous pair; pushes
+                        // and compound hulls use the full feature search.
+                        let entry = i*count+j
+                        var check = PairCheck.exact
+                        if pass == 0, geometry[i].count == 1, geometry[j].count == 1,
+                           let memory = before[ids[i-1]]?.ivpFriction[ids[j-1]]?.first {
+                            check = Self.checkHull(memory.hull,a,b,paths[i],paths[j])
+                        } else {
+                            hulls[entry] = nil
+                        }
+                        let proposal: (Float,PairFeature)?
+                        switch check {
+                        case .deferred(let hull):
+                            hulls[entry] = hull
+                            continue
+                        case .queued(let t,let p):
+                            proposal = (t,p)
+                        case .exact:
+                            proposal = Self.pairEvent(a,b,paths[i],paths[j],previous:true,dt:dt,reschedule:reschedule)
+                        }
                         guard let (t,p) = proposal, t < 1 else { continue }
                         let remaining = left*(1-t)
                         if let old = pending[key], old.remaining >= remaining { continue }
@@ -951,7 +1064,7 @@ extension SourceSwiftDynamics {
                 var friction = [ID:[ContactMemory]]()
                 for f in contacts where f.i == i {
                     guard let a = f.pair, let p = f.contact(cores,centers) else { continue }
-                    friction[ids[f.j-1],default:[]].append(.init(anchor:a,elapsed:f.elapsed,point:p))
+                    friction[ids[f.j-1],default:[]].append(.init(anchor:a,elapsed:f.elapsed,point:p,hull:hulls[f.i*count+f.j]))
                 }
                 b.ivpPhase?.pending = .init(linearChange:final.linearVelocity-b.linearVelocity,
                     angularChange:final.angularVelocity-b.angularVelocity,
@@ -963,7 +1076,7 @@ extension SourceSwiftDynamics {
         for f in sampleContacts ?? contacts {
             guard let a = f.pair, let p = f.contact(sampleCores ?? cores,shown,recheck:false) else { continue }
             let i = ids[f.i-1], j = ids[f.j-1]
-            bodies[i]?.ivpFriction[j,default:[]].append(.init(anchor:a,elapsed:f.elapsed,point:p))
+            bodies[i]?.ivpFriction[j,default:[]].append(.init(anchor:a,elapsed:f.elapsed,point:p,hull:hulls[f.i*count+f.j]))
             record(i,j,p)
         }
     }

@@ -249,6 +249,19 @@ public final class GModMetalSurfaceSourceMaterialResolver:
         case .materialMissing:
             return .materialMissing
         case .materialWithoutBaseTexture:
+            // VertexLitGeneric_DX9 binds TEXTURE_BLACK when only an envmap
+            // supplies the material's color. A missing named base is still
+            // a lookup failure, and unrelated shaders retain their status.
+            if let doc = try sourceMaterialResolver.studioMaterialDocument(named: logicalName),
+               ["vertexlitgeneric", "unlitgeneric"].contains(doc.shader.lowercased()) {
+                let shader = SourceStudioMaterialBindings(doc)
+                if shader.base == nil, shader.environmentTint != .zero {
+                    return .resolved(try GModMetalSurfaceBitmap(
+                        resourceIdentifier: "studio:standard:black", width: 1, height: 1,
+                        premultipliedRGBA8: Data([0,0,0,255]), alphaRepresentation: .straight
+                    ))
+                }
+            }
             return .materialWithoutBaseTexture
         case .baseTextureMissing:
             return .baseTextureMissing

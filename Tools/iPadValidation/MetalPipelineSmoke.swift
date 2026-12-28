@@ -58,6 +58,14 @@ enum MetalPipelineSmoke {
                 curve.y = curve.x;
                 pixels[4] = float4(PADBumpedLight(n,false,x,y,z,float3(1.0f),false),
                     padCheapWaterWeight(1.0f,500.0f,curve,0.0f,true));
+                pixels[5] = float4(padBumpSpecularMask(0.75f,0.25f,true),
+                                   padBumpSpecularMask(0.75f,0.25f,false),
+                                   padTransitionWeight(0.375f,0.5f,0.25f,false),
+                                   padTransitionWeight(0.375f,0.75f,0.25f,true));
+                pixels[6] = float4(padTransitionWeight(0.25f,0.25f,0.75f,false),
+                                   padTransitionWeight(0.75f,0.75f,0.75f,false),
+                                   padTransitionWeight(0.5f,0.5f,0.0f,false),
+                                   padTransitionWeight(0.4f,0.5f,0.0f,false));
             }
             """
             let library = try device.makeLibrary(source: shaderSource + "\n" + probeVertex, options: nil)
@@ -471,7 +479,8 @@ enum MetalPipelineSmoke {
         let expected: [SIMD4<Float>] = [
             .init(0.2,0.2,0.175,0.03125), .init(0.3875,0.475,0.70625,0.53125),
             .init(0.7,0.4,0.2,0.125), .init(0.686887,0.156557,0.156557,1),
-            .init(0.905882,0.047059,0.047059,0)
+            .init(0.905882,0.047059,0.047059,0),
+            .init(0.1875,0.75,0.15625,0.75), .init(0.15625,0.84375,1,0)
         ]
         let kernel = try function(named:"probeWorldMath",in:library)
         let pipeline = try device.makeComputePipelineState(function:kernel)
