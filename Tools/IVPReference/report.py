@@ -87,7 +87,7 @@ def condition_summary(folder, entries):
                              *[f"{maximum(k):.9g}" for k in "pvw"],
                              f"{max(r['rotation'][1] for r in rows):.9g}", contacts, sleeps])
 
-def render(folder, baseline=None, impacts=None, sounds=None, sliding=None, focus_stack=False):
+def render(folder, baseline=None, impacts=None, sounds=None, sliding=None, focus_stack=False, focus_vehicle=False):
     sets = []
     for label,groupIDs in [("同時多点接触",range(7)),("球関節とヒンジ",range(7,18))]:
         sets += group(folder,"coupled","coupled-swift",label,
@@ -128,7 +128,10 @@ def render(folder, baseline=None, impacts=None, sounds=None, sliding=None, focus
     sets += group(folder,"joint","joint-swift","関節",{i:f"条件 {i}" for i in range(3)},40)
     sets += group(folder,"reference","swift","単体",FREE,160)
     if sliding:
-        for current, reference in [("world-swift.csv","reference.csv"), ("systems-swift.csv","systems.csv")]:
+        sources = [("world-swift.csv","reference.csv"), ("systems-swift.csv","systems.csv")]
+        if (sliding/"car-swift.csv").exists():
+            sources.append(("car-swift.csv","vehicle.csv"))
+        for current, reference in sources:
             previous = samples(sliding/current)
             native = samples(folder/reference)
             for entry in sets:
@@ -145,6 +148,7 @@ def render(folder, baseline=None, impacts=None, sounds=None, sliding=None, focus
             preview += f'<label>{label}<audio controls preload="none" src="data:audio/wav;base64,{data}"></audio></label>'
         preview += "</details>"
     page = PAGE.replace("__SAMPLES__",payload).replace("__AUDIO__",preview)
+    page = page.replace("__FOCUS_VEHICLE__",json.dumps(focus_vehicle))
     output.write_text(page.replace("__FOCUS_STACK__",json.dumps(focus_stack)),encoding="utf-8")
     print(output, len(sets), "traces,", sum(len(s["rows"]) for s in sets), "samples")
 
@@ -186,14 +190,14 @@ audio{display:block;width:100%;margin-top:5px}
 <details id="paths" hidden><summary>同じ場面の全物体の軌跡を表示</summary>
 <canvas aria-label="剛体の中心座標を平面に投影した軌跡" id="map"></canvas>
 <small id="projection"></small></details></section>
-<p>横軸はステップ数です。最大差は選択した物体の全ステップで集計しています。スライダーを動かすと各時点の値を読めます。青い実線は手元の C++ 版、橙色の破線は Swift 版です。姿勢差は四元数から求めた相対角で、青線は基準の 0 度です。位置差と速度差は 3 軸を合わせた距離です。</p>
+<p>横軸はステップ数です。最大差は選択した物体の全ステップで集計しています。スライダーを動かすと各時点の値を読めます。青い実線は手元の C++ 版、橙色の破線は Swift 版です。差のグラフは C++ を基準の 0 として表示します。姿勢差は四元数から求めた相対角です。位置差と速度差は 3 軸を合わせた距離です。</p>
 __AUDIO__
 <footer>Windows 上で同じ初期条件から比較しました。車両の軌跡は試験用の車体を使っています。実モデルの走行試験と iPad 実機の動作確認は別項目です。</footer>
 </main><script>
 "use strict";
 const traces=__SAMPLES__;
 const el=id=>document.getElementById(id), g=el("group"), c=el("case"), m=el("metric"), slider=el("slider"), chart=el("chart");
-const metrics={velocityError:"速度差の大きさ（in/s）",spinError:"角速度差の大きさ（度/s）",pz:"高さ Z（インチ）",px:"位置 X（インチ）",py:"位置 Y（インチ）",vx:"速度 X（in/s）",vy:"速度 Y（in/s）",vz:"速度 Z（in/s）",wx:"角速度 X（度/s）",wy:"角速度 Y（度/s）",wz:"角速度 Z（度/s）",rotation:"姿勢差（度）",sleep:"静止フラグ",contacts:"接触点数",broken:"累計破断数",Fz:"車輪合計荷重（N）",rpm:"回転数（rpm）",gear:"ギア"};
+const metrics={positionError:"位置差の大きさ（インチ）",velocityError:"速度差の大きさ（in/s）",spinError:"角速度差の大きさ（度/s）",pz:"高さ Z（インチ）",px:"位置 X（インチ）",py:"位置 Y（インチ）",vx:"速度 X（in/s）",vy:"速度 Y（in/s）",vz:"速度 Z（in/s）",wx:"角速度 X（度/s）",wy:"角速度 Y（度/s）",wz:"角速度 Z（度/s）",rotation:"姿勢差（度）",sleep:"静止フラグ",contacts:"接触点数",broken:"累計破断数",Fz:"車輪合計荷重（N）",rpm:"回転数（rpm）",gear:"ギア"};
 const groups=[...new Set(traces.map(t=>t.group))];
 const fmt=x=>Number(x.toPrecision(7)).toString();
 const colors=["#1152bc","#cf580f","#694293"];
@@ -203,6 +207,7 @@ function difference(row,field,idx=1){return Math.hypot(...["x","y","z"].map(k=>r
 function refresh(){
  const trace=traces[Number(c.value)];series=trace.rows;
  for(const row of series){
+  if(row.px && row.py && row.pz)row.positionError=row.px.map((_,i)=>difference(row,"p",i));
   if(row.vx && row.vy && row.vz)row.velocityError=row.vx.map((_,i)=>difference(row,"v",i));
   if(row.wx && row.wy && row.wz)row.spinError=row.wx.map((_,i)=>difference(row,"w",i));
  }
@@ -231,16 +236,22 @@ function refresh(){
  if(previous.length)
    el("mismatch").textContent+=" 修正前は "+previous.length+" ステップで異なり、最初の差はステップ "+previous[0]+" でした。";
  slider.max=series.length;slider.value=changed[0]||previous[0]||(1+pos.indexOf(Math.max(...pos)));
+ if(focusVehicle && (trace.group==="車両" || trace.group==="床・水中")){
+  const index=series[0].px.length===3 && el("compare").checked?2:1;
+  const distances=series.map(r=>r.positionError[index]);
+  slider.value=distances.indexOf(Math.max(...distances))+1;
+ }
  if(!el("range").hidden && el("early").checked)slider.value=changed[0]||1;
  draw()
 }
 function category(){
  const list=traces.map((t,i)=>[i,t.name,t.group]).filter(t=>t[2]===g.value);fill(c,list);
  if(g.value==="連成・拘束")c.value=list.find(([i])=>traces[i].id===62)[0];
- if(g.value==="床・水中" && sliding)c.value=list.find(([i])=>traces[i].id===15)[0];
+ if(g.value==="車両" && focusVehicle)c.value=list.find(([i])=>traces[i].id===2)[0];
+ if(g.value==="床・水中" && (sliding || focusVehicle))c.value=list.find(([i])=>traces[i].id===(focusVehicle?13:15))[0];
  if(g.value==="同時多点接触")c.value=list.find(([i])=>traces[i].id===43)[0];
  refresh();
- m.value=({"連成・拘束":focusStack?"contacts":"pz","同時多点接触":"contacts","床・水中":sliding?"contacts":"pz","スライダー":"px","AdvBallsocket":"wz"})[g.value] || "pz";
+ m.value=({"連成・拘束":focusStack?"contacts":"pz","同時多点接触":"contacts","車両":focusVehicle?"positionError":"pz","床・水中":focusVehicle?"positionError":sliding?"contacts":"pz","スライダー":"px","AdvBallsocket":"wz"})[g.value] || "pz";
  draw()
 }
 function plotCenters(idx,limit,overlay){
@@ -308,7 +319,10 @@ function draw(){
  ctx.setLineDash([]);ctx.lineWidth=1;ctx.strokeStyle="#344761";ctx.beginPath();ctx.moveTo(X(idx),14);ctx.lineTo(X(idx),h-26);ctx.stroke();
  now.forEach((v,n)=>{ctx.fillStyle=colors[n];ctx.beginPath();ctx.arc(X(idx),Y(v),n?3:5,0,2*Math.PI);ctx.fill()});
  el("native").textContent="C++　"+fmt(now[0]);el("swift").textContent="Swift　"+fmt(now[1]);
- el("diff").textContent="C++ と Swift の差　"+fmt(Math.abs(now[1]-now[0]));
+ const isError=m.value.endsWith("Error") || m.value==="rotation";
+ el("diff").textContent=overlay && isError && now[2]>0
+   ? "修正前からの差の減少率　"+((1-now[1]/now[2])*100).toFixed(1)+"%"
+   : "C++ と Swift の差　"+fmt(Math.abs(now[1]-now[0]));
  plotCenters(idx,limit,overlay);
  el("step").textContent="ステップ "+(idx+1)+" / "+series.length+"　"+((idx+1)*15)+" ms";
 }
@@ -318,7 +332,9 @@ el("early").onchange=draw;
 chart.onpointerdown=e=>{slider.value=Math.round(1+(Number(slider.max)-1)*(e.offsetX-70)/(chart.clientWidth-85));draw()};
 const sliding=traces.some(t=>t.file==="world-swift.csv" && t.rows[0].contacts?.length===3);
 const focusStack=__FOCUS_STACK__;
-if(focusStack)g.value="連成・拘束";
+const focusVehicle=__FOCUS_VEHICLE__;
+if(focusVehicle)g.value="車両";
+else if(focusStack)g.value="連成・拘束";
 else if(sliding)g.value="床・水中";
 window.addEventListener("resize",draw);category();
 if(focusStack){slider.value=21;draw()}
@@ -330,7 +346,9 @@ if __name__ == "__main__":
     parser.add_argument("--baseline-edges",type=Path,help="Earlier Swift CSV for cases 12 through 19")
     parser.add_argument("--baseline-impacts",type=Path,help="Earlier Swift CSV for simultaneous contacts")
     parser.add_argument("--sounds",type=Path,help="Directory written by the IVP_SOUND_DIR sound test")
-    parser.add_argument("--baseline-sliding",type=Path,help="Previous Swift world and systems CSV directory")
-    parser.add_argument("--focus-stack",action="store_true",help="Open the three-body stack contact trace first")
+    parser.add_argument("--baseline-sliding",type=Path,help="Previous world, systems and optional vehicle CSV directory")
+    focus = parser.add_mutually_exclusive_group()
+    focus.add_argument("--focus-vehicle",action="store_true",help="Open the steering position error plot first")
+    focus.add_argument("--focus-stack",action="store_true",help="Open the three-body stack contact trace first")
     args = parser.parse_args()
-    render(args.folder,args.baseline_edges,args.baseline_impacts,args.sounds,args.baseline_sliding,args.focus_stack)
+    render(args.folder,args.baseline_edges,args.baseline_impacts,args.sounds,args.baseline_sliding,args.focus_stack,args.focus_vehicle)

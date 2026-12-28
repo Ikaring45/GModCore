@@ -6,7 +6,20 @@ public final class SourceStudioRig: Sendable, Equatable {
     public static func == (lhs: SourceStudioRig, rhs: SourceStudioRig) -> Bool { lhs === rhs }
     public enum Kind: Sendable { case vehicle, ragdoll }
     public enum Failure: Error { case missing(String), malformed(String), unsupported(String) }
+    /// Rigs keep decoded mip zero on the session lane. Each sampler has its
+    /// own proxy even when the underlying immutable VTF frames are shared.
+    public struct AnimatedTexture: Sendable {
+        public enum Slot: Hashable, Sendable { case base, normal, environmentMask, detail }
+        public let proxy: SourceTextureAnimation
+        public let images: [SourceVTFDecodedImage]
+
+        public func frameIndex(at time: Float) -> Int {
+            proxy.frame(at:time, frameCount:images.count)
+        }
+    }
+
     public struct Material: Sendable {
+        public fileprivate(set) var animations: [AnimatedTexture.Slot:AnimatedTexture] = [:]
         public let effects: SourceStudioEffects
         public let firstIndex, count: Int
         public let base: SourceVTFDecodedImage
@@ -45,6 +58,54 @@ public final class SourceStudioRig: Sendable, Equatable {
             self.rimMask = rimMask
             self.rimPower = rimPower
             self.rimBoost = rimBoost
+        }
+    }
+
+    /// Reserve required static textures first. Only complete animations can
+    /// replace them. No VPK read or VTF decode is needed on a render tick.
+    public static func bindAnimatedTextures(
+        _ bindings: [SourceStudioMaterialBindings], to materials: inout [Material],
+        using resolver: GMLuaSourceMaterialResolver, maximumAdditionalBytes: Int
+    ) {
+        guard bindings.count == materials.count else { return }
+        var remaining = max(0, maximumAdditionalBytes)
+        var framesByPath = [String:[SourceVTFDecodedImage]]()
+        for (index, shader) in bindings.enumerated() {
+            let m = materials[index]
+            func bind(_ slot: AnimatedTexture.Slot, _ variable: String,
+                      _ path: String?, _ image: SourceVTFDecodedImage?) {
+                guard let path, let image, let proxy = shader.animation(for: variable),
+                      path.caseInsensitiveCompare(proxy.textureName) == .orderedSame else { return }
+                let key = path.replacingOccurrences(of:"\\",with:"/").lowercased()
+                if framesByPath[key] == nil {
+                    let available = min(remaining, 32 * 1_024 * 1_024)
+                    guard available > 0,
+                          let decoded = try? resolver.animatedTextureFrames(
+                              named: path, mipPolicy: .mipZeroOnly,
+                              maximumBytes: available + image.rgbaBytes.count),
+                          decoded.count > 1, decoded.allSatisfy({
+                              $0.width == image.width && $0.height == image.height &&
+                              $0.flags?.contains(.renderTarget) != true && $0.mipImages.count == 1
+                          }) else { return }
+                    var frames = decoded.map { $0.mipImages[0] }
+                    let authored = shader.textureFrame(variable)
+                    let retained = frames.indices.contains(authored) ? authored : 0
+                    guard frames[retained] == image else { return }
+                    frames[retained] = image
+                    remaining -= image.rgbaBytes.count * (frames.count - 1)
+                    framesByPath[key] = frames
+                }
+                guard let frames = framesByPath[key] else { return }
+                materials[index].animations[slot] = .init(proxy:proxy, images:frames)
+            }
+            bind(.base, "$frame", shader.base, m.base)
+            bind(.normal, "$bumpframe", shader.bump, m.bump)
+            if let sphere = m.environmentSphere {
+                bind(.environmentMask, "$envmapframe", shader.authoredEnvironment, sphere)
+            } else {
+                bind(.environmentMask, "$envmapmaskframe", shader.environmentMask, m.environmentMask)
+            }
+            bind(.detail, shader.detailFrameVariable, shader.detail, m.effects.detail)
         }
     }
 

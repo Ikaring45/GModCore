@@ -206,6 +206,9 @@ public struct SourceStudioMaterialBindings: Sendable {
     }
 
     public func textureFrame(_ variable: String) -> Int { document.textureFrame(named:variable) }
+    func animation(for variable: String) -> SourceTextureAnimation? {
+        document.animatedTexture(forFrame: variable)
+    }
 
     public func effects(emissionMask: SourceVTFDecodedImage? = nil,
                         detail: SourceVTFDecodedImage? = nil,

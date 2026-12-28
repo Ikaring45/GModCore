@@ -173,6 +173,18 @@ final class SourceSwiftIVPTests: XCTestCase {
                         XCTAssertEqual(w.z, -37.45038, accuracy: 0.5)
                     }
                 }
+                // C++ IVP keeps the suspension active while braking changes
+                // torque. An early freeze here loses lateral velocity and roll.
+                if pass == 2 && tick == 273 {
+                    XCTAssertFalse(a.isSleeping)
+                    XCTAssertEqual(v.x, 0.00806816, accuracy: 0.0001)
+                    XCTAssertEqual(v.y, -0.00469917, accuracy: 0.0001)
+                    XCTAssertEqual(w.y, 0.02195763, accuracy: 0.0002)
+                }
+                if pass == 2 && tick == 276 {
+                    let expected = SourceVector3(69.3881378, 283.155121, 27.7142849)
+                    XCTAssertLessThan((p - expected).length, 0.00025)
+                }
                 if j == 289 {
                     XCTAssertLessThan(v.length, 1)
                     XCTAssertTrue(sim.rig.wheels.allSatisfy { $0.angularSpeed == 0 })
@@ -354,6 +366,43 @@ final class SourceSwiftIVPTests: XCTestCase {
                     XCTAssertEqual(env.latestContacts.count,2)
                     XCTAssertEqual(w.z,-321.28839,accuracy:0.05)
                 }
+                // Compare the rebound from a second corner in the same
+                // event, then verify both the loaded patch and its rest pose.
+                if kind == 12 && tick == 44 {
+                    XCTAssertEqual(p.z,8.848228,accuracy:0.001)
+                    XCTAssertEqual(v.z,41.984234,accuracy:0.02)
+                    XCTAssertEqual(w.x,-90.73280,accuracy:0.1)
+                }
+                // An unloaded fourth point makes the three remaining
+                // supports pass through IVP's numerical-stability retry.
+                if kind == 13 && tick == 54 {
+                    XCTAssertEqual(v.z,-0.011635,accuracy:0.005)
+                    XCTAssertEqual(w.x,1.021672,accuracy:0.05)
+                }
+                if kind == 13 && tick == 55 {
+                    XCTAssertEqual(v.y,-3.155502,accuracy:0.01)
+                    XCTAssertEqual(w.z,-8.473589,accuracy:0.05)
+                }
+                if kind == 13 && tick == 83 {
+                    XCTAssertEqual(v.x,-0.006632,accuracy:0.02)
+                    XCTAssertEqual(w.z,1.45812,accuracy:0.1)
+                }
+                if kind == 13 && tick == 94 {
+                    XCTAssertEqual(p.x,36.98898,accuracy:0.001)
+                    XCTAssertEqual(p.y,13.70956,accuracy:0.001)
+                    XCTAssertEqual(p.z,8.44396,accuracy:0.001)
+                }
+                if kind == 14 && tick == 42 {
+                    XCTAssertEqual(p.z,8.60118,accuracy:0.001)
+                    XCTAssertEqual(v.z,15.65190,accuracy:0.02)
+                    XCTAssertEqual(w.y,40.61936,accuracy:0.1)
+                }
+                // A corner separated on the same step as its replacement.
+                // Losing that pair's spring-easing phase changes the yaw.
+                if kind == 14 && tick == 53 {
+                    XCTAssertEqual(v.x,-0.499844,accuracy:0.01)
+                    XCTAssertEqual(w.z,4.562438,accuracy:0.05)
+                }
                 if kind == 15 {
                     // The native reference keeps three points until the
                     // delayed fourth corner hits. Check the full contact
@@ -374,6 +423,12 @@ final class SourceSwiftIVPTests: XCTestCase {
                         XCTAssertEqual(p.x,82.81539,accuracy:0.02)
                         XCTAssertEqual(v.x,-0.07517,accuracy:0.05)
                         XCTAssertEqual(w.x,1.09560,accuracy:0.2)
+                    }
+                    if tick == 139 {
+                        XCTAssertEqual(p.x,82.816917,accuracy:0.001)
+                        XCTAssertEqual(p.z,8.499865,accuracy:0.001)
+                        XCTAssertEqual(v.x,0.005605,accuracy:0.01)
+                        XCTAssertEqual(w.y,0.034188,accuracy:0.03)
                     }
                     XCTAssertEqual(a.isSleeping,tick >= 142)
                     if tick == 7 { XCTAssertEqual(v.z,-0.5808,accuracy:0.001) }

@@ -158,11 +158,11 @@ public final class GModMetalSurfaceSourceMaterialResolver:
 
         let lighting = resolved.surfaceLighting
         func textureResolution(
-            _ textureName: String, frame: Int = 0
+            _ textureName: String, frame: Int = 0, variable: String? = nil
         ) -> GModMetalWorldMaterialResolution {
             do {
                 return try resolveWorldSourceTexture(named: textureName, frame:frame).map {
-                    .resolved($0)
+                    .resolved(animating($0,proxy:resolved.textureAnimations.last { $0.frameVariable == variable }))
                 } ?? .sourceMissing
             } catch {
                 return .decodeFailed(String(describing: error))
@@ -173,7 +173,7 @@ public final class GModMetalSurfaceSourceMaterialResolver:
         if let parameters = resolved.detailParameters {
             let scale = parameters.scale ?? 4
             let blendFactor = parameters.blendFactor ?? 1
-            let resolution = textureResolution(parameters.textureName,frame:lighting?.detailFrame ?? 0)
+            let resolution = textureResolution(parameters.textureName,frame:lighting?.detailFrame ?? 0,variable:"$detailframe")
             // LightmappedGeneric_DX9 selects these combos from the VTF,
             // overriding the VMT's ordinary detail combine mode.
             let ssbump = resolved.surfaceLighting?.layerShader.usesDetailAlpha != true &&
@@ -213,7 +213,7 @@ public final class GModMetalSurfaceSourceMaterialResolver:
             vertexTransition = GModMetalWorldVertexTransitionMaterial(
                 baseTexture2Name: parameters.baseTexture2Name,
                 baseTexture2Resolution: textureResolution(
-                    parameters.baseTexture2Name, frame:lighting?.secondFrame ?? 0
+                    parameters.baseTexture2Name, frame:lighting?.secondFrame ?? 0,variable:"$frame2"
                 ),
                 blendModulateTextureName:
                     parameters.blendModulateTextureName,
@@ -227,9 +227,9 @@ public final class GModMetalSurfaceSourceMaterialResolver:
 
         guard detail != nil || vertexTransition != nil || lighting != nil else { return nil }
         return GModMetalWorldTerrainMaterial(
-            lighting: lighting, bump: lighting?.bump.map { textureResolution($0,frame:lighting?.bumpFrame ?? 0) },
-            bump2: lighting?.bump2.map { textureResolution($0,frame:lighting?.bumpFrame2 ?? 0) },
-            mask: lighting?.mask.map { textureResolution($0,frame:lighting?.maskFrame ?? 0) },
+            lighting: lighting, bump: lighting?.bump.map { textureResolution($0,frame:lighting?.bumpFrame ?? 0,variable:"$bumpframe") },
+            bump2: lighting?.bump2.map { textureResolution($0,frame:lighting?.bumpFrame2 ?? 0,variable:"$bumpframe2") },
+            mask: lighting?.mask.map { textureResolution($0,frame:lighting?.maskFrame ?? 0,variable:"$envmapmaskframe") },
             bumpMaskOrWarp: (lighting?.bumpMask ?? lighting?.warp).map { textureResolution($0) },
             detail: detail,
             vertexTransition: vertexTransition
@@ -266,7 +266,8 @@ public final class GModMetalSurfaceSourceMaterialResolver:
         case .baseTextureMissing:
             return .baseTextureMissing
         case .resolved:
-            guard let bitmap = try resolveWorldTexture(named: logicalName) else {
+            guard let bitmap = try resolveTexture(named:logicalName,retainingAuthoredMipChain:true,
+                                                   staticStudioBase:true) else {
                 throw GModMetalStudioMaterialCandidateError
                     .resolvedMaterialHasNoBitmap(logicalName)
             }
@@ -286,9 +287,57 @@ public final class GModMetalSurfaceSourceMaterialResolver:
         ).entityColorProxies
     }
 
+    func animating(_ bitmap: GModMetalSurfaceBitmap, document: SourceVMTDocument,
+                   frameVariable: String) -> GModMetalSurfaceBitmap {
+        animating(bitmap,proxy:document.animatedTexture(forFrame:frameVariable))
+    }
+
+    private func animating(_ bitmap: GModMetalSurfaceBitmap, proxy: SourceTextureAnimation?,
+                           waterDuDv: Bool = false) -> GModMetalSurfaceBitmap {
+        guard let proxy, bitmap.animation == nil else { return bitmap }
+        let straight = bitmap.alphaRepresentation == .straight
+        let key = CacheKey(contentEpoch:contentEpochProvider(),
+            logicalKey:"sequence:\(waterDuDv):\(bitmap.cacheIdentifier):\(proxy.textureName.lowercased())")
+        if let cached = cachedValue(for:key) {
+            switch cached {
+            case .missing: return bitmap
+            case let .bitmap(sequence): return bitmap.applying(proxy,frames:sequence.animationFrames)
+            }
+        }
+        // The frame counter belongs to the VTF named in the proxy. Do not
+        // substitute that image for a different sampler on a shared clock.
+        guard let images = try? sourceMaterialResolver.animatedTextureFrames(
+            named:proxy.textureName,mipPolicy:straight ? .authoredChain : .mipZeroOnly,
+            waterDuDv:waterDuDv,maximumBytes:maximumCachedByteCount),
+            images.first?.logicalPath.lowercased() == bitmap.resourceIdentifier.lowercased() else {
+            store(.missing,for:key)
+            return bitmap
+        }
+        var frames = [GModMetalSurfaceBitmap]()
+        // A sheet may repeat pixels to hold a pose. Share their backing
+        // storage just as the retention budget shares the GPU cache key.
+        var unique = [bitmap.cacheIdentifier:bitmap]
+        for image in images {
+            guard let bytes = image.rgbaBytes, image.width == bitmap.width, image.height == bitmap.height,
+                  let result = try? makeBitmap(resourceIdentifier:bitmap.resourceIdentifier,
+                    width:bitmap.width,height:bitmap.height,rgbaBytes:bytes,mipImages:image.mipImages,
+                    flags:image.flags,alphaRepresentation:bitmap.alphaRepresentation) else { return bitmap }
+            if let existing = unique[result.cacheIdentifier], existing == result {
+                frames.append(existing)
+            } else {
+                unique[result.cacheIdentifier] = result
+                frames.append(result)
+            }
+        }
+        let sequence = bitmap.applying(proxy,frames:frames)
+        store(.bitmap(sequence),for:key)
+        return sequence
+    }
+
     private func resolveTexture(
         named logicalName: String,
-        retainingAuthoredMipChain: Bool
+        retainingAuthoredMipChain: Bool,
+        staticStudioBase: Bool = false
     ) throws -> GModMetalSurfaceBitmap? {
         let logicalKey = logicalName
             .replacingOccurrences(of: "\\", with: "/")
@@ -297,7 +346,7 @@ public final class GModMetalSurfaceSourceMaterialResolver:
         guard !logicalKey.isEmpty else { return nil }
         let key = CacheKey(
             contentEpoch: contentEpochProvider(),
-            logicalKey: (retainingAuthoredMipChain ? "world:" : "surface:") +
+            logicalKey: (staticStudioBase ? "studio:" : retainingAuthoredMipChain ? "world:" : "surface:") +
                 logicalKey
         )
         if let cached = cachedValue(for: key) {
@@ -346,8 +395,10 @@ public final class GModMetalSurfaceSourceMaterialResolver:
                 ? .straight
                 : .premultiplied
         )
-        store(.bitmap(bitmap), for: key)
-        return bitmap
+        let result = staticStudioBase ? bitmap : animating(bitmap,
+            proxy:resolved.textureAnimations.last { $0.frameVariable == "$frame" })
+        store(.bitmap(result), for: key)
+        return result
     }
 
     /// Explicit authored VTF boundary, distinct from the VMT material path.
@@ -391,6 +442,21 @@ public final class GModMetalSurfaceSourceMaterialResolver:
         )
         store(.bitmap(bitmap), for: key)
         return bitmap
+    }
+
+    // Color parameters in braces are byte components. Brackets use
+    // normalized gamma space and may carry an HDR value above one.
+    static func linearTint(_ doc: SourceVMTDocument, _ key: String) -> SIMD3<Float>? {
+        if doc.lastEntry(named:key) == nil { return .init(repeating:1) }
+        guard let raw = try? doc.string(named:key),
+              let vector = try? doc.vector(named:key,componentCount:3...4),
+              vector.allSatisfy({ $0 >= 0 && Float($0).isFinite }) else { return nil }
+        let divisor: Double = raw.trimmingCharacters(in:.whitespacesAndNewlines).hasPrefix("{") ? 255 : 1
+        func linear(_ channel: Double) -> Float {
+            let x = channel / divisor
+            return Float(x > 1 ? x : pow(x,2.2))
+        }
+        return .init(linear(vector[0]),linear(vector[1]),linear(vector[2]))
     }
 
     static func makeUVTransform(
@@ -470,14 +536,14 @@ public final class GModMetalSurfaceSourceMaterialResolver:
         }
 
         func bitmap(
-            _ texture: GMLuaResolvedSourceTexture?
+            _ texture: GMLuaResolvedSourceTexture?, _ proxy: SourceTextureAnimation?, duDv: Bool = false
         ) throws -> GModMetalSurfaceBitmap? {
             guard let texture,
                   texture.status == .decoded,
                   let width = texture.width,
                   let height = texture.height,
                   let rgbaBytes = texture.rgbaBytes else { return nil }
-            return try makeBitmap(
+            let image = try makeBitmap(
                 resourceIdentifier: texture.logicalPath,
                 width: width,
                 height: height,
@@ -486,9 +552,10 @@ public final class GModMetalSurfaceSourceMaterialResolver:
                 flags: texture.flags,
                 alphaRepresentation: .straight
             )
+            return animating(image,proxy:proxy,waterDuDv:duDv)
         }
-        let decodedNormalBitmap = try bitmap(material.normalTexture)
-        let decodedDuDvBitmap = try bitmap(material.duDvTexture)
+        let decodedNormalBitmap = try bitmap(material.normalTexture,material.bumpAnimation)
+        let decodedDuDvBitmap = try bitmap(material.duDvTexture,material.bumpAnimation,duDv:true)
         let unsupportedBumpTextureFormat: String?
         if case let .unsupportedImageFormat(format)? = material.bumpTexture?.status {
             unsupportedBumpTextureFormat = String(describing: format)
@@ -537,15 +604,30 @@ public final class GModMetalSurfaceSourceMaterialResolver:
             return isWaterNormalTransform || isDuDvTransform ? scroll : nil
         }
         let overlay = try material.underwaterOverlay.map { value in
-            GModMetalWaterOverlay(
+            let doc = value.document
+            func auxiliary(_ name: String, _ frame: String) -> GModMetalSurfaceBitmap? {
+                guard let texture = try? doc.string(named:name),
+                      let image = try? resolveWorldSourceTexture(named:texture,frame:doc.textureFrame(named:frame))
+                else { return nil }
+                return animating(image,document:doc,frameVariable:frame)
+            }
+            func matrix(_ key: String) -> GModMetalWorldUVTransform {
+                Self.makeUVTransform(try? doc.matrix(named:key),scale:1) ?? .identity
+            }
+            let tint = Self.linearTint(doc,"$refracttint") ?? .init(repeating:1)
+            return GModMetalWaterOverlay(
                 materialPath: value.materialPath,
-                normalBitmap: try bitmap(value.normalTexture),
-                duDvBitmap: try bitmap(value.duDvTexture),
+                normalBitmap: try bitmap(value.normalTexture,value.bumpAnimation),
+                duDvBitmap: try bitmap(value.duDvTexture,value.bumpAnimation,duDv:true),
                 usesSignedDuDv: value.duDvTexture?.imageFormat == .uv88,
                 refractionAmount: value.refractionAmount,
                 blurAmount: min(1, max(0, value.blurAmount)),
                 textureScrollRate: value.textureScroll?.rate ?? 0,
-                textureScrollAngleDegrees: value.textureScroll?.angleDegrees ?? 0
+                textureScrollAngleDegrees: value.textureScroll?.angleDegrees ?? 0,
+                secondaryNormal: auxiliary("$normalmap2","$bumpframe2"),
+                tintBitmap: auxiliary("$refracttinttexture","$refracttinttextureframe"),
+                tint: tint, normalUV: matrix("$bumptransform"), secondaryUV: matrix("$bumptransform2"),
+                scrolls: GMLuaSourceTextureScroll.bindings(in:doc)
             )
         }
         return GModMetalWorldWaterMaterial(

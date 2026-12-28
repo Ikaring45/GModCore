@@ -278,8 +278,14 @@ extension SourceSwiftDynamics {
             let diagonal = arms.indices.map { b.invMass+arms[$0].dot(torque[$0]) }
             let targets = rows.map { $0.target() }
             var normalSpeed = n.dot(b.velocity), spin = b.spin
-            // Bound the solve and test complementarity in m/s. A released
-            // point may separate, but a loaded one must match its target.
+            // Test complementarity in m/s. A released point may separate,
+            // but each loaded support must meet its target gap speed.
+            func balanced() -> Bool {
+                rows.indices.allSatisfy { i in
+                    let residual = targets[i] - (normalSpeed + spin.dot(arms[i]))
+                    return x[i] > 0 ? abs(residual) <= 1e-6 : residual <= 1e-6
+                }
+            }
             for pass in 0..<80 {
                 var change: Float = 0
                 for i in rows.indices {
@@ -292,10 +298,41 @@ extension SourceSwiftDynamics {
                     change += abs(delta)
                 }
                 if change < 1e-6 { break }
-                if (pass+1).isMultiple(of:8) && rows.indices.allSatisfy({ i in
-                    let residual = targets[i] - (normalSpeed + spin.dot(arms[i]))
-                    return x[i] > 0 ? abs(residual) <= 1e-6 : residual <= 1e-6
-                }) { break }
+                if (pass+1).isMultiple(of:8) && balanced() { break }
+            }
+            // Re-factor a separating but still loaded corner, or a light
+            // support rejected by IVP's minimum Gauss response. Keep both
+            // cases within the dense matrix limit used by the island solver.
+            let unresolved = !balanced()
+            let light = rows.indices.contains { rows[$0].wasActive && x[$0]*diagonal[$0] < 0.01*gravity }
+            if rows.count <= 150 && (unresolved || light) {
+                let matrix = pressureMatrix(input,rows)
+                let rhs = rows.map { Double($0.target() - $0.relativeSpeed(input)) }
+                let loaded = rows.indices.filter { rows[$0].wasActive }
+                if unresolved, let solution = unilateral(matrix,rhs,active:loaded) ?? unilateral(matrix,rhs,active:[]) {
+                    x = solution
+                }
+                // IVP_Linear_Constraint_Solver::numerical_stability_ok.
+                // An unchanged active subset can reuse LU if all dormant
+                // rows separate. At most three normal modes are independent.
+                if light, loaded.count <= 3, rows.indices.allSatisfy({ rows[$0].wasActive == (x[$0] > 0) }),
+                   let trial = warmLU(matrix,rhs,loaded:loaded) {
+                    let norm = rhs.reduce(0.0) { max($0,abs($1)) }
+                    let unstable = loaded.contains { i in
+                        var residual = rhs[i]
+                        for j in loaded { residual -= matrix[i*rows.count+j] * Double(trial[j]) }
+                        return abs(residual) > norm * 1e-4
+                    }
+                    if unstable {
+                        // full_setup advances the two permutation indices
+                        // by one and two respectively on its first retry.
+                        var order = loaded
+                        order.swapAt(1 % loaded.count,2 % loaded.count)
+                        if let retry = warmLU(matrix,rhs,loaded:order) { x = retry }
+                    } else {
+                        x = trial
+                    }
+                }
             }
             for i in rows.indices where x[i] > 0 { rows[i].push(&cores,x[i]) }
         } else {

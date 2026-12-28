@@ -11,13 +11,35 @@ public struct GModMetalReflectiveGlass: Sendable, Equatable {
     let uniforms: Uniforms
     let bump, base, mask: GModMetalSurfaceBitmap?
     let translucent: Bool
+    private let scrolls: [GMLuaSourceTextureScroll]
+
+    // LightmappedReflective's normal map uses a different affine transform
+    // from the shared base and environment-mask coordinates.
+    func uniforms(at time: Float) -> Uniforms {
+        guard !scrolls.isEmpty else { return uniforms }
+        var base = (uniforms.base0,uniforms.base1), normal = (uniforms.bump0,uniforms.bump1)
+        for proxy in scrolls {
+            let uv = GModMetalWorldUVTransform(scroll:proxy,time:time)
+            let rows = (SIMD4<Float>(uv.row0,0),SIMD4<Float>(uv.row1,0))
+            switch proxy.targetVariable {
+            case "$basetexturetransform": base = rows
+            case "$bumptransform": normal = rows
+            default: break
+            }
+        }
+        return .init(reflection:uniforms.reflection,refraction:uniforms.refraction,
+                     fresnel:uniforms.fresnel,amounts:uniforms.amounts,
+                     bump0:normal.0,bump1:normal.1,base0:base.0,base1:base.1)
+    }
+
     public var reflection: SIMD4<Float> { uniforms.reflection }
     public var refraction: SIMD4<Float> { uniforms.refraction }
     public var fresnel: SIMD4<Float> { uniforms.fresnel }
 
     public init?(_ doc: SourceVMTDocument) { self.init(doc,load:{ _,_ in nil }) }
 
-    init?(_ doc: SourceVMTDocument, load: (String, Int) -> GModMetalSurfaceBitmap?) {
+    init?(_ doc: SourceVMTDocument, load: (String, String) -> GModMetalSurfaceBitmap?) {
+        scrolls = GMLuaSourceTextureScroll.bindings(in:doc)
         func texture(_ key: String) -> String? { (try? doc.string(named:key))?.lowercased() }
         func value(_ key: String, _ fallback: Float) -> Float? {
             if doc.lastEntry(named:key) == nil { return fallback }
@@ -25,11 +47,7 @@ public struct GModMetalReflectiveGlass: Sendable, Equatable {
             return Float(n)
         }
         func tint(_ key: String) -> SIMD4<Float>? {
-            if doc.lastEntry(named:key) == nil { return .init(repeating:1) }
-            guard let v = try? doc.vector(named:key,componentCount:3...4),
-                  v.allSatisfy({ $0 >= 0 && Float($0).isFinite }) else { return nil }
-            func linear(_ x: Double) -> Float { Float(x > 1 ? x : pow(x,2.2)) }
-            return .init(linear(v[0]),linear(v[1]),linear(v[2]),1)
+            GModMetalSurfaceSourceMaterialResolver.linearTint(doc,key).map { SIMD4<Float>($0,1) }
         }
         func transform(_ key: String) -> GModMetalWorldUVTransform? {
             do { return GModMetalSurfaceSourceMaterialResolver.makeUVTransform(try doc.matrix(named:key),scale:1) }
@@ -54,9 +72,9 @@ public struct GModMetalReflectiveGlass: Sendable, Equatable {
         let normal = texture("$normalmap") ?? "dev/flat_normal"
         let baseName = texture("$basetexture")
         let maskName = baseName == nil ? nil : texture("$envmapmask")
-        bump = normal == "dev/flat_normal" ? nil : load(normal,doc.textureFrame(named:"$bumpframe"))
-        base = baseName.flatMap { load($0,doc.textureFrame(named:"$frame")) }
-        mask = maskName.flatMap { load($0,doc.textureFrame(named:"$envmapmaskframe")) }
+        bump = normal == "dev/flat_normal" ? nil : load(normal,"$bumpframe")
+        base = baseName.flatMap { load($0,"$frame") }
+        mask = maskName.flatMap { load($0,"$envmapmaskframe") }
         guard reflect || refract || base != nil,
               normal == "dev/flat_normal" || bump != nil, baseName == nil || base != nil,
               maskName == nil || mask != nil else { return nil }
@@ -73,9 +91,12 @@ public struct GModMetalReflectiveGlass: Sendable, Equatable {
 extension GModMetalSurfaceSourceMaterialResolver {
     public func resolveGlass(named name: String, retain: (GModMetalSurfaceBitmap) -> Bool) -> GModMetalReflectiveGlass? {
         guard let doc = try? sourceMaterialResolver.resolveReflectiveGlass(named:name) else { return nil }
-        return GModMetalReflectiveGlass(doc) { path, frame in
-            guard let bitmap = try? self.resolveWorldSourceTexture(named:path,frame:frame), retain(bitmap) else { return nil }
-            return bitmap
+        return GModMetalReflectiveGlass(doc) { path, variable in
+            guard let bitmap = try? self.resolveWorldSourceTexture(named:path,frame:doc.textureFrame(named:variable))
+            else { return nil }
+            let animated = self.animating(bitmap,document:doc,frameVariable:variable)
+            if retain(animated) { return animated }
+            return animated.animation != nil && retain(bitmap) ? bitmap : nil
         }
     }
 }

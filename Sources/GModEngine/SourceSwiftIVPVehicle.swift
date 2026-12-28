@@ -31,6 +31,19 @@ extension SourceSwiftDynamics {
         var requested = false
         var duration: Float = 0
         var untilReady: Float = 0
+        private var steering: Float = 0
+        private var wheelTorque = SIMD2<Float>.zero
+
+        // IVP_Controller_Raycast_Car::do_steering and change_wheel_torque
+        // ensure the controller stays in simulation only on a value change.
+        // Each pair of wheels on an axle receives the same torque.
+        mutating func updateController(steering angle: Float, frontTorque: Float, rearTorque: Float) -> Bool {
+            let torque = SIMD2(frontTorque, rearTorque)
+            guard steering != angle || wheelTorque != torque else { return false }
+            steering = angle
+            wheelTorque = torque
+            return true
+        }
 
         mutating func advance(_ settings: VehicleSettings?, dt: Float, braking: Bool) -> Bool {
             guard let settings else { return false }
@@ -168,6 +181,16 @@ extension SourceSwiftDynamics {
             let load = mass * max(0, (a.spring * wheels[i].compression + bar) * scale - damping * vertical)
             wheels[i].normalForce = load * Self.inch
             push(n * (wheels[i].normalForce * dt), at: points[i])
+        }
+
+        // IVP_Simulation_Unit::sim_unit_ensure_cores_movement resets the
+        // reference times even on an awake chassis. Brake torque depends on
+        // speed and keeps changing after the player stops moving the pedals.
+        if rigs[slot].driver.updateController(
+            steering: Float(Double(input.angle) * (Double.pi / 180)),
+            frontTorque: Float(Double(effort[0] * setup.front.radius) * 0.0254),
+            rearTorque: Float(Double(effort[2] * setup.rear.radius) * 0.0254)) {
+            body.ivpCalm?.resetTime(movementClock.time)
         }
 
         // The non-torque booster accelerates the core directly in m/s²,

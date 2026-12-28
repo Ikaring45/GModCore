@@ -535,8 +535,9 @@ enum MetalPipelineSmoke {
         }
         func render(_ u: UInt8, _ mode: Float, scale: Float = 1, bloom: Float = 0,
                     bounds: SIMD2<Float> = SIMD2(0.3,6), time: Float = 0,
-                    rate: Float = 0) throws -> [Int] {
-            let pixel: [UInt8] = [u, 128, 0, 255]
+                    rate: Float = 0, tint: Float = 1, map: Bool = false,
+                    secondary: Bool = false, alpha: UInt8 = 255) throws -> [Int] {
+            let pixel: [UInt8] = [u, 128, 0, alpha]
             let offsets = Array(repeating: pixel, count: 64).flatMap { $0 }
             offsets.withUnsafeBytes {
                 normal.replace(region: area, mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: 64)
@@ -551,9 +552,14 @@ enum MetalPipelineSmoke {
                   let encoder = command.makeRenderCommandEncoder(descriptor: pass) else {
                 throw SmokeError.waterPixels
             }
-            var warp = SIMD4<Float>(0, 0, 0.125, mode)
+            let warp: [SIMD4<Float>] = [
+                .init(secondary ? 1 : 0, 0, 0.125, mode), .init(tint,1,1,map ? 1 : 0),
+                .init(1,0,0,0), .init(0,1,0,0), .init(1,0,0,0), .init(0,1,0,0)
+            ]
             encoder.setRenderPipelineState(pipeline)
-            encoder.setFragmentBytes(&warp, length: MemoryLayout<SIMD4<Float>>.stride, index: 2)
+            warp.withUnsafeBytes { encoder.setFragmentBytes($0.baseAddress!, length: $0.count, index: 2) }
+            encoder.setFragmentTexture(normal, index: 6)
+            encoder.setFragmentTexture(normal, index: 7)
             encoder.setFragmentTexture(color, index: 2)
             encoder.setFragmentTexture(normal, index: 4)
             encoder.setFragmentBuffer(result.exposure, offset: 0, index: 3)
@@ -579,10 +585,15 @@ enum MetalPipelineSmoke {
               try render(128, 3) == reference,
               abs(try render(1, 3)[8] - reference[6]) <= 2,
               abs(try render(255, 3)[8] - reference[10]) <= 2,
-              abs(try render(255, 5)[8] - reference[10]) <= 2 else {
+              abs(try render(255, 5)[8] - reference[10]) <= 2,
+              abs(try render(255, 1, tint:0.5, alpha:0)[8] - reference[4]) <= 2,
+              abs(try render(255, 1, tint:0.5, map:true)[8] - reference[10]) <= 2,
+              // Two copies of (1,0,-1) normalize to x = 1/sqrt(2).
+              try render(255, 1, secondary:true)[8] < reference[10],
+              try render(255, 1, secondary:true)[8] > reference[9] else {
             throw SmokeError.waterPixels
         }
-        print("Water pixel readback passed for neutral, negative, positive UV88 and blurred normal")
+        print("Water pixel readback passed for neutral, negative, positive UV88, blur, tint, secondary normal and alpha")
         // The input gradient is linear red. Verify gain, histogram, map
         // bounds, paused time and the two blur dispatches in the actual pass.
         let half = try render(128, 0, scale: 0.5)

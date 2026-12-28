@@ -272,6 +272,7 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
 }
 
 public struct GMLuaResolvedSourceMaterial: Sendable, Equatable {
+    public let textureAnimations: [SourceTextureAnimation]
     public let surfaceLighting: GMLuaSourceSurfaceLighting?
     /// Authored display RGB from a color-only UnlitGeneric sky face. Keep
     /// metadata and rgbaBytes truthful: there is no VTF behind this material.
@@ -299,6 +300,7 @@ public struct GMLuaResolvedSourceMaterial: Sendable, Equatable {
         mipImages: [SourceVTFDecodedImage] = [],
         entityColorProxies: [GMLuaSourceEntityColorProxy] = [],
         surfaceLighting: GMLuaSourceSurfaceLighting? = nil,
+        textureAnimations: [SourceTextureAnimation] = [],
         untexturedSkyColor: SIMD3<UInt8>? = nil,
         detailParameters: GMLuaSourceDetailMaterialParameters? = nil,
         worldVertexTransitionParameters:
@@ -310,6 +312,7 @@ public struct GMLuaResolvedSourceMaterial: Sendable, Equatable {
         self.sourceTextureFlags = sourceTextureFlags
         self.entityColorProxies = entityColorProxies
         self.surfaceLighting = surfaceLighting
+        self.textureAnimations = textureAnimations
         self.untexturedSkyColor = untexturedSkyColor
         self.detailParameters = detailParameters
         self.worldVertexTransitionParameters =
@@ -402,7 +405,7 @@ public struct GMLuaSourceTextureScroll: Sendable, Equatable {
         return .init(wrap(distance*cos(angle)), wrap(distance*sin(angle)))
     }
 
-    static func bindings(in document: SourceVMTDocument) -> [Self] {
+    public static func bindings(in document: SourceVMTDocument) -> [Self] {
         document.proxies.compactMap { proxy -> Self? in
             guard proxy.name.caseInsensitiveCompare("TextureScroll") == .orderedSame else { return nil }
             func value(_ name: String) -> String? {
@@ -445,6 +448,10 @@ public enum GMLuaSourceWaterTextureReference: Sendable, Equatable {
 /// A single Refract overlay referenced by Water. This is independent of the
 /// water surface's normal and refraction render target.
 public struct GMLuaResolvedSourceUnderwaterOverlay: Sendable, Equatable {
+    /// Keep the resolved overlay (including Patch overrides) for the secondary
+    /// normal, tint texture and independent transform proxies. Never recurse into Water.
+    public let document: SourceVMTDocument
+    public let bumpAnimation: SourceTextureAnimation?
     public let materialPath: String
     public let normalTexture: GMLuaResolvedSourceTexture?
     public let duDvTexture: GMLuaResolvedSourceTexture?
@@ -527,6 +534,7 @@ public struct SourceWaterOptics: Equatable, Sendable {
 /// Shader-specific Water inputs parsed from the real resolved VMT. Optional
 /// values remain absent rather than being replaced with invented defaults.
 public struct GMLuaResolvedSourceWaterMaterial: Sendable, Equatable {
+    public let bumpAnimation: SourceTextureAnimation?
     public let materialPath: String
     public let usesDX80DuDv: Bool
     public let optics: SourceWaterOptics
@@ -894,6 +902,7 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         // An unavailable optional screen effect must not suppress the surface.
         let overlay = try? resolveUnderwaterOverlay(document, mipPolicy: mipPolicy)
         return GMLuaResolvedSourceWaterMaterial(
+            bumpAnimation: document.animatedTexture(forFrame:"$bumpframe"),
             materialPath: logicalPath,
             usesDX80DuDv: usesDX80DuDv,
             optics: optics,
@@ -924,9 +933,10 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
               let path = try Self.normalizedMaterialPath(name),
               let doc = try loadVMTDocument(logicalPath: path),
               doc.shader.caseInsensitiveCompare("Refract") == .orderedSame,
-              let amount = try doc.number(named: "$refractamount"), Float(amount).isFinite,
-              let blur = Int(exactly: try doc.number(named: "$bluramount") ?? 0),
+              let blur = Int(exactly: try doc.number(named: "$bluramount") ?? 1),
               blur >= 0 else { return nil }
+        let amount = try doc.number(named: "$refractamount") ?? 2
+        guard Float(amount).isFinite else { return nil }
         let bumpFrame = doc.textureFrame(named:"$bumpframe")
         let normal = try doc.string(named: "$normalmap")
             .flatMap { try resolveSourceTexture(named: $0, mipPolicy: mipPolicy, frame:bumpFrame) }
@@ -935,6 +945,8 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
             try resolveSourceTexture(named: $0, mipPolicy: mipPolicy, semantic: .waterDuDv, frame:bumpFrame)
         }
         return GMLuaResolvedSourceUnderwaterOverlay(
+            document: doc,
+            bumpAnimation: doc.animatedTexture(forFrame:"$bumpframe"),
             materialPath: path,
             normalTexture: normal,
             duDvTexture: explicit != nil || flow?.imageFormat == .uv88 ? flow : nil,
@@ -1043,6 +1055,7 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
             mipImages: mipImages,
             entityColorProxies: entityColorProxies,
             surfaceLighting: GMLuaSourceSurfaceLighting(document, textureFlags: vtf.flags),
+            textureAnimations: document.textureAnimations,
             detailParameters: detailParameters,
             worldVertexTransitionParameters: worldVertexTransitionParameters
         )
@@ -1187,6 +1200,33 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
             resolver: includeResolver,
             maximumPatchDepth: maximumPatchDepth
         )
+    }
+
+    /// Decode the sequence in disk order from one bounded VTF read. All
+    /// frames must fit, otherwise keep the material's authored static bind.
+    public func animatedTextureFrames(
+        named textureName: String, mipPolicy: GMLuaSourceTextureMipPolicy = .authoredChain,
+        waterDuDv: Bool = false, maximumBytes: Int = 32 * 1_024 * 1_024
+    ) throws -> [GMLuaResolvedSourceTexture]? {
+        guard maximumBytes > 0, let path = try Self.normalizedVTFPath(textureName),
+              let data = try load(path) else { return nil }
+        let file = try SourceVTFFile(data:data,allocationLimits:vtfLimits)
+        guard file.frameCount > 1, file.depth == 1, !file.flags.contains(.environmentMap) else { return nil }
+        try validateDimensions(width:file.width,height:file.height,logicalPath:path)
+        let policy: GMLuaSourceTextureMipPolicy = file.flags.contains(.noMip) ? .mipZeroOnly : mipPolicy
+        var available = min(maximumBytes,maximumCachedByteCount) / file.frameCount
+        for level in 0..<(policy == .authoredChain ? file.mipCount : 1) {
+            let bytes = max(1,file.width >> level) * max(1,file.height >> level) * 4
+            guard bytes <= available else { return nil }
+            available -= bytes
+        }
+        return try (0..<file.frameCount).map { index in
+            let mips = try Self.decodeMipImages(from:file,policy:policy,
+                semantic:waterDuDv ? .waterDuDv : .generic,frame:index,allocationLimits:vtfLimits)
+            return GMLuaResolvedSourceTexture(logicalPath:path,width:file.width,height:file.height,
+                rgbaBytes:mips.first?.rgbaBytes,imageFormat:file.imageFormat,flags:file.flags,
+                mipImages:mips,status:.decoded)
+        }
     }
 
     private enum SourceTextureSemantic: Equatable {
@@ -1536,7 +1576,54 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
     }
 }
 
+/// CAnimatedTextureProxy starts at game time zero. A bind is idempotent
+/// across view models, reflection passes and repeated draws of the same frame.
+public struct SourceTextureAnimation: Sendable, Equatable {
+    public let textureVariable: String
+    public let textureName: String
+    public let frameVariable: String
+    public let frameRate: Float
+    public let noWrap: Bool
+
+    public func frame(at time: Float, frameCount: Int, frameTime: Float = 0.015) -> Int {
+        guard time.isFinite, frameRate.isFinite, frameCount > 1 else { return 0 }
+        func index(_ age: Float) -> Int {
+            let value = frameRate * max(0,age)
+            guard value.isFinite, value > 0 else { return 0 }
+            return Int(Double(value.rounded(.towardZero)).truncatingRemainder(dividingBy:Double(frameCount)))
+        }
+        let current = index(time)
+        // CBaseAnimatedTextureProxy::OnBind only overrides the bind on
+        // which the modulo frame decreases, even for animationNoWrap.
+        if noWrap, frameTime.isFinite, frameTime > 0, index(time-frameTime) > current {
+            return frameCount - 1
+        }
+        return current
+    }
+}
+
 extension SourceVMTDocument {
+    public var textureAnimations: [SourceTextureAnimation] {
+        proxies.compactMap { proxy in
+            guard proxy.name.caseInsensitiveCompare("AnimatedTexture") == .orderedSame else { return nil }
+            func value(_ key: String) -> String? {
+                guard let item = proxy.parameters.first(where:{ $0.key.lowercased() == key }),
+                      case let .string(raw) = item.value else { return nil }
+                return raw.trimmingCharacters(in:.whitespacesAndNewlines)
+            }
+            guard let texture = value("animatedtexturevar")?.lowercased(), texture.hasPrefix("$"),
+                  let name = try? string(named:texture), !name.isEmpty,
+                  let frame = value("animatedtextureframenumvar")?.lowercased(), frame.hasPrefix("$"),
+                  let rate = Float(value("animatedtextureframerate") ?? "15"), rate.isFinite else { return nil }
+            return SourceTextureAnimation(textureVariable:texture,textureName:name,frameVariable:frame,
+                frameRate:rate,noWrap:(Int(value("animationnowrap") ?? "0") ?? 0) != 0)
+        }
+    }
+
+    public func animatedTexture(forFrame variable: String) -> SourceTextureAnimation? {
+        textureAnimations.last { $0.frameVariable == variable.lowercased() }
+    }
+
     public func textureFrame(named variable: String) -> Int {
         guard let number = try? self.number(named:variable), number.isFinite,
               let frame = UInt16(exactly:number.rounded(.towardZero)) else { return 0 }

@@ -107,6 +107,149 @@ final class GModMetalSkyPaintTextureTests: XCTestCase {
         XCTAssertEqual(w.coordinates(at: 0.5).normal.row0, SIMD3<Float>(4,0,0.5))
     }
 
+    func testUnderwaterRefractHasIndependentAnimatedNormalsTintAndTransforms() throws {
+        var sheet = intensityMap()
+        sheet[24] = 2
+        sheet.append(contentsOf:[71,83])
+        let image = sheet
+        let resolver = GModMetalSurfaceSourceMaterialResolver { path in
+            switch path {
+            case "materials/p/sheet.vtf": return image
+            case "materials/p/water.vmt":
+                return Data(#"Water { "$abovewater" "0" "$fogcolor" "{64 96 128}" "$refractamount" ".05" "$underwateroverlay" "p/refract" }"#.utf8)
+            case "materials/p/refract.vmt":
+                return Data(#"""
+                Refract {
+                    "$normalmap" "p/sheet" "$normalmap2" "p/sheet" "$refracttinttexture" "p/sheet"
+                    "$refracttint" "{128 255 0}"
+                    "$bumptransform" "center 0 0 scale 3 2 rotate 0 translate .25 .5"
+                    Proxies {
+                        AnimatedTexture { animatedTextureVar "$normalmap" animatedTextureFrameNumVar "$bumpframe" animatedTextureFrameRate "8" }
+                        AnimatedTexture { animatedTextureVar "$normalmap2" animatedTextureFrameNumVar "$bumpframe2" animatedTextureFrameRate "4" }
+                        AnimatedTexture { animatedTextureVar "$refracttinttexture" animatedTextureFrameNumVar "$refracttinttextureframe" animatedTextureFrameRate "2" }
+                        TextureScroll { textureScrollVar "$bumptransform2" textureScrollRate "-.5" textureScale "2" }
+                    }
+                }
+                """#.utf8)
+            default: return nil
+            }
+        }
+        let layer = try XCTUnwrap(resolver.resolveWaterMaterial(named:"p/water")?.underwaterOverlay)
+        let images = try [layer.normalBitmap,layer.secondaryNormal,layer.tintBitmap].map { try XCTUnwrap($0) }
+        XCTAssertEqual(images.map { $0.frame(at:0.125).premultipliedRGBA8[0] },[71,5,5])
+        XCTAssertEqual(images.map { $0.frame(at:0.25).premultipliedRGBA8[0] },[5,71,5])
+        XCTAssertEqual(images.map { $0.frame(at:0.5).premultipliedRGBA8[0] },[5,5,71])
+        let uniforms = layer.uniforms(at:0.5,hasSecondary:true,hasTint:true)
+        XCTAssertEqual(MemoryLayout<GModMetalWaterOverlay.Uniforms>.stride,96)
+        XCTAssertEqual(uniforms.normal0,SIMD4(3,0,0.25,0))
+        XCTAssertEqual(uniforms.normal1,SIMD4(0,2,0.5,0))
+        XCTAssertEqual(uniforms.secondary0,SIMD4(2,0,0.75,0))
+        XCTAssertEqual(uniforms.parameters,SIMD4(1,0,2,5))
+        XCTAssertEqual(uniforms.tint.x,0.21951972,accuracy:1e-6)
+        XCTAssertEqual(uniforms.tint.z,0)
+        XCTAssertEqual(uniforms.tint.w,1)
+        let trimmed = layer.retaining { $0 == images[0] ? $0 : nil }
+        XCTAssertNotNil(trimmed.normalBitmap)
+        XCTAssertNil(trimmed.secondaryNormal)
+        XCTAssertNil(trimmed.tintBitmap)
+        let fallback = trimmed.uniforms(at:0.5,hasSecondary:false,hasTint:false)
+        XCTAssertEqual(fallback.parameters.x,0)
+        XCTAssertEqual(fallback.tint.w,0)
+    }
+
+    func testReflectiveGlassUsesSeparateBaseNormalAndMaskFrameVariables() throws {
+        var data = intensityMap()
+        data[24] = 2
+        data.append(contentsOf:[71,83])
+        let vtf = data
+        let resolver = GModMetalSurfaceSourceMaterialResolver { path in
+            if path == "materials/p/pane.vtf" { return vtf }
+            guard path == "materials/p/glass.vmt" else { return nil }
+            return Data(#"""
+            LightmappedReflective {
+                "$basetexture" "p/pane"
+                "$normalmap" "p/pane"
+                "$envmapmask" "p/pane"
+                "$envmapmaskframe" "1"
+                Proxies {
+                    AnimatedTexture { animatedTextureVar "$normalmap" animatedTextureFrameNumVar "$bumpframe" animatedTextureFrameRate "4" }
+                    TextureScroll { textureScrollVar "$basetexturetransform" textureScrollRate "1" }
+                    TextureScroll { textureScrollVar "$bumptransform" textureScrollRate "-0.5" }
+                }
+            }
+            """#.utf8)
+        }
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount:16)
+        let glass = try XCTUnwrap(resolver.resolveGlass(named:"p/glass") { budget.retain($0) })
+        let params = glass.uniforms(at:0.25)
+        XCTAssertEqual(params.bump0.z,0.875,accuracy:0.0001)
+        XCTAssertEqual(params.base0.z,0.25,accuracy:0.0001)
+        XCTAssertEqual(glass.base?.frame(at:0.25).premultipliedRGBA8[0],5)
+        XCTAssertEqual(glass.bump?.frame(at:0.25).premultipliedRGBA8[0],71)
+        XCTAssertEqual(glass.mask?.frame(at:0).premultipliedRGBA8[0],71)
+        XCTAssertEqual(budget.retainedByteCount,16)
+    }
+
+    func testAnimatedTextureSharesBytesButNotFrameClocks() throws {
+        var bytes = intensityMap()
+        bytes[24] = 2
+        bytes.append(contentsOf:[71,83])
+        let animated = bytes
+        let resolver = GModMetalSurfaceSourceMaterialResolver { path in
+            switch path {
+            case "materials/p/sheet.vtf": return animated
+            case "materials/p/layers.vmt":
+                return Data(#"""
+                LightmappedGeneric {
+                    "$basetexture" "p/sheet" "$frame" "1"
+                    "$basetexture2" "p/sheet"
+                    "$detail" "p/sheet"
+                    "$bumpmap" "p/sheet"
+                    Proxies {
+                        AnimatedTexture { animatedTextureVar "$basetexture" animatedTextureFrameNumVar "$frame" animatedTextureFrameRate "4" }
+                        AnimatedTexture { animatedTextureVar "$basetexture2" animatedTextureFrameNumVar "$frame2" animatedTextureFrameRate "2" }
+                        AnimatedTexture { animatedTextureVar "$detail" animatedTextureFrameNumVar "$detailframe" animatedTextureFrameRate "1" }
+                        AnimatedTexture { animatedTextureVar "$bumpmap" animatedTextureFrameNumVar "$bumpframe" animatedTextureFrameRate "8" }
+                    }
+                }
+                """#.utf8)
+            case "materials/p/lake.vmt":
+                return Data(#"""
+                Water {
+                    "$normalmap" "p/sheet" "$abovewater" "1" "$fogcolor" "{64 96 128}" "$refractamount" "0.03"
+                    Proxies {
+                        AnimatedTexture { animatedTextureVar "$normalmap" animatedTextureFrameNumVar "$bumpframe" animatedTextureFrameRate "4" }
+                    }
+                }
+                """#.utf8)
+            default: return nil
+            }
+        }
+        let base = try XCTUnwrap(resolver.resolveWorldTexture(named:"p/layers"))
+        let surface = try XCTUnwrap(resolver.resolveSurfaceTexture(named:"p/layers"))
+        let layers = try XCTUnwrap(resolver.resolveWorldTerrainMaterial(named:"p/layers"))
+        let detail = try XCTUnwrap(layers.detail?.bitmap)
+        let second = try XCTUnwrap(layers.vertexTransition?.baseTexture2Bitmap)
+        let bump = try XCTUnwrap(layers.bump?.bitmap)
+        let water = try XCTUnwrap(resolver.resolveWaterMaterial(named:"p/lake")?.normalBitmap)
+        let binds = [base,second,detail,bump,water,surface]
+        XCTAssertEqual(binds.map { $0.frame(at:0.125).premultipliedRGBA8[0] },[5,5,5,71,5,5])
+        XCTAssertEqual(binds.map { $0.frame(at:0.25).premultipliedRGBA8[0] },[71,5,5,5,71,71])
+        XCTAssertEqual(binds.map { $0.frame(at:0.5).premultipliedRGBA8[0] },[5,71,5,5,5,5])
+        XCTAssertEqual(binds.map { $0.frame(at:1).premultipliedRGBA8[0] },[5,5,71,5,5,5])
+        XCTAssertNotEqual(base.cacheIdentifier,second.cacheIdentifier)
+        XCTAssertEqual(base.frame(at:0),second.frame(at:0))
+        XCTAssertEqual(base.totalByteCount,16)
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount:16)
+        XCTAssertTrue(budget.retain(base.frame(at:0)))
+        XCTAssertTrue(budget.retain(base))
+        XCTAssertTrue(budget.retain(second))
+        XCTAssertEqual(budget.retainedByteCount,16)
+        var small = GModMetalWorldBitmapRetentionBudget(maximumByteCount:15)
+        XCTAssertFalse(small.retain(base))
+        XCTAssertEqual(small.retainedByteCount,0)
+    }
+
     func testSameVTFTwoFramesDoNotAliasAcrossMaterialBindings() throws {
         var bytes = intensityMap()
         bytes[24] = 2

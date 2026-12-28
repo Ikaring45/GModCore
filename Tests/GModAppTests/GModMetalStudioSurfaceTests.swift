@@ -20,10 +20,27 @@ final class GModMetalStudioSurfaceTests: XCTestCase {
         return data
     }
 
+    private func sequence(_ reds: [UInt8]) -> Data {
+        var file = texture(reds[0])
+        file[24] = UInt8(reds.count)
+        for red in reds.dropFirst() { file.append(contentsOf: [red,127,255,192]) }
+        return file
+    }
+
+    private func proxy(_ texture: String, _ frame: String, _ rate: Int) -> String {
+        """
+        "AnimatedTexture" {
+            "animatedtexturevar" "\(texture)" "animatedtextureframenumvar" "\(frame)"
+            "animatedtextureframerate" "\(rate)"
+        }
+        """
+    }
+
     private func resource(_ reader: GModMetalSurfaceSourceMaterialResolver,
                           candidate: String, budget: inout GModMetalWorldBitmapRetentionBudget) throws
         -> GModMetalDynamicEntityResourceInput {
-        let base = try XCTUnwrap(reader.resolveWorldTexture(named: candidate))
+        guard case let .resolved(base) = try reader.resolveStudioMaterialCandidate(named:candidate)
+        else { throw GModMetalStudioMaterialCandidateError.resolvedMaterialHasNoBitmap(candidate) }
         XCTAssertTrue(budget.retain(base))
         let range = GModMetalDynamicEntityDrawRange(
             bodyPartIndex: 0, submodelIndex: 0, meshIndex: 0, firstIndex: 0, indexCount: 3,
@@ -286,6 +303,109 @@ final class GModMetalStudioSurfaceTests: XCTestCase {
         }
         XCTAssertEqual(params(0).environment,.zero)
         XCTAssertEqual(params(1 << sphere.slot.rawValue).environment,.init(0,0,0,-1))
+    }
+
+    func testAnimatedStudioBaseUsesIndependentClocksAndRetainsStaticOnOverflow() throws {
+        func screen(_ fps: Int) -> Data {
+            Data("""
+                VertexLitGeneric {
+                    "$basetexture" "models/screen" "$frame" "2" "$alphatest" "1"
+                    "Proxies" { \(proxy("$basetexture","$frame",fps)) }
+                }
+                """.utf8)
+        }
+        let data = [
+            "materials/models/slow.vmt": screen(2), "materials/models/fast.vmt": screen(4),
+            "materials/models/screen.vtf": sequence([7,18,29])
+        ]
+        let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount:12)
+        func read(_ name: String) throws -> GModMetalSurfaceBitmap {
+            let input = try resource(reader,candidate:"models/" + name,budget:&budget)
+            return try XCTUnwrap(input.drawRanges[0].materialResolution.bitmap)
+        }
+        let slow = try read("slow"), fast = try read("fast")
+        XCTAssertEqual(budget.retainedByteCount,12)
+        XCTAssertNotEqual(fast.cacheIdentifier,slow.cacheIdentifier)
+        XCTAssertEqual(slow.frame(at:0).premultipliedRGBA8[0],7)
+        XCTAssertEqual(slow.frame(at:0.5).premultipliedRGBA8[0],18)
+        XCTAssertEqual(fast.frame(at:0.5).premultipliedRGBA8[0],29)
+        XCTAssertEqual(fast.frame(at:0.75).premultipliedRGBA8[0],7)
+        XCTAssertEqual(fast.frame(at:0.75).totalByteCount,4)
+        budget = .init(maximumByteCount:11)
+        let fallback = try read("slow")
+        XCTAssertNil(fallback.animation)
+        XCTAssertEqual(fallback.frame(at:0).premultipliedRGBA8[0],29)
+        XCTAssertEqual(budget.retainedByteCount,4)
+    }
+
+    func testAnimatedStudioSamplerFramesRemainIndependentOfUVAndColorSpace() throws {
+        let data = [
+            "materials/models/screen.vtf": sequence([50,51,52]),
+            "materials/models/noise.vtf": sequence([33,44]),
+            "materials/models/detail.vtf": sequence([11,22]),
+            "materials/models/screen.vmt": Data("""
+                UnlitTwoTexture {
+                    "$basetexture" "models/screen" "$texture2" "models/noise"
+                    "Proxies" {
+                        \(proxy("$basetexture","$frame",4))
+                        \(proxy("$texture2","$frame2",2))
+                        "TextureScroll" { "texturescrollvar" "$texture2transform" "texturescrollrate" "0.25" }
+                    }
+                }
+                """.utf8),
+            "materials/models/cloth.vmt": Data("""
+                VertexLitGeneric {
+                    "$basetexture" "models/screen" "$detail" "models/detail" "$bumpmap" "models/noise"
+                    "Proxies" { \(proxy("$bumpmap","$bumpframe",2)) \(proxy("$detail","$detailframe",4)) }
+                }
+                """.utf8)
+        ]
+        let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount:28)
+        let screen = try resource(reader,candidate:"models/screen",budget:&budget).drawRanges[0]
+        let secondary = try XCTUnwrap(screen.studioSurface?.maps.first)
+        XCTAssertTrue(secondary.isSRGB)
+        XCTAssertEqual(screen.materialResolution.bitmap?.frame(at:0.5).premultipliedRGBA8[0],52)
+        XCTAssertEqual(secondary.bitmap.frame(at:0.5).premultipliedRGBA8[0],44)
+        XCTAssertEqual(GModMetalStudioRig.Coordinates(screen.studioSurface?.effects,time:0.5).detail0.z,0.125)
+        let cloth = try resource(reader,candidate:"models/cloth",budget:&budget).drawRanges[0]
+        let maps = try XCTUnwrap(cloth.studioSurface?.maps)
+        XCTAssertEqual(maps.map(\.slot), [.normal,.detail])
+        XCTAssertEqual(maps.map(\.isSRGB),[false,false])
+        XCTAssertEqual(maps.map { $0.bitmap.frame(at:0.5).premultipliedRGBA8[0] },[44,11])
+        XCTAssertEqual(maps.map { $0.bitmap.frame(at:0.25).premultipliedRGBA8[0] },[33,22])
+        XCTAssertNil(cloth.materialResolution.bitmap?.animation)
+        XCTAssertEqual(budget.retainedByteCount,28)
+    }
+
+    func testAnimatedRigBindsMipZeroOnlyAfterStaticMaterialsFit() throws {
+        let tex = sequence([7,18,29])
+        let reader = GMLuaSourceMaterialResolver { $0 == "materials/models/panel.vtf" ? tex : nil }
+        func binding(_ fps: Int) throws -> SourceStudioMaterialBindings {
+            .init(try .parse(source: """
+                UnlitTwoTexture {
+                    "$basetexture" "models/panel" "$texture2" "models/panel"
+                    "Proxies" { \(proxy("$basetexture","$frame",fps)) \(proxy("$texture2","$frame2",4)) }
+                }
+                """))
+        }
+        let a = try binding(2), b = try binding(4)
+        let image = try SourceVTFFile(data:tex).decodeRGBA8()
+        let material = SourceStudioRig.Material(firstIndex:0,count:3,base:image,bump:nil,exponent:nil,
+            boost:0,power:0,fresnel:.zero,translucent:false,halfLambert:false,tint:.init(1,1,1),
+            environmentTint:.zero,environmentMask:nil,environmentNormalAlpha:false,baseAlphaPhong:false,
+            rimMask:false,rimPower:1,rimBoost:0,effects:a.effects(detail:image))
+        var bound = [material,material]
+        SourceStudioRig.bindAnimatedTextures([a,b],to:&bound,using:reader,maximumAdditionalBytes:8)
+        let anim = try XCTUnwrap(bound[0].animations[.base])
+        XCTAssertEqual(anim.images[anim.frameIndex(at:0.5)].rgbaBytes[0],18)
+        XCTAssertEqual(bound[0].animations[.detail]?.frameIndex(at:0.5),2)
+        XCTAssertEqual(bound[1].animations[.base]?.frameIndex(at:0.5),2)
+        var limited = [material]
+        SourceStudioRig.bindAnimatedTextures([a],to:&limited,using:reader,maximumAdditionalBytes:7)
+        XCTAssertTrue(limited[0].animations.isEmpty)
+        XCTAssertEqual(limited[0].base.rgbaBytes[0],7)
     }
 
     func testUnlitTwoTextureUsesSecondFrameAndIndependentScrollingSampler() throws {

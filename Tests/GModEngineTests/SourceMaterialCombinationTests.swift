@@ -9,6 +9,36 @@ final class SourceMaterialCombinationTests: XCTestCase {
         return GMLuaSourceSurfaceLighting(doc, textureFlags: flags)
     }
 
+    func testAnimatedTextureBindsAbsoluteSourceTimeAndRespectsVariableOrder() throws {
+        let doc = try SourceVMTDocument.parse(source:#"""
+        LightmappedGeneric {
+            "$basetexture" "flow"
+            "$bumpmap" "normal"
+            Proxies {
+                AnimatedTexture { animatedTextureVar "$basetexture" animatedTextureFrameNumVar "$frame" }
+                AnimatedTexture { animatedTextureVar "$bumpmap" animatedTextureFrameNumVar "$bumpframe" }
+                AnimatedTexture { AnimatedTextureVar "$BUMPMAP" AnimatedTextureFrameNumVar "$BUMPFRAME"
+                    animatedTextureFrameRate "8" animationNoWrap "1" }
+                AnimatedTexture { animatedTextureVar "$missing" animatedTextureFrameNumVar "$frame" }
+                AnimatedTexture { animatedTextureVar "$basetexture" animatedTextureFrameNumVar "$frame" animatedTextureFrameRate "nan" }
+            }
+        }
+        """#)
+        let base = try XCTUnwrap(doc.animatedTexture(forFrame:"$FRAME"))
+        let normal = try XCTUnwrap(doc.animatedTexture(forFrame:"$bumpframe"))
+        XCTAssertEqual(base.frameRate,15)
+        XCTAssertEqual(normal.frameRate,8)
+        XCTAssertEqual(normal.textureName,"normal")
+        XCTAssertEqual(normal.textureVariable,"$bumpmap")
+        XCTAssertEqual([Float(-0.5),0,0.1,0.2,0.2,0.4,0.5].map { base.frame(at:$0,frameCount:4) },[0,0,1,3,3,2,3])
+        XCTAssertEqual(normal.frame(at:0.5,frameCount:4),3)
+        XCTAssertEqual(normal.frame(at:0.54,frameCount:4),0)
+        XCTAssertEqual(normal.frame(at:0.54,frameCount:4,frameTime:0.05),3)
+        XCTAssertEqual(normal.frame(at:.infinity,frameCount:4),0)
+        XCTAssertEqual(base.frame(at:4,frameCount:0),0)
+        XCTAssertNil(doc.animatedTexture(forFrame:"$detailframe"))
+    }
+
     func testTextureFrameSelectsTheSameImageInEveryMipAndFallsBackToZero() throws {
         var bytes = Data(repeating:0,count:80)
         bytes.replaceSubrange(0..<4,with:[0x56,0x54,0x46,0])
@@ -37,6 +67,9 @@ final class SourceMaterialCombinationTests: XCTestCase {
             let tex = try XCTUnwrap(resolver.resolveTexture(named:"p/a",mipPolicy:.authoredChain,frame:frame))
             XCTAssertEqual(tex.mipImages.map { $0.rgbaBytes[0] },frame == 1 ? [7,2] : [5,1])
         }
+        XCTAssertNil(try resolver.animatedTextureFrames(named:"p/a",maximumBytes:23))
+        let frames = try XCTUnwrap(resolver.animatedTextureFrames(named:"p/a",maximumBytes:24))
+        XCTAssertEqual(frames.map { $0.mipImages.map { $0.rgbaBytes[0] } },[[5,1],[7,2]])
         let water = try XCTUnwrap(resolver.resolveWater(named:"p/water",mipPolicy:.authoredChain))
         XCTAssertEqual(water.normalTexture?.mipImages.map { $0.rgbaBytes[0] },[7,2])
     }

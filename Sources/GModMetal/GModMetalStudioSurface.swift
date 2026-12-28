@@ -69,30 +69,35 @@ public struct GModMetalStudioSurface: Sendable, Equatable {
         rimBoost = shader.rimBoost
         rimMask = shader.rimMask
         var bindings = [Map]()
-        func attach(_ slot: Slot, _ name: String?, srgb: Bool = false, frame: Int = 0) {
+        func attach(_ slot: Slot, _ name: String?, srgb: Bool = false, frameVariable: String? = nil) {
+            let frame = frameVariable.map { shader.textureFrame($0) } ?? 0
             guard let name,
                   let map = try? resolver.resolveWorldSourceTexture(named: name, frame: frame),
                   map.alphaRepresentation == .straight,
                   map.sourceTextureFlags?.contains(.environmentMap) != true,
                   map.sourceTextureFlags?.contains(.renderTarget) != true,
                   budget.retain(map) else { return }
-            bindings.append(.init(slot: slot, bitmap: map, isSRGB: srgb))
+            let sequence = frameVariable.map {
+                resolver.animating(map, document:doc, frameVariable:$0)
+            } ?? map
+            let selected = sequence.animation != nil && budget.retain(sequence) ? sequence : map
+            bindings.append(.init(slot: slot, bitmap: selected, isSRGB: srgb))
         }
-        attach(.normal, shader.bump, frame:doc.textureFrame(named:"$bumpframe"))
+        attach(.normal, shader.bump, frameVariable:"$bumpframe")
         attach(.exponent, shader.exponent)
         // CUBEMAP_SPHERE_LEGACY samples a 2D texture instead of applying
         // envmapmask. Share its sampler only on this non-bump generic branch.
         if cube == nil, !e.phong, shader.bump == nil, !e.emissionFromEnvironmentAlpha,
            let named = shader.authoredEnvironment,
            let path = try? resolver.sourceMaterialResolver.authoredProbePath(named) {
-            attach(.environmentMask, path, srgb:true, frame:shader.textureFrame("$envmapframe"))
+            attach(.environmentMask, path, srgb:true, frameVariable:"$envmapframe")
         }
         legacySphere = bindings.contains { $0.slot == .environmentMask }
         if !legacySphere {
-            attach(.environmentMask, shader.environmentMask, frame:doc.textureFrame(named:"$envmapmaskframe"))
+            attach(.environmentMask, shader.environmentMask, frameVariable:"$envmapmaskframe")
         }
         attach(.emission, shader.emissionMask)
-        attach(.detail, shader.detail, srgb: e.detailIsSRGB, frame: shader.textureFrame(shader.detailFrameVariable))
+        attach(.detail, shader.detail, srgb: e.detailIsSRGB, frameVariable:shader.detailFrameVariable)
         attach(.diffuseRamp, shader.lightWarp)
         attach(.specularRamp, shader.phongWarp)
         maps = bindings
@@ -130,22 +135,28 @@ extension GModMetalDynamicEntityResourceInput {
         from resolver: GModMetalSurfaceSourceMaterialResolver,
         budget: inout GModMetalWorldBitmapRetentionBudget
     ) -> Self {
-        var seen = [String: GModMetalStudioSurface]()
+        var seen = [String: (surface:GModMetalStudioSurface, base:GModMetalSurfaceBitmap)]()
         let ranges = drawRanges.map { range -> GModMetalDynamicEntityDrawRange in
             guard case let .resolved(candidate, bitmap) = range.materialResolution else { return range }
             if seen[candidate] == nil {
                 guard let document = try? resolver.sourceMaterialResolver.studioMaterialDocument(
                     named: candidate.lowercased()
                 ) else { return range }
-                seen[candidate] = .init(document, resolver: resolver, budget: &budget, baseFlags:bitmap.sourceTextureFlags)
+                // Builders have reserved every static base (including merged
+                // hands) before this pass. Charge only complete, extra frames.
+                let sequence = resolver.animating(bitmap, document:document, frameVariable:"$frame")
+                let base = sequence.animation != nil && budget.retain(sequence) ? sequence : bitmap
+                let surface = GModMetalStudioSurface(document, resolver:resolver, budget:&budget,
+                                                      baseFlags:bitmap.sourceTextureFlags)
+                seen[candidate] = (surface,base)
             }
-            let surface = seen[candidate]
+            guard let (surface,base) = seen[candidate] else { return range }
             return .init(
                 bodyPartIndex: range.bodyPartIndex, submodelIndex: range.submodelIndex,
                 meshIndex: range.meshIndex, firstIndex: range.firstIndex, indexCount: range.indexCount,
-                material: range.material, materialResolution: range.materialResolution,
+                material: range.material, materialResolution: .resolved(candidate:candidate,bitmap:base),
                 usesPlayerWeaponColor: range.usesPlayerWeaponColor,
-                usesUnlitShader: surface?.effects.unlit ?? range.usesUnlitShader,
+                usesUnlitShader: surface.effects.unlit,
                 studioSurface: surface
             )
         }

@@ -754,10 +754,56 @@ public struct GModMetalView:
             let bitmapCacheIdentifier: String
         }
 
-        private struct CachedDynamicEntityTexture {
+        /// The cache key belongs to the entire VMT animation (including its
+        /// rate), but GPU residency is charged for one selected frame. Draws
+        /// share the same clock across shadow, reflection and color passes.
+        private final class CachedDynamicEntityTexture {
             let bitmap: GModMetalSurfaceBitmap
             let byteCount: Int
-            let texture: MTLTexture
+            private var selected: GModMetalSurfaceBitmap
+            private var texture: MTLTexture
+
+            init?(bitmap: GModMetalSurfaceBitmap, time: Float, isSRGB: Bool, device: MTLDevice, label: String) {
+                let image = bitmap.frame(at:time)
+                let format: MTLPixelFormat = isSRGB ? .rgba8Unorm_srgb : .rgba8Unorm
+                guard let upload = Self.upload(image, device:device, format:format, label:label) else { return nil }
+                self.bitmap = bitmap
+                selected = image
+                byteCount = image.totalByteCount
+                texture = upload
+            }
+
+            func frame(at time: Float) -> MTLTexture {
+                guard bitmap.animation != nil else { return texture }
+                let next = bitmap.frame(at:time)
+                // Never overwrite a shared texture still in a submitted command buffer.
+                if selected != next, next.totalByteCount == byteCount,
+                   let updated = Self.upload(next,device:texture.device,format:texture.pixelFormat,label:texture.label) {
+                    selected = next
+                    texture = updated
+                }
+                return texture
+            }
+
+            private static func upload(_ bitmap: GModMetalSurfaceBitmap, device: MTLDevice,
+                                       format: MTLPixelFormat, label: String?) -> MTLTexture? {
+                let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: format, width:bitmap.width, height:bitmap.height,
+                    mipmapped:bitmap.mipLevels.count > 1)
+                descriptor.mipmapLevelCount = bitmap.mipLevels.count
+                descriptor.usage = .shaderRead
+                descriptor.storageMode = .shared
+                guard let texture = device.makeTexture(descriptor:descriptor) else { return nil }
+                for (level, mip) in bitmap.mipLevels.enumerated() {
+                    mip.premultipliedRGBA8.withUnsafeBytes { bytes in
+                        guard let base = bytes.baseAddress else { return }
+                        texture.replace(region:MTLRegionMake2D(0,0,mip.width,mip.height),
+                                        mipmapLevel:level, withBytes:base, bytesPerRow:mip.width * 4)
+                    }
+                }
+                texture.label = label
+                return texture
+            }
         }
 
         private struct DynamicEntityGeometryFailure {
@@ -866,6 +912,7 @@ public struct GModMetalView:
         private struct CachedSurfaceTexture {
             let bitmap: GModMetalSurfaceBitmap
             let texture: MTLTexture
+            var frameIdentifier: String? = nil
         }
 
         private struct CachedWorldLightmap {
@@ -2430,7 +2477,7 @@ public struct GModMetalView:
                     case .solidRectangle:
                         return nil
                     case let .texturedRectangle(rectangle):
-                        return rectangle.bitmap.cacheIdentifier
+                        return rectangle.bitmap.frame(at:activeWorldScene?.sourceFixedTime ?? 0).cacheIdentifier
                     case let .text(text):
                         return text.glyphBitmap.cacheIdentifier
                     }
@@ -3059,6 +3106,14 @@ public struct GModMetalView:
         private struct WorldUploadBudget {
             // All water and mirror views in a frame share the same entities.
             var uploadedDynamicEntities = false
+            // Frame refreshes must not consume the initial upload needed
+            // to admit a new map. Reuse one GPU slot per animated binding.
+            var refreshBytes = maximumByteCount
+            mutating func reserveRefresh(_ bytes: Int) -> Bool {
+                guard bytes <= refreshBytes || refreshBytes == Self.maximumByteCount else { return false }
+                refreshBytes = max(0,refreshBytes - bytes)
+                return true
+            }
             static let maximumTextureCount = 1
             static let maximumByteCount = 16 * 1_024 * 1_024
 
@@ -4078,23 +4133,32 @@ public struct GModMetalView:
                 foregroundEncoder.setCullMode(.none)
                 // The underwater Refract pass samples the linear scene before
                 // the viewmodel, VGUI and the host's touch controls are drawn.
-                var warp = SIMD4<Float>.zero
+                var warp = GModMetalWaterOverlay.Uniforms()
                 var overlayTexture = linearScene
+                var secondaryTexture = linearScene
+                var tintTexture = linearScene
                 if eyeIsBelowPlannedWater, let scene = worldPair?.scene,
                    let overlay = scene.underwaterOverlay(at: scene.cameraEye),
                    let bitmap = overlay.bitmap,
                    let texture = worldTexture(for: bitmap, device: device,
                                               uploadBudget: &worldUploadBudget, isSRGB: false) {
-                    let angle = overlay.textureScrollAngleDegrees * .pi / 180
-                    let phase = scene.sourceFixedTime * overlay.textureScrollRate
-                    let mode: Float = overlay.normalBitmap != nil ? 1 : (overlay.usesSignedDuDv ? 3 : 2)
-                    warp = SIMD4(cos(angle) * phase, sin(angle) * phase,
-                                 overlay.refractionAmount, mode + Float(overlay.blurAmount * 4))
+                    let secondary = overlay.secondaryNormal.flatMap {
+                        worldTexture(for:$0,device:device,uploadBudget:&worldUploadBudget,isSRGB:false)
+                    }
+                    let tint = overlay.tintBitmap.flatMap {
+                        worldTexture(for:$0,device:device,uploadBudget:&worldUploadBudget,isSRGB:true)
+                    }
+                    warp = overlay.uniforms(at:scene.sourceFixedTime,
+                        hasSecondary:secondary != nil,hasTint:tint != nil)
                     overlayTexture = texture
+                    secondaryTexture = secondary ?? texture
+                    tintTexture = tint ?? texture
                 }
-                foregroundEncoder.setFragmentBytes(&warp, length: MemoryLayout<SIMD4<Float>>.stride, index: 2)
+                foregroundEncoder.setFragmentBytes(&warp, length: MemoryLayout<GModMetalWaterOverlay.Uniforms>.stride, index: 2)
                 foregroundEncoder.setFragmentTexture(linearScene, index: 2)
                 foregroundEncoder.setFragmentTexture(overlayTexture, index: 4)
+                foregroundEncoder.setFragmentTexture(secondaryTexture, index: 6)
+                foregroundEncoder.setFragmentTexture(tintTexture, index: 7)
                 if let hdr {
                     foregroundEncoder.setFragmentBuffer(hdr.exposure, offset: 0, index: 3)
                 } else {
@@ -4103,6 +4167,8 @@ public struct GModMetalView:
                 }
                 foregroundEncoder.setFragmentTexture(hdr?.bloom ?? linearScene, index: 5)
                 foregroundEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                foregroundEncoder.setFragmentTexture(nil, index: 7)
+                foregroundEncoder.setFragmentTexture(nil, index: 6)
                 foregroundEncoder.setFragmentTexture(nil, index: 4)
                 foregroundEncoder.setFragmentTexture(nil, index: 2)
             }
@@ -4836,7 +4902,7 @@ public struct GModMetalView:
                 guard let glassPipeline else { return }
                 let material = pass.surface.material
                 encoder.setRenderPipelineState(material.translucent ? (translucentGlassPipeline ?? glassPipeline) : glassPipeline)
-                var params = material.uniforms
+                var params = material.uniforms(at:scene.sourceFixedTime)
                 var eye = SIMD4<Float>(metalCameraEye,lightmapTexture == nil ? 0 : 1)
                 encoder.setFragmentBytes(&params,length:MemoryLayout<GModMetalReflectiveGlass.Uniforms>.stride,index:8)
                 encoder.setFragmentTexture(lightmapTexture ?? pass.targets.reflectionColor,index:1)
@@ -5585,7 +5651,8 @@ public struct GModMetalView:
                     let key = Self.dynamicEntityTextureKey(bitmap: bitmap)
                     guard let cached = cachedFirstPersonViewModelTextures[key],
                           cached.bitmap == bitmap else { continue }
-                    encoder.setFragmentTexture(cached.texture, index: 0)
+                    let baseTexture = cached.frame(at:sourceFixedTime)
+                    encoder.setFragmentTexture(baseTexture, index: 0)
                     let multiplier = range.usesPlayerWeaponColor
                         ? GModMetalFirstPersonViewModelRenderContract
                             .playerWeaponColorMultiplier(
@@ -5598,7 +5665,7 @@ public struct GModMetalView:
                         litColor: range.studioSurface?.halfLambert == true
                     )
                     encoder.setFragmentBytes(&appearance, length: MemoryLayout<DynamicEntityAppearanceUniforms>.stride, index: 2)
-                    guard bindStudioSurface(range, fallback: cached.texture, firstPerson: true,
+                    guard bindStudioSurface(range, fallback: baseTexture, firstPerson: true,
                                             eye: .zero, modulation: multiplier, alpha: 1,
                                             playerColor: hands ? scene.playerColor : nil, device: device,
                                             encoder: encoder) else { continue }
@@ -5693,48 +5760,19 @@ public struct GModMetalView:
                 let key = Self.dynamicEntityTextureKey(bitmap: bitmap, isSRGB: isSRGB)
                 if let cached = cachedFirstPersonViewModelTextures[key],
                    cached.bitmap == bitmap { continue }
-                guard bitmap.totalByteCount <=
-                        DynamicEntityGPUCachePolicy.maximumTextureByteCount else {
-                    firstPersonViewModelIssue =
-                        "viewmodel texture exceeds 64 MiB GPU cap"
+                let time = activeWorldScene?.sourceFixedTime ?? 0
+                guard bitmap.frame(at:time).totalByteCount <= DynamicEntityGPUCachePolicy.maximumTextureByteCount else {
+                    firstPersonViewModelIssue = "viewmodel texture exceeds 64 MiB GPU cap"
                     continue
                 }
-                let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: isSRGB ? .rgba8Unorm_srgb : .rgba8Unorm,
-                    width: bitmap.width,
-                    height: bitmap.height,
-                    mipmapped: bitmap.mipLevels.count > 1
-                )
-                descriptor.mipmapLevelCount = bitmap.mipLevels.count
-                descriptor.usage = .shaderRead
-                descriptor.storageMode = .shared
-                guard let texture = device.makeTexture(descriptor: descriptor)
-                else {
-                    firstPersonViewModelIssue =
-                        "viewmodel Metal texture allocation failed"
+                guard let cached = CachedDynamicEntityTexture(
+                    bitmap:bitmap, time:time, isSRGB:isSRGB, device:device,
+                    label:"First-person viewmodel texture " + Self.dynamicEntityResourceLabel(resource.id)
+                ) else {
+                    firstPersonViewModelIssue = "viewmodel Metal texture allocation failed"
                     return
                 }
-                for (level, mip) in bitmap.mipLevels.enumerated() {
-                    mip.premultipliedRGBA8.withUnsafeBytes { bytes in
-                        guard let base = bytes.baseAddress else { return }
-                        texture.replace(
-                            region: MTLRegionMake2D(
-                                0, 0, mip.width, mip.height
-                            ),
-                            mipmapLevel: level,
-                            withBytes: base,
-                            bytesPerRow: mip.width * 4
-                        )
-                    }
-                }
-                texture.label = "First-person viewmodel texture " +
-                    Self.dynamicEntityResourceLabel(resource.id)
-                cachedFirstPersonViewModelTextures[key] =
-                    CachedDynamicEntityTexture(
-                        bitmap: bitmap,
-                        byteCount: bitmap.totalByteCount,
-                        texture: texture
-                    )
+                cachedFirstPersonViewModelTextures[key] = cached
                 firstPersonViewModelIssue = nil
                 return
             }
@@ -6020,7 +6058,7 @@ public struct GModMetalView:
                 for (i,m) in pose.model.materials.enumerated() where !m.effects.noShadow && !m.translucent {
                     var uv = GModMetalStudioRig.Coordinates(m.effects, time: activeWorldScene?.sourceFixedTime ?? 0)
                     encoder.setFragmentBytes(&uv,length:MemoryLayout<GModMetalStudioRig.Coordinates>.stride,index:0)
-                    encoder.setFragmentTexture(resource.textures[i].base,index:0)
+                    encoder.setFragmentTexture(resource.textures[i].base.frame(at:activeWorldScene?.sourceFixedTime ?? 0),index:0)
                     encoder.drawIndexedPrimitives(type:.triangle,indexCount:m.count,indexType:.uint32,
                         indexBuffer:resource.indices,indexBufferOffset:m.firstIndex * MemoryLayout<UInt32>.stride)
                 }
@@ -6044,7 +6082,7 @@ public struct GModMetalView:
                         encoder.setRenderPipelineState(pipelines.propCutout)
                         var uv = GModMetalStudioRig.Coordinates(effects, time: activeWorldScene?.sourceFixedTime ?? 0)
                         encoder.setFragmentBytes(&uv, length: MemoryLayout<GModMetalStudioRig.Coordinates>.stride, index: 0)
-                        encoder.setFragmentTexture(cached.texture, index: 0)
+                        encoder.setFragmentTexture(cached.frame(at:activeWorldScene?.sourceFixedTime ?? 0), index: 0)
                     } else {
                         encoder.setRenderPipelineState(pipelines.prop)
                     }
@@ -6054,8 +6092,37 @@ public struct GModMetalView:
             }
         }
 
+        /// Rigs already own mip-zero RGBA images. Upload only when a new
+        /// VTF index becomes visible, never on every palette update.
+        private final class RigSampler {
+            private let animation: SourceStudioRig.AnimatedTexture?
+            private var selected: Int?
+            private var texture: MTLTexture
+
+            init(_ texture: MTLTexture, _ animation: SourceStudioRig.AnimatedTexture?) {
+                self.texture = texture
+                self.animation = animation
+            }
+
+            func frame(at time: Float) -> MTLTexture {
+                guard let animation else { return texture }
+                let index = animation.frameIndex(at:time)
+                if selected != index, let next = RigResource.texture(
+                    animation.images[index], srgb:texture.pixelFormat == .rgba8Unorm_srgb, device:texture.device
+                ) {
+                    selected = index
+                    texture = next
+                }
+                return texture
+            }
+        }
         private struct StudioTextures {
-            let base, normal, exponent, mask, emission, detail, lightWarp, phongWarp: MTLTexture
+            let base, normal: RigSampler
+            let exponent: MTLTexture
+            let mask: RigSampler
+            let emission: MTLTexture
+            let detail: RigSampler
+            let lightWarp, phongWarp: MTLTexture
         }
         private struct RigResource {
             // Retain identity until the command encoder no longer refers to it.
@@ -6127,8 +6194,11 @@ public struct GModMetalView:
                         guard let value = texture(image,srgb:false) else { return nil }
                         phongWarp = value
                     }
-                    maps.append(.init(base: base, normal: normal, exponent: exponent, mask: mask,
-                                      emission: emission, detail: detail,lightWarp:lightWarp,phongWarp:phongWarp))
+                    maps.append(.init(base:RigSampler(base,m.animations[.base]),
+                                      normal:RigSampler(normal,m.animations[.normal]), exponent:exponent,
+                                      mask:RigSampler(mask,m.animations[.environmentMask]), emission:emission,
+                                      detail:RigSampler(detail,m.animations[.detail]),
+                                      lightWarp:lightWarp,phongWarp:phongWarp))
                 }
                 self.model = model
                 vertices = vb
@@ -6256,7 +6326,7 @@ public struct GModMetalView:
                     let key = Self.dynamicEntityTextureKey(bitmap: map.bitmap, isSRGB: map.isSRGB)
                     let uploaded = firstPerson ? cachedFirstPersonViewModelTextures[key] : cachedDynamicEntityTextures[key]
                     if let uploaded, uploaded.bitmap == map.bitmap {
-                        texture = uploaded.texture
+                        texture = uploaded.frame(at:activeWorldScene?.sourceFixedTime ?? 0)
                         resident |= 1 << slot.rawValue
                     }
                 }
@@ -6592,19 +6662,20 @@ public struct GModMetalView:
                         guard let cube = studioCubes.first(where: { $0.sample == sample }) else { continue }
                         encoder.setFragmentTexture(cube.texture, index: 4)
                         let t = resource.textures[i]
+                        let time = activeWorldScene?.sourceFixedTime ?? 0
                         encoder.setRenderPipelineState(m.effects.additive ? pipelines.studioAdditive :
                             (blended ? pipelines.studioAlpha : pipelines.studioOpaque))
                         encoder.setFragmentTexture(t.emission, index: 5)
-                        encoder.setFragmentTexture(t.detail, index: 6)
+                        encoder.setFragmentTexture(t.detail.frame(at:time), index: 6)
                         encoder.setFragmentTexture(t.lightWarp, index: 7)
                         encoder.setFragmentTexture(t.phongWarp, index: 16)
-                        encoder.setFragmentTexture(t.base, index: 0)
-                        encoder.setFragmentTexture(t.normal, index: 1)
+                        encoder.setFragmentTexture(t.base.frame(at:time), index: 0)
+                        encoder.setFragmentTexture(t.normal.frame(at:time), index: 1)
                         encoder.setFragmentTexture(t.exponent, index: 2)
-                        encoder.setFragmentTexture(t.mask, index: 3)
+                        encoder.setFragmentTexture(t.mask.frame(at:time), index: 3)
                         var a = DynamicEntityAppearanceUniforms(displayRGBAndAlpha: SIMD4<Float>(repeating: 1),
                                                                ambient: pose.ambient, litColor: m.halfLambert)
-                        var params = StudioParameters(m, eye: eye, time: activeWorldScene?.sourceFixedTime ?? 0)
+                        var params = StudioParameters(m, eye: eye, time:time)
                         encoder.setFragmentBytes(&a, length: MemoryLayout<DynamicEntityAppearanceUniforms>.stride, index: 2)
                         encoder.setFragmentBytes(&params, length: MemoryLayout<StudioParameters>.stride, index: 3)
                         encoder.drawIndexedPrimitives(type: .triangle, indexCount: m.count, indexType: .uint32,
@@ -6793,10 +6864,8 @@ public struct GModMetalView:
                                 encoder.setRenderPipelineState(
                                     pipelinePair.textured
                                 )
-                                encoder.setFragmentTexture(
-                                    cached.texture,
-                                    index: 0
-                                )
+                                let baseTexture = cached.frame(at:activeWorldScene?.sourceFixedTime ?? 0)
+                                encoder.setFragmentTexture(baseTexture,index:0)
                                 let configuration =
                                     GModMetalWorldSamplerConfiguration(
                                         bitmap: bitmap,
@@ -6815,7 +6884,7 @@ public struct GModMetalView:
                                 )
                                 encoder.setFragmentBytes(&appearance, length: MemoryLayout<DynamicEntityAppearanceUniforms>.stride, index: 2)
                                 guard bindStudioSurface(
-                                    range, fallback: cached.texture, firstPerson: false, objectProbe: instance.reflection,
+                                    range, fallback: baseTexture, firstPerson: false, objectProbe: instance.reflection,
                                     eye: eye, modulation: .init(repeating: 1),
                                     alpha: appearance.displayRGBAndAlpha.w, device: device, encoder: encoder
                                 ) else { continue }
@@ -6975,7 +7044,8 @@ public struct GModMetalView:
                         )
                         continue
                     }
-                    let byteCount = bitmap.totalByteCount
+                    let time = activeWorldScene?.sourceFixedTime ?? 0
+                    let byteCount = bitmap.frame(at:time).totalByteCount
                     guard byteCount <=
                             DynamicEntityGPUCachePolicy.maximumTextureByteCount else {
                         recordDynamicEntityTextureFailure(
@@ -6988,48 +7058,16 @@ public struct GModMetalView:
                     guard uploadBudget.reserve(byteCount: byteCount) else { return }
                     makeRoomForDynamicEntityTexture(byteCount: byteCount)
 
-                    let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                        pixelFormat: isSRGB ? .rgba8Unorm_srgb : .rgba8Unorm,
-                        width: bitmap.width,
-                        height: bitmap.height,
-                        mipmapped: bitmap.mipLevels.count > 1
-                    )
-                    descriptor.mipmapLevelCount = bitmap.mipLevels.count
-                    descriptor.usage = .shaderRead
-                    descriptor.storageMode = .shared
-                    guard let texture = device.makeTexture(descriptor: descriptor)
-                    else {
+                    guard let cached = CachedDynamicEntityTexture(
+                        bitmap:bitmap, time:time, isSRGB:isSRGB, device:device,
+                        label:"Dynamic prop texture \(Self.dynamicEntityResourceLabel(resource.id))"
+                    ) else {
                         recordDynamicEntityTextureFailure(
-                            key: key,
-                            bitmap: bitmap,
-                            reason: "Metal dynamic texture allocation failed"
+                            key: key, bitmap: bitmap, reason: "Metal dynamic texture allocation failed"
                         )
                         return
                     }
-                    for (level, mip) in bitmap.mipLevels.enumerated() {
-                        mip.premultipliedRGBA8.withUnsafeBytes { bytes in
-                            guard let base = bytes.baseAddress else { return }
-                            texture.replace(
-                                region: MTLRegionMake2D(
-                                    0,
-                                    0,
-                                    mip.width,
-                                    mip.height
-                                ),
-                                mipmapLevel: level,
-                                withBytes: base,
-                                bytesPerRow: mip.width * 4
-                            )
-                        }
-                    }
-                    texture.label =
-                        "Dynamic prop texture \(Self.dynamicEntityResourceLabel(resource.id))"
-                    cachedDynamicEntityTextures[key] =
-                        CachedDynamicEntityTexture(
-                            bitmap: bitmap,
-                            byteCount: byteCount,
-                            texture: texture
-                        )
+                    cachedDynamicEntityTextures[key] = cached
                     cachedDynamicEntityTextureOrder.append(key)
                     cachedDynamicEntityTextureByteCount += byteCount
                     return
@@ -7101,13 +7139,12 @@ public struct GModMetalView:
             isSRGB: Bool = true
         ) -> MTLTexture? {
             let key = Self.worldTextureKey(for: bitmap, isSRGB: isSRGB)
+            let image = bitmap.frame(at:activeWorldScene?.sourceFixedTime ?? 0)
+            let byteCount = image.totalByteCount
             if let cached = cachedWorldTextures[key], cached.bitmap == bitmap {
-                return cached.texture
-            }
-            let byteCount = bitmap.totalByteCount
-            guard uploadBudget.reserve(
-                byteCount: byteCount
-            ) else { return nil }
+                guard cached.frameIdentifier != image.cacheIdentifier,
+                      uploadBudget.reserveRefresh(byteCount) else { return cached.texture }
+            } else if !uploadBudget.reserve(byteCount:byteCount) { return nil }
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: isSRGB ? .rgba8Unorm_srgb : .rgba8Unorm,
                 width: bitmap.width,
@@ -7125,7 +7162,7 @@ public struct GModMetalView:
                 )
                 return nil
             }
-            for (level, mip) in bitmap.mipLevels.enumerated() {
+            for (level, mip) in image.mipLevels.enumerated() {
                 mip.premultipliedRGBA8.withUnsafeBytes { bytes in
                     guard let base = bytes.baseAddress else { return }
                     texture.replace(
@@ -7138,7 +7175,7 @@ public struct GModMetalView:
             }
             cachedWorldTextures[key] = CachedSurfaceTexture(
                 bitmap: bitmap,
-                texture: texture
+                texture: texture, frameIdentifier: image.cacheIdentifier
             )
             return texture
         }
@@ -7602,10 +7639,11 @@ public struct GModMetalView:
         }
 
         private func surfaceTexture(
-            for bitmap: GModMetalSurfaceBitmap,
+            for source: GModMetalSurfaceBitmap,
             device: MTLDevice,
             uploadBudget: inout SurfaceUploadBudget
         ) -> MTLTexture? {
+            let bitmap = source.frame(at:activeWorldScene?.sourceFixedTime ?? 0)
             if let cached = cachedSurfaceTextures[bitmap.cacheIdentifier],
                cached.bitmap == bitmap {
                 touchCachedSurfaceTexture(bitmap.cacheIdentifier)
@@ -10233,21 +10271,34 @@ public struct GModMetalView:
             texture2d<float> warpMap [[texture(4)]],
             texture2d<float> glow [[texture(5)]],
             constant float4 &hdr [[buffer(3)]],
-            constant float4 &warp [[buffer(2)]]
+            texture2d<float> secondaryMap [[texture(6)]],
+            texture2d<float> refractTintMap [[texture(7)]],
+            constant float4 *overlay [[buffer(2)]]
         )
         {
             constexpr sampler sceneSampler(coord::normalized, address::clamp_to_edge, filter::linear);
             constexpr sampler bumpSampler(coord::normalized, address::repeat, filter::linear, mip_filter::linear);
             float2 size = float2(sceneColor.get_width(), sceneColor.get_height());
             float2 uv = input.position.xy / size;
+            float4 warp = overlay[0];
             uint mode = uint(warp.w) & 3u;
             float4 scene = sceneColor.sample(sceneSampler, uv);
             if (mode != 0u)
             {
-                float4 n = warpMap.sample(bumpSampler, uv + warp.xy);
+                float3 st = float3(uv, 1.0);
+                float2 normalUV = float2(dot(overlay[2].xyz, st), dot(overlay[3].xyz, st));
+                float4 n = warpMap.sample(bumpSampler, normalUV);
                 float2 shift = mode == 3u
                     ? max((n.rg * 255.0 - 128.0) / 127.0, float2(-1.0))
                     : n.rg * 2.0 - 1.0;
+                // Refract DX9 combines the decoded normals before distortion.
+                // Only the primary alpha scales the offset, never the tint.
+                if (warp.x > 0.0) {
+                    float2 secondUV = float2(dot(overlay[4].xyz, st), dot(overlay[5].xyz, st));
+                    float3 second = secondaryMap.sample(bumpSampler, secondUV).xyz;
+                    float3 sum = (n.xyz + second) * 2.0 - 2.0;
+                    shift = sum.xy * rsqrt(max(dot(sum, sum), 1.0e-12f));
+                }
                 float strength = mode == 1u ? n.a : 1.0;
                 float2 p = uv + shift * (strength * warp.z);
                 float3 warped;
@@ -10261,7 +10312,11 @@ public struct GModMetalView:
                                     sceneColor.sample(sceneSampler, p + d.yy).rgb) / 9.0;
                 }
                 else { warped = sceneColor.sample(sceneSampler, p).rgb; }
-                scene.rgb = mix(scene.rgb, warped, strength);
+                float3 tint = overlay[1].rgb;
+                if (overlay[1].w > 0.0) {
+                    tint *= 2.0 * refractTintMap.sample(bumpSampler, normalUV).rgb;
+                }
+                scene.rgb = warped * tint;
             }
             // FloatCombine with the default sharpness, vignette and bloom exponent.
             scene.rgb *= hdr.x;

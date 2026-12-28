@@ -3144,6 +3144,10 @@ final class GModGameSessionModel: ObservableObject {
                 return .resolved(existing)
             }
             guard retentionBudget.retain(bitmap) else {
+                if bitmap.animation != nil {
+                    let still = bitmap.frame(at:0)
+                    if retentionBudget.retain(still) { return .resolved(still) }
+                }
                 return .retentionCapacityExceeded(
                     requiredByteCount: bitmap.totalByteCount,
                     retainedByteCount: retentionBudget.retainedByteCount,

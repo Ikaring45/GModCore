@@ -143,7 +143,7 @@ extension GModStudioModelRepository {
             return (decoded,file.flags)
         }
         let resolver = GMLuaSourceMaterialResolver(maximumEncodedMaterialByteCount: 131_072) { logicalPath in
-            guard case let .data(data) = reader.read(path: logicalPath, pathID: "GAME", maximumBytes: logicalPath.hasSuffix(".vtf") ? 8_388_608 : 131_072)
+            guard case let .data(data) = reader.read(path: logicalPath, pathID: "GAME", maximumBytes: logicalPath.hasSuffix(".vtf") ? 33_554_432 : 131_072)
             else { return nil }
             return data
         }
@@ -175,6 +175,7 @@ extension GModStudioModelRepository {
             return image
         }
         var materials: [SourceStudioRig.Material] = []
+        var bindings: [SourceStudioMaterialBindings] = []
         for range in render.drawRanges {
             var material: SourceStudioMaterialBindings?
             for candidate in range.material.vmtCandidates {
@@ -185,6 +186,7 @@ extension GModStudioModelRepository {
             }
             guard let m = material else { throw SourceStudioRig.Failure.missing(range.material.textureName) }
             guard let base = m.base else { throw SourceStudioRig.Failure.missing("$basetexture") }
+            bindings.append(m)
             let albedo = try texture(base,frame:m.textureFrame("$frame"))
             func optionalMap(_ path: String?, _ variable: String? = nil) throws -> SourceVTFDecodedImage? {
                 guard let path else { return nil }
@@ -205,6 +207,7 @@ extension GModStudioModelRepository {
                                    lightWarp: optionalMap(m.lightWarp), phongWarp: optionalMap(m.phongWarp),
                                    baseFlags:albedo.flags, environmentProbe: environment), environmentSphere:legacy))
         }
+        SourceStudioRig.bindAnimatedTextures(bindings, to:&materials, using:resolver, maximumAdditionalBytes:remaining)
         return try SourceStudioRig(kind: kind, path: path, asset: asset, vertices: vertices,
             indices: render.indices, materials: materials, vehicleScript: script)
     }

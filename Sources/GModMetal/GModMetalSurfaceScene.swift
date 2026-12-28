@@ -108,7 +108,25 @@ enum GModMetalSurfaceTextureUploadContract {
 /// rasterization happen while a scene is built, never in MTKView.draw.
 public struct GModMetalSurfaceBitmap: Sendable, Equatable {
     public let resourceIdentifier: String
-    public let cacheIdentifier: String
+    public private(set) var cacheIdentifier: String
+    public private(set) var animation: SourceTextureAnimation?
+    private(set) var animationFrames: [Self] = []
+
+    public func frame(at time: Float, frameTime: Float = 0.015) -> Self {
+        guard let animation, !animationFrames.isEmpty else { return self }
+        return animationFrames[animation.frame(at:time,frameCount:animationFrames.count,frameTime:frameTime)]
+    }
+
+    func applying(_ proxy: SourceTextureAnimation, frames: [Self]) -> Self {
+        guard frames.count > 1, frames.allSatisfy({ $0.animation == nil }) else { return self }
+        var result = frames[0]
+        result.animation = proxy
+        result.animationFrames = frames
+        // Distinguish independent proxy clocks even when two materials
+        // reference the same VTF. The static identifier stays unchanged.
+        result.cacheIdentifier += ":anim:\(proxy.frameVariable):\(proxy.frameRate.bitPattern):\(proxy.noWrap):\(frames.count)"
+        return result
+    }
     public let width: Int
     public let height: Int
     public let premultipliedRGBA8: Data
@@ -223,7 +241,8 @@ public struct GModMetalSurfaceBitmap: Sendable, Equatable {
     }
 
     public var totalByteCount: Int {
-        mipLevels.reduce(0) { $0 + $1.premultipliedRGBA8.count }
+        if !animationFrames.isEmpty { return animationFrames.reduce(0) { $0 + $1.totalByteCount } }
+        return mipLevels.reduce(0) { $0 + $1.premultipliedRGBA8.count }
     }
 
     /// FNV-1a is used only as a fast cache hint. The renderer also compares the

@@ -392,21 +392,28 @@ extension SourceSwiftDynamics {
         func impact(_ anchor: Anchor) throws -> Impact {
             try Impact(ra:.zero,rb:anchor.arm * inch,n:anchor.normal,material:coefficients(anchor.surface))
         }
+        let parts = body.creation.shape.parts
+        let planar = saved != nil && parts.count == 1 && patches.count == 1
         if start.isCollisionEnabled {
+            // A single support uses IVP's simple friction controller. On a
+            // common support plane the multi-point controller keeps departing
+            // corners through friction and spring easing, retiring them just
+            // before the pressure solve. Compound ledges need separate clocks.
+            let deferRelease = planar && start.ivpAnchors.count > 1
             for var anchor in start.ivpAnchors {
                 let point = center + q.rotate(anchor.arm)
                 let gap = point.dot(anchor.normal) - anchor.distance
                 // A vertex crossing the diagonal leaves this triangle.
                 // Rebuild its pressure and tangential history on the next hit.
-                anchor.expired = anchor.facet?.contains(point,normal:anchor.normal) == false
-                guard gap <= releaseDistance, gap >= -tolerance,
+                let released = gap > releaseDistance
+                anchor.expired = released || anchor.facet?.contains(point,normal:anchor.normal) == false
+                guard !released || deferRelease, gap >= -tolerance,
                       patches.contains(where: { anchor.matches($0) && $0.contains(point) }) else { continue }
                 contacts.append(anchor)
                 rows.append(try Row(impact:impact(anchor),separation:gap))
             }
         }
-        let parts = body.creation.shape.parts
-        let singlePlane = saved != nil && parts.count == 1 && patches.count == 1 && !contacts.isEmpty
+        let singlePlane = planar && !contacts.isEmpty
         var hull = singlePlane ? saved?.floorHull : nil
         // When a slow body gains another support point, include that
         // feature in the pressure solve before moving the core. Repeated
@@ -438,6 +445,12 @@ extension SourceSwiftDynamics {
         var count = 0
         var lastHit: Anchor?
         let radius = vertices.reduce(Float(0)) { max($0,$1.length) }
+        // IVP bounds the angular motion over a 5 ms interval for the
+        // primary collision and again after each push in the same event.
+        func rotationClearance(_ spin: V) -> Float {
+            let angle2 = min(0.25,spin.lengthSquared * 0.005 * 0.005)
+            return (1 - cos(angle2.squareRoot())) * radius
+        }
         while duration > dt * 1e-6 && count < 12 {
             var event: Hit?
             if count == 0 && singlePlane && !contacts.isEmpty {
@@ -478,9 +491,7 @@ extension SourceSwiftDynamics {
             else { contacts.insert(anchor,at:0) }
             lastHit = anchor
             let primary = try impact(anchor)
-            let beforeSpin = motion.spin.lengthSquared
-            let u = min(0.25,beforeSpin * 0.005 * 0.005)
-            let rotationGap = (1 - cos(u.squareRoot())) * radius
+            let rotationGap = rotationClearance(motion.spin)
             let gap = (center + frame.rotate(anchor.arm)).dot(anchor.normal) - anchor.distance
             let rescue = 2 * (max(0,tolerance-gap) + rotationGap) * inch / dt
             if !primary.collide(&ground,&motion,rescue:rescue) { break }
@@ -506,21 +517,40 @@ extension SourceSwiftDynamics {
             }
             // A newly struck corner can drive a different member of the same
             // friction system back into the support during the same event.
+            // Only a single convex patch has a common support plane and
+            // a stable feature index for the whole event. A compound hull
+            // can move its support to another child. Its outer radius must
+            // not produce a rescue impulse at each separating corner.
+            var repeats = [Int](repeating:0,count:planar ? contacts.count : 0)
             for pass in 1...12 {
-                var selected: Impact?
+                var selected: (impact: Impact, index: Int, rescue: Float)?
                 var distance = tolerance
-                for other in contacts {
+                let uncertainty = planar ? rotationClearance(motion.spin) : 0
+                for (index,other) in contacts.enumerated() {
                     let gap = (center + frame.rotate(other.arm)).dot(other.normal) - other.distance
                     guard gap < 22 * tolerance else { continue }
                     let candidate = try impact(other)
                     let rate = candidate.velocity(ground,motion).dot(other.normal)
-                    let projected = gap + rate * dt / inch
-                    if rate < -1e-5 && projected < distance {
-                        selected = candidate
+                    // calc_coll_distance discounts half the rescue speed
+                    // for selection. Apply its full value at the chosen point.
+                    guard planar || rate < -1e-5 else { continue }
+                    let correction = planar ? max(0,tolerance-gap) + uncertainty : 0
+                    let projected = gap + rate * dt / inch - correction
+                    if projected < distance {
+                        selected = (candidate,index,2 * correction * inch / dt)
                         distance = projected
                     }
                 }
-                guard let selected, selected.collide(&ground,&motion,system:pass) else { break }
+                guard let selected else { break }
+                // The primary impact is not a repeat. IVP_Impact_System
+                // counts additional pushes independently on each contact.
+                var iteration = pass
+                if planar {
+                    repeats[selected.index] += 1
+                    iteration = repeats[selected.index]
+                }
+                guard selected.impact.collide(&ground,&motion,system:iteration,
+                                              rescue:selected.rescue) else { break }
             }
             count += 1
             flight = try Trajectory(center,motion,duration:duration,inertia:inertia)

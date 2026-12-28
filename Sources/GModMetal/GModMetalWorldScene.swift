@@ -384,6 +384,14 @@ public struct GModMetalWorldBitmapRetentionBudget: Sendable, Equatable {
     }
 
     public mutating func retain(_ bitmap: GModMetalSurfaceBitmap) -> Bool {
+        if !bitmap.animationFrames.isEmpty {
+            // Admission is atomic. A static base or a second proxy clock
+            // may already share these mip payloads.
+            var tentative = self
+            for frame in bitmap.animationFrames where !tentative.retain(frame) { return false }
+            self = tentative
+            return true
+        }
         if retainedIdentifiers.contains(bitmap.cacheIdentifier) {
             return true
         }
@@ -607,6 +615,39 @@ public struct GModMetalWaterOverlay: Sendable, Equatable {
     public let textureScrollRate: Float
     public let textureScrollAngleDegrees: Float
 
+    let secondaryNormal, tintBitmap: GModMetalSurfaceBitmap?
+    let tint: SIMD3<Float>
+    let normalUV, secondaryUV: GModMetalWorldUVTransform
+    let scrolls: [GMLuaSourceTextureScroll]
+
+    // Six float4 rows at fragment buffer 2. The presence flags refer to
+    // textures that have actually been uploaded in this draw.
+    struct Uniforms: Sendable {
+        var parameters = SIMD4<Float>.zero
+        var tint = SIMD4<Float>(1,1,1,0)
+        var normal0 = SIMD4<Float>(1,0,0,0)
+        var normal1 = SIMD4<Float>(0,1,0,0)
+        var secondary0 = SIMD4<Float>(1,0,0,0)
+        var secondary1 = SIMD4<Float>(0,1,0,0)
+    }
+    func uniforms(at time: Float, hasSecondary: Bool, hasTint: Bool) -> Uniforms {
+        var primary = normalUV, secondary = secondaryUV
+        for proxy in scrolls {
+            switch proxy.targetVariable {
+            case "$bumptransform": primary = .init(scroll:proxy,time:time)
+            case "$dudvmaptransform" where normalBitmap == nil: primary = .init(scroll:proxy,time:time)
+            case "$bumptransform2": secondary = .init(scroll:proxy,time:time)
+            default: break
+            }
+        }
+        let mode: Float = normalBitmap != nil ? 1 : (usesSignedDuDv ? 3 : 2)
+        return Uniforms(
+            parameters: .init(hasSecondary && mode == 1 ? 1 : 0,0,refractionAmount,mode + Float(blurAmount * 4)),
+            tint: .init(tint,hasTint ? 1 : 0),
+            normal0: .init(primary.row0,0), normal1: .init(primary.row1,0),
+            secondary0: .init(secondary.row0,0), secondary1: .init(secondary.row1,0))
+    }
+
     var bitmap: GModMetalSurfaceBitmap? { normalBitmap ?? duDvBitmap }
 
     public func retaining(_ admit: (GModMetalSurfaceBitmap?) -> GModMetalSurfaceBitmap?) -> Self {
@@ -614,7 +655,9 @@ public struct GModMetalWaterOverlay: Sendable, Equatable {
              normalBitmap: admit(normalBitmap), duDvBitmap: admit(duDvBitmap),
              usesSignedDuDv: usesSignedDuDv, refractionAmount: refractionAmount,
              blurAmount: blurAmount, textureScrollRate: textureScrollRate,
-             textureScrollAngleDegrees: textureScrollAngleDegrees)
+             textureScrollAngleDegrees: textureScrollAngleDegrees,
+             secondaryNormal: admit(secondaryNormal), tintBitmap: admit(tintBitmap),
+             tint: tint, normalUV: normalUV, secondaryUV: secondaryUV, scrolls: scrolls)
     }
 }
 
@@ -828,6 +871,8 @@ enum GModMetalWorldTextureCacheContract {
             if let overlay = range.waterMaterial?.underwaterOverlay {
                 if let normal = overlay.normalBitmap { keys.insert(key(for: normal, isSRGB: false)) }
                 if let offset = overlay.duDvBitmap { keys.insert(key(for: offset, isSRGB: false)) }
+                if let secondary = overlay.secondaryNormal { keys.insert(key(for: secondary, isSRGB: false)) }
+                if let tint = overlay.tintBitmap { keys.insert(key(for: tint, isSRGB: true)) }
             }
             if let duDv = range.waterMaterial?.duDvBitmap {
                 keys.insert(key(for: duDv, isSRGB: false))
