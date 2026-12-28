@@ -2573,6 +2573,10 @@ public final class SourceDeterministicPhysicsEnvironment:
         }
     }
 
+    // Pre-contact feature history is distinct from a pressure-bearing
+    // pair. Keep only consecutive sweeps of these exact entity serials.
+    private var pairSectors = [BodyPair: SourceSwiftDynamics.PairSector]()
+
     private func sweepPairs(
         from start: [SourcePhysicsBodyID: BodyState],
         bodies: inout [SourcePhysicsBodyID: BodyState], ids: [SourcePhysicsBodyID],
@@ -2580,6 +2584,8 @@ public final class SourceDeterministicPhysicsEnvironment:
         prepared: [BodyPair:SourceSwiftDynamics.PairFriction], controlled: Set<SourcePhysicsBodyID>
     ) throws {
         guard let ivp else { return }
+        let previousSectors = pairSectors
+        pairSectors = [:]
         // Only renewed links survive to the next substep. In particular a
         // deleted body cannot transfer its friction spring to a reused ID.
         for id in ids where start[id]?.ivpPair != nil { bodies[id]?.ivpPair = nil }
@@ -2640,11 +2646,14 @@ public final class SourceDeterministicPhysicsEnvironment:
                                 secondMaterialIndex:b.materialIndex,normal:n,position:p,penetration:0)
                     }
                     let coeff = try contactMaterialCoefficients(for:cell(.zero,.zero))
-                    let events = try SourceSwiftDynamics.pairStep(previousA:a,previousB:b,a:&x,b:&y,
+                    let key = BodyPair(i,j)
+                    var sector = previousSectors[key]
+                    let events = try SourceSwiftDynamics.pairStep(previousA:a,previousB:b,a:&x,b:&y,sector:&sector,
                         dt:dt,material:coeff,gravity:configuration.gravity.length*SourceSwiftDynamics.inch,
-                        prepared:prepared[BodyPair(i,j)],
+                        prepared:prepared[key],
                         freeFlight:free && !controlled.contains(i) && !controlled.contains(j)
                             && ivp.carIndex(i) == nil && ivp.carIndex(j) == nil)
+                    if let sector { pairSectors[key] = sector }
                     if let first = events.first {
                         let points = events.map { cell($0.n,$0.point) }
                         // A separating contact can remain in the friction

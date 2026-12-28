@@ -182,6 +182,7 @@ return function(create,sequence,navigate)
         if not self.SandboxKeys then return originalKeys(self,k,v) end
         k=string.lower(k)
         if k=="targetname" or k=="name" then return originalKeys(self,k,tostring(v)) end
+        if k=="numgrenades" then self.SandboxGrenades=math.max(0,math.floor(tonumber(v) or 0)) end
         if k=="squadname" then
             release(self)
             self.SandboxTactic=nil
@@ -283,6 +284,7 @@ return function(create,sequence,navigate)
         if self:IsNPC() or self.SandboxBot then actor[self]=true end
         if self:IsNPC() then
             local class=self:GetClass()
+            if class=="npc_combine_s" then self.SandboxGrenadeCheck=CurTime()+1 end
             if class=="npc_rollermine" or class=="npc_manhack" then
                 -- The welder uses the traced position and creates its joint
                 -- immediately. Queue this body before the constraint.
@@ -389,6 +391,8 @@ return function(create,sequence,navigate)
         ent.ClearEnemyMemory=function(s,enemy)
             if enemy and enemy~=s.SandboxEnemy then return end
             release(s)
+            s.SandboxMelee=nil
+            s.SandboxVisualTime=nil
             s.SandboxRestUntil=nil
             s.SandboxTactic=nil
             s.SandboxInformer=nil
@@ -867,6 +871,204 @@ return function(create,sequence,navigate)
             untilTime=now+(result and 1.2 or 0.5)}
         return result
     end
+    -- Weapon scripts in the mounted pack. Squad reservations are released
+    -- while reloading, including the trip to cover (SCHED_HIDE_AND_RELOAD).
+    local magazines={weapon_ar2=30,weapon_smg1=45,weapon_pistol=18,weapon_shotgun=6}
+    local function loadout(e,c,now)
+        local weapon=e.Equipment or e.SandboxKeys.additionalequipment
+        if not weapon then weapon=c=="npc_metropolice" and "weapon_pistol" or "weapon_smg1" end
+        if e.SandboxWeapon~=weapon then
+            e.SandboxWeapon=weapon
+            e.SandboxClip=magazines[weapon]
+            e.SandboxReload=nil
+            e.SandboxBurst=0
+            e.SandboxMelee=nil
+        end
+        local reload=e.SandboxReload
+        if reload and now>=reload.finish then
+            e.SandboxClip=magazines[weapon]
+            e.SandboxReload=nil
+            e.SandboxTactic=nil
+        end
+        return weapon
+    end
+    local function skill(key,fallback)
+        local v=GetConVar(key)
+        local n=v and v:GetFloat()
+        return n and n>0 and n or fallback
+    end
+    local function strike(e,enemy,point,amount,kind)
+        local hurt=DamageInfo()
+        hurt:SetAttacker(e)
+        hurt:SetInflictor(e)
+        hurt:SetDamage(amount)
+        hurt:SetDamageType(kind)
+        hurt:SetDamagePosition(point)
+        enemy:TakeDamageInfo(hurt)
+    end
+
+    -- CNPC_Combine::CanThrowGrenade / CheckCanThrowGrenade. Check the
+    -- swept arc before handing the real grenade over to the physics host.
+    local function throwFrag(e,goal,friends,now,overCover)
+        if (e.SandboxGrenades or 0)<1 or (e.SandboxGrenadeCheck or 0)>now then return false end
+        e.SandboxGrenadeCheck=now+1
+        local pos=e:GetPos()
+        local delta=goal-pos
+        local distance=delta:Length()
+        if distance<250 or distance>1024 then return false end
+        for _,friend in ipairs(friends) do
+            if (friend.pos-goal):Length()<250 then return false end
+        end
+        local dir=Vector(delta.x,delta.y,0):GetNormalized()
+        local start=pos+dir*28+Vector(0,0,56)
+        local gravity=skill("sv_gravity",600)
+        local endpos=goal+Vector(0,0,8)
+        local t=(endpos-start):Length()/650
+        if overCover then
+            local apex=math.max(start.z,endpos.z)+math.min(distance*0.45,384)
+            t=math.sqrt(2*(apex-start.z)/gravity)+math.sqrt(2*(apex-endpos.z)/gravity)
+        end
+        if t<=0 or t>2.8 then return false end
+        local velocity=(endpos-start)/t+Vector(0,0,gravity*t*0.5)
+        local previous=pos+Vector(0,0,56)
+        for i=0,12 do
+            local elapsed=t*i/12
+            local point=start+velocity*elapsed-Vector(0,0,gravity*elapsed*elapsed*0.5)
+            local tr=util.TraceHull({start=previous,endpos=point,mins=Vector(-4,-4,-4),
+                maxs=Vector(4,4,4),mask=MASK_SHOT,filter=e})
+            if tr.StartSolid or (tr.Hit and tr.Entity~=e.SandboxEnemy) then return false end
+            previous=point
+        end
+        local frag=ents.Create("npc_grenade_frag")
+        if not IsValid(frag) then return false end
+        frag:SetPos(start)
+        frag:Spawn()
+        frag:Activate()
+        local body=frag:GetPhysicsObject()
+        if not IsValid(body) then frag:Remove() return false end
+        frag.SandboxThrower=e
+        frag.SandboxFuse=now+3.5
+        body:SetVelocity(velocity)
+        body:AddAngleVelocity(Vector(600,0,0))
+        e.SandboxGrenades=e.SandboxGrenades-1
+        e.SandboxGrenadeCheck=now+6
+        e.SandboxAttack=now+1
+        local name=squad(e)
+        if name then
+            for _,member in ipairs(ai.GetSquadMembers(name)) do
+                if member~=e and teamof(member)==teamof(e) then
+                    member.SandboxGrenadeCheck=math.max(member.SandboxGrenadeCheck or 0,now+5)
+                end
+            end
+        end
+        release(e)
+        stop(e)
+        return true
+    end
+    local function fuse(e,now)
+        if now<e.SandboxFuse then return end
+        e.SandboxFuse=nil
+        local attacker=IsValid(e.SandboxThrower) and e.SandboxThrower or e
+        util.BlastDamage(e,attacker,e:GetPos(),skill("sk_fraggrenade_radius",250),skill("sk_npc_dmg_fraggrenade",75))
+        e:EmitSound("weapons/explode3.wav")
+        e:Remove()
+    end
+
+    -- CBaseHeadcrab::JumpAttack commits to one takeoff velocity. During
+    -- flight, test the actual swept movement for contact, never home in.
+    local function jump(e,pos,dest,enemy,now)
+        local body=e:GetPhysicsObject()
+        if not IsValid(body) or not body:IsMotionEnabled() then return end
+        local ground=util.TraceLine({start=pos+Vector(0,0,5),endpos=pos-Vector(0,0,12),mask=MASK_NPCSOLID,filter=e})
+        if not ground.Hit or ground.StartSolid or ground.HitNormal.z<0.7 then return end
+        local delta=dest+Vector(0,0,enemy:IsPlayer() and 64 or 44)-pos
+        local gravity=skill("sv_gravity",600)
+        local height=math.Clamp(delta.z,16,120)
+        local extra=height<32 and 8 or 0
+        local speed=math.sqrt(2*gravity*(height+extra))
+        local duration=speed/gravity+math.sqrt(2*extra/gravity)
+        local velocity=Vector(delta.x/duration,delta.y/duration,speed)
+        if velocity:Length()>650 then velocity=velocity:GetNormalized()*650 end
+        local tr=util.TraceHull({start=pos+Vector(0,0,8),endpos=pos+Vector(0,0,8)+velocity*0.08,
+            mins=Vector(-7,-7,-5),maxs=Vector(7,7,5),mask=MASK_NPCSOLID,filter=e})
+        if tr.Hit or tr.StartSolid then return end
+        e.SandboxJump={last=pos+Vector(0,0,8),untilTime=now+duration+0.8}
+        e.SandboxAttack=now+1.2
+        body:SetVelocity(velocity)
+    end
+    local function airborne(e,now)
+        local flight=e.SandboxJump
+        local current=e:GetPos()+Vector(0,0,8)
+        if now>=flight.untilTime then e.SandboxJump=nil return end
+        if (current-flight.last):Length()<0.01 then return end
+        local tr=util.TraceHull({start=flight.last,endpos=current,mins=Vector(-10,-10,-7),
+            maxs=Vector(10,10,7),mask=MASK_SHOT,filter=e})
+        flight.last=current
+        local victim=tr.Entity
+        if not tr.Hit then
+            local enemy=e.SandboxEnemy
+            if not IsValid(enemy) or not enemy:IsPlayer() then return end
+            local rel=current-enemy:GetPos()
+            if rel.z < -7 or rel.z>79 or math.abs(rel.x)>26 or math.abs(rel.y)>26 then return end
+            victim=enemy
+        end
+        e.SandboxJump=nil
+        if IsValid(victim) and e:Disposition(victim)==(D_HT or 1)
+            and not (victim:IsPlayer() and enabled("ai_ignoreplayers")) then
+            strike(e,victim,tr.HitPos,skill("sk_headcrab_melee_dmg",5),4)
+        end
+    end
+
+    -- AE_ZOMBIE_SWATITEM: move a loose prop blocking the attack lane.
+    -- Do not infer a hidden enemy from the prop, or unfreeze a prop.
+    local function swat(e,pos,dest,now)
+        if now<(e.SandboxSwat or 0) or (dest-pos):Length()>1000 then return false end
+        e.SandboxSwat=now+0.35
+        local delta=dest-pos
+        local center=pos+Vector(0,0,28)
+        local hit=util.TraceHull({start=center,endpos=center+delta:GetNormalized()*80,
+            mins=Vector(-10,-10,-14),maxs=Vector(10,10,14),mask=MASK_NPCSOLID,filter=e})
+        local item=hit.Entity
+        if not hit.Hit or not IsValid(item) or item:GetClass()~="prop_physics" then return false end
+        local body=item:GetPhysicsObject()
+        if not IsValid(body) or not body:IsMotionEnabled() or body:GetMass()>100 then return false end
+        local direction=(dest+Vector(0,0,36)-body:GetPos()):GetNormalized()
+        body:AddVelocity(direction*800+Vector(0,0,200))
+        body:AddAngleVelocity(Vector(math.random(-180,180),20,math.random(-360,360)))
+        e.SandboxSwat=now+5
+        e.SandboxAttack=now+0.8
+        stop(e)
+        return true
+    end
+    -- Resolve at the contact frame, not when winding up. A dodge, a new
+    -- obstruction or a change of enemy can turn a swing into a miss.
+    local function melee(e,enemy,now,kind)
+        local swing=e.SandboxMelee
+        if not swing then
+            if now<(e.SandboxAttack or 0) then return end
+            e.SandboxMelee={enemy=enemy,kind=kind,contact=now+(kind=="slash" and 0.4 or 0.2)}
+            e.SandboxAttack=now+(kind=="baton" and math.random(100,175)/100 or 1.15)
+            return
+        end
+        if now<swing.contact then return end
+        e.SandboxMelee=nil
+        if swing.enemy~=enemy or swing.kind~=kind then return end
+        local center=e:GetPos()+Vector(0,0,32)
+        local finish=enemy:GetPos()+Vector(0,0,enemy:IsPlayer() and 32 or 24)
+        local tr=util.TraceHull({start=center,endpos=finish,mins=Vector(-12,-12,-12),
+            maxs=Vector(12,12,12),mask=MASK_NPCSOLID,filter=e})
+        -- Locally controlled players may be absent from the dynamic
+        -- trace provider. A clear sweep to their center plus the current
+        -- range and visibility tests still establishes contact.
+        if tr.Hit and tr.Entity~=enemy then return end
+        if kind=="baton" then
+            strike(e,enemy,tr.HitPos,skill("sk_npc_dmg_stunstick",5),128)
+        elseif kind=="kick" then
+            strike(e,enemy,tr.HitPos,skill("sk_combine_kick",10),128)
+        else
+            strike(e,enemy,tr.HitPos,skill("sk_zombie_dmg_one_slash",12),4)
+        end
+    end
     local function behave(e,ply,now)
         if e:Health()<=0 then
             local ok,why=pcall(hook.Run,"OnNPCKilled",e,e.SandboxLastAttacker or game.GetWorld(),e.SandboxLastInflictor or game.GetWorld())
@@ -911,6 +1113,9 @@ return function(create,sequence,navigate)
             end
             return
         end
+        if e.SandboxJump then
+            if enabled("ai_disabled") then e.SandboxJump=nil else airborne(e,now) return end
+        end
         if (e.SandboxDecision or 0)>now then
             if e.SandboxHeading and IsValid(e.SandboxEnemy) then
                 moveToward(e,e.SandboxHeading,e.SandboxSpeed)
@@ -926,7 +1131,11 @@ return function(create,sequence,navigate)
             return
         end
         local pos=e:GetPos()
-        local eye=pos+Vector(0,0,string.find(c,"headcrab") and 10 or 28)
+        local crab=string.find(c,"headcrab")
+        local zombie=c=="npc_zombie" or c=="npc_zombine" or c=="npc_poisonzombie"
+        local soldier=c=="npc_combine_s"
+        local weapon=(soldier or c=="npc_metropolice") and loadout(e,c,now)
+        local eye=pos+Vector(0,0,crab and 10 or 28)
         local ignorePlayers=enabled("ai_ignoreplayers")
         local function hostile(other)
             if not IsValid(other) or other==e or other:Health()<=0 then return false end
@@ -953,6 +1162,7 @@ return function(create,sequence,navigate)
         for other in pairs(actor) do consider(other) end
         if target then
             e:UpdateEnemyMemory(target,target:GetPos())
+            e.SandboxVisualTime=now
         elseif not hostile(e.SandboxEnemy) or (e.SandboxForget or 0)<=now then
             stop(e)
             e:ClearEnemyMemory()
@@ -970,15 +1180,45 @@ return function(create,sequence,navigate)
             return
         end
         local reach=range[c] or (e.Equipment and e.Equipment~="none" and 800) or 62
+        local action
+        if zombie then action="slash" reach=55
+        elseif weapon=="weapon_stunstick" or weapon=="weapon_crowbar" then action="baton" reach=75
+        elseif soldier and target and dist<=64 and not string.find(target:GetClass(),"headcrab") then
+            action="kick" reach=64
+        elseif crab then reach=256 end
         local attack=target and dist<=reach
+        if not attack or not action then e.SandboxMelee=nil end
+        if zombie and not attack and now>=(e.SandboxAttack or 0) and swat(e,pos,dest,now) then return end
         local aim=dest
         local goal=dest
         local tactical=false
-        if reach>100 and not e.SandboxFlying and not stationary[c] then
+        if crab then
+            release(e)
+            if attack and dist<48 then
+                -- Back out of the minimum leap radius before trying again.
+                local away=pos-dest
+                away.z=0
+                goal=pos+away:GetNormalized()*64
+                attack=false
+                tactical=true
+            end
+        elseif reach>100 and not e.SandboxFlying and not stationary[c] then
             local threat=dest+Vector(0,0,24)
             local friends=friendlyPositions(e,ply,side,pos,(dest-pos):Length())
             local blocked=inSpread(eye,threat,friends)
-            if not attack or blocked then
+            local reload=e.SandboxReload
+            if e.SandboxClip==0 and not reload then
+                local point=lateral(e,pos,threat,e.SandboxEnemy,friends,true,now)
+                local hidden=e.SandboxTactic and e.SandboxTactic.protected
+                reload={point=hidden and point or pos,finish=now+1.6,deadline=now+1.8}
+                e.SandboxReload=reload
+            end
+            if reload then
+                release(e)
+                attack=false
+                goal=reload.point
+                tactical=true
+            elseif not attack or blocked then
                 release(e)
                 attack=false
             elseif not reserve(e,target,now,side) then
@@ -987,7 +1227,14 @@ return function(create,sequence,navigate)
             else
                 e.SandboxWaiting=nil
             end
-            if attack then
+            local flush=not target and e.SandboxVisualTime and now-e.SandboxVisualTime<=3
+            if soldier and not reload and not e.SandboxHeading and (attack or flush)
+                and now>=(e.SandboxAttack or 0) and throwFrag(e,dest,friends,now,flush) then return end
+            if reload then
+                -- Bound the cover-seeking phase if a moving prop blocks
+                -- the planned path, then finish reloading in place.
+                if now<reload.deadline and (goal-pos):Length()>12 then reload.finish=now+1.6 end
+            elseif attack then
                 e.SandboxTactic=nil
             elseif blocked or e.SandboxWaiting then
                 goal=lateral(e,pos,threat,e.SandboxEnemy,friends,e.SandboxWaiting==true,now) or pos
@@ -1028,16 +1275,21 @@ return function(create,sequence,navigate)
             local body=e:GetPhysicsObject()
             if IsValid(body) then body:SetAngles(Angle(0,(aim-pos):Angle().y,0)) end
         end
-        if not attack or now<(e.SandboxAttack or 0) then return end
+        if not attack then return end
+        if action then melee(e,target,now,action) return end
+        if now<(e.SandboxAttack or 0) then return end
+        if crab then jump(e,pos,dest,target,now) return end
         local shot=reach>100
         e.SandboxAttack=now+(shot and 0.45 or 1.15)
-        local hurt=DamageInfo()
-        hurt:SetAttacker(e)
-        hurt:SetInflictor(e)
-        hurt:SetDamage(shot and 6 or 12)
-        hurt:SetDamageType(shot and 2 or 4)
-        hurt:SetDamagePosition(impact)
-        target:TakeDamageInfo(hurt)
+        if shot and e.SandboxClip then
+            e.SandboxClip=e.SandboxClip-1
+            if weapon=="weapon_smg1" or weapon=="weapon_ar2" then
+                e.SandboxBurst=(e.SandboxBurst+1)%3
+                e.SandboxAttack=now+(e.SandboxBurst==0 and 0.6 or 0.14)
+            elseif weapon=="weapon_shotgun" then e.SandboxAttack=now+0.9 end
+            if e.SandboxClip==0 then release(e) end
+        end
+        strike(e,target,impact,shot and 6 or 12,shot and 2 or 4)
     end
     hook.Add("EntityTakeDamage","SandboxActors.Attacker",function(e,d)
         if not actor[e] then return end
@@ -1052,6 +1304,7 @@ return function(create,sequence,navigate)
     end)
     local function tickInstance(e,ply,now)
         if e:GetClass()=="hunter_flechette" then advanceDart(e,now) return end
+        if e.SandboxFuse and e:GetClass()=="npc_grenade_frag" then fuse(e,now) return end
         if actor[e] then behave(e,ply,now)
         elseif string.sub(e:GetClass(),1,5)=="item_" then pickup(e,ply) end
         if IsValid(e) and e.Think and (e.SandboxNextThink or 0)<=now then

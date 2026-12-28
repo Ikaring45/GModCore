@@ -188,6 +188,20 @@ public final class SourceCanonicalRopeConstraintStore:
     private var bindingsByHandle: [UInt32: SourceCanonicalRopeConstraintBinding]
         = [:]
     private var lastFailureStorage: SourceCanonicalRopeConstraintFailure?
+    private var visuals = [SourceCanonicalEntityIdentity: SourceSandboxLine.Rope]()
+
+    func updateVisual(_ style: SourceSandboxLine.Rope, for owner: SourceCanonicalEntityIdentity) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard bindingsByHandle[owner.handle.rawValue]?.constraintEntity == owner else { return }
+        visuals[owner] = style
+    }
+
+    fileprivate func visual(for owner: SourceCanonicalEntityIdentity) -> SourceSandboxLine.Rope? {
+        lock.lock()
+        defer { lock.unlock() }
+        return visuals[owner]
+    }
 
     public init() {}
 
@@ -254,6 +268,7 @@ public final class SourceCanonicalRopeConstraintStore:
         guard let binding = bindingsByHandle[
             constraintEntity.handle.rawValue
         ], binding.constraintEntity == constraintEntity else { return nil }
+        visuals.removeValue(forKey: constraintEntity)
         bindingsByHandle.removeValue(
             forKey: constraintEntity.handle.rawValue
         )
@@ -1029,12 +1044,17 @@ extension SourceCanonicalRopeConstraintGLuaBridge {
         for binding in bindings {
             if lines.count == 128 { break }
             let request = binding.request
-            guard request.width > 0, request.color?.alpha != 0, active.contains(request.constraintID),
+            let style = store.visual(for: binding.constraintEntity)
+            let width = style?.width ?? request.width
+            let color = style?.color ?? request.color
+            let length = style?.maximumLength ?? request.maximumLength
+            let rigid = style?.isRigid ?? request.isRigid
+            guard width > 0, color?.alpha != 0, active.contains(request.constraintID),
                   let start = position(request.first), let end = position(request.second),
                   (end - start).lengthSquared.isFinite else { continue }
             var cable = cables.removeValue(forKey: request.constraintID) ?? SourceRopeVisual()
             let samples = cable.interior(
-                start: start, end: end, length: request.maximumLength, rigid: request.isRigid,
+                start: start, end: end, length: length, rigid: rigid,
                 tick: physics.simulationTick, world: world, remainingTraces: &remainingTraces
             )
             if !samples.isEmpty { next[request.constraintID] = cable }
@@ -1043,9 +1063,9 @@ extension SourceCanonicalRopeConstraintGLuaBridge {
             if material.hasPrefix("materials/") { material.removeFirst("materials/".count) }
             if material.hasSuffix(".vmt") { material.removeLast(4) }
             let appearance = SourceSandboxLine.Rope(
-                interior: samples, width: min(100, max(0.2, request.width)),
-                material: material.isEmpty ? "cable/rope" : material, color: request.color,
-                maximumLength: request.maximumLength, isRigid: request.isRigid
+                interior: samples, width: min(100, max(0.2, width)),
+                material: style?.material ?? (material.isEmpty ? "cable/rope" : material), color: color,
+                maximumLength: length, isRigid: rigid
             )
             lines.append(.init(start: start, end: end, kind: .rope, rope: appearance))
         }

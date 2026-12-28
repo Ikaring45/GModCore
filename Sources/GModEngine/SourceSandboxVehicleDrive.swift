@@ -250,7 +250,9 @@ public final class SourceSandboxVehicleDrive {
         var delta = forward * (thrust*dt/0.0254)
         if body.isGravityEnabled { delta += (V(0,0,-9.81/0.0254)-gravity)*dt }
         func resist(_ axis:V, _ coefficient:Float) -> V {
-            axis * (-v.dot(axis)*min(1,coefficient*dt))
+            let damping: Float = min(1, coefficient * dt)
+            let change: Float = -v.dot(axis) * damping
+            return axis * change
         }
         if waterCount > 0 {
             delta += resist(side,0.6*speed) + resist(forward,0.005*speed) + resist(up,0.0025*speed)

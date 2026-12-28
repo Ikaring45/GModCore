@@ -256,4 +256,166 @@ final class GModSandboxPursuitTests: XCTestCase {
             XCTFail(GMLuaRuntime.describe(error))
         }
     }
+
+    func testMountedNPCGrenadeJumpAndContactAttacks() throws {
+        guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
+            throw XCTSkip("Requires the mounted playable ZIP")
+        }
+        let session = try GModPlayableSession(configuration:.init(map:.flatgrass,contentPackURL:URL(fileURLWithPath:path)), logger:{_,_ in})
+        defer { _ = try? session.close() }
+        _ = try session.updateViewport(width:1280,height:920)
+        func step(_ count:Int) throws {
+            for _ in 0..<count {
+                let result = try session.runFixedTick(movementInput:.init(viewAngles:.init(pitch:9)))
+                XCTAssertTrue(result.actionFailures.isEmpty,String(describing:result.actionFailures))
+            }
+        }
+        func check(_ code:String) throws {
+            do { try session.serverRuntime.execute(code,sourceName:"=(NPC class tactics)") }
+            catch {
+                XCTFail(GMLuaRuntime.describe(error))
+                throw error
+            }
+        }
+        try step(2)
+        try session.executeClientConsoleCommandLine("gmod_spawnnpc npc_combine_s weapon_ar2")
+        try step(4)
+        try check("""
+            local p=player.GetAll()[1]
+            local e=assert(ai.GetSquadMembers("overwatch")[1],"missing mounted soldier")
+            assert(not e.SandboxError,e.SandboxError)
+            assert(e.SandboxGrenades==5,"NumGrenades missing")
+            assert(e.SandboxClip==29,"AR2 magazine "..tostring(e.SandboxClip))
+            local hp=p:Health()
+            e.SandboxClip=0
+            e.SandboxAttack=0
+            e.SandboxDecision=0
+            __padAdvanceSandboxActors()
+            assert(not e.SandboxError,e.SandboxError)
+            assert(e.SandboxReload and not e.SandboxSlot and p:Health()==hp,"shot while empty")
+            e.SandboxReload.finish=0
+            e.SandboxDecision=0
+            e.SandboxGrenadeCheck=0
+            __padAdvanceSandboxActors()
+            assert(not e.SandboxError,e.SandboxError)
+            assert(e.SandboxClip==30 and e.SandboxGrenades==4,"no grenade at "..tostring((e:GetPos()-p:GetPos()):Length()).." clip "..tostring(e.SandboxClip))
+            actorFrag=assert(ents.FindByClass("npc_grenade_frag")[1])
+            assert(math.abs(actorFrag.SandboxFuse-CurTime()-3.5)<0.01)
+            fragStart=actorFrag:GetPos()
+            e:Remove()
+            """)
+        try step(5)
+        try check("""
+            assert(not actorFrag.SandboxError,actorFrag.SandboxError)
+            assert((actorFrag:GetPos()-fragStart):Length()>10,"grenade did not move")
+            local p=player.GetAll()[1]
+            actorHP=p:Health()
+            actorFrag.SandboxFuse=0
+            __padAdvanceSandboxActors()
+            if IsValid(actorFrag) then assert(not actorFrag.SandboxError,actorFrag.SandboxError) end
+            """)
+        try step(2)
+        try check("""
+            assert(not IsValid(actorFrag),"grenade did not detonate")
+            local p=player.GetAll()[1]
+            local hp=p:Health()
+            assert(p:Health()==actorHP,"blast outside radius")
+            function padSpawnAttacker(name,dist,weapon)
+                local a=ents.Create(name)
+                a:SetPos(p:GetPos()+Vector(dist,0,12))
+                a:SetAngles(Angle(0,180,0))
+                if weapon and weapon~="" then a:SetKeyValue("additionalequipment",weapon) end
+                a:Spawn()
+                a:Activate()
+                return a
+            end
+            function padDecide(a)
+                a.SandboxDecision=0
+                __padAdvanceSandboxActors()
+                assert(not a.SandboxError,a.SandboxError)
+            end
+            local cop=padSpawnAttacker("npc_metropolice",160,"weapon_stunstick")
+            padDecide(cop)
+            assert(cop.SandboxHeading and p:Health()==hp and not cop.SandboxClip,"ranged baton")
+            cop:Remove()
+            """)
+        for (name,weapon,action) in [("npc_metropolice","weapon_stunstick","baton"), ("npc_zombie","","slash"), ("npc_combine_s","","kick")] {
+            try step(2)
+            try check("""
+                local p=player.GetAll()[1]
+                local npc=padSpawnAttacker("\(name)",50,"\(weapon)")
+                local hp=p:Health()
+                padDecide(npc)
+                assert(npc.SandboxMelee and npc.SandboxMelee.kind=="\(action)" and p:Health()==hp,"no windup \(name)")
+                npc.SandboxMelee.contact=0
+                padDecide(npc)
+                assert(p:Health()<hp,"missed \(name)")
+                npc:Remove()
+                """)
+        }
+        try step(2)
+        try check("""
+            local p=player.GetAll()[1]
+            actorCrab=padSpawnAttacker("npc_headcrab",145)
+            crabStart=actorCrab:GetPos()
+            crabHP=p:Health()
+            padDecide(actorCrab)
+            assert(actorCrab.SandboxJump and p:Health()==crabHP,"jump did not start "..tostring(crabStart-p:GetPos()).." enemy "..tostring(actorCrab:GetEnemy()))
+            """)
+        try step(8)
+        try check("""
+            assert(not actorCrab.SandboxError,actorCrab.SandboxError)
+            assert(actorCrab:GetPos().z>crabStart.z+10,"no airborne motion "..tostring(actorCrab:GetPos()-crabStart))
+            """)
+        try step(32)
+        try check("""
+            assert(not actorCrab.SandboxError,actorCrab.SandboxError)
+            assert(not actorCrab.SandboxJump and player.GetAll()[1]:Health()<crabHP,"no landing bite "..tostring(actorCrab:GetPos()-crabStart))
+            """)
+    }
+
+    func testMountedZombieSwat() throws {
+        guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
+            throw XCTSkip("Requires the mounted playable ZIP")
+        }
+        let session = try GModPlayableSession(configuration:.init(map:.flatgrass,contentPackURL:URL(fileURLWithPath:path)), logger:{_,_ in})
+        defer { _ = try? session.close() }
+        _ = try session.updateViewport(width:1280,height:920)
+        func step(_ count:Int) throws {
+            for _ in 0..<count {
+                let result = try session.runFixedTick(movementInput:.init(viewAngles:.init(pitch:9)))
+                XCTAssertTrue(result.actionFailures.isEmpty,String(describing:result.actionFailures))
+            }
+        }
+        func check(_ code:String) throws {
+            do { try session.serverRuntime.execute(code,sourceName:"=(NPC class tactics)") }
+            catch {
+                XCTFail(GMLuaRuntime.describe(error))
+                throw error
+            }
+        }
+        try step(2)
+        try session.executeClientConsoleCommandLine("gm_spawn models/props_junk/wood_crate001a.mdl 0")
+        try step(4)
+        try check("""
+            local p=player.GetAll()[1]
+            local item=assert(ents.FindByClass("prop_physics")[1])
+            local center=item:GetPos()
+            local z=ents.Create("npc_zombie")
+            z:SetPos(center+Vector(60,0,8))
+            z:SetAngles(Angle(0,180,0))
+            z:Spawn()
+            z:Activate()
+            z:UpdateEnemyMemory(p,p:GetPos())
+            __padAdvanceSandboxActors()
+            assert(not z.SandboxError,z.SandboxError)
+            assert(z.SandboxSwat and z.SandboxSwat>CurTime()+4,"swat rejected "..tostring(center-z:GetPos()).." kg "..tostring(item:GetPhysicsObject():GetMass()))
+            padBox=item
+            padBoxStart=center
+            """)
+        try step(5)
+        try check("""
+            assert(padBox:GetPos().x<padBoxStart.x-12,"zombie swat had no impulse")
+            """)
+    }
 }

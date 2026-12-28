@@ -35,6 +35,10 @@ public final class GMLuaSandboxDevices {
     private let runtime: GMLuaRuntime
     private let graph: SourceCanonicalConstraintGraph
     private var springs: [SourceCanonicalEntityIdentity: SourceCanonicalConstraintRecord] = [:]
+    public weak var ropeStore: SourceCanonicalRopeConstraintStore?
+    private var cableTick: UInt64 = 0
+    private var cables = [SourceCanonicalEntityIdentity: SourceRopeVisual]()
+    private var visibleCables = Set<SourceCanonicalEntityIdentity>()
     private var callbacks = [LuaValue]()
     private var lampImages = [String:SourceFlashlight.Cookie]()
     private var missingImages = Set<String>()
@@ -91,6 +95,8 @@ public final class GMLuaSandboxDevices {
 
     public func tick(player: SourceCanonicalEntityIdentity, use: Bool) throws {
         camera = nil
+        cableTick &+= 1
+        visibleCables.removeAll(keepingCapacity: true)
         lines.removeAll(keepingCapacity: true)
         lights.removeAll(keepingCapacity: true)
         guard callbacks.count == 2, let registry = runtime.entityRegistry,
@@ -99,6 +105,7 @@ public final class GMLuaSandboxDevices {
             registry.entity(at: player.entryIndex), .number(Double(SourceGlobalVars.intervalPerTick)),
             .boolean(use)
         ])
+        for id in cables.keys where !visibleCables.contains(id) { cables.removeValue(forKey: id) }
         for (identity, record) in springs where host?.canonicalSnapshot(for: identity)?.lifecycle != .active {
             _ = graph.remove(identifier: record.identifier)
             springs.removeValue(forKey: identity)
@@ -106,10 +113,19 @@ public final class GMLuaSandboxDevices {
     }
 
     private func makeSpring(_ args: [LuaValue]) throws -> [LuaValue] {
-        guard args.count == 3, let registry = runtime.entityRegistry, let host,
+        guard let registry = runtime.entityRegistry, let host else { return [.boolean(false)] }
+        // The visual controller has its own EHANDLE and no physics graph edge.
+        let visualOnly = args.isEmpty
+        let record: SourceCanonicalConstraintRecord?
+        if visualOnly {
+            record = nil
+        } else {
+            guard args.count == 3,
               let a = registry.canonicalIdentity(for: args[0]),
               let b = registry.canonicalIdentity(for: args[1]),
-              let record = try? graph.insert(entities: [a,b]) else { return [.boolean(false)] }
+              let edge = try? graph.insert(entities: [a,b]) else { return [.boolean(false)] }
+            record = edge
+        }
         var created = [SourceCanonicalEntityIdentity]()
         func makeHandle() throws -> LuaValue {
             let id = try host.createCanonicalEntity(kind: .physicsConstraint, at: nil, state: nil,
@@ -119,18 +135,21 @@ public final class GMLuaSandboxDevices {
             guard registry.canonicalIdentity(for: entity) == id else {
                 throw LuaError.runtime("Failed to publish spring entity")
             }
-            _ = try host.spawnCanonicalEntity(id)
-            _ = try host.activateCanonicalEntity(id)
+            if !visualOnly {
+                _ = try host.spawnCanonicalEntity(id)
+                _ = try host.activateCanonicalEntity(id)
+            }
             return entity
         }
         do {
             let entity = try makeHandle()
+            guard let record else { return [entity] }
             // A point controller owns no prop model, body or extra graph edge.
             let controller: LuaValue = args[2].isTruthy ? try makeHandle() : .nilValue
             springs[created[0]] = record
             return [entity, .number(Double(record.identifier)), controller]
         } catch {
-            _ = graph.remove(identifier: record.identifier)
+            if let record { _ = graph.remove(identifier: record.identifier) }
             for created in created.reversed() {
                 if let rollback = host as? any SourceCanonicalUnpublishedEntityRollbackHost {
                     _ = try? rollback.rollbackUnpublishedCanonicalEntity(created)
@@ -157,9 +176,31 @@ public final class GMLuaSandboxDevices {
                   !path.bytes.contains(0) else { return }
             let end = SourceVector3(number(4),number(5),number(6))
             let color = SourceCanonicalRopeColor(red: byte(9), green: byte(10), blue: byte(11), alpha: byte(12))
-            lines.append(.init(start: origin, end: end, kind: .rope, rope: .init(
-                interior: [], width: number(7), material: String(decoding: path.bytes, as: UTF8.self),
-                color: color, maximumLength: (end-origin).length, isRigid: true)))
+            guard args.count >= 17, let registry = runtime.entityRegistry else { return }
+            let length = max(0,number(15,(end-origin).length))
+            let rigid = args[16].isTruthy
+            let width = min(100,max(0,number(7)))
+            var material = (try? SourceLogicalPath.normalize(path.utf8String,allowEmpty:false))?.lowercased() ?? ""
+            if material.hasPrefix("materials/") { material.removeFirst(10) }
+            if material.hasSuffix(".vmt") { material.removeLast(4) }
+            if material.isEmpty { material = "cable/rope" }
+            let style = SourceSandboxLine.Rope(interior: [],width:width,material:material,
+                color:color,maximumLength:length,isRigid:rigid)
+            if let owner = registry.canonicalIdentity(for:args[13]), let ropeStore {
+                // The length solver projects the final post-tick attachment points
+                // and already owns its BSP collision and sag simulation.
+                ropeStore.updateVisual(style, for:owner)
+                return
+            }
+            guard width > 0, color.alpha != 0, lines.count < 128,
+                  let id = registry.canonicalIdentity(for:args[14]) else { return }
+            var visual = cables[id] ?? SourceRopeVisual()
+            var budget = 0
+            let interior = visual.interior(start:origin,end:end,length:length,rigid:rigid,
+                tick:cableTick,world:nil,remainingTraces:&budget)
+            if !interior.isEmpty { visibleCables.insert(id); cables[id] = visual }
+            lines.append(.init(start:origin,end:end,kind:.rope,rope:.init(interior:interior,width:width,
+                material:material,color:color,maximumLength:length,isRigid:rigid)))
         case 2:
             guard lights.count < SourceFlashlight.maximumLights, number(10) > 0 else { return }
             let lamp: Bool
@@ -333,8 +374,10 @@ public final class GMLuaSandboxDevices {
             if type(model)=="string" then e:SetModel(model) end
             active[e]=kind
         end
+        local createRope
         local create=ents.Create
         ents.Create=function(kind,...)
+            if kind=="keyframe_rope" then return createRope() end
             local entity=create(kind,...)
             if type(kind)=="string" and toolClasses[kind:lower()] and valid(entity) then
                 installDevice(entity,kind:lower())
@@ -372,6 +415,133 @@ public final class GMLuaSandboxDevices {
             if e==game.GetWorld() and bone==0 then return localPos end
             local p=phys(e,bone)
             if p then return p:LocalToWorld(localPos),p end
+        end
+        -- Keyframe ropes are independent, removable entities. They do not
+        -- add physics edges, including for two anchors on the same body.
+        local ropes={}
+        local getClass,setValue=entityMeta.GetClass,entityMeta.SetKeyValue
+        local findClass=ents.FindByClass
+        function entityMeta:GetClass()
+            if ropes[self] and IsValid(self) then return "keyframe_rope" end
+            return getClass(self)
+        end
+        function ents.FindByClass(class)
+            if class~="keyframe_rope" and class~="phys_constraint" then return findClass(class) end
+            local list={}
+            if class=="keyframe_rope" then
+                for rope in pairs(ropes) do if valid(rope) then table.insert(list,rope) end end
+            else
+                for _,e in ipairs(findClass(class)) do if not ropes[e] then table.insert(list,e) end end
+            end
+            return list
+        end
+        function entityMeta:SetKeyValue(key,value)
+            local r=ropes[self]
+            if not r or type(key)~="string" then return setValue(self,key,value) end
+            local name=string.lower(key)
+            if name=="startoffset" or name=="endoffset" then
+                local offset=isvector(value) and value or Vector(tostring(value))
+                if name=="startoffset" then r.l1=offset else r.l2=offset end
+            elseif name=="startbone" then r.i=num(tonumber(value),0,0,1023)
+            elseif name=="endbone" then r.j=num(tonumber(value),0,0,1023)
+            elseif name=="width" then r.width=num(tonumber(value),r.width,0.2,100)
+            elseif name=="length" then r.length=num(tonumber(value),r.length,0,131072)
+            elseif name=="type" then r.rigid=tonumber(value)==2
+            elseif name=="ropematerial" and type(value)=="string" and value~="" and #value<260 then r.material=value
+            end
+            r.values[name]=value
+        end
+        createRope=function()
+            local rope=springEntity()
+            if not valid(rope) then return NULL end
+            local r={a=game.GetWorld(),b=game.GetWorld(),i=0,j=0,l1=Vector(),l2=Vector(),
+                material="cable/rope",width=1,values={},rigid=false}
+            ropes[rope]=r
+            rope.GetKeyValues=function() return table.Copy(r.values) end
+            rope.SetEntity=function(_,key,e)
+                if key=="StartEntity" then r.a=e elseif key=="EndEntity" then r.b=e end
+            end
+            return rope
+        end
+        function constraint.CreateKeyframeRope(pos,width,mat,owner,a,l1,i,b,l2,j,kv)
+            if type(width)~="number" or not (width>0) or not isvector(l1) or not isvector(l2) then return end
+            if not point(a,i,l1) or not point(b,j,l2) then return end
+            local rope=createRope()
+            if not valid(rope) then return end
+            local r=ropes[rope]
+            r.owner=valid(owner) and owner or nil
+            rope:SetEntity("StartEntity",a)
+            rope:SetEntity("EndEntity",b)
+            rope:SetKeyValue("Width",width)
+            rope:SetKeyValue("TextureScale",1.6)
+            rope:SetKeyValue("RopeMaterial",mat or "")
+            rope:SetKeyValue("StartOffset",l1)
+            rope:SetKeyValue("EndOffset",l2)
+            rope:SetKeyValue("StartBone",i)
+            rope:SetKeyValue("EndBone",j)
+            for k,v in pairs(kv or {}) do rope:SetKeyValue(k,v) end
+            rope:Spawn()
+            rope:Activate()
+            return rope
+        end
+        local function cable(c,a,l1,i,b,l2,j,width,mat,col,kv)
+            local rope=constraint.CreateKeyframeRope(point(a,i,l1),width,mat,c,a,l1,i,b,l2,j,kv)
+            if valid(rope) then
+                if col then rope:SetColor(col) end
+                if valid(c) then c.RopeRenderAvailable=true end
+            end
+            return rope
+        end
+        local function drawCables()
+            for rope,r in pairs(ropes) do
+                local a,b=point(r.a,r.i,r.l1),point(r.b,r.j,r.l2)
+                if not valid(rope) or not a or not b or (r.owner and not valid(r.owner)) then
+                    if valid(rope) then rope:Remove() end
+                    if valid(r.owner) and r.physical then
+                        r.owner.RopeRenderAvailable=false
+                        draw(1,0,0,0,0,0,0,0,r.material,0,0,0,0,r.owner,rope,0,false)
+                    end
+                    ropes[rope]=nil
+                else
+                    local col=rope:GetColor()
+                    draw(1,a.x,a.y,a.z,b.x,b.y,b.z,r.width,r.material,col.r,col.g,col.b,col.a,
+                        r.physical and r.owner or nil,rope,r.length or (b-a):Length(),r.rigid)
+                end
+            end
+        end
+        local lengthConstraint,sliderConstraint,pulleyConstraint=constraint.Rope,constraint.Slider,constraint.Pulley
+        function constraint.Rope(...)
+            local a,b,i,j,l1,l2,length,extra,limit,width,mat,rigid,color=...
+            local same=a==b and i==j
+            local c
+            if not same then
+                -- Preserve the caller's exact argument count for the native bridge.
+                c=lengthConstraint(...)
+                if not valid(c) then return c,nil end
+            end
+            local size=same and (tonumber(length) or 0)+num(extra,0,-56756,56756) or c.length+c.addlength
+            local rope=cable(c,a,l1,i,b,l2,j,width,mat,color,{Collide=1,Length=size,Type=flag(rigid) and 2 or 0})
+            if same then
+                if not valid(rope) then return false,nil end
+                rope.Type="Rope"
+                return rope,nil
+            end
+            if valid(rope) then ropes[rope].physical=true end
+            return c,rope
+        end
+        function constraint.Slider(a,b,i,j,l1,l2,width,mat,color)
+            local c=sliderConstraint(a,b,i,j,l1,l2,width,mat,color)
+            if not valid(c) then return c,nil end
+            return c,cable(c,a,l1,i,b,l2,j,width,mat,color,{Collide=0,Type=2,Subdiv=1})
+        end
+        function constraint.Pulley(a,b,i,j,l1,l2,p,q,limit,rigid,width,mat,color)
+            local c=pulleyConstraint(a,b,i,j,l1,l2,p,q,limit,rigid,width,mat,color)
+            if not valid(c) then return c,nil,nil,nil end
+            local world=game.GetWorld()
+            local kv={Collide=1,Type=2,Subdiv=1}
+            return c,cable(c,a,l1,i,world,p,0,width,mat,color,kv),
+                cable(c,world,q,0,world,p,0,width,mat,color,kv),
+                cable(c,world,q,0,b,l2,j,width,mat,color,kv)
         end
         local function stop(c)
             if valid(c.slider) then c.slider:Remove() end
@@ -476,12 +646,13 @@ public final class GMLuaSandboxDevices {
                     wake(e)
                 end
             end
+            c.rope=cable(c,a,l1,i,b,l2,j,width,material,color,{Collide=1,Type=0})
             return c
         end
         function constraint.Elastic(a,b,i,j,l1,l2,constant,damping,rdamping,material,width,stretchonly,color)
             local c=spring({Type="Elastic",constant=constant,damping=damping,rdamping=rdamping,
                 stretchonly=stretchonly},a,b,i,j,l1,l2,width,material,color)
-            return c,nil
+            return c,valid(c) and c.rope or nil
         end
         function constraint.Winch(p,a,b,i,j,l1,l2,width,fwd,bwd,fwdSpeed,bwdSpeed,material,toggle,color)
             local c=spring({Type="Winch",pl=p,fwd_bind=fwd,bwd_bind=bwd,fwd_speed=num(fwdSpeed,0,0,10000),
@@ -493,7 +664,7 @@ public final class GMLuaSandboxDevices {
             else
                 bind(c,fwd,"WinchOn","WinchOff",1) bind(c,bwd,"WinchOn","WinchOff",-1)
             end
-            return c,nil,c.controller
+            return c,c.rope,c.controller
         end
         function constraint.Hydraulic(p,a,b,i,j,l1,l2,minimum,maximum,width,key,fixed,speed,material,toggle,color)
             speed=num(speed,100,0,10000)
@@ -503,7 +674,7 @@ public final class GMLuaSandboxDevices {
             if not valid(c) then return false end
             if c.toggle then bind(c,key,"HydraulicToggle")
             else bind(c,key,"HydraulicDir","HydraulicDir",1) end
-            return c,nil,c.controller,c.slider
+            return c,c.rope,c.controller,c.slider
         end
         function constraint.Muscle(p,a,b,i,j,l1,l2,first,second,width,key,fixed,period,amp,starton,material,color)
             if not amp or amp==0 or not period or period<=0 then return false end
@@ -511,7 +682,7 @@ public final class GMLuaSandboxDevices {
                 amplitude=amp,toggle=true,starton=starton},a,b,i,j,l1,l2,width,material,color)
             if not valid(c) then return false end
             bind(c,key,"MuscleToggle")
-            return c,nil,c.controller,c.slider
+            return c,c.rope,c.controller,c.slider
         end
         function constraint.Motor(a,b,i,j,l1,l2,friction,torque,time,nocollide,toggle,p,limit,fwd,bwd,direction,axis)
             local c=constraint.Axis(a,b,i,j,l1,l2,limit or 0,0,friction or 0,nocollide or 0,axis)
@@ -553,10 +724,6 @@ public final class GMLuaSandboxDevices {
             if c.controller then
                 if not valid(c.controller) then stop(c) return end
                 if (c.controller.nextSpringThink or 0)<=CurTime() then c.controller:Think() end
-            end
-            if c.width>0 then
-                local col=c.color or {}
-                draw(1,a.x,a.y,a.z,b.x,b.y,b.z,c.width,c.material,col.r,col.g,col.b,col.a)
             end
             local movingA=p and p:IsMotionEnabled()
             local movingB=q and q:IsMotionEnabled()
@@ -677,6 +844,7 @@ public final class GMLuaSandboxDevices {
             end
             advance(springs,moveSpring,dt)
             advance(motors,driveMotor,dt)
+            drawCables()
         end
         local function key(p,code,down)
             if down then numpad.Activate(p,code) else numpad.Deactivate(p,code) end

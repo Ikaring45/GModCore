@@ -76,6 +76,54 @@ private final class FireBulletsDynamicTargetProvider:
 }
 
 final class SourceCanonicalFireBulletsGLuaBridgeTests: XCTestCase {
+    func testPostFireHookReceivesEachPelletAndSuppressesOnlyThatShot() throws {
+        let session = try GModPlayableSession(configuration: .init(), textMeasurer: nil, logger: { _,_ in })
+        defer { _ = try? session.close() }
+        let target = try session.sourceAdapter.createCanonicalEntity(kind: .player, at: 2, playerUserID: 2)
+        _ = try session.sourceAdapter.spawnCanonicalEntity(target.identity)
+        _ = try session.sourceAdapter.activateCanonicalEntity(target.identity)
+        let dynamic = StockWeaponTargetTraceProvider()
+        dynamic.aim(at: target.identity, center: .init(40,6,0))
+        session.serverRuntime.traceBridge?.connect(provider: GMLuaCompositeTraceProvider(
+            world: FireBulletsWorldMissProvider(), dynamic: dynamic))
+        try session.serverRuntime.execute("""
+            local ply = Player(\(session.configuration.playerUserID))
+            local target = Entity(2)
+            local count = 0
+            local bullet = {Src=Vector(),Dir=Vector(1,0,0),Num=2,HullSize=3,
+                AmmoType="Pistol",Force=3,Tracer=1,Distance=90,Damage=12}
+            bullet.Callback = function(_,tr,dmg)
+                tr.Hit = false
+                dmg:SetDamage(8)
+            end
+            hook.Add("PostEntityFireBullets","checkpellets",function(ent,data)
+                count=count+1
+                assert(ent==ply and data.Attacker==ply and data.Dir.x==1)
+                assert(data.Tracer==1 and data.Force==3 and data.AmmoType=="Pistol")
+                if count<=2 then
+                    assert(data.Damage==8 and data.Trace.Hit and data.Trace.Entity==target)
+                    assert(target:Health()==100)
+                    if count==1 then return false end
+                else
+                    assert(data.Damage==12 and not data.Trace.Hit)
+                    return false
+                end
+            end)
+            ply:FireBullets(bullet)
+            bullet.HullSize=0
+            bullet.Callback=nil
+            ply:FireBullets(bullet)
+            assert(count==4 and target:Health()==92)
+            """, sourceName:"=(PostEntityFireBullets per pellet)")
+        _ = try session.runFixedTick()
+        let deliveries = try XCTUnwrap(session.clientToolActionBridge.clientEventState).capturedDeliveries
+        let shots = deliveries.compactMap { item -> GMLuaFireBulletsEvent? in
+            guard case let .fireBullets(event) = item.payload else { return nil }
+            return event
+        }.flatMap(\.pellets)
+        XCTAssertEqual(shots.map(\.pelletIndex),[1])
+    }
+
     func testHullGrazesPlayerAndCallbackControlsEachShotBeforeDamage() throws {
         let session = try GModPlayableSession(configuration: .init(), textMeasurer: nil, logger: { _,_ in })
         defer { _ = try? session.close() }

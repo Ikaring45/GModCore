@@ -680,6 +680,19 @@ final class SourceSwiftIVPTests: XCTestCase {
                     case (11,2,1):
                         XCTAssertEqual(v.x,28.57143,accuracy:0.002)
                         XCTAssertEqual(w.z,64.1952,accuracy:0.002)
+                    case (11,1,107):
+                        // systems.cpp: the incoming vertex became edge K.
+                        // Its position is also the friction lever arm.
+                        XCTAssertEqual(env.latestContacts.count,1)
+                        XCTAssertLessThan((w-V(1.539795,25.328331,29.926123)).length,0.025)
+                    case (11,_,120):
+                        // Normal pressure precedes the free Euler integration.
+                        // Gyroscopic drift is visible on both welded pairs.
+                        let end = [V(55.913971,0.547963,48.008568),V(79.392212,4.750531,45.311550),
+                                   V(94.299217,21.726275,37.206947),V(85.592987,42.387974,28.639267)]
+                        let spin = k < 2 ? V(-3.567392,19.507902,27.742809) : V(-9.720027,25.691189,46.209564)
+                        XCTAssertLessThan((p-end[k]).length,0.0005)
+                        XCTAssertLessThan((w-spin).length,0.025)
                     case (11,2,108):
                         XCTAssertEqual(v.x,25.49141,accuracy:0.15)
                         XCTAssertEqual(w.y,28.63108,accuracy:1)

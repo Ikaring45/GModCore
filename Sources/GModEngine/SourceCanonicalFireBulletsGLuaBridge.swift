@@ -110,6 +110,7 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
     private let lock = NSLock()
     private var authoritativeCommand: SourceUserCommand?
     private var tracerCount: UInt64 = 0
+    private var insidePostHook = false
     // Scoped by the native weapon call, on the serialized server Lua lane.
     var nativeTraceSink: (([GMLuaFiredBulletTrace]) -> Void)?
 
@@ -170,6 +171,9 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
                     throw LuaError.runtime(
                         "Entity:FireBullets bridge is unavailable"
                     )
+                }
+                guard !bridge.insidePostHook else {
+                    throw LuaError.runtime("Entity:FireBullets cannot recurse from PostEntityFireBullets")
                 }
                 guard realm == .server, let host = hostBox.value else {
                     throw LuaError.runtime(
@@ -277,9 +281,39 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
                         registry: registry,
                         host: host
                     )
+                    // The post hook sees this pellet's spread direction and final damage.
+                    // Its trace is fresh even when the bullet callback modified its table.
+                    func allowPellet(_ damage: Float) throws -> Bool {
+                        let fired = LuaTable()
+                        let result = LuaTable()
+                        let hit = trace.entityHandle.flatMap { handle -> LuaValue? in
+                            let value = registry.entity(at: handle.entryIndex)
+                            return registry.canonicalIdentity(for: value)?.handle == handle ? value : nil
+                        } ?? state.getGlobal("NULL")
+                        try GMLuaUtilTrace.writeResult(trace, hitEntityValue: hit, result: result,
+                                                     state: state, typeSystem: typeSystem)
+                        let fields: [(String, LuaValue)] = [
+                            ("AmmoType", .string(LuaString(request.ammoType.name))),
+                            ("Attacker", registry.entity(at: request.attacker.entryIndex)),
+                            ("Damage", .number(Double(damage))),
+                            ("Force", .number(Double(request.forceScale))),
+                            ("Tracer", .number(Double(request.tracerFrequency))),
+                            ("Dir", try Self.luaVector(direction, typeSystem: typeSystem)),
+                            ("Trace", .table(result))
+                        ]
+                        for (key,value) in fields {
+                            try state.setRawTableValue(value, for: .string(LuaString(key)), in: fired)
+                        }
+                        bridge.insidePostHook = true
+                        defer { bridge.insidePostHook = false }
+                        if case .suppressed = try Self.dispatchEntityFireBulletsHook(
+                            state:state, shooterValue:shooterValue, bulletTable:fired, post:true
+                        ) { return false }
+                        return true
+                    }
                     var effects = true
                     if request.callback != nil || trace.didHitNonWorldEntity {
-                        effects = try Self.applyDamage(
+                        guard let emit = try Self.applyDamage(
                             request.damage, callback: request.callback,
                             trace: trace,
                             bulletDirection: direction,
@@ -290,8 +324,11 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
                             state: state,
                             typeSystem: typeSystem,
                             registry: registry,
-                            host: host
-                        )
+                            host: host, allowPellet: allowPellet
+                        ) else { continue }
+                        effects = emit
+                    } else if try !allowPellet(request.damage) {
+                        continue
                     }
                     pellets.append(GMLuaFiredBulletTrace(
                         pelletIndex: pelletIndex,
@@ -305,6 +342,10 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
                     ))
                 }
 
+                guard !pellets.isEmpty else {
+                    bridge.nativeTraceSink?([])
+                    return []
+                }
                 try endpoint.broadcastGameplayEvent(.fireBullets(
                     GMLuaFireBulletsEvent(
                         shooterIdentity: shooter.identity,
@@ -440,7 +481,7 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
     private static func dispatchEntityFireBulletsHook(
         state: LuaState,
         shooterValue: LuaValue,
-        bulletTable: LuaTable
+        bulletTable: LuaTable, post: Bool = false
     ) throws -> HookResult {
         guard case let .table(hook) = state.getGlobal("hook") else {
             throw LuaError.runtime(
@@ -463,7 +504,7 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
             )
         }
         let result = try state.call(call, arguments: [
-            .string("EntityFireBullets"),
+            .string(post ? "PostEntityFireBullets" : "EntityFireBullets"),
             gamemode,
             shooterValue,
             .table(bulletTable),
@@ -477,7 +518,7 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
             return .suppressed
         default:
             throw LuaError.runtime(
-                "EntityFireBullets returned \(result.typeName), expected boolean or nil"
+                (post ? "PostEntityFireBullets" : "EntityFireBullets") + " returned \(result.typeName), expected boolean or nil"
             )
         }
     }
@@ -826,11 +867,12 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
         state: LuaState,
         typeSystem: GMLuaTypeSystem,
         registry: GMLuaEntityRegistry,
-        host: any SourceCanonicalEntityLuaHost
-    ) throws -> Bool {
+        host: any SourceCanonicalEntityLuaHost,
+        allowPellet: (Float) throws -> Bool
+    ) throws -> Bool? {
         let identity = trace.entityHandle.map { SourceCanonicalEntityIdentity(handle: $0) }
         let target = identity.flatMap { host.canonicalSnapshot(for: $0) }
-        if callback == nil, target == nil { return true }
+        if callback == nil, target == nil { return try allowPellet(damage) ? true : nil }
 
         let physicsPushScale = try sourcePhysicsPushScale(state: state)
         let damageForce: SourceVector3
@@ -943,7 +985,7 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
         let info = GMLuaTypeSystem.typedObject(from: damageInfo)?.payload as? SourceCanonicalDamageInfoValue
         info?.ammoType = ammoType.id
         info?.physicsBone = Int(trace.physicsBone)
-        var effects = true
+        var effects = true, dealDamage = true
         if let callback {
             let result = LuaTable()
             try GMLuaUtilTrace.writeResult(trace, hitEntityValue: targetValue,
@@ -951,9 +993,11 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
             let response = try state.call(callback, arguments: [attackerValue, .table(result), damageInfo])
             if case let .table(options)? = response.first {
                 if case .boolean(false) = try field("effects", in: options, state: state) { effects = false }
-                if case .boolean(false) = try field("damage", in: options, state: state) { return effects }
+                if case .boolean(false) = try field("damage", in: options, state: state) { dealDamage = false }
             }
         }
+        guard try allowPellet(dealDamage ? (info?.damage ?? damage) : 0) else { return nil }
+        guard dealDamage else { return effects }
         // A callback may delete the target or reuse its index.
         guard trace.didHitNonWorldEntity, let target,
               registry.canonicalIdentity(for: targetValue) == target.identity,

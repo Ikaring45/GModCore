@@ -5898,6 +5898,8 @@ public struct GModMetalView:
                         device: device
                     )
                     encoder.setFragmentSamplerState(sampler, index: 0)
+                    let writeZ = range.studioSurface?.effects.writesModulationDepth == true
+                    if writeZ { encoder.setDepthStencilState(depthState) }
                     encoder.drawIndexedPrimitives(
                         type: .triangle,
                         indexCount: range.indexCount,
@@ -5906,6 +5908,7 @@ public struct GModMetalView:
                         indexBufferOffset:
                             range.firstIndex * MemoryLayout<UInt32>.stride
                     )
+                    if writeZ { encoder.setDepthStencilState(waterDepthState ?? depthState) }
                     if let surface = range.studioSurface, let fx = surface.emissiveBlend,
                        let viewEmissivePipeline {
                         drawEmissive(fx,actor:nil,maps:blendTextures(surface,foreground:true),
@@ -7022,8 +7025,11 @@ public struct GModMetalView:
                         var params = StudioParameters(m, eye: eye, time:time)
                         encoder.setFragmentBytes(&a, length: MemoryLayout<DynamicEntityAppearanceUniforms>.stride, index: 2)
                         encoder.setFragmentBytes(&params, length: MemoryLayout<StudioParameters>.stride, index: 3)
+                        let writeZ = m.effects.writesModulationDepth
+                        if writeZ { encoder.setDepthStencilState(opaque) }
                         encoder.drawIndexedPrimitives(type: .triangle, indexCount: m.count, indexType: .uint32,
                             indexBuffer: resource.indices, indexBufferOffset: m.firstIndex * MemoryLayout<UInt32>.stride)
+                        if writeZ { encoder.setDepthStencilState(translucent) }
                         if let layer = m.emissiveLayer {
                             drawEmissive(layer.effect,actor:nil,maps:t.blend,pipeline:pipelines.rigEmissive,
                                 restore:basePipeline,depth:blended ? translucent : opaque,encoder:encoder,
@@ -7416,6 +7422,8 @@ public struct GModMetalView:
                             encoder.setFragmentSamplerState(nil, index: 0)
                             checkerRangeCount += 1
                         }
+                        let writeZ = !drawsChecker && range.studioSurface?.effects.writesModulationDepth == true
+                        if writeZ { encoder.setDepthStencilState(opaqueDepthState) }
                         encoder.drawIndexedPrimitives(
                             type: .triangle,
                             indexCount: range.indexCount,
@@ -7424,6 +7432,7 @@ public struct GModMetalView:
                             indexBufferOffset:
                                 range.firstIndex * MemoryLayout<UInt32>.stride
                         )
+                        if writeZ { encoder.setDepthStencilState(translucentDepthState) }
                         if !drawsChecker, item.fragmentMode == .material, let surface = range.studioSurface,
                            let fx = surface.emissiveBlend {
                             drawEmissive(fx,actor:instance.vortFade,maps:blendTextures(surface,foreground:false),

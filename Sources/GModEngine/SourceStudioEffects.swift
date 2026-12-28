@@ -131,6 +131,7 @@ public struct SourceStudioEffects: Sendable, Equatable {
     public let eye: SourceStudioEye?
     public let teeth: SourceStudioTeeth?
     public let modulationBlend: SourceStudioModulation?
+    public let writesModulationDepth: Bool
     /// Displacement also applies to unlit meshes with no emissive maps.
     public let warpParameter: Float?
     public let alphaTest: Float?
@@ -194,6 +195,7 @@ public struct SourceStudioEffects: Sendable, Equatable {
         opacity = min(1,max(0,number("$alpha",1)))
         let modulates = ["modulate","modulate_dx9","modulate_dx8"].contains(shader.lowercased())
         modulationBlend = modulates ? (flag("$mod2x") ? .doubleMultiply : .multiply) : nil
+        writesModulationDepth = modulates && flag("$writez")
         additive = !modulates && flag("$additive")
         noShadow = modulates || additive || flag("$noshadow") || flag("$nodraw") || opacity <= 0
         twoTexture = Self.isTwoTexture(shader)

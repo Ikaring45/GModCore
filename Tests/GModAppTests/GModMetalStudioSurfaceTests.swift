@@ -207,10 +207,11 @@ final class GModMetalStudioSurfaceTests: XCTestCase {
     }
 
     func testStudioModulateSelectsDestinationColorAndUnlitRegisters() throws {
-        for twice in [false,true] {
+        for (twice,writeZ) in [(false,false),(false,true),(true,false),(true,true)] {
             let data: [String:Data] = [
                 "materials/models/mod.vmt": Data("""
                     Modulate {
+                        "$writez" "\(writeZ ? 1 : 0)"
                         "$basetexture" "models/base" "$mod2x" "\(twice ? 1 : 0)" "$nofog" "1"
                         "$color" "[0.5 1 2]" "$color2" "[0.5 0.05 0.75]"
                     }
@@ -223,6 +224,7 @@ final class GModMetalStudioSurfaceTests: XCTestCase {
             XCTAssertFalse(range.baseTextureIsSRGB)
             let effects = try XCTUnwrap(range.studioSurface?.effects)
             XCTAssertTrue(effects.unlit && effects.noShadow)
+            XCTAssertEqual(effects.writesModulationDepth,writeZ)
             XCTAssertEqual(effects.modulationBlend, twice ? .doubleMultiply : .multiply)
             XCTAssertEqual(range.blendMode(for: .opaque),.sourceAlpha)
             let params = GModMetalStudioRig.Parameters(range:range,resident:0,eye:.zero,

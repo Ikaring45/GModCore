@@ -20,6 +20,100 @@ final class GModMountedDeviceTests: XCTestCase {
         XCTAssertEqual(impulse(12, onlyStretch: true), pulling)
     }
 
+    func testMountedKeyframeRopesFollowStockToolsAndHaveIndependentLifetime() throws {
+        guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
+            throw XCTSkip("Requires the mounted playable ZIP")
+        }
+        let session = try GModPlayableSession(configuration: .init(
+            map: .flatgrass, contentPackURL: URL(fileURLWithPath: path)), logger: { _, _ in })
+        defer { _ = try? session.close() }
+        @discardableResult func step() throws -> [SourceSandboxLine.Rope] {
+            let frame = try session.runFixedTick(movementInput: .init(viewAngles: .init(pitch:35), buttons: []))
+            XCTAssertEqual(frame.actionFailures, [])
+            XCTAssertEqual(frame.weaponGameplay.failures, [])
+            return frame.dynamics.sandbox.lines.compactMap(\.rope)
+        }
+        func check(_ code: String) throws {
+            try session.serverRuntime.execute(code, sourceName: "=(keyframe regression)")
+        }
+        try step()
+        try session.executeClientConsoleCommandLine("gm_spawn models/props_junk/wood_crate001a.mdl 0")
+        try session.executeClientConsoleCommandLine("gmod_tool winch")
+        for _ in 0..<5 { try step() }
+        try check("""
+            local player=Player(\(session.configuration.playerUserID))
+            local w=player:GetWeapon("gmod_tool")
+            local a=assert(ents.FindByClass("prop_physics")[1])
+            a:GetPhysicsObject():EnableMotion(false)
+            local b=game.GetWorld()
+            local pos=a:GetPos()
+            local function hit(e,v)
+                return {Entity=e,HitPos=v,HitNormal=Vector(0,0,1),PhysicsBone=0,
+                    Hit=true,HitWorld=e==b,StartPos=player:EyePos()}
+            end
+            local first,last=hit(a,pos),hit(b,pos+Vector(150,0,0))
+            for _,name in ipairs({"winch","elastic","muscle","hydraulic","slider"}) do
+                local n=#ents.FindByClass("keyframe_rope")
+                local tool=w:GetToolObject(name)
+                assert(tool:LeftClick(first) and tool:LeftClick(last),name)
+                assert(#ents.FindByClass("keyframe_rope")==n+1,name)
+            end
+            local mat="cable/cable2"
+            local c,r=constraint.Rope(a,b,0,0,Vector(),last.HitPos,155,20,0,3,mat,false,Color(22,55,66))
+            assert(c.RopeRenderAvailable and r:GetClass()=="keyframe_rope")
+            r:SetKeyValue("Width",7)
+            local solo=constraint.CreateKeyframeRope(pos,1,mat,nil,b,pos,0,b,last.HitPos,0,{Length=220})
+            assert(IsValid(solo) and solo:GetKeyValues().length==220)
+            assert(not constraint.CreateKeyframeRope(pos,0,mat,nil,b,pos,0,b,last.HitPos,0))
+            local same,other=constraint.Rope(a,a,0,0,Vector(),Vector(32,0,0),38,0,0,1,mat,false)
+            assert(IsValid(same) and same.Type=="Rope" and other==nil)
+            local second=ents.Create("prop_physics")
+            second:SetModel("models/props_junk/wood_crate001a.mdl")
+            second:SetPos(pos+Vector(0,100,0))
+            second:Spawn()
+            cables={physical=c,line=r,solo=solo,same=same,first=first,last=last,w=w,a=a,second=second,hit=hit}
+            """)
+        try step()
+        let lines = try step()
+        XCTAssertEqual(lines.count, 8)
+        let physical = try XCTUnwrap(lines.first { $0.color?.red == 22 })
+        XCTAssertEqual(physical.width,7)
+        XCTAssertEqual(physical.maximumLength,175)
+        XCTAssertFalse(physical.interior.isEmpty)
+        XCTAssertTrue(lines.contains { $0.maximumLength == 220 && !$0.interior.isEmpty })
+        try check("cables.line:Remove() cables.solo:Remove() cables.same:Remove()")
+        try step()
+        XCTAssertEqual(try step().count, 5)
+        try check("""
+            assert(IsValid(cables.physical) and not cables.physical.RopeRenderAvailable)
+            assert(cables.w:GetToolObject("slider"):Reload(cables.first))
+            """)
+        try step()
+        XCTAssertEqual(try step().count,4)
+        try check("""
+            local t=cables
+            local tool=t.w:GetToolObject("pulley")
+            local b=game.GetWorld()
+            local high=Vector(0,0,80)
+            local last=t.second:GetPos()
+            assert(tool:LeftClick(t.first))
+            assert(tool:LeftClick(t.hit(b,t.a:GetPos()+high)))
+            assert(tool:LeftClick(t.hit(b,last+high)))
+            assert(tool:LeftClick(t.hit(t.second,last)))
+            local rope=ents.Create("keyframe_rope")
+            assert(IsValid(rope))
+            rope:SetEntity("StartEntity",t.a)
+            rope:SetEntity("EndEntity",b)
+            rope:SetKeyValue("EndOffset",last)
+            rope:SetKeyValue("Width",5)
+            rope:Spawn()
+            rope:Activate()
+            """)
+        let final = try step()
+        XCTAssertEqual(final.count,8)
+        XCTAssertEqual(final.filter { $0.isRigid }.count,3)
+    }
+
     func testMountedSpringControllerDirectionsPhaseAndRemoval() throws {
         guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
             throw XCTSkip("Requires the mounted playable ZIP")

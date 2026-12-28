@@ -1635,6 +1635,7 @@ public final class GModPlayableSession {
                 ? try GMLuaSandboxDevices(runtime: server, host: sourceAdapter, graph: toolConstraintGraph,
                                            resolveImage: { loadedStudioModelRepository?.projectorCookie($0) })
                 : nil
+            loadedToolDevices?.ropeStore = loadedServerRopeConstraintBridge.store
             Self.logStartupReport(serverStartup, logger: logger)
             // Stock Sandbox owns the public reload hook and calls this Player
             // method. Replace its bundled body exactly once after gamemode

@@ -915,7 +915,42 @@ extension SourceSwiftDynamics {
         return prepared
     }
 
-    static func pairStep(previousA: Body, previousB: Body, a: inout Body, b: inout Body,
+    // p_minimize_Leave_PF / p_minimize_PK promote the incident point
+    // to K. During subsequent KK checks the first edge supplies both
+    // the application point and the first span vector for friction.
+    struct PairSector {
+        let onB: Bool
+        let vertex: V
+
+        func matches(_ edge: EdgeWitness) -> Bool {
+            let root = onB ? edge.b : edge.a
+            let line = onB ? edge.v : edge.u
+            return (root-vertex).lengthSquared < 1e-8 || (root+line-vertex).lengthSquared < 1e-8
+        }
+
+        static func track(_ prior: PairSector?, _ feature: PairFeature,
+                          _ first: Trajectory, _ second: Trajectory) -> PairSector? {
+            if let edge = feature.edge, edge.u != .zero && edge.v != .zero {
+                guard let prior, prior.matches(edge) else { return nil }
+                return prior
+            }
+            let onB = feature.owner == 1
+            let path = onB ? second : first
+            return PairSector(onB:onB,vertex:path.pose.inverse.rotate(feature.point-path.center))
+        }
+
+        func promote(_ hit: PairFeature, _ first: Trajectory, _ second: Trajectory) -> PairFeature {
+            guard var edge = hit.edge, edge.u != .zero && edge.v != .zero,
+                  matches(edge), edge.onB != onB else { return hit }
+            edge.incidentB = onB
+            let t = hit.time
+            guard let c = edge.contact(first.center+first.delta*t,second.center+second.delta*t,
+                                       first.orientation(t),second.orientation(t),axis:hit.n) else { return hit }
+            return PairFeature(time:t,n:c.normal,gap:c.distance,point:c.position,owner:onB ? 1 : 0,edge:edge)
+        }
+    }
+
+    static func pairStep(previousA: Body, previousB: Body, a: inout Body, b: inout Body, sector: inout PairSector?,
                          dt: Float, material: SourcePhysicsContactMaterialCoefficients, gravity: Float,
                          prepared: PairFriction? = nil, freeFlight: Bool = true) throws -> [PairFeature] {
         func initial(_ old: Body) -> (V,Q) {
@@ -963,6 +998,13 @@ extension SourceSwiftDynamics {
             if !near.isEmpty { previous = PairLink(first:a.bodyID,second:b.bodyID,anchors:near) }
         }
         if let link = previous, link.first == a.bodyID, link.second == b.bodyID {
+            // Controller pairs already carry the pre-integration forces and
+            // Havana impulses. Pressure changes the spin before IVP advances
+            // the asymmetric cores, so do not solve on the predicted spin.
+            if prepared != nil {
+                va.spin = previousA.angularVelocity * (Float.pi / 180)
+                vb.spin = previousB.angularVelocity * (Float.pi / 180)
+            }
             let startA = va, startB = vb
             var retained = prepared ?? retain(link,shapeA,shapeB,ca,cb,&va,&vb,dt,material,
                                                incomingA:startA,incomingB:startB)
@@ -975,10 +1017,32 @@ extension SourceSwiftDynamics {
             if changed {
                 try va.store(&a)
                 try vb.store(&b)
+                if prepared != nil {
+                    _ = try gyroscopicRotation(spin:&a.angularVelocity,inertia:ia,dt:dt)
+                    _ = try gyroscopicRotation(spin:&b.angularVelocity,inertia:ib,dt:dt)
+                }
             }
         }
+        // IVP_Core::synchronize_with_rot_z. The asymmetric body's stored
+        // spin has already advanced through this PSI. Recover its effective
+        // angular speed from the actual rotation swept before the impact.
+        func synchronize(_ body: Body, _ core: inout ImpactCore, _ inertia: V) {
+            guard !changed, inertia.x != inertia.y || inertia.y != inertia.z,
+                  let phase = body.ivpPhase, phase.sampled == body.transform, dt > 0 else { return }
+            let delta = core.frame.inverse * phase.orientation
+            func speed(_ value: Float) -> Float { asin(min(1,max(-1,value))) * (2 / dt) }
+            core.spin = V(speed(delta.x),speed(delta.y),speed(delta.z))
+        }
+        synchronize(a,&va,ia)
+        synchronize(b,&vb,ib)
         var fa = try Trajectory(ca,va,duration:left,inertia:ia)
         var fb = try Trajectory(cb,vb,duration:left,inertia:ib)
+        if shapeA.count == 1 && shapeB.count == 1 && anchors.isEmpty {
+            let start = feature(shapeA[0],shapeB[0],fa,fb,time:0,reach:releaseDistance)
+            sector = start.gap <= releaseDistance ? PairSector.track(sector,start,fa,fb) : nil
+        } else {
+            sector = nil
+        }
         let radiusA = (shapeA.map { $0.radius }.max() ?? 0) * inch
         let radiusB = (shapeB.map { $0.radius }.max() ?? 0) * inch
         func uncertainty(_ a: ImpactCore, _ b: ImpactCore) -> Float {
@@ -1002,7 +1066,9 @@ extension SourceSwiftDynamics {
                     }
                 }
             }
-            guard let (u,hit) = event, left * (1-u) >= dt*(1-sample) else { break }
+            guard let (u,candidate) = event, left * (1-u) >= dt*(1-sample) else { break }
+            let hit = sector?.promote(candidate,fa,fb) ?? candidate
+            sector = nil
             let elapsed = Double(left*u)
             let nextA = x + wide(va.velocity)*elapsed
             let nextB = y + wide(vb.velocity)*elapsed
@@ -1028,6 +1094,8 @@ extension SourceSwiftDynamics {
             }
             let primary = Impact(ra:armA*inch,rb:armB*inch,n:hit.n,material:material)
             var first = ImpactCore(a,orientation:pa), second = ImpactCore(b,orientation:pb)
+            if ia.x != ia.y || ia.y != ia.z { first.spin = va.spin }
+            if ib.x != ib.y || ib.y != ib.z { second.spin = vb.spin }
             if let pendingA, let pendingB {
                 first.velocity = pendingA.velocity
                 first.spin = pendingA.spin
