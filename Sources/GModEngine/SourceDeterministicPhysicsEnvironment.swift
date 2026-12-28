@@ -1816,7 +1816,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         var impactPairs = [Contact]()
         let shared = Set(bridges.map { BodyPair($0.a,$0.b) })
         try sweepPairs(from: before, bodies: &bodies, ids: orderedIDs, ignored: excludedPairs.union(shared),
-                       continuous: &continuousContacts, resolved:&impactPairs, dt: delta, prepared:prepared)
+                       continuous: &continuousContacts, resolved:&impactPairs, dt: delta, prepared:prepared, controlled:controlled)
         for id in orderedIDs where before[id]?.ivpFriction.isEmpty == false { bodies[id]?.ivpFriction = [:] }
         if !bridges.isEmpty, let ivp {
             func cell(_ i: SourcePhysicsBodyID,_ j: SourcePhysicsBodyID,
@@ -2476,7 +2476,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         from start: [SourcePhysicsBodyID: BodyState],
         bodies: inout [SourcePhysicsBodyID: BodyState], ids: [SourcePhysicsBodyID],
         ignored: Set<BodyPair>, continuous: inout [Contact], resolved: inout [Contact], dt: Float,
-        prepared: [BodyPair:SourceSwiftDynamics.PairFriction]
+        prepared: [BodyPair:SourceSwiftDynamics.PairFriction], controlled: Set<SourcePhysicsBodyID>
     ) throws {
         guard let ivp else { return }
         // Only renewed links survive to the next substep. In particular a
@@ -2541,7 +2541,9 @@ public final class SourceDeterministicPhysicsEnvironment:
                     let coeff = try contactMaterialCoefficients(for:cell(.zero,.zero))
                     let events = try SourceSwiftDynamics.pairStep(previousA:a,previousB:b,a:&x,b:&y,
                         dt:dt,material:coeff,gravity:configuration.gravity.length*SourceSwiftDynamics.inch,
-                        prepared:prepared[BodyPair(i,j)])
+                        prepared:prepared[BodyPair(i,j)],
+                        freeFlight:free && !controlled.contains(i) && !controlled.contains(j)
+                            && ivp.carIndex(i) == nil && ivp.carIndex(j) == nil)
                     if let first = events.first {
                         let points = events.map { cell($0.n,$0.point) }
                         // A separating contact can remain in the friction

@@ -917,7 +917,7 @@ extension SourceSwiftDynamics {
 
     static func pairStep(previousA: Body, previousB: Body, a: inout Body, b: inout Body,
                          dt: Float, material: SourcePhysicsContactMaterialCoefficients, gravity: Float,
-                         prepared: PairFriction? = nil) throws -> [PairFeature] {
+                         prepared: PairFriction? = nil, freeFlight: Bool = true) throws -> [PairFeature] {
         func initial(_ old: Body) -> (V,Q) {
             if let p = old.ivpPhase, p.sampled == old.transform { return (p.center,p.orientation) }
             return (old.worldMassCenter,Q(old.transform.angles))
@@ -1006,14 +1006,21 @@ extension SourceSwiftDynamics {
             let elapsed = Double(left*u)
             let nextA = x + wide(va.velocity)*elapsed
             let nextB = y + wide(vb.velocity)*elapsed
-            let p = narrow(nextA/Double(inch)), q = narrow(nextB/Double(inch))
+            // A controller or articulation can move the swept path
+            // independently of the velocity snapshot. Keep the witness
+            // and the response in that path's frame for the whole PSI.
+            func center(_ path: Trajectory, _ metric: D) -> V {
+                if freeFlight { return narrow(metric / Double(inch)) }
+                return narrow(wide(path.center) + wide(path.delta)*Double(u))
+            }
+            let p = center(fa,nextA), q = center(fb,nextB)
             let pa = fa.orientation(u), pb = fb.orientation(u)
             var armA = pa.inverse.rotate(hit.point-p), armB = pb.inverse.rotate(hit.point-q)
             // Use the exact ledge vertex for the compression impulse.
             // Keep the unsnapped witness for friction and rechecks, where
             // the gap and the point must describe the same configuration.
             let witness = hit.owner == 1 ? armB : armA
-            let vertex = hit.edge == nil ? (hit.owner == 1 ? shapeB : shapeA).lazy.compactMap { hull in
+            let vertex = freeFlight && hit.edge == nil ? (hit.owner == 1 ? shapeB : shapeA).lazy.compactMap { hull in
                 hull.points.first(where: { ($0-witness).lengthSquared < 1e-8 })
             }.first : nil
             if let vertex {
@@ -1028,7 +1035,7 @@ extension SourceSwiftDynamics {
                 second.spin = pendingB.spin
             }
             let rescue = 2 * (uncertainty(first,second) + max(0,tolerance-hit.gap) * inch) / dt
-            guard primary.collide(&first,&second,rescue:rescue,probeRestitution:true) else { break }
+            guard primary.collide(&first,&second,rescue:rescue,probeRestitution:freeFlight) else { break }
             x = nextA
             y = nextB
             clip(&first)
@@ -1070,7 +1077,9 @@ extension SourceSwiftDynamics {
                 } else if let vertex = f.oppositeVertex {
                     let offsetA = qa.rotate(onB ? vertex : f.local)
                     let offsetB = qb.rotate(onB ? f.local : vertex)
-                    let direction = narrow((y-x)/Double(inch) + (wide(offsetB)-wide(offsetA)))
+                    let direction = freeFlight
+                        ? narrow((y-x)/Double(inch) + (wide(offsetB)-wide(offsetA)))
+                        : (onB ? (point-ca)-offsetA : (cb-point)+offsetB)
                     gap = direction.length
                     guard gap.isFinite, gap > 1e-6, direction.dot(axis) > 0 else {
                         anchors.remove(at:i)
@@ -1108,7 +1117,7 @@ extension SourceSwiftDynamics {
                 }
                 guard let winner else { break }
                 counts[index] += 1
-                guard winner.collide(&first,&second,system:counts[index],rescue:addon,probeRestitution:true) else { break }
+                guard winner.collide(&first,&second,system:counts[index],rescue:addon,probeRestitution:freeFlight) else { break }
                 clip(&first)
                 clip(&second)
             }
@@ -1151,7 +1160,7 @@ extension SourceSwiftDynamics {
             let orientation = path.orientation(fraction)
             b.transform.angles = orientation.sourceAngles
             b.transform.origin = path.center + path.delta*fraction - orientation.rotate(b.massProperties.massCenterLocal)
-            let next = (origin+wide(velocity)*Double(left))/Double(inch)
+            let next = freeFlight ? (origin+wide(velocity)*Double(left))/Double(inch) : wide(path.center+path.delta)
             b.ivpPhase = .init(sampled:b.transform,exactCenter:next,
                                orientation:path.endPose)
             b.isSleeping = false
