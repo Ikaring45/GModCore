@@ -130,12 +130,12 @@ extension SourceSwiftDynamics {
 
     // A face extends only over its convex support, even while we are
     // retaining an existing pressure row at the larger release distance.
-    static func containsProjection(_ projected: V, in hulls: [Ledge]) -> Bool {
+    static func containsProjection(_ projected: V, in hulls: [Ledge], margin: Float = tolerance) -> Bool {
         hulls.contains { hull in
             hull.normals.allSatisfy { axis in
                 let h = axis.dot(projected)
-                return hull.points.contains { $0.dot(axis) >= h-tolerance } &&
-                       hull.points.contains { $0.dot(axis) <= h+tolerance }
+                return hull.points.contains { $0.dot(axis) >= h-margin } &&
+                       hull.points.contains { $0.dot(axis) <= h+margin }
             }
         }
     }
@@ -439,8 +439,8 @@ extension SourceSwiftDynamics {
     // IVP_3D_Solver_PF_NPF. After a vertex strikes a moving face,
     // an adjacent vertex can become the minimum before the original
     // pair reaches real_coll_dist. Follow the face in its own frame.
-    private static func faceTransition(_ a: Ledge, _ b: Ledge, _ fa: Trajectory, _ fb: Trajectory,
-                                       _ initial: PairFeature, _ dt: Float) -> (Float,PairFeature)? {
+    private static func faceSectorTime(_ a: Ledge, _ b: Ledge, _ fa: Trajectory, _ fb: Trajectory,
+                                      _ initial: PairFeature) -> Float? {
         guard initial.edge == nil, initial.gap > 0, fa.duration > 0 else { return nil }
         let onB = initial.owner == 1
         let point = onB ? b : a, face = onB ? a : b
@@ -467,7 +467,12 @@ extension SourceSwiftDynamics {
                 if value(mid) > threshold { lo = mid } else { end = mid }
             }
         }
-        guard end < 1 else { return nil }
+        return end < 1 ? end : nil
+    }
+
+    private static func faceTransition(_ a: Ledge, _ b: Ledge, _ fa: Trajectory, _ fb: Trajectory,
+                                       _ initial: PairFeature, _ dt: Float) -> (Float,PairFeature)? {
+        guard let end = faceSectorTime(a,b,fa,fb,initial) else { return nil }
         let speed = fa.delta.length + fb.delta.length + a.deviation*fa.angle + b.deviation*fb.angle
         guard speed > 0 else { return nil }
         let switched = feature(a,b,fa,fb,time:end,reach:tolerance+0.001)
@@ -477,6 +482,32 @@ extension SourceSwiftDynamics {
         guard time < 1 else { return nil }
         let next = feature(a,b,fa,fb,time:time,reach:tolerance+0.001)
         return next.gap < switched.gap ? (time,next) : nil
+    }
+
+    // When a push reschedules a face and its first change is PF_NPF,
+    // IVP queues the resulting KK distance along the two supporting
+    // lines. The actual finite features are chosen at the event time.
+    private static func scheduledEdge(_ a: Ledge, _ b: Ledge, _ fa: Trajectory, _ fb: Trajectory,
+                                      hit: PairFeature) -> (Float,PairFeature)? {
+        guard hit.edge == nil else { return nil }
+        let start = feature(a,b,fa,fb,time:0,reach:.infinity)
+        guard start.owner != hit.owner, let time = faceSectorTime(a,b,fa,fb,start), time < hit.time else { return nil }
+        let middle = feature(a,b,fa,fb,time:time,reach:.infinity)
+        guard let edge = middle.edge, edge.u != .zero && edge.v != .zero else { return nil }
+        func gap(_ t: Float) -> Float? {
+            edge.contact(fa.center+fa.delta*t,fb.center+fb.delta*t,fa.orientation(t),fb.orientation(t),
+                         axis:middle.n,recheck:false)?.distance
+        }
+        guard let d = gap(hit.time), d > tolerance, let finish = gap(1), finish < tolerance else { return nil }
+        var lower = hit.time, upper: Float = 1
+        for _ in 0..<20 {
+            let t = (lower+upper)*0.5
+            guard let distance = gap(t) else { return nil }
+            if distance > tolerance { lower = t } else { upper = t }
+        }
+        let result = feature(a,b,fa,fb,time:upper,reach:tolerance+0.001)
+        // A sector change cannot postpone a real impact into penetration.
+        return upper < 1 && result.gap > tolerance*0.1 && result.gap < tolerance ? (upper,result) : nil
     }
 
     // IVP_3D_Solver_PK_KK. Follow the normal from a moving edge to a
@@ -665,6 +696,8 @@ extension SourceSwiftDynamics {
                 if t == 0 { return a.coupled ? transition : nil }
                 if t*fa.duration < 1e-6, let queued = requeue(startGap) { return queued }
                 if let initial, let earlier = sectorEvent(a,b,fa,fb,initial,upper:t) { return earlier }
+                if reschedule && a.coupled && startGap > tolerance,
+                   let next = scheduledEdge(a,b,fa,fb,hit:point) { return next }
                 return (t,point)
             }
             let maxTravel = rotational - relative.dot(point.n)
@@ -673,7 +706,38 @@ extension SourceSwiftDynamics {
             t += max(advance,0.000001)
             if t > 1 { break }
         }
-        return transition
+        // A glancing contact can close far more slowly than the two
+        // angular bounds suggest. Once conservative advancement runs out
+        // of iterations, bracket the remaining interval on IVP's 3D solver
+        // time grid (20 steps per maximum 100 ms PSI). Never skip a corner
+        // just because the current separating axis is almost stationary.
+        guard t <= 1, target == tolerance, transition == nil, fa.duration > 0 else { return transition }
+        func evaluate(_ time: Float) -> PairFeature {
+            feature(a,b,fa,fb,time:time,reach:.infinity)
+        }
+        var lo = evaluate(t)
+        if lo.gap <= target { return (t,lo) }
+        let step = 0.005 / fa.duration
+        for _ in 0..<20 {
+            var hi = evaluate(min(1,lo.time+step))
+            if hi.gap <= target {
+                // IVP_3D_Solver::calc_nullstelle alternates secants with
+                // a midpoint-biased step to prevent one endpoint sticking.
+                for i in 0..<64 {
+                    let ratio = (lo.gap-target)/(lo.gap-hi.gap)
+                    let fraction = i % 4 == 3 ? 0.375 + 0.25*ratio : ratio
+                    let at = lo.time + (hi.time-lo.time)*fraction
+                    guard at > lo.time && at < hi.time else { break }
+                    let value = evaluate(at)
+                    if abs(value.gap-target)*inch < 1e-8 { return (at,value) }
+                    if value.gap > target { lo = value } else { hi = value }
+                }
+                return (hi.time,hi)
+            }
+            if hi.time >= 1 { break }
+            lo = hi
+        }
+        return nil
     }
 
     // Preserve the local witnesses even while the bodies are separating.
@@ -694,6 +758,10 @@ extension SourceSwiftDynamics {
         var edge: EdgeWitness? = nil
         var gap: Float
         var spring = V.zero
+        // Only the portion after the most recent impact belongs to the
+        // first pretension update. Subsequent updates use the whole PSI.
+        var elapsed: Float?
+        var needsRecheck = false
         var pressure: Float = 0
         var storedEnergy: Float = 0
         var loadedSteps = 0
@@ -716,12 +784,18 @@ extension SourceSwiftDynamics {
                           oppositeVertex:vertex,edge:h.edge,gap:h.gap)
     }
 
-    // Two finite masses share the contact impulse. A stored point on a
-    // face is discarded once it leaves the face, even at a small plane gap.
+    // Dynamic friction runs ahead of the joint controller. Its contact
+    // rows remain live until the static friction controller solves pressure.
+    struct PairFriction {
+        var anchors: [PairAnchor]
+        var hits: [PairFeature]
+        var rows: [Row]
+    }
+
     private static func retain(_ link: PairLink, _ a: [Ledge], _ b: [Ledge],
                                _ ca: V, _ cb: V, _ va: inout ImpactCore, _ vb: inout ImpactCore,
-                               _ dt: Float, _ material: SourcePhysicsContactMaterialCoefficients, gravity: Float)
-                               -> ([PairAnchor],[PairFeature],Bool) {
+                               _ dt: Float, _ material: SourcePhysicsContactMaterialCoefficients,
+                               incomingA: ImpactCore, incomingB: ImpactCore) -> PairFriction {
         let qa = va.frame, qb = vb.frame
         var active = [PairAnchor](), hits = [PairFeature](), rows = [Row]()
         for var anchor in link.anchors {
@@ -745,7 +819,10 @@ extension SourceSwiftDynamics {
             guard gap >= -tolerance && gap <= releaseDistance else { continue }
             let projected = local - anchor.normal * offset
             let hulls = onB ? a : b
-            guard anchor.edge != nil || containsProjection(projected, in: hulls) else { continue }
+            // IVP_CPBS_NEEDS_RECHECK: a slipping vertex may have left its
+            // face even if the normal gap is still in the friction band.
+            guard anchor.edge != nil || !anchor.needsRecheck ||
+                  containsProjection(projected,in:hulls,margin:0.0002) else { continue }
             // A point/face contact uses the actual vertex as the common
             // application point, including its true lever arm for friction.
             let impact = Impact(ra:qa.inverse.rotate(point-ca)*inch,rb:qb.inverse.rotate(point-cb)*inch,
@@ -755,7 +832,6 @@ extension SourceSwiftDynamics {
             hits.append(.init(time:0,n:n,gap:gap,point:point,owner:anchor.owner,edge:anchor.edge))
             rows.append(.init(impact:impact,separation:gap))
         }
-        let beforeA = va, beforeB = vb
         var slide: Float = 0
         for i in rows.indices {
             slide += rows[i].impact.slideDistance(va,vb,active[i].pressure,dt)
@@ -764,20 +840,39 @@ extension SourceSwiftDynamics {
             let row = rows[i].impact
             let axes = active[i].edge.flatMap { $0.basis(qa,qb,row.n) }
             let saved = active[i].spring
-            let offset = axes.map { $0.0 * saved.x + $0.1 * saved.y } ?? saved
-            let spring = row.pretension(offset,beforeA,beforeB,dt,limit:slide)
-            active[i].spring = axes.map { V(spring.dot($0.0),spring.dot($0.1),0) } ?? spring
+            let frame = active[i].owner == 1 ? qa : qb
+            let offset = axes.map { $0.0 * saved.x + $0.1 * saved.y } ?? frame.rotate(saved)
+            let offsetNext = row.pretension(offset,incomingA,incomingB,active[i].elapsed ?? dt,limit:.infinity)
+            // IVP_Contact_Point::calc_pretension sets recheck when the
+            // spring is clipped to the available slide distance.
+            active[i].needsRecheck = offsetNext.lengthSquared > slide*slide + 1e-6
+            let spring = active[i].needsRecheck ? row.unitVector(offsetNext)*slide : offsetNext
+            active[i].elapsed = nil
+            active[i].spring = axes.map { V(spring.dot($0.0),spring.dot($0.1),0) } ?? frame.inverse.rotate(spring)
             _ = row.friction(&va,&vb,pressure:active[i].pressure * dt,spring:spring,
                              previous:&rows[i].tangent,dt:dt)
         }
-        solvePressure(&va,&vb,rows:&rows,previous:active.map { $0.pressure },gravity:gravity)
-        for i in rows.indices { active[i].pressure = rows[i].pressure / dt }
-        return (active,hits,va.velocity != beforeA.velocity || vb.velocity != beforeB.velocity ||
-                            va.spin != beforeA.spin || vb.spin != beforeB.spin)
+        return PairFriction(anchors:active,hits:hits,rows:rows)
+    }
+
+    static func preparePair(_ link: PairLink, _ a: inout Body, _ b: inout Body,
+                            incomingA: ImpactCore, incomingB: ImpactCore, dt: Float,
+                            material: SourcePhysicsContactMaterialCoefficients) throws -> PairFriction {
+        let x = a.creation.shape.parts.map { Ledge($0,pivot:a.massProperties.massCenterLocal) }
+        let y = b.creation.shape.parts.map { Ledge($0,pivot:b.massProperties.massCenterLocal) }
+        let ca = a.ivpPhase.flatMap { $0.sampled == a.transform ? $0.center : nil } ?? a.worldMassCenter
+        let cb = b.ivpPhase.flatMap { $0.sampled == b.transform ? $0.center : nil } ?? b.worldMassCenter
+        var va = ImpactCore(a,orientation:incomingA.frame), vb = ImpactCore(b,orientation:incomingB.frame)
+        let startA = va, startB = vb
+        let prepared = retain(link,x,y,ca,cb,&va,&vb,dt,material,incomingA:incomingA,incomingB:incomingB)
+        if va.velocity != startA.velocity || va.spin != startA.spin { try va.store(&a) }
+        if vb.velocity != startB.velocity || vb.spin != startB.spin { try vb.store(&b) }
+        return prepared
     }
 
     static func pairStep(previousA: Body, previousB: Body, a: inout Body, b: inout Body,
-                         dt: Float, material: SourcePhysicsContactMaterialCoefficients, gravity: Float) throws -> [PairFeature] {
+                         dt: Float, material: SourcePhysicsContactMaterialCoefficients, gravity: Float,
+                         prepared: PairFriction? = nil) throws -> [PairFeature] {
         func initial(_ old: Body) -> (V,Q) {
             if let p = old.ivpPhase, p.sampled == old.transform { return (p.center,p.orientation) }
             return (old.worldMassCenter,Q(old.transform.angles))
@@ -811,7 +906,15 @@ extension SourceSwiftDynamics {
             if !near.isEmpty { previous = PairLink(first:a.bodyID,second:b.bodyID,anchors:near) }
         }
         if let link = previous, link.first == a.bodyID, link.second == b.bodyID {
-            (anchors,result,changed) = retain(link,shapeA,shapeB,ca,cb,&va,&vb,dt,material,gravity:gravity)
+            let startA = va, startB = vb
+            var retained = prepared ?? retain(link,shapeA,shapeB,ca,cb,&va,&vb,dt,material,
+                                               incomingA:startA,incomingB:startB)
+            anchors = retained.anchors
+            result = retained.hits
+            solvePressure(&va,&vb,rows:&retained.rows,previous:anchors.map { $0.pressure },gravity:gravity)
+            for i in retained.rows.indices { anchors[i].pressure = retained.rows[i].pressure / dt }
+            changed = va.velocity != startA.velocity || vb.velocity != startB.velocity ||
+                va.spin != startA.spin || vb.spin != startB.spin
             if changed {
                 try va.store(&a)
                 try vb.store(&b)
@@ -862,6 +965,7 @@ extension SourceSwiftDynamics {
                 anchor.gap = hit.gap
                 result.remove(at:index)
             }
+            anchor.elapsed = left
             anchors.insert(anchor,at:0)
             result.insert(hit,at:0)
             // The poses do not change while the impact solver iterates.

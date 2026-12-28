@@ -380,7 +380,7 @@ public final class GModStudioRenderableModelCache:
         _ model: GModStudioRenderableModelSnapshot
     ) -> Int? {
         let (vertexBytes, vertexOverflow) = model.vertices.count
-            .multipliedReportingOverflow(by: 8 * MemoryLayout<Float>.size)
+            .multipliedReportingOverflow(by: MemoryLayout<GModDynamicModelVertex>.stride)
         let (indexBytes, indexOverflow) = model.indices.count
             .multipliedReportingOverflow(by: MemoryLayout<UInt32>.size)
         let (total, totalOverflow) = vertexBytes.addingReportingOverflow(indexBytes)

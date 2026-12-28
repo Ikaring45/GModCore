@@ -12,6 +12,7 @@ struct SourceIVPPhase: Equatable {
     var center: V { V(Float(exactCenter.x), Float(exactCenter.y), Float(exactCenter.z)) }
     let orientation: Q
     var pending: PendingImpact?
+    var floorHull: SourceSwiftDynamics.FloorHull?
 
     // The public snapshot precedes the PSI boundary. Impulses in the
     // unsampled interval enter the next controller pass exactly once.
@@ -60,6 +61,9 @@ extension SourceSwiftDynamics {
             }
         }
         private var short: Reference?
+        // IVP_MT_SLOW and IVP_MT_CALM use extra damping until the next
+        // movement check, even if a connected body keeps the unit awake.
+        private(set) var isSlow = false
         private var long: Reference?
         private let radius2: Float
 
@@ -81,10 +85,17 @@ extension SourceSwiftDynamics {
             let p = b.ivpMovement
             let point = (p?.point ?? b.worldMassCenter) * inch
             let now = Reference(time:time,point:point,q:p?.end ?? Q(b.transform.angles))
-            if let short, !short.moved(now,radius2,0.01,0.005) { return time - short.time > 0.3 }
+            if let short, !short.moved(now,radius2,0.01,0.005) {
+                isSlow = true
+                return time - short.time > 0.3
+            }
+            isSlow = false
             short = now
             let previous = Reference(time:time,point:point,q:p?.start ?? now.q)
-            if let long, !long.moved(previous,radius2,0.1,0.2) { return time - long.time > 4 }
+            if let long, !long.moved(previous,radius2,0.1,0.2) {
+                isSlow = time - long.time > 4
+                return isSlow
+            }
             long = previous
             return false
         }
@@ -218,8 +229,11 @@ extension SourceSwiftDynamics {
         let angularInput = b.angularVelocity
         let lift = liquidImpulse(&b, at: center, pose: pose, dt: dt)
         if b.isGravityEnabled {
-            let linear = b.damping.linear * dt
-            let angular = b.damping.angular * dt
+            // IVP_Core::global_damp_core adds the same damping to both
+            // channels while the short movement reference remains valid.
+            let extra: Float = b.ivpCalm?.isSlow == true ? 0.1 : 0
+            let linear = (b.damping.linear + extra) * dt
+            let angular = (b.damping.angular + extra) * dt
             b.linearVelocity *= linear < 0.25 ? 1 - linear : exp(-linear)
             b.angularVelocity *= 3 * angular * angular < 0.5 ? 1 - angular : exp(-angular)
             b.linearVelocity += host.configuration.gravity * dt

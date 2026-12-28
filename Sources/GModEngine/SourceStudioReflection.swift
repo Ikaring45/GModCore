@@ -16,20 +16,21 @@ public final class SourceStudioCube: Equatable, Sendable {
     public var bytesPerPixel: Int { isHDR ? 8 : 4 }
     public let byteCount: Int
 
-    static func load(origin: SourceVector3, path: String,
+    static func load(origin: SourceVector3, path: String, frame: Int = 0,
                      read: (String) throws -> Data?) throws -> SourceStudioCube? {
         guard path.hasSuffix(".vtf") else { return nil }
         let stem = path.hasSuffix(".hdr.vtf") ? path.dropLast(8) : path.dropLast(4)
         if let data = try? read(stem + ".hdr.vtf"), data.count <= 8_388_608,
-           let cube = try? SourceStudioCube(origin:origin,data:data), cube.isHDR { return cube }
+           let cube = try? SourceStudioCube(origin:origin,data:data,frame:frame), cube.isHDR { return cube }
         guard let bytes = try read(stem + ".vtf"), bytes.count <= 8_388_608 else { return nil }
-        return try SourceStudioCube(origin:origin,data:bytes)
+        return try SourceStudioCube(origin:origin,data:bytes,frame:frame)
     }
 
-    init(origin: SourceVector3, data: Data) throws {
+    init(origin: SourceVector3, data: Data, frame requestedFrame: Int = 0) throws {
         let vtf = try SourceVTFFile(data:data)
         guard vtf.faceCount >= 6, vtf.width == vtf.height, (1...512).contains(vtf.width),
               vtf.depth == 1, vtf.mipCount > 0 else { throw SourceStudioRig.Failure.malformed("env_cubemap") }
+        let frame = vtf.bindingFrame(requestedFrame)
         let hdr = vtf.imageFormat == .rgba16161616F
         var total = 0
         var levels: [[Face]] = []
@@ -39,7 +40,7 @@ public final class SourceStudioCube: Equatable, Sendable {
             for face in 0..<6 {
                 var raw: Data
                 if hdr {
-                    raw = try vtf.subresource(mipLevel:level,face:face).data
+                    raw = try vtf.subresource(mipLevel:level,frame:frame,face:face).data
                     // Preserve linear half floats, including highlights > 1.
                     // Some VBSPs left NaNs in the unused alpha channel.
                     // The shaders sample RGB. Preserve every RGB bit and
@@ -56,7 +57,7 @@ public final class SourceStudioCube: Equatable, Sendable {
                     }
                     guard valid else { throw SourceStudioRig.Failure.malformed("HDR cubemap sample") }
                 } else {
-                    raw = try vtf.decodeRGBA8(mipLevel:level,face:face).rgbaBytes
+                    raw = try vtf.decodeRGBA8(mipLevel:level,frame:frame,face:face).rgbaBytes
                 }
                 images.append(.init(width:n,height:n,rgbaBytes:raw))
                 total += raw.count
@@ -109,9 +110,16 @@ public final class SourceStudioReflectionLibrary {
         }
     }
 
+    private func closest(_ p: SourceVector3) -> Sample? {
+        samples.min(by: { ($0.point-p).lengthSquared < ($1.point-p).lengthSquared })
+    }
+
+    /// Resolve placement in original BSP space before scaling the miniature sky.
+    /// Keep the actual texture decode in the renderer's bounded map cache.
+    public func nearestPath(to p: SourceVector3) -> String? { closest(p)?.path }
+
     public func nearest(to p: SourceVector3) -> SourceStudioCube? {
-        guard let s = samples.min(by: { ($0.point-p).lengthSquared < ($1.point-p).lengthSquared }),
-              !unavailable.contains(s.path) else { return nil }
+        guard let s = closest(p), !unavailable.contains(s.path) else { return nil }
         if let existing = cache[s.path] {
             if recency.last != s.path { recency.removeAll { $0 == s.path }; recency.append(s.path) }
             return existing

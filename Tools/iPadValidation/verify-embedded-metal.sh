@@ -111,6 +111,41 @@ for name in ("WorldWaterUniforms", "WorldTerrainUniforms"):
         raise SystemExit(f"{name} layout mismatch: {host_fields} vs {gpu_fields}")
     print(f"{name}: {len(host_fields) * 16} bytes, matching field order")
 
+# Studio shares one parameter block across the palette, prop and camera
+# pipelines. Compare the nested UV block too, including the shadow pass.
+studio_sizes = {}
+for host_file, host_name, gpu_name, expected in [
+    ("GModMetalSourceShadow.swift", "Coordinates", "PADStudioCoordinates", 64),
+    ("GModMetalSourceShadow.swift", "Parameters", "PADStudioParameters", 288),
+    ("GModMetalDynamicEntityScene.swift", "GModMetalDynamicEntityVertex", "DynamicEntityVertex", 48),
+]:
+    host = (source_path.parent / host_file).read_text(encoding="utf-8")
+    decl = re.search(r"struct " + host_name + r"\b[^{]*\{(.*?)\n\s*(?:init\(|private static func )", host, re.S)
+    shader = re.search(r"struct " + gpu_name + r"\s*\{([^}]+)\}", metal)
+    if not decl or not shader:
+        raise SystemExit(f"Missing {gpu_name} declaration")
+    host_fields, shader_fields = [], []
+    for field in re.sub(r"//[^\n]*", "", decl[1]).splitlines():
+        if not field.strip():
+            continue
+        parsed = re.fullmatch(r"\s*(?:private )?let ([\w, ]+): (SIMD4<Float>|Coordinates)\s*", field)
+        if not parsed:
+            raise SystemExit(f"Unsupported Swift {host_name} field: {field}")
+        kind = "float4" if parsed[2] == "SIMD4<Float>" else "PADStudioCoordinates"
+        host_fields.extend((name.strip(), kind) for name in parsed[1].split(","))
+    for field in shader[1].split(";"):
+        if not field.strip():
+            continue
+        kind, names = field.split(maxsplit=1)
+        shader_fields.extend((name.strip(), kind) for name in names.split(","))
+    if host_fields != shader_fields:
+        raise SystemExit(f"{gpu_name} layout mismatch: {host_fields} vs {shader_fields}")
+    size = sum(16 if kind == "float4" else studio_sizes[kind] for _, kind in shader_fields)
+    if size != expected:
+        raise SystemExit(f"{gpu_name} expected {expected} bytes, got {size}")
+    studio_sizes[gpu_name] = size
+    print(f"{gpu_name}: {size} bytes, matching field order")
+
 expected_functions = {
     "worldVertexMain",
     "padStudioVertexMain",

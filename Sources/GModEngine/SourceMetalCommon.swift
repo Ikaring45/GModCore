@@ -243,7 +243,7 @@ float3 greyScale = float3(dot( specularLighting, float3{0.299f, 0.587f, 0.114f} 
 specularLighting = mix( greyScale, specularLighting, g_EnvmapSaturation );
 return specularLighting;
 }
-inline float3 PADBumpedLight(float3 vNormal, bool selfShadowed, float3 lightmapColor1, float3 lightmapColor2, float3 lightmapColor3, float3 detailScale) {
+inline float3 PADBumpedLight(float3 vNormal, bool selfShadowed, float3 lightmapColor1, float3 lightmapColor2, float3 lightmapColor3, float3 detailScale, bool linearWeights) {
 #define OO_SQRT_3 0.57735025882720947f
 const float3 bumpBasis[3] = {
 float3{ 0.81649661064147949f, 0.0f, OO_SQRT_3 },
@@ -262,7 +262,8 @@ float3 dp;
 dp.x = saturate( dot( vNormal, bumpBasis[0] ) );
 dp.y = saturate( dot( vNormal, bumpBasis[1] ) );
 dp.z = saturate( dot( vNormal, bumpBasis[2] ) );
-dp *= dp;
+// WorldTwoTextureBlend uses the first power of the clamped basis weights.
+if (!linearWeights) dp *= dp;
 dp *= detailScale;
 diffuseLighting = dp.x * lightmapColor1 +
 dp.y * lightmapColor2 +

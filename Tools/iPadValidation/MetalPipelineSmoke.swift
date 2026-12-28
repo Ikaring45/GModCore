@@ -39,8 +39,29 @@ enum MetalPipelineSmoke {
                 result.uv = float2(0.5f);
                 return result;
             }
+
+            kernel void probeWorldMath(device float4 *pixels [[buffer(0)]]) {
+                float3 base = float3(0.25f,0.5f,0.875f);
+                float4 layer = float4(0.8f,0.4f,0.2f,0.25f);
+                float4 curve = float4(500.0f,1000.0f,-1.0f,2.0f);
+                pixels[0] = float4(padLayerAlbedo(base,layer,1),
+                    padCheapWaterWeight(0.5f,750.0f,curve,1.0f,false));
+                pixels[1] = float4(padLayerAlbedo(base,layer,2),
+                    padCheapWaterWeight(0.5f,750.0f,curve,1.0f,true));
+                curve.z = 0.25f;
+                pixels[2] = float4(padLayerAlbedo(base,layer,3),
+                    padCheapWaterWeight(0.0f,400.0f,curve,0.075f,true));
+                float3 n = float3(0.6f,0.0f,0.8f);
+                float3 x = float3(1,0,0), y = float3(0,1,0), z = float3(0,0,1);
+                pixels[3] = float4(PADBumpedLight(n,false,x,y,z,float3(1.0f),true),
+                    padCheapWaterWeight(1.0f,1100.0f,curve,1.0f,true));
+                curve.y = curve.x;
+                pixels[4] = float4(PADBumpedLight(n,false,x,y,z,float3(1.0f),false),
+                    padCheapWaterWeight(1.0f,500.0f,curve,0.0f,true));
+            }
             """
-            let library = try device.makeLibrary(source: shaderSource + probeVertex, options: nil)
+            let library = try device.makeLibrary(source: shaderSource + "\n" + probeVertex, options: nil)
+            try checkWorldMath(device: device, queue: commandQueue, library: library)
             try checkSkyPixels(device: device, queue: commandQueue, library: library)
             try checkWaterPixels(device: device, queue: commandQueue, library: library)
             let worldVertex = try function(named: "worldVertexMain", in: library)
@@ -444,6 +465,37 @@ enum MetalPipelineSmoke {
 
     /// Render the production Refract pass. Compare against its own unwarped
     /// output so the test remains independent of the display transfer curve.
+    /// Call the production helpers so sampler-independent regressions are
+    /// observable even on hosts without a mounted game content pack.
+    private static func checkWorldMath(device: MTLDevice, queue: MTLCommandQueue, library: MTLLibrary) throws {
+        let expected: [SIMD4<Float>] = [
+            .init(0.2,0.2,0.175,0.03125), .init(0.3875,0.475,0.70625,0.53125),
+            .init(0.7,0.4,0.2,0.125), .init(0.686887,0.156557,0.156557,1),
+            .init(0.905882,0.047059,0.047059,0)
+        ]
+        let kernel = try function(named:"probeWorldMath",in:library)
+        let pipeline = try device.makeComputePipelineState(function:kernel)
+        guard let buffer = device.makeBuffer(length:expected.count * MemoryLayout<SIMD4<Float>>.stride,
+                                             options:.storageModeShared),
+              let command = queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder()
+        else { throw SmokeError.worldMath }
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(buffer,offset:0,index:0)
+        let one = MTLSize(width:1,height:1,depth:1)
+        encoder.dispatchThreadgroups(one,threadsPerThreadgroup:one)
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else { throw SmokeError.worldMath }
+        let output = buffer.contents().bindMemory(to:SIMD4<Float>.self,capacity:expected.count)
+        for i in expected.indices {
+            for lane in 0..<4 {
+                guard abs(output[i][lane] - expected[i][lane]) < 0.0001 else { throw SmokeError.worldMath }
+            }
+        }
+        print("World layers, bump weights and cheap water GPU math passed")
+    }
+
     private static func checkWaterPixels(
         device: MTLDevice, queue: MTLCommandQueue, library: MTLLibrary
     ) throws {
@@ -543,6 +595,7 @@ enum MetalPipelineSmoke {
     private enum SmokeError: Error, CustomStringConvertible {
         case skyPixels
         case waterPixels
+        case worldMath
         case invalidArguments
         case commandQueueCreationFailed
         case missingFunction(String)
@@ -551,6 +604,7 @@ enum MetalPipelineSmoke {
         var description: String {
             switch self {
             case .skyPixels: return "Sky GPU readback failed"
+            case .worldMath: return "World shader math readback failed"
             case .waterPixels: return "Refract GPU readback failed"
             case .invalidArguments:
                 return "expected the extracted Metal source path"

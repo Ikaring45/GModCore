@@ -156,11 +156,12 @@ public final class GModMetalSurfaceSourceMaterialResolver:
             mipPolicy: .authoredChain
         )
 
+        let lighting = resolved.surfaceLighting
         func textureResolution(
-            _ textureName: String
+            _ textureName: String, frame: Int = 0
         ) -> GModMetalWorldMaterialResolution {
             do {
-                return try resolveWorldSourceTexture(named: textureName).map {
+                return try resolveWorldSourceTexture(named: textureName, frame:frame).map {
                     .resolved($0)
                 } ?? .sourceMissing
             } catch {
@@ -172,10 +173,11 @@ public final class GModMetalSurfaceSourceMaterialResolver:
         if let parameters = resolved.detailParameters {
             let scale = parameters.scale ?? 4
             let blendFactor = parameters.blendFactor ?? 1
-            let resolution = textureResolution(parameters.textureName)
+            let resolution = textureResolution(parameters.textureName,frame:lighting?.detailFrame ?? 0)
             // LightmappedGeneric_DX9 selects these combos from the VTF,
             // overriding the VMT's ordinary detail combine mode.
-            let ssbump = resolution.bitmap?.sourceTextureFlags?.contains(.selfShadowedBump) == true
+            let ssbump = resolved.surfaceLighting?.layerShader.usesDetailAlpha != true &&
+                resolution.bitmap?.sourceTextureFlags?.contains(.selfShadowedBump) == true
             let blendMode = ssbump ? (resolved.surfaceLighting?.bump == nil ? 11 : 10) : (parameters.blendMode ?? 0)
             guard scale.isFinite, blendFactor.isFinite,
                   let transform = Self.makeUVTransform(
@@ -211,25 +213,24 @@ public final class GModMetalSurfaceSourceMaterialResolver:
             vertexTransition = GModMetalWorldVertexTransitionMaterial(
                 baseTexture2Name: parameters.baseTexture2Name,
                 baseTexture2Resolution: textureResolution(
-                    parameters.baseTexture2Name
+                    parameters.baseTexture2Name, frame:lighting?.secondFrame ?? 0
                 ),
                 blendModulateTextureName:
                     parameters.blendModulateTextureName,
                 blendModulateResolution:
-                    parameters.blendModulateTextureName.map(textureResolution),
+                    parameters.blendModulateTextureName.map { textureResolution($0) },
                 blendMaskTransform: blendMaskTransform
             )
         } else {
             vertexTransition = nil
         }
 
-        let lighting = resolved.surfaceLighting
         guard detail != nil || vertexTransition != nil || lighting != nil else { return nil }
         return GModMetalWorldTerrainMaterial(
-            lighting: lighting, bump: lighting?.bump.map(textureResolution),
-            bump2: lighting?.bump2.map(textureResolution),
-            mask: lighting?.mask.map(textureResolution),
-            bumpMaskOrWarp: (lighting?.bumpMask ?? lighting?.warp).map(textureResolution),
+            lighting: lighting, bump: lighting?.bump.map { textureResolution($0,frame:lighting?.bumpFrame ?? 0) },
+            bump2: lighting?.bump2.map { textureResolution($0,frame:lighting?.bumpFrame2 ?? 0) },
+            mask: lighting?.mask.map { textureResolution($0,frame:lighting?.maskFrame ?? 0) },
+            bumpMaskOrWarp: (lighting?.bumpMask ?? lighting?.warp).map { textureResolution($0) },
             detail: detail,
             vertexTransition: vertexTransition
         )
@@ -339,7 +340,7 @@ public final class GModMetalSurfaceSourceMaterialResolver:
     /// Explicit authored VTF boundary, distinct from the VMT material path.
     /// Shared by terrain bindings and exact file-backed sampler validation.
     func resolveWorldSourceTexture(
-        named textureName: String
+        named textureName: String, frame: Int = 0
     ) throws -> GModMetalSurfaceBitmap? {
         let logicalKey = textureName
             .replacingOccurrences(of: "\\", with: "/")
@@ -348,7 +349,7 @@ public final class GModMetalSurfaceSourceMaterialResolver:
         guard !logicalKey.isEmpty else { return nil }
         let key = CacheKey(
             contentEpoch: contentEpochProvider(),
-            logicalKey: "world-vtf:" + logicalKey
+            logicalKey: "world-vtf:\(frame):" + logicalKey
         )
         if let cached = cachedValue(for: key) {
             switch cached {
@@ -358,7 +359,7 @@ public final class GModMetalSurfaceSourceMaterialResolver:
         }
         guard let texture = try sourceMaterialResolver.resolveTexture(
             named: textureName,
-            mipPolicy: .authoredChain
+            mipPolicy: .authoredChain, frame:frame
         ), texture.status == .decoded,
         let width = texture.width,
         let height = texture.height,
@@ -451,7 +452,7 @@ public final class GModMetalSurfaceSourceMaterialResolver:
            material.reflectionAmount?.isFinite ?? true,
            material.refractionAmount?.isFinite ?? true,
            material.reflectionAmount != nil ||
-            material.refractionAmount != nil else {
+            material.refractionAmount != nil || material.optics.environment != nil else {
             return nil
         }
 

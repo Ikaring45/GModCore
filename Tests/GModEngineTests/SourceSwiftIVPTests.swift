@@ -355,6 +355,26 @@ final class SourceSwiftIVPTests: XCTestCase {
                     XCTAssertEqual(w.z,-321.28839,accuracy:0.05)
                 }
                 if kind == 15 {
+                    // The native reference keeps three points until the
+                    // delayed fourth corner hits. Check the full contact
+                    // sequence and the impulse on both sides of that event.
+                    let expected = tick < 3 ? 0 : (tick < 120 ? 3 : 4)
+                    XCTAssertEqual(env.latestContacts.count,expected,"slide tick \(tick)")
+                    if tick == 119 {
+                        XCTAssertEqual(p.x,82.63485,accuracy:0.01)
+                        XCTAssertEqual(v.x,-1.35250,accuracy:0.05)
+                        XCTAssertEqual(w.x,-7.50091,accuracy:0.2)
+                    }
+                    if tick == 120 {
+                        XCTAssertEqual(p.z,8.55476,accuracy:0.01)
+                        XCTAssertEqual(v.z,5.08920,accuracy:0.05)
+                        XCTAssertEqual(w.y,44.35435,accuracy:0.5)
+                    }
+                    if tick == 130 {
+                        XCTAssertEqual(p.x,82.81539,accuracy:0.02)
+                        XCTAssertEqual(v.x,-0.07517,accuracy:0.05)
+                        XCTAssertEqual(w.x,1.09560,accuracy:0.2)
+                    }
                     XCTAssertEqual(a.isSleeping,tick >= 142)
                     if tick == 7 { XCTAssertEqual(v.z,-0.5808,accuracy:0.001) }
                     if tick == 8 {

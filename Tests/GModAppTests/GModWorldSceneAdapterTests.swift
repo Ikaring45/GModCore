@@ -36,6 +36,11 @@ final class GModWorldSceneAdapterTests: XCTestCase {
             let props = scene.materialRanges.filter(\.isSkyStaticProp)
             XCTAssertEqual(props.count, map == .construct ? 13 : 0)
             XCTAssertTrue(props.allSatisfy { $0.bitmap != nil })
+            if map == .construct {
+                let reflective = props.compactMap(\.terrainMaterial).filter { $0.lighting?.environment != nil }
+                XCTAssertFalse(reflective.isEmpty)
+                XCTAssertTrue(reflective.allSatisfy { $0.probe?.faces.count == 6 })
+            }
             let grass = try XCTUnwrap(scene.materialRanges.first { $0.materialName == "gm_construct/flatgrass" })
             XCTAssertEqual(grass.bitmap?.resourceIdentifier, "materials/gm_construct/grass1.vtf")
             XCTAssertEqual(grass.bitmap?.mipLevels.count, 12)

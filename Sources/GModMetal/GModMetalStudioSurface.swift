@@ -13,6 +13,33 @@ public struct GModMetalStudioSurface: Sendable, Equatable {
         let bitmap: GModMetalSurfaceBitmap
         let isSRGB: Bool
     }
+    /// Resolve the ordered PlayerColor -> Clamp chain used by gmod_hands.
+    /// Clamp reads the vector at that step, including prior proxy writes.
+    enum ColorProxy: Sendable, Equatable {
+        case player
+        case clamp(min: Float, max: Float, phong: Bool)
+
+        init?(_ proxy: SourceVMTProxy) {
+            func parameter(_ name: String) -> String? {
+                guard let entry = proxy.parameters.first(where: { $0.key.lowercased() == name }),
+                      case let .string(token) = entry.value else { return nil }
+                return token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }
+            guard let output = parameter("resultvar") else { return nil }
+            switch proxy.name.lowercased() {
+            case "playercolor" where output == "$color2":
+                self = .player
+            case "clamp" where parameter("srcvar1") == "$color2":
+                guard output == "$color2" || output == "$phongtint",
+                      let lo = Float(parameter("min") ?? "0"), let hi = Float(parameter("max") ?? "1"),
+                      lo.isFinite, hi.isFinite else { return nil }
+                self = .clamp(min: Swift.min(lo,hi), max: Swift.max(lo,hi), phong: output == "$phongtint")
+            default: return nil
+            }
+        }
+    }
+
+    let colorProxies: [ColorProxy]
     let maps: [Map]
     let effects: SourceStudioEffects
     let fresnel, tint, environmentTint: SourceVector3
@@ -20,65 +47,54 @@ public struct GModMetalStudioSurface: Sendable, Equatable {
     let boost, power, rimPower, rimBoost: Float
 
     init(_ doc: SourceVMTDocument, resolver: GModMetalSurfaceSourceMaterialResolver,
-         budget: inout GModMetalWorldBitmapRetentionBudget) {
-        // Match the VMT parser's first case-insensitive lookup after Patch
-        // expansion. Nested proxies are evaluated independently by the host.
-        var flags = [String: String]()
-        for entry in doc.entries {
-            guard case let .string(value) = entry.value else { continue }
-            let key = entry.key.lowercased()
-            if flags[key] == nil { flags[key] = value.trimmingCharacters(in: .whitespacesAndNewlines) }
-        }
-        func number(_ key: String, _ fallback: Float) -> Float {
-            guard let f = flags[key].flatMap(Float.init), f.isFinite else { return fallback }
-            return max(-65_536, min(65_536, f))
-        }
-        func flag(_ key: String) -> Bool { number(key, 0) != 0 || flags[key]?.lowercased() == "true" }
-        func vector(_ key: String, _ fallback: SourceVector3) -> SourceVector3 {
-            guard let token = flags[key] else { return fallback }
-            let parts = token.trimmingCharacters(in: CharacterSet(charactersIn: "[]{} "))
-                .split(whereSeparator: { $0.isWhitespace })
-            guard parts.count == 3, let x = Float(parts[0]), let y = Float(parts[1]), let z = Float(parts[2]),
-                  x.isFinite, y.isFinite, z.isFinite else { return fallback }
-            return SourceVector3(x,y,z) / (token.hasPrefix("{") ? 255 : 1)
-        }
-        let e = SourceStudioEffects(shader: doc.shader, flags: flags)
+         budget: inout GModMetalWorldBitmapRetentionBudget, baseFlags: SourceVTFTextureFlags? = nil) {
+        colorProxies = doc.proxies.compactMap(ColorProxy.init)
+        let shader = SourceStudioMaterialBindings(doc)
+        let e = shader.effects(baseFlags:baseFlags)
         effects = e
-        let white = SourceVector3(1,1,1)
-        tint = vector("$color2", white)
-        translucent = flag("$translucent")
-        // skin_ps20b.fxc requests half-Lambert for the diffuse lighting call.
-        halfLambert = e.phong || flag("$halflambert")
-        baseAlphaPhong = e.phong && flag("$basemapalphaphongmask")
-        normalAlphaEnvironment = flag("$normalmapalphaenvmapmask")
-        environmentTint = flags["$envmap"]?.lowercased() == "env_cubemap"
-            ? vector("$envmaptint", white) : .zero
-        fresnel = vector("$phongfresnelranges", .init(0,0.5,1))
-        boost = e.phong ? max(0, number("$phongboost", 1)) : 0
-        power = max(0, number("$phongexponent", 0))
-        rimPower = max(1, number("$rimlightexponent", 4))
-        rimBoost = e.phong && flag("$rimlight") ? max(0, number("$rimlightboost", 1)) : 0
-        rimMask = rimBoost > 0 && flag("$rimmask")
+        tint = shader.tint
+        translucent = shader.translucent
+        halfLambert = shader.halfLambert
+        baseAlphaPhong = shader.baseAlphaPhong
+        normalAlphaEnvironment = shader.normalAlphaEnvironment
+        environmentTint = shader.environmentTint
+        fresnel = shader.fresnel
+        boost = shader.boost
+        power = shader.power
+        rimPower = shader.rimPower
+        rimBoost = shader.rimBoost
+        rimMask = shader.rimMask
         var bindings = [Map]()
-        func attach(_ slot: Slot, _ key: String, srgb: Bool = false) {
-            guard let name = flags[key], !name.isEmpty,
-                  let map = try? resolver.resolveWorldSourceTexture(named: name),
+        func attach(_ slot: Slot, _ name: String?, srgb: Bool = false, frame: Int = 0) {
+            guard let name,
+                  let map = try? resolver.resolveWorldSourceTexture(named: name, frame: frame),
                   map.alphaRepresentation == .straight,
                   map.sourceTextureFlags?.contains(.environmentMap) != true,
                   map.sourceTextureFlags?.contains(.renderTarget) != true,
                   budget.retain(map) else { return }
             bindings.append(.init(slot: slot, bitmap: map, isSRGB: srgb))
         }
-        if !baseAlphaPhong { attach(.normal, "$bumpmap") }
-        if e.phong { attach(.exponent, "$phongexponenttexture") }
-        if environmentTint != .zero || e.emissionFromEnvironmentAlpha {
-            attach(.environmentMask, "$envmapmask")
-        }
-        if e.emissionTint != nil { attach(.emission, "$selfillummask") }
-        attach(.detail, "$detail", srgb: e.detailMode != 0)
-        if !e.unlit { attach(.diffuseRamp, "$lightwarptexture") }
-        if e.phong { attach(.specularRamp, "$phongwarptexture") }
+        attach(.normal, shader.bump, frame:doc.textureFrame(named:"$bumpframe"))
+        attach(.exponent, shader.exponent)
+        attach(.environmentMask, shader.environmentMask, frame:doc.textureFrame(named:"$envmapmaskframe"))
+        attach(.emission, shader.emissionMask)
+        attach(.detail, shader.detail, srgb: e.detailMode != 0, frame:doc.textureFrame(named:"$detailframe"))
+        attach(.diffuseRamp, shader.lightWarp)
+        attach(.specularRamp, shader.phongWarp)
         maps = bindings
+    }
+
+    func applyPlayerColor(_ player: SourceVector3, to color: inout SIMD3<Float>,
+                          specular: inout SourceVector3) {
+        for step in colorProxies {
+            switch step {
+            case .player: color = .init(player.x,player.y,player.z)
+            case let .clamp(lo,hi,phong):
+                let x = min(hi,max(lo,color.x)), y = min(hi,max(lo,color.y)), z = min(hi,max(lo,color.z))
+                if phong { specular = .init(x,y,z) }
+                else { color = .init(x,y,z) }
+            }
+        }
     }
 }
 
@@ -102,12 +118,12 @@ extension GModMetalDynamicEntityResourceInput {
     ) -> Self {
         var seen = [String: GModMetalStudioSurface]()
         let ranges = drawRanges.map { range -> GModMetalDynamicEntityDrawRange in
-            guard case let .resolved(candidate, _) = range.materialResolution else { return range }
+            guard case let .resolved(candidate, bitmap) = range.materialResolution else { return range }
             if seen[candidate] == nil {
                 guard let document = try? resolver.sourceMaterialResolver.studioMaterialDocument(
                     named: candidate.lowercased()
                 ) else { return range }
-                seen[candidate] = .init(document, resolver: resolver, budget: &budget)
+                seen[candidate] = .init(document, resolver: resolver, budget: &budget, baseFlags:bitmap.sourceTextureFlags)
             }
             let surface = seen[candidate]
             return .init(

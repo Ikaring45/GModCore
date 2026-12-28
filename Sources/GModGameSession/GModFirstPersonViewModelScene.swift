@@ -14,7 +14,26 @@ public struct GModFirstPersonViewModelProjection: Sendable, Equatable {
     /// Canonical `Player:GetWeaponColor()` value consumed only by materials
     /// that bind the stock `PlayerWeaponColor` proxy to `$color2`.
     public let weaponColor: SourceVector3
+    /// gmod_hands:GetPlayerColor() uses the owner, independently of the weapon.
+    public let playerColor: SourceVector3
     public let resource: GModStudioRenderableModelResource
+
+    init(playerIdentity: SourceCanonicalEntityIdentity, weaponIdentity: SourceCanonicalEntityIdentity,
+         weaponClassName: String, sourceWeaponRevision: UInt64, viewModel: SourceEntityModelReference,
+         worldModel: SourceEntityModelReference?, viewModelFieldOfViewDegrees: Float,
+         weaponColor: SourceVector3, playerColor: SourceVector3 = .init(1,1,1),
+         resource: GModStudioRenderableModelResource) {
+        self.playerIdentity = playerIdentity
+        self.weaponIdentity = weaponIdentity
+        self.weaponClassName = weaponClassName
+        self.sourceWeaponRevision = sourceWeaponRevision
+        self.viewModel = viewModel
+        self.worldModel = worldModel
+        self.viewModelFieldOfViewDegrees = viewModelFieldOfViewDegrees
+        self.weaponColor = weaponColor
+        self.playerColor = playerColor
+        self.resource = resource
+    }
 }
 
 public enum GModFirstPersonViewModelProjectionStatus: Sendable, Equatable {
@@ -357,6 +376,7 @@ private extension GModFirstPersonViewModelSceneProjector {
                     viewModelFieldOfViewDegrees:
                         definition.viewModelFieldOfViewDegrees,
                     weaponColor: playerColorState.weaponColor,
+                    playerColor: playerColorState.playerColor,
                     resource: resource
                 ),
                 status: .available
@@ -406,6 +426,7 @@ private extension GModFirstPersonViewModelSceneProjector {
                 old.viewModelFieldOfViewDegrees ==
                     new.viewModelFieldOfViewDegrees &&
                 old.weaponColor == new.weaponColor &&
+                old.playerColor == new.playerColor &&
                 old.resource.id == new.resource.id
         case (nil, _?), (_?, nil):
             return false

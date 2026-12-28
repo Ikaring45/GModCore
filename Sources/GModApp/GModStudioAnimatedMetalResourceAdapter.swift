@@ -123,7 +123,8 @@ enum GModStudioAnimatedMetalResourceAdapter {
                 textureCoordinate: SIMD2<Float>(
                     $0.textureCoordinate.u,
                     $0.textureCoordinate.v
-                )
+                ),
+                tangent: $0.tangent
             )
         }
         let drawRanges = zip(

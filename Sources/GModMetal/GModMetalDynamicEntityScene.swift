@@ -207,15 +207,18 @@ public struct GModMetalDynamicEntitySourceVertex: Sendable, Equatable {
     public let position: SourceVector3
     public let normal: SourceVector3
     public let textureCoordinate: SIMD2<Float>
+    public let tangent: SourceStudioTangent?
 
     public init(
         position: SourceVector3,
         normal: SourceVector3,
-        textureCoordinate: SIMD2<Float>
+        textureCoordinate: SIMD2<Float>,
+        tangent: SourceStudioTangent? = nil
     ) {
         self.position = position
         self.normal = normal
         self.textureCoordinate = textureCoordinate
+        self.tangent = tangent
     }
 }
 
@@ -454,9 +457,24 @@ enum GModMetalDynamicEntityRenderContract {
 /// GPU-ready local vertex. Positions and normals have undergone only the
 /// orthonormal Source-to-Metal basis change; entity pose stays instanced.
 public struct GModMetalDynamicEntityVertex: Sendable, Equatable {
-    public let metalLocalPosition: SIMD3<Float>
-    public let metalLocalNormal: SIMD3<Float>
-    public let textureCoordinate: SIMD2<Float>
+    // Three float4 lanes match DynamicEntityVertex in Metal and the 48-byte
+    // depth-pass stride. Preserve all four VVD components without an upload
+    // copy or any quantization of the tangent.
+    private let positionSign, normalTangentZ, uvTangentXY: SIMD4<Float>
+
+    init(metalLocalPosition p: SIMD3<Float>, metalLocalNormal n: SIMD3<Float>,
+         textureCoordinate uv: SIMD2<Float>, metalLocalTangent t: SIMD4<Float> = .zero) {
+        positionSign = .init(p, t.w)
+        normalTangentZ = .init(n, t.z)
+        uvTangentXY = .init(uv.x, uv.y, t.x, t.y)
+    }
+
+    public var metalLocalPosition: SIMD3<Float> { .init(positionSign.x, positionSign.y, positionSign.z) }
+    public var metalLocalNormal: SIMD3<Float> { .init(normalTangentZ.x, normalTangentZ.y, normalTangentZ.z) }
+    public var textureCoordinate: SIMD2<Float> { .init(uvTangentXY.x, uvTangentXY.y) }
+    public var metalLocalTangent: SIMD4<Float> {
+        .init(uvTangentXY.z, uvTangentXY.w, normalTangentZ.w, positionSign.w)
+    }
 }
 
 /// Column form of `C * SourceLocalToWorld * C^-1`, where
@@ -935,10 +953,26 @@ private extension GModMetalDynamicEntityScene {
                     field: "texture coordinate"
                 )
             }
+            var tangent = SIMD4<Float>.zero
+            if let sourceTangent = vertex.tangent {
+                let t = SIMD3<Float>(sourceTangent.x,sourceTangent.y,sourceTangent.z)
+                let length2 = t.x*t.x + t.y*t.y + t.z*t.z
+                guard length2.isFinite, sourceTangent.w.isFinite else {
+                    throw GModMetalDynamicEntitySceneError.invalidVertex(
+                        id: source.id, index: index, field: "tangent"
+                    )
+                }
+                // Metal's axis permutation has positive determinant, so the
+                // authored binormal sign survives even on mirrored UV islands.
+                if length2 > 0, sourceTangent.w != 0 {
+                    tangent = .init(GModMetalWorldScene.convertSourceVector(t), sourceTangent.w < 0 ? -1 : 1)
+                }
+            }
             vertices.append(GModMetalDynamicEntityVertex(
                 metalLocalPosition: GModMetalWorldScene.convertSourceVector(position),
                 metalLocalNormal: GModMetalWorldScene.convertSourceVector(normal),
-                textureCoordinate: vertex.textureCoordinate
+                textureCoordinate: vertex.textureCoordinate,
+                metalLocalTangent: tangent
             ))
         }
 

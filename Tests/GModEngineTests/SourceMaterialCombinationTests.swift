@@ -9,6 +9,95 @@ final class SourceMaterialCombinationTests: XCTestCase {
         return GMLuaSourceSurfaceLighting(doc, textureFlags: flags)
     }
 
+    func testTextureFrameSelectsTheSameImageInEveryMipAndFallsBackToZero() throws {
+        var bytes = Data(repeating:0,count:80)
+        bytes.replaceSubrange(0..<4,with:[0x56,0x54,0x46,0])
+        bytes[4] = 7
+        bytes[8] = 2
+        bytes[12] = 80
+        bytes[16] = 2
+        bytes[18] = 1
+        bytes[24] = 2
+        bytes[52] = UInt8(SourceVTFImageFormat.i8.rawValue)
+        bytes[56] = 2
+        bytes.replaceSubrange(57..<61,with:[255,255,255,255])
+        bytes[63] = 1
+        // VTF orders the smaller mip first. Within each mip, frame 0 precedes frame 1.
+        bytes.append(contentsOf:[1,2,5,6,7,8])
+        let image = bytes
+        let resolver = GMLuaSourceMaterialResolver { path in
+            switch path {
+            case "materials/p/a.vtf": return image
+            case "materials/p/water.vmt":
+                return Data(#"Water { "$normalmap" "p/a" "$bumpframe" "1" }"#.utf8)
+            default: return nil
+            }
+        }
+        for frame in [-1,0,1,2,Int.max] {
+            let tex = try XCTUnwrap(resolver.resolveTexture(named:"p/a",mipPolicy:.authoredChain,frame:frame))
+            XCTAssertEqual(tex.mipImages.map { $0.rgbaBytes[0] },frame == 1 ? [7,2] : [5,1])
+        }
+        let water = try XCTUnwrap(resolver.resolveWater(named:"p/water",mipPolicy:.authoredChain))
+        XCTAssertEqual(water.normalTexture?.mipImages.map { $0.rgbaBytes[0] },[7,2])
+    }
+
+    func testWorldTwoTextureBlendKeepsBaseOpacityAndNoDetailModeOverride() throws {
+        let doc = try SourceVMTDocument.parse(source: #"""
+        WorldTwoTextureBlend {
+            "$translucent" "1" "$detail" "overlay" "$detailscale" "2" "$detailblendmode" "5"
+        }
+        """#)
+        let fx = try XCTUnwrap(GMLuaSourceSurfaceLighting(doc,textureFlags:.eightBitAlpha))
+        XCTAssertEqual(fx.layerShader, .detailOver)
+        XCTAssertTrue(fx.usesTextureAlpha)
+        XCTAssertFalse(fx.unlit)
+        XCTAssertEqual(fx.detailScale,2)
+        let illuminant = try SourceVMTDocument.parse(source:
+            #"WorldTwoTextureBlend { "$selfillum" "1" "$alphatest" "1" }"#)
+        let glowing = try XCTUnwrap(GMLuaSourceSurfaceLighting(illuminant, textureFlags:.eightBitAlpha))
+        XCTAssertFalse(glowing.usesTextureAlpha)
+        XCTAssertNil(glowing.alphaTest)
+    }
+
+    func testSkinFastPathUsesAuthoredNormalAndActualBaseFlags() throws {
+        func shader(_ properties:String) throws -> SourceStudioMaterialBindings {
+            try .init(.parse(source:"VertexLitGeneric { \"$phong\" \"1\" \(properties) }"))
+        }
+        let warp = try shader(#""$lightwarptexture" "p/warp""#)
+        XCTAssertTrue(warp.effects(baseFlags:[]).fastPhongNoBump)
+        XCTAssertFalse(warp.effects(baseFlags:.eightBitAlpha).fastPhongNoBump)
+        let mask = try shader(#""$basemapalphaphongmask" "1""#)
+        XCTAssertTrue(mask.effects(baseFlags:.eightBitAlpha).fastPhongNoBump)
+        let normal = try shader(#""$basemapalphaphongmask" "1" "$bumpmap" "p/n""#)
+        XCTAssertNil(normal.bump)
+        XCTAssertFalse(normal.effects(baseFlags:[]).fastPhongNoBump)
+    }
+
+    func testWaterEnvironmentUsesDX9DefaultsAndRawCheapTint() throws {
+        func optics(_ properties: String) throws -> SourceWaterOptics {
+            SourceWaterOptics(try SourceVMTDocument.parse(source:"Water { \(properties) }"))
+        }
+        XCTAssertNil(try optics("").environment)
+        XCTAssertNil(try optics(#""$forcecheap" "1" "$decal" "1""#).environment)
+        let force = try optics(#""$forcecheap" "1" "$forceexpensive" "1" "$reflecttint" "[.5 .25 1]""#)
+        let cube = try XCTUnwrap(force.environment)
+        XCTAssertTrue(cube.standalone)
+        XCTAssertEqual(cube.start,500)
+        XCTAssertEqual(cube.end,1000)
+        XCTAssertNil(cube.fixedFresnel)
+        XCTAssertEqual(cube.tint, SIMD3<Float>(0.5,0.25,1))
+        XCTAssertEqual(force.reflect.x,0.217638,accuracy:0.00001)
+        let blend = try XCTUnwrap(optics(#"""
+        "$forceexpensive" "0" "$envmap" "sky/c" "$nofresnel" "1"
+        "$reflectblendfactor" ".25" "$cheapwaterstartdistance" "60" "$cheapwaterenddistance" "300"
+        """#).environment)
+        XCTAssertFalse(blend.standalone)
+        XCTAssertEqual(blend.name,"sky/c")
+        XCTAssertEqual(blend.start,60)
+        XCTAssertEqual(blend.end,300)
+        XCTAssertEqual(blend.fixedFresnel,0.25)
+    }
+
     func testAlphaReservedForIlluminationOrInvertedReflection() throws {
         let flags = #""$alphatest" "1" "$translucent" "1""#
         let lit = try XCTUnwrap(effect(flags + #" "$selfillum" "1" "$selfillumtint" "{255 64 0}""#))

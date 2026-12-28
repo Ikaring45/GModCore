@@ -125,6 +125,26 @@ public struct GMLuaSourceWorldVertexTransitionParameters: Sendable, Equatable {
 /// `rgbaBytes == nil` is intentional for real VMTs whose base texture is an
 /// engine render target or is absent from the mounted search paths.
 public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
+    public let secondFrame, detailFrame, bumpFrame, bumpFrame2, maskFrame, environmentFrame: Int
+    /// Values travel in WorldTerrainUniforms.alphaOptions.w. WorldTwoTextureBlend
+    /// shares the detail sampler with LightmappedGeneric, but not its math.
+    public enum LayerShader: Int, Sendable, Equatable {
+        case standard = 0, unlitMultiply = 1, detailOver = 2, detailMask = 3
+
+        public var usesDetailAlpha: Bool { self == .detailOver || self == .detailMask }
+
+        init(_ document: SourceVMTDocument) {
+            switch document.shader.lowercased() {
+            case "unlittwotexture", "unlittwotexture_dx9":
+                self = .unlitMultiply
+            case "worldtwotextureblend", "worldtwotextureblend_dx9":
+                self = (try? document.boolean(named:"$detail_alpha_mask_base_texture")) == true
+                    ? .detailMask : .detailOver
+            default: self = .standard
+            }
+        }
+    }
+    public let layerShader: LayerShader
     public let bump, bump2: String?
     public let selfShadowed, unlit, noFog: Bool
     public let alphaTest: Float?
@@ -157,6 +177,14 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
             return Float(number)
         }
         let shader = document.shader.lowercased()
+        let layer = LayerShader(document)
+        layerShader = layer
+        secondFrame = document.textureFrame(named:"$frame2")
+        detailFrame = document.textureFrame(named:"$detailframe")
+        bumpFrame = document.textureFrame(named:"$bumpframe")
+        bumpFrame2 = document.textureFrame(named:"$bumpframe2")
+        maskFrame = document.textureFrame(named:"$envmapmaskframe")
+        environmentFrame = document.textureFrame(named:"$envmapframe")
         let mapped = shader == "lightmappedgeneric" || shader == "worldvertextransition"
         // CMaterial::ParseVector gives {r g b} byte semantics. A plain
         // number for $color modulates all three channels equally.
@@ -172,13 +200,13 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
         let hasAlpha = textureFlags.map {
             !$0.intersection([.oneBitAlpha, .eightBitAlpha]).isEmpty
         } ?? true
-        let emits = flag("$selfillum") && (!mapped || hasAlpha)
+        let emits = layer != .unlitMultiply && flag("$selfillum") && (!(mapped || layer.usesDetailAlpha) || hasAlpha)
         let alpha = flag("$noalphamod") ? 1 : min(1,max(0,scalar("$alpha",1)))
         let alpha2 = scalar("$alpha2",1)
         let surface = color("$color",1) * color("$color2",1) * color("$srgbtint",1)
         let opacity = mapped ? alpha * alpha * (alpha2 > 0 ? alpha2 : 1) : alpha
         modulation = .init(surface.x.isFinite ? surface.x : 1, surface.y.isFinite ? surface.y : 1,
-                           surface.z.isFinite ? surface.z : 1, min(1,opacity))
+                           surface.z.isFinite ? surface.z : 1, layer == .unlitMultiply ? 1 : min(1,opacity))
         scrolls = GMLuaSourceTextureScroll.bindings(in: document)
         detailScale = scalar("$detailscale",4)
         // lightmappedgeneric_dx9_helper.cpp registers c2, c3, c4, c8.
@@ -189,7 +217,7 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
         edge = .init(scalar("$edgesoftnessstart",0.5),scalar("$edgesoftnessend",0.5),
                      mapped && flag("$outline") ? 1 : 0,mapped && flag("$softedges") ? 1 : 0)
         let authored = try? document.string(named:"$envmap")
-        environment = mapped && authored?.isEmpty == false ? authored : nil
+        environment = (mapped || shader == "vertexlitgeneric") && authored?.isEmpty == false ? authored : nil
         let tint = color("$envmaptint",1)
         envTint = .init(tint.x,tint.y,tint.z)
         contrast = scalar("$envmapcontrast",0)
@@ -198,7 +226,7 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
         noEnvBase = flag("$basetexturenoenvmap")
         noEnvSecond = flag("$basetexture2noenvmap")
         baseTransform = try? document.matrix(named:"$basetexturetransform")
-        baseTransform2 = try? document.matrix(named:"$basetexturetransform2")
+        baseTransform2 = try? document.matrix(named:layer == .unlitMultiply ? "$texture2transform" : "$basetexturetransform2")
         bumpTransform = try? document.matrix(named:"$bumptransform")
         // LightmappedGeneric's static skip rules exclude SEAMLESS + DETAIL
         // or masked blending. Keep their authored UVs in those combinations.
@@ -221,10 +249,10 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
             ? (try? document.string(named:"$envmapmask")) : nil
         auxiliaryTransform = try? document.matrix(named:bump2 == nil ? "$envmapmasktransform" : "$bumptransform2")
         selfShadowed = flag("$ssbump")
-        unlit = document.shader.lowercased() == "unlitgeneric"
+        unlit = shader == "unlitgeneric" || layer == .unlitMultiply
         noFog = flag("$nofog")
         let cutoff = (try? document.number(named:"$alphatestreference")) ?? 0
-        let alphaReserved = mapped && (emits || baseAlphaMask)
+        let alphaReserved = (mapped && (emits || baseAlphaMask)) || (layer.usesDetailAlpha && emits) || layer == .unlitMultiply
         alphaTest = flag("$alphatest") && !alphaReserved ? (cutoff > 0 ? Float(min(1,cutoff)) : 0.5) : nil
         if emits {
             let c = color("$selfillumtint",1)
@@ -237,7 +265,7 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
         let alphaBlend = (!alphaReserved && textureBlend) || alpha < 1 || flag("$vertexalpha")
         usesTextureAlpha = !alphaReserved && (alphaTest != nil || alphaBlend)
         translucent = additive || alphaBlend
-        if scrolls.isEmpty && modulation == .init(repeating:1) && !translucent && edge.z == 0 && edge.w == 0 && detailTint == .init(repeating:1) &&
+        if layer == .standard && secondFrame == 0 && detailFrame == 0 && scrolls.isEmpty && modulation == .init(repeating:1) && !translucent && edge.z == 0 && edge.w == 0 && detailTint == .init(repeating:1) &&
             bump == nil && !unlit && !noFog && alphaTest == nil && selfIllumTint == nil &&
             seamlessScale == 0 && baseTransform == nil && baseTransform2 == nil && environment == nil && warp == nil && !maskedBlending { return nil }
     }
@@ -428,6 +456,17 @@ public struct GMLuaResolvedSourceUnderwaterOverlay: Sendable, Equatable {
 /// DX9 Water constants in linear space. The app renders reflections
 /// into a floating-point target, so there is no integer HDR x4 correction.
 public struct SourceWaterOptics: Equatable, Sendable {
+    /// The DX9 second pass is eligible only when real-time reflection is off.
+    /// Its tint is sent as a raw constant, unlike the full water pass.
+    public struct Environment: Equatable, Sendable {
+        public let name: String
+        public let standalone: Bool
+        public let frame: Int
+        public let start, end: Float
+        public let fixedFresnel: Float?
+        public let tint: SIMD3<Float>
+    }
+    public let environment: Environment?
     public let reflect: SIMD3<Float>
     public let refract: SIMD3<Float>
     public let blur: Bool
@@ -435,6 +474,7 @@ public struct SourceWaterOptics: Equatable, Sendable {
     public let scroll: GMLuaSourceTextureScroll?
 
     public init() {
+        environment = nil
         reflect = .init(repeating: 1)
         refract = .init(repeating: 1)
         blur = false
@@ -443,16 +483,36 @@ public struct SourceWaterOptics: Equatable, Sendable {
     }
 
     init(_ document: SourceVMTDocument) {
-        func tint(_ name: String) -> SIMD3<Float> {
+        func tint(_ name: String, gamma: Bool = true) -> SIMD3<Float> {
             guard let values = try? document.vector(named: name, componentCount: 3...4),
                   let raw = try? document.string(named: name) else { return .init(repeating: 1) }
             let divisor: Double = raw.trimmingCharacters(in:.whitespacesAndNewlines).hasPrefix("{") ? 255 : 1
             func linear(_ channel: Double) -> Float {
                 let value = max(0,channel / divisor)
-                let result = Float(value > 1 ? value : pow(value, 2.2))
+                let result = Float(!gamma || value > 1 ? value : pow(value, 2.2))
                 return result.isFinite ? result : 1
             }
             return .init(linear(values[0]),linear(values[1]),linear(values[2]))
+        }
+        func scalar(_ name: String, _ fallback: Float) -> Float {
+            guard let number = try? document.number(named: name), Float(number).isFinite else { return fallback }
+            return Float(number)
+        }
+        let forced = (try? document.boolean(named: "$forcecheap")) == true
+        let expensive = (try? document.boolean(named: "$forceexpensive")) ?? true
+        if (forced || !expensive), (try? document.boolean(named: "$decal")) != true,
+           document.shader.lowercased() != "water_dx80" {
+            let fixed = (try? document.boolean(named: "$nofresnel")) == true
+            environment = Environment(
+                name: (try? document.string(named: "$envmap")) ?? "env_cubemap",
+                standalone: forced, frame: document.textureFrame(named:"$envmapframe"),
+                start: scalar("$cheapwaterstartdistance",500),
+                end: scalar("$cheapwaterenddistance",1000),
+                fixedFresnel: fixed ? min(1,max(0,scalar("$reflectblendfactor",1))) : nil,
+                tint: tint("$reflecttint",gamma:false)
+            )
+        } else {
+            environment = nil
         }
         reflect = tint("$reflecttint")
         refract = tint("$refracttint")
@@ -711,9 +771,10 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
     /// by material base textures and Water normal maps.
     public func resolveTexture(
         named textureName: String,
-        mipPolicy: GMLuaSourceTextureMipPolicy = .mipZeroOnly
+        mipPolicy: GMLuaSourceTextureMipPolicy = .mipZeroOnly,
+        frame: Int = 0
     ) throws -> GMLuaResolvedSourceTexture? {
-        try resolveSourceTexture(named: textureName, mipPolicy: mipPolicy)
+        try resolveSourceTexture(named: textureName, mipPolicy: mipPolicy, frame: frame)
     }
 
     /// Use the same bounded VMT loader and Patch include policy as Water.
@@ -727,13 +788,26 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         return texture.lowercased()
     }
 
-    public func worldProbe(path: String) throws -> SourceStudioCube? {
-        guard let path = try Self.normalizedVTFPath(path),path.hasPrefix("materials/maps/"),
+    /// env_cubemap must be resolved by a BSP patch or a bound map sample.
+    /// A literal VMT path can also refer to a shared hand-authored cube.
+    public func authoredProbePath(_ value: String) throws -> String? {
+        guard let path = try Self.normalizedVTFPath(value)?.lowercased(),
+              path != "materials/env_cubemap.vtf", !path.hasPrefix("materials/_rt_")
+        else { return nil }
+        return path
+    }
+
+    public func worldProbe(path: String, frame: Int = 0) throws -> SourceStudioCube? {
+        guard let path = try authoredProbePath(path) else { return nil }
+        if !path.hasPrefix("materials/maps/") {
+            return try SourceStudioCube.load(origin:.init(0,0,0),path:path,frame:frame,read:load)
+        }
+        guard
               let filename = path.split(separator:"/").last, filename.first == "c",filename.hasSuffix(".vtf")
         else { return nil }
         let parts = filename.dropFirst().dropLast(filename.hasSuffix(".hdr.vtf") ? 8 : 4).split(separator:"_")
         guard parts.count == 3, let x = Int32(parts[0]), let y = Int32(parts[1]), let z = Int32(parts[2]) else { return nil }
-        return try SourceStudioCube.load(origin:.init(Float(x),Float(y),Float(z)),path:path,read:load)
+        return try SourceStudioCube.load(origin:.init(Float(x),Float(y),Float(z)),path:path,frame:frame,read:load)
     }
 
     public func resolveReflectiveGlass(named name: String) throws -> SourceVMTDocument? {
@@ -783,18 +857,19 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         let unitFog = fogText?.hasPrefix("[") == true && fogVector?.allSatisfy { abs($0) <= 1 } == true
         let fogColor = fogVector?.map { Float($0) * (unitFog ? 255 : 1) }
         let optics = SourceWaterOptics(document)
+        let bumpFrame = document.textureFrame(named:"$bumpframe")
         let normalTexture = try document.string(named: "$normalmap")
-            .flatMap { try resolveSourceTexture(named: $0, mipPolicy: mipPolicy) }
+            .flatMap { try resolveSourceTexture(named: $0, mipPolicy: mipPolicy, frame:bumpFrame) }
         // Legacy Water materials store a V8U8 displacement field in $bumpmap
         // alongside an independent $normalmap. Keep both original bindings.
         let bumpTexture = try document.string(named: "$bumpmap")
-            .flatMap { try resolveSourceTexture(named: $0, mipPolicy: mipPolicy, semantic: .waterDuDv) }
+            .flatMap { try resolveSourceTexture(named: $0, mipPolicy: mipPolicy, semantic: .waterDuDv, frame:bumpFrame) }
         let duDvTexture: GMLuaResolvedSourceTexture?
         if let name = try document.string(named: "$dudvmap") {
             if let bumpTexture, try Self.normalizedVTFPath(name) == bumpTexture.logicalPath {
                 duDvTexture = bumpTexture
             } else {
-                duDvTexture = try resolveSourceTexture(named: name, mipPolicy: mipPolicy, semantic: .waterDuDv)
+                duDvTexture = try resolveSourceTexture(named: name, mipPolicy: mipPolicy, semantic: .waterDuDv, frame:bumpFrame)
             }
         } else {
             duDvTexture = bumpTexture?.imageFormat == .uv88 ? bumpTexture : nil
@@ -852,11 +927,12 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
               let amount = try doc.number(named: "$refractamount"), Float(amount).isFinite,
               let blur = Int(exactly: try doc.number(named: "$bluramount") ?? 0),
               blur >= 0 else { return nil }
+        let bumpFrame = doc.textureFrame(named:"$bumpframe")
         let normal = try doc.string(named: "$normalmap")
-            .flatMap { try resolveSourceTexture(named: $0, mipPolicy: mipPolicy) }
+            .flatMap { try resolveSourceTexture(named: $0, mipPolicy: mipPolicy, frame:bumpFrame) }
         let explicit = try doc.string(named: "$dudvmap")
         let flow = try (explicit ?? doc.string(named: "$bumpmap")).flatMap {
-            try resolveSourceTexture(named: $0, mipPolicy: mipPolicy, semantic: .waterDuDv)
+            try resolveSourceTexture(named: $0, mipPolicy: mipPolicy, semantic: .waterDuDv, frame:bumpFrame)
         }
         return GMLuaResolvedSourceUnderwaterOverlay(
             materialPath: path,
@@ -897,7 +973,8 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         }
         let shader = LuaString(document.shader)
         let entityColorProxies = Self.entityColorProxies(in: document)
-        let detailParameters = try Self.detailParameters(in: document)
+        let detailParameters = GMLuaSourceSurfaceLighting.LayerShader(document) == .unlitMultiply
+            ? nil : try Self.detailParameters(in: document)
         let worldVertexTransitionParameters = try Self
             .worldVertexTransitionParameters(in: document)
         guard let baseTextureValue = try document.string(named: "$basetexture"),
@@ -946,7 +1023,8 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
             height: vtf.height,
             logicalPath: baseTexturePath
         )
-        let mipImages = try Self.decodeMipImages(from: vtf, policy: mipPolicy)
+        let mipImages = try Self.decodeMipImages(from: vtf, policy: mipPolicy,
+                                                 frame:document.textureFrame(named:"$frame"))
         guard let image = mipImages.first else {
             throw SourceVTFError.invalidMipCount(0, maximum: vtf.mipCount)
         }
@@ -993,7 +1071,11 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         }
 
         let blendMode: Int?
-        if let number = try document.number(named: "$detailblendmode") {
+        let worldBlend = GMLuaSourceSurfaceLighting.LayerShader(document).usesDetailAlpha
+        if worldBlend {
+            // Raw linear detail alpha and RGB. No LMG pre/post-lighting mode.
+            blendMode = 0
+        } else if let number = try document.number(named: "$detailblendmode") {
             guard let value = Int(exactly: number) else {
                 throw SourceVMTError.invalidNumber(
                     "$detailblendmode",
@@ -1008,9 +1090,9 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         return GMLuaSourceDetailMaterialParameters(
             textureName: textureName,
             scale: try float("$detailscale"),
-            blendFactor: try float("$detailblendfactor"),
+            blendFactor: worldBlend ? 1 : try float("$detailblendfactor"),
             blendMode: blendMode,
-            textureTransform: try document.matrix(
+            textureTransform: worldBlend ? nil : try document.matrix(
                 named: "$detailtexturetransform"
             )
         )
@@ -1019,8 +1101,9 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
     private static func worldVertexTransitionParameters(
         in document: SourceVMTDocument
     ) throws -> GMLuaSourceWorldVertexTransitionParameters? {
-        guard ["worldvertextransition", "lightmappedgeneric"].contains(document.shader.lowercased()),
-        let rawBaseTexture2 = try document.string(named: "$basetexture2"),
+        let unlit = GMLuaSourceSurfaceLighting.LayerShader(document) == .unlitMultiply
+        guard unlit || ["worldvertextransition", "lightmappedgeneric"].contains(document.shader.lowercased()),
+        let rawBaseTexture2 = try document.string(named: unlit ? "$texture2" : "$basetexture2"),
         !rawBaseTexture2.trimmingCharacters(
             in: .whitespacesAndNewlines
         ).isEmpty else { return nil }
@@ -1029,7 +1112,7 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         }
 
         let blendModulateTextureName: String?
-        if let rawBlend = try document.string(named: "$blendmodulatetexture"),
+        if !unlit, let rawBlend = try document.string(named: "$blendmodulatetexture"),
            !rawBlend.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             guard let normalized = try normalizedVTFPath(rawBlend) else {
                 throw GMLuaSourceMaterialError.unsafeLogicalPath(rawBlend)
@@ -1042,10 +1125,10 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         return GMLuaSourceWorldVertexTransitionParameters(
             baseTexture2Name: baseTexture2Name,
             baseTextureTransform2: try document.matrix(
-                named: "$basetexturetransform2"
+                named: unlit ? "$texture2transform" : "$basetexturetransform2"
             ),
             blendModulateTextureName: blendModulateTextureName,
-            blendMaskTransform: try document.matrix(
+            blendMaskTransform: unlit ? nil : try document.matrix(
                 named: "$blendmasktransform"
             )
         )
@@ -1114,7 +1197,8 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
     private func resolveSourceTexture(
         named textureName: String,
         mipPolicy: GMLuaSourceTextureMipPolicy,
-        semantic: SourceTextureSemantic = .generic
+        semantic: SourceTextureSemantic = .generic,
+        frame: Int = 0
     ) throws -> GMLuaResolvedSourceTexture? {
         guard let logicalPath = try Self.normalizedVTFPath(textureName) else {
             throw GMLuaSourceMaterialError.unsafeLogicalPath(textureName)
@@ -1142,6 +1226,7 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
                 from: vtf,
                 policy: mipPolicy,
                 semantic: semantic,
+                frame: frame,
                 allocationLimits: vtfLimits
             )
             guard let image = mipImages.first else {
@@ -1315,16 +1400,18 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         from vtf: SourceVTFFile,
         policy: GMLuaSourceTextureMipPolicy,
         semantic: SourceTextureSemantic = .generic,
+        frame requestedFrame: Int = 0,
         allocationLimits: SourceVTFAllocationLimits = .default
     ) throws -> [SourceVTFDecodedImage] {
         var images: [SourceVTFDecodedImage] = []
+        let frame = vtf.bindingFrame(requestedFrame)
         let decodedMipCount = policy == .authoredChain ? vtf.mipCount : 1
         images.reserveCapacity(decodedMipCount)
         for mipLevel in 0..<decodedMipCount {
             if semantic == .waterDuDv, vtf.imageFormat == .uv88 {
                 let resource = try vtf.subresource(
                     mipLevel: mipLevel,
-                    frame: 0,
+                    frame: frame,
                     face: 0,
                     slice: 0
                 )
@@ -1337,7 +1424,7 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
             } else {
                 images.append(try vtf.decodeRGBA8(
                     mipLevel: mipLevel,
-                    frame: 0,
+                    frame: frame,
                     face: 0,
                     slice: 0
                 ))
@@ -1446,5 +1533,21 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
             return nil
         }
         return components.map(String.init).joined(separator: "/")
+    }
+}
+
+extension SourceVMTDocument {
+    public func textureFrame(named variable: String) -> Int {
+        guard let number = try? self.number(named:variable), number.isFinite,
+              let frame = UInt16(exactly:number.rounded(.towardZero)) else { return 0 }
+        return Int(frame)
+    }
+}
+
+extension SourceVTFFile {
+    /// CTexture::Bind selects frame zero when out of range. Every mip and
+    /// cubemap face must be decoded from that same selected frame.
+    func bindingFrame(_ requested: Int) -> Int {
+        (0..<frameCount).contains(requested) ? requested : 0
     }
 }

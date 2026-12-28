@@ -64,6 +64,136 @@ final class GModMetalSkyPaintTextureTests: XCTestCase {
         XCTAssertEqual(bumped.coordinates(at: 1).base.row0.z, 0.5)
     }
 
+    func testWorldLayersUseIndependentUVsAndShaderSpecificDetail() throws {
+        let bitmap = intensityMap()
+        let resolver = GModMetalSurfaceSourceMaterialResolver { path in
+            switch path {
+            case "materials/p/multiply.vmt":
+                return Data("""
+                UnlitTwoTexture {
+                    "$basetexture" "p/a" "$texture2" "p/b" "$alpha" ".2"
+                    "$basetexture2" "p/missing" "$blendmodulatetexture" "p/missing"
+                    Proxies {
+                        TextureScroll { texturescrollvar "$basetexturetransform" texturescrollrate ".25" }
+                        TextureScroll { texturescrollvar "$texture2transform" texturescrollrate "-.25" }
+                    }
+                }
+                """.utf8)
+            case "materials/p/mask.vmt":
+                return Data("""
+                WorldTwoTextureBlend {
+                    "$basetexture" "p/a" "$bumpmap" "p/n" "$detail" "p/b"
+                    "$detail_alpha_mask_base_texture" "1" "$detailblendmode" "1"
+                    Proxies { TextureScroll { texturescrollvar "$basetexturetransform" texturescrollrate ".25" } }
+                }
+                """.utf8)
+            case "materials/p/a.vtf", "materials/p/b.vtf", "materials/p/n.vtf": return bitmap
+            default: return nil
+            }
+        }
+        let m = try XCTUnwrap(resolver.resolveWorldTerrainMaterial(named: "p/multiply"))
+        XCTAssertEqual(m.lighting?.layerShader, .unlitMultiply)
+        XCTAssertEqual(m.lighting?.unlit, true)
+        XCTAssertEqual(m.lighting?.modulation.w, 1)
+        XCTAssertNotNil(m.vertexTransition?.baseTexture2Bitmap)
+        XCTAssertNil(m.vertexTransition?.blendModulateTextureName)
+        XCTAssertEqual(m.coordinates(at: 1).base.row0.z, 0.25)
+        XCTAssertEqual(m.coordinates(at: 1).second.row0.z, 0.75)
+        let w = try XCTUnwrap(resolver.resolveWorldTerrainMaterial(named: "p/mask"))
+        XCTAssertEqual(w.lighting?.layerShader, .detailMask)
+        XCTAssertNil(w.vertexTransition)
+        XCTAssertEqual(w.detail?.samplesAsSRGB, false)
+        XCTAssertEqual(w.coordinates(at: 0.5).normal, w.coordinates(at: 0.5).detail)
+        XCTAssertEqual(w.coordinates(at: 0.5).normal.row0, SIMD3<Float>(4,0,0.5))
+    }
+
+    func testSameVTFTwoFramesDoNotAliasAcrossMaterialBindings() throws {
+        var bytes = intensityMap()
+        bytes[24] = 2
+        bytes.append(contentsOf:[71,83])
+        let animated = bytes
+        let resolver = GModMetalSurfaceSourceMaterialResolver { path in
+            switch path {
+            case "materials/p/frame.vtf": return animated
+            case "materials/p/layers.vmt":
+                return Data("""
+                LightmappedGeneric {
+                    "$basetexture" "p/frame" "$frame" "1"
+                    "$basetexture2" "p/frame" "$frame2" "0"
+                    "$detail" "p/frame" "$detailframe" "1"
+                    "$bumpmap" "p/frame" "$bumpframe" "8"
+                }
+                """.utf8)
+            default: return nil
+            }
+        }
+        let base = try XCTUnwrap(resolver.resolveWorldTexture(named:"p/layers"))
+        let layers = try XCTUnwrap(resolver.resolveWorldTerrainMaterial(named:"p/layers"))
+        let detail = try XCTUnwrap(layers.detail?.bitmap)
+        let second = try XCTUnwrap(layers.vertexTransition?.baseTexture2Bitmap)
+        let bump = try XCTUnwrap(layers.bump?.bitmap)
+        XCTAssertEqual(base.premultipliedRGBA8[0],71)
+        XCTAssertEqual(detail.premultipliedRGBA8[0],71)
+        XCTAssertEqual(second.premultipliedRGBA8[0],5)
+        XCTAssertEqual(bump.premultipliedRGBA8[0],5)
+        XCTAssertNotEqual(detail.cacheIdentifier,second.cacheIdentifier)
+        XCTAssertEqual(base.cacheIdentifier,detail.cacheIdentifier)
+        XCTAssertEqual(second.cacheIdentifier,bump.cacheIdentifier)
+    }
+
+    func testCheapWaterUsesAnAuthoredHDRCubeWithoutAllocatingAReflectionPass() throws {
+        let bsp = try SourceBSP(data:GModGameAssets.data(for:.construct,kind:.bsp))
+        let pak = try SourceBSPPakFileSystem(bsp:bsp)
+        let hdr = try XCTUnwrap(pak.entries.first { $0.path.hasSuffix(".hdr.vtf") })
+        let bytes = try XCTUnwrap(pak.data(for:hdr.path,maximumByteCount:8_388_608))
+        let resolver = GModMetalSurfaceSourceMaterialResolver { path in
+            switch path {
+            case "materials/shared/hall.hdr.vtf": return bytes
+            case "materials/p/cheap.vmt", "materials/p/mix.vmt":
+                let mode = path.contains("cheap") ? #""$forcecheap" "1""# : #""$forceexpensive" "0""#
+                return Data("""
+                Water {
+                    "$abovewater" "1" "$reflectamount" ".1" "$refractamount" ".2"
+                    "$fogcolor" "[.1 .2 .3]" "$envmap" "shared/hall" \(mode)
+                }
+                """.utf8)
+            default: return nil
+            }
+        }
+        let reader = resolver.sourceMaterialResolver
+        XCTAssertNil(try reader.authoredProbePath("env_cubemap"))
+        XCTAssertNil(try reader.authoredProbePath("../other"))
+        let cube = try XCTUnwrap(reader.worldProbe(path:"Shared/Hall"))
+        XCTAssertTrue(cube.isHDR)
+        XCTAssertEqual(cube.faces.count,6)
+        let cheap = try XCTUnwrap(resolver.resolveWaterMaterial(named:"p/cheap"))
+        let mixed = try XCTUnwrap(resolver.resolveWaterMaterial(named:"p/mix"))
+        func plan(_ water: GModMetalWorldWaterMaterial) -> GModMetalWaterRenderTargetPlan? {
+            let range = GModMetalWorldMaterialRange(materialName:"p",firstIndex:0,indexCount:3,
+                bitmap:nil,waterSurface:.init(surfaceZ:0,minimumZ:-64),waterMaterial:water)
+            return GModMetalWaterRenderTargetContract.plan(materialRanges:[range],cameraZ:10)
+        }
+        XCTAssertEqual(plan(cheap)?.targetFlags(for:cheap),3)
+        let bound = cheap.bindingEnvironment(cube).withoutNormalBitmap()
+        XCTAssertTrue(bound.cubeOnly)
+        XCTAssertNil(plan(bound))
+        let blend = mixed.bindingEnvironment(cube)
+        XCTAssertEqual(plan(blend)?.targetFlags(for:blend),2)
+        XCTAssertEqual(plan(blend)?.targetFlags(for:bound),0)
+
+        let pool = GModMetalWorldWaterSurface(surfaceZ:1,minimumZ:-5)
+        let ocean = GModMetalWorldWaterSurface(surfaceZ:0,minimumZ:-64)
+        let combined = try XCTUnwrap(GModMetalWaterRenderTargetContract.plan(materialRanges:[
+            .init(materialName:"pool",firstIndex:0,indexCount:3,bitmap:nil,waterSurface:pool,waterMaterial:bound),
+            .init(materialName:"ocean",firstIndex:3,indexCount:3,bitmap:nil,waterSurface:ocean,waterMaterial:cheap)
+        ],cameraZ:10))
+        XCTAssertTrue(combined.requiresReflection)
+        XCTAssertEqual(combined.sourceSurfaceZ,0)
+        XCTAssertTrue(combined.includes(surface:pool,material:bound))
+        XCTAssertEqual(combined.targetFlags(for:bound),0)
+        XCTAssertFalse(combined.includes(surface:pool,material:blend))
+    }
+
     func testWaterKeepsTintAndScaleAfterReplacingTextures() throws {
         let resolver = GModMetalSurfaceSourceMaterialResolver { path in
             guard path == "materials/probe/water.vmt" else { return nil }

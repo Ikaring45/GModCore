@@ -20,15 +20,18 @@ public struct GModDynamicModelVertex: Sendable, Equatable {
     public let position: SourceVector3
     public let normal: SourceVector3
     public let textureCoordinate: SourceStudioTextureCoordinate
+    public let tangent: SourceStudioTangent?
 
     public init(
         position: SourceVector3,
         normal: SourceVector3,
-        textureCoordinate: SourceStudioTextureCoordinate
+        textureCoordinate: SourceStudioTextureCoordinate,
+        tangent: SourceStudioTangent? = nil
     ) {
         self.position = position
         self.normal = normal
         self.textureCoordinate = textureCoordinate
+        self.tangent = tangent
     }
 }
 
@@ -174,7 +177,8 @@ public enum GModDynamicModelMeshBuilder {
                         GModDynamicModelVertex(
                             position: $0.position,
                             normal: $0.normal,
-                            textureCoordinate: $0.textureCoordinate
+                            textureCoordinate: $0.textureCoordinate,
+                            tangent: $0.tangent
                         )
                     })
 

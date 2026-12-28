@@ -3186,8 +3186,26 @@ final class GModGameSessionModel: ObservableObject {
             skyPaint = nil
         }
 
+        var probeCache: [String:SourceStudioCube] = [:]
+        // Eight 256-square RGBA16F probes, including their authored mip chains.
+        var probeBudget = 32 * 1024 * 1024
+        func probe(_ range: GModWorldMaterialRange, environment: String?, frame: Int?) -> SourceStudioCube? {
+            let reader = textureResolver.sourceMaterialResolver
+            guard let environment else { return nil }
+            let patched = range.sourceMaterialNames.first.flatMap { try? reader.worldProbePath(named:$0) }
+            let local = environment.lowercased() == "env_cubemap" ? range.localProbePath : nil
+            guard let path = patched ?? (try? reader.authoredProbePath(environment)) ?? local else { return nil }
+            let key = "\(frame ?? 0):\(path)"
+            if let cached = probeCache[key] { return cached }
+            guard probeBudget > 0, let cube = try? reader.worldProbe(path:path,frame:frame ?? 0) else { return nil }
+            let cost = cube.byteCount
+            guard cost <= probeBudget else { return nil }
+            probeBudget -= cost
+            probeCache[key] = cube
+            return cube
+        }
         func resolveWorldWaterMaterial(
-            named name: String
+            named name: String, range: GModWorldMaterialRange
         ) -> (
             material: GModMetalWorldWaterMaterial?,
             resolution: GModMetalWorldMaterialResolution
@@ -3214,24 +3232,12 @@ final class GModGameSessionModel: ObservableObject {
             let displacement = admit(resolved.duDvBitmap)
             let retained = resolved.replacingBitmaps(normal: normal, duDv: displacement)
                 .retainingOverlay(admit)
+                .bindingEnvironment(probe(range, environment:resolved.optics.environment?.name,
+                                          frame:resolved.optics.environment?.frame))
             return (retained, diagnostic)
         }
-        var probeCache: [String:SourceStudioCube] = [:]
-        // Eight 256-square RGBA16F probes, including their authored mip chains.
-        var probeBudget = 32 * 1024 * 1024
-        func probe(_ patch: String?) -> SourceStudioCube? {
-            let reader = textureResolver.sourceMaterialResolver
-            guard let patch, let path = try? reader.worldProbePath(named:patch) else { return nil }
-            if let cached = probeCache[path] { return cached }
-            guard probeBudget > 0, let cube = try? reader.worldProbe(path:path) else { return nil }
-            let cost = cube.byteCount
-            guard cost <= probeBudget else { return nil }
-            probeBudget -= cost
-            probeCache[path] = cube
-            return cube
-        }
         func resolveWorldTerrainMaterial(
-            named name: String, patch: String?
+            named name: String, range: GModWorldMaterialRange
         ) -> GModMetalWorldTerrainMaterial? {
             guard let resolved = try? textureResolver
                 .resolveWorldTerrainMaterial(named: name) else {
@@ -3258,7 +3264,7 @@ final class GModGameSessionModel: ObservableObject {
                 bump2: resolved.bump2.map(retainWorldResolution),
                 mask: resolved.mask.map(retainWorldResolution),
                 bumpMaskOrWarp: resolved.bumpMaskOrWarp.map(retainWorldResolution),
-                probe: resolved.lighting?.environment == nil ? nil : probe(patch),
+                probe: probe(range, environment:resolved.lighting?.environment,frame:resolved.lighting?.environmentFrame),
                 detail: detail,
                 vertexTransition: transition
             )
@@ -3274,14 +3280,14 @@ final class GModGameSessionModel: ObservableObject {
                 )
             }
             let waterResolution = waterSurface.flatMap { _ in
-                range.materialName.map(resolveWorldWaterMaterial(named:))
+                range.materialName.map { resolveWorldWaterMaterial(named:$0, range:range) }
             }
             let waterMaterial = waterResolution?.material
             let glass: GModMetalReflectiveGlass? = range.isReflectiveGlass ? range.materialName.flatMap { name in
                 textureResolver.resolveGlass(named:name) { retentionBudget.retain($0) }
             } : nil
             let terrainMaterial = waterSurface == nil && glass == nil
-                ? range.materialName.flatMap { resolveWorldTerrainMaterial(named:$0,patch:range.sourceMaterialNames.first) }
+                ? range.materialName.flatMap { resolveWorldTerrainMaterial(named:$0,range:range) }
                 : nil
             let materialResolution: GModMetalWorldMaterialResolution
             if glass != nil {

@@ -105,6 +105,13 @@ final class GModWorldSky3DVisibilityTests: XCTestCase {
         XCTAssertEqual(sky.renderedStaticPropCount, 157)
         let ranges = mesh.materialRanges.filter(\.isSkyStaticProp)
         XCTAssertEqual(ranges.count, 13)
+        XCTAssertTrue(ranges.allSatisfy { $0.localProbePath != nil })
+        let unpatched = mesh.materialRanges.filter {
+            $0.renderLayer == .world && $0.isDisplacement &&
+            $0.sourceMaterialNames.first?.lowercased().hasPrefix("maps/") == false
+        }
+        XCTAssertFalse(unpatched.isEmpty)
+        XCTAssertTrue(unpatched.allSatisfy { $0.localProbePath?.hasPrefix("materials/maps/") == true })
         XCTAssertTrue(ranges.allSatisfy { $0.renderLayer == .sky3D && !$0.isDisplacement })
         XCTAssertEqual(ranges.reduce(0) { $0 + $1.indexCount }, 177_120)
         let foliage = try XCTUnwrap(ranges.first { $0.materialName == "models/props_foliage/tree_springers_cards_01" })

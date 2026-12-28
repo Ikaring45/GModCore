@@ -1627,6 +1627,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         let units = ivp?.beginUnits(&bodies,ids:orderedIDs,fixed:fixedConstraints,length:lengthConstraints,joints:jointConstraints,
                                     edges:connections,dt:delta) ?? []
         var controlled = Set<SourcePhysicsBodyID>()
+        var prepared = [BodyPair:SourceSwiftDynamics.PairFriction]()
         if let ivp, !fixedConstraints.isEmpty || !lengthConstraints.isEmpty || !jointConstraints.isEmpty {
             for item in fixedConstraints.values {
                 controlled.insert(item.creation.referenceBodyID)
@@ -1640,6 +1641,26 @@ public final class SourceDeterministicPhysicsEnvironment:
                 controlled.insert(item.creation.reference.bodyID)
                 controlled.insert(item.creation.attached.bodyID)
             }
+            // IVP controller priority: sample sliding before accelerations,
+            // apply tangential impulses after gravity but before Havana,
+            // then use the constrained velocities for normal pressure.
+            var pending = [(SourceSwiftDynamics.PairLink,SourceSwiftDynamics.ImpactCore,SourceSwiftDynamics.ImpactCore)]()
+            for id in orderedIDs {
+                guard let a = bodies[id], let link = a.ivpPair, id == link.first,
+                      controlled.contains(id) || controlled.contains(link.second),
+                      let b = bodies[link.second], b.ivpPair == link,
+                      a.isDynamic, b.isDynamic, !a.isSleeping, !b.isSleeping,
+                      a.isCollisionEnabled, b.isCollisionEnabled,
+                      !coupled.contains(id), !coupled.contains(link.second),
+                      !excluded.contains(BodyPair(id,link.second)), ivp.allows(id,link.second) else { continue }
+                func initial(_ body: BodyState) -> SourceSwiftDynamics.ImpactCore {
+                    let q = body.ivpPhase.flatMap { $0.sampled == body.transform ? $0.orientation : nil }
+                    return .init(body,orientation:q)
+                }
+                pending.append((link,initial(a),initial(b)))
+                controlled.insert(link.first)
+                controlled.insert(link.second)
+            }
             for id in orderedIDs where controlled.contains(id) {
                 guard var b = bodies[id], b.isDynamic && !b.isSleeping else { continue }
                 b.linearVelocity += b.accumulatedCenterForce * (delta / b.massProperties.massKilograms)
@@ -1651,6 +1672,15 @@ public final class SourceDeterministicPhysicsEnvironment:
                 ivp.applyControllers(&b,center:saved?.center ?? b.worldMassCenter,
                                      pose:saved?.orientation ?? .init(b.transform.angles),dt:delta)
                 bodies[id] = b
+            }
+            for (link,first,second) in pending {
+                guard var a = bodies[link.first], var b = bodies[link.second] else { continue }
+                let contact = Contact(firstBodyID:a.bodyID,secondBodyID:b.bodyID,firstMaterialIndex:a.materialIndex,
+                                      secondMaterialIndex:b.materialIndex,normal:.zero,position:.zero,penetration:0)
+                prepared[BodyPair(link.first,link.second)] = try SourceSwiftDynamics.preparePair(link,&a,&b,
+                    incomingA:first,incomingB:second,dt:delta,material:contactMaterialCoefficients(for:contact))
+                bodies[link.first] = a
+                bodies[link.second] = b
             }
             let snapped = try ivp.solveHavana(&bodies,fixed:fixedConstraints,length:lengthConstraints,joints:&jointConstraints,dt:delta)
             for id in snapped {
@@ -1786,7 +1816,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         var impactPairs = [Contact]()
         let shared = Set(bridges.map { BodyPair($0.a,$0.b) })
         try sweepPairs(from: before, bodies: &bodies, ids: orderedIDs, ignored: excludedPairs.union(shared),
-                       continuous: &continuousContacts, resolved:&impactPairs, dt: delta)
+                       continuous: &continuousContacts, resolved:&impactPairs, dt: delta, prepared:prepared)
         for id in orderedIDs where before[id]?.ivpFriction.isEmpty == false { bodies[id]?.ivpFriction = [:] }
         if !bridges.isEmpty, let ivp {
             func cell(_ i: SourcePhysicsBodyID,_ j: SourcePhysicsBodyID,
@@ -2445,7 +2475,8 @@ public final class SourceDeterministicPhysicsEnvironment:
     private func sweepPairs(
         from start: [SourcePhysicsBodyID: BodyState],
         bodies: inout [SourcePhysicsBodyID: BodyState], ids: [SourcePhysicsBodyID],
-        ignored: Set<BodyPair>, continuous: inout [Contact], resolved: inout [Contact], dt: Float
+        ignored: Set<BodyPair>, continuous: inout [Contact], resolved: inout [Contact], dt: Float,
+        prepared: [BodyPair:SourceSwiftDynamics.PairFriction]
     ) throws {
         guard let ivp else { return }
         // Only renewed links survive to the next substep. In particular a
@@ -2509,7 +2540,8 @@ public final class SourceDeterministicPhysicsEnvironment:
                     }
                     let coeff = try contactMaterialCoefficients(for:cell(.zero,.zero))
                     let events = try SourceSwiftDynamics.pairStep(previousA:a,previousB:b,a:&x,b:&y,
-                        dt:dt,material:coeff,gravity:configuration.gravity.length*SourceSwiftDynamics.inch)
+                        dt:dt,material:coeff,gravity:configuration.gravity.length*SourceSwiftDynamics.inch,
+                        prepared:prepared[BodyPair(i,j)])
                     if let first = events.first {
                         let points = events.map { cell($0.n,$0.point) }
                         // A separating contact can remain in the friction

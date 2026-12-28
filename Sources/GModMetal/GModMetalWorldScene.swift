@@ -646,6 +646,23 @@ public struct GModMetalWorldWaterMaterial: Sendable, Equatable {
         return SIMD4(first.x, first.y, second.x, second.y)
     }
     public let optics: SourceWaterOptics
+    public private(set) var environmentProbe: SourceStudioCube?
+    public func bindingEnvironment(_ probe: SourceStudioCube?) -> Self {
+        var result = self
+        result.environmentProbe = optics.environment == nil ? nil : probe
+        return result
+    }
+
+    // Keep the established render-target path if the VTF is absent or invalid.
+    var usesCube: Bool { environmentProbe != nil }
+    var cubeOnly: Bool { usesCube && optics.environment?.standalone == true }
+    var hasSurfacePass: Bool { usesCube || reflectionAmount != nil || refractionAmount != nil }
+    var requestsReflection: Bool {
+        !usesCube && reflectionAmount != nil && reflectionTextureBinding.isRenderable
+    }
+    var requestsRefraction: Bool {
+        !cubeOnly && refractionAmount != nil && refractionTextureBinding.isRenderable
+    }
     public func normalUV(at time: Float) -> GModMetalWorldUVTransform {
         if let proxy = optics.scroll { return .init(scroll: proxy, time: time) }
         if let rate = textureScrollRate {
@@ -914,13 +931,14 @@ struct GModMetalWaterRenderTargetPlan: Sendable, Equatable {
         self.refractionFog = refractionFog
     }
 
+    func includes(surface: GModMetalWorldWaterSurface, material: GModMetalWorldWaterMaterial) -> Bool {
+        // Standalone cube water never samples this plane's owned targets.
+        material.cubeOnly || surface.surfaceZ.bitPattern == sourceSurfaceZ.bitPattern
+    }
+
     func targetFlags(for material: GModMetalWorldWaterMaterial) -> UInt32 {
-        let reflection: UInt32 = requiresReflection &&
-            material.reflectionAmount != nil &&
-            material.reflectionTextureBinding.isRenderable ? 1 : 0
-        let refraction: UInt32 = requiresRefraction &&
-            material.refractionAmount != nil &&
-            material.refractionTextureBinding.isRenderable ? 2 : 0
+        let reflection: UInt32 = requiresReflection && material.requestsReflection ? 1 : 0
+        let refraction: UInt32 = requiresRefraction && material.requestsRefraction ? 2 : 0
         return reflection | refraction
     }
 }
@@ -941,12 +959,11 @@ enum GModMetalWaterRenderTargetContract {
                     surface: surface,
                     cameraZ: cameraZ
                   ) else { return nil }
-            // Keep every authored water surface in the single-plane check,
+            // Keep every target-dependent surface in the single-plane check,
             // including a typed unsupported target. Otherwise one supported
             // plane could suppress the ordinary fallback draw of a second
             // unsupported plane when the composite pass takes ownership.
-            guard material.reflectionAmount != nil ||
-                    material.refractionAmount != nil else { return nil }
+            guard material.hasSurfacePass, !material.cubeOnly else { return nil }
             return (surface, material)
         }
         guard let first = visible.first else { return nil }
@@ -956,18 +973,15 @@ enum GModMetalWaterRenderTargetContract {
         // Source's reflected view belongs to `CAboveWaterView`.
         let requestedReflection = cameraZ >= first.surface.surfaceZ &&
             visible.contains {
-                $0.material.reflectionAmount != nil &&
-                    $0.material.reflectionTextureBinding.isRenderable
+                $0.material.requestsReflection
             }
         let requiresRefraction = visible.contains {
-            $0.material.refractionAmount != nil &&
-                $0.material.refractionTextureBinding.isRenderable
+            $0.material.requestsRefraction
         }
         guard requestedReflection || requiresRefraction else { return nil }
         let reflectingEntityModes: Set<Bool> = requestedReflection
             ? Set(visible.compactMap { entry -> Bool? in
-                guard entry.material.reflectionAmount != nil,
-                      entry.material.reflectionTextureBinding.isRenderable else {
+                guard entry.material.requestsReflection else {
                     return nil
                 }
                 return entry.material.reflectionEntityMode.drawsDynamicEntities
@@ -983,9 +997,7 @@ enum GModMetalWaterRenderTargetContract {
         let refractionFog: GModMetalWaterRefractionFog?
         if cameraZ >= first.surface.surfaceZ, requiresRefraction {
             let refractingMaterials = visible.compactMap {
-                $0.material.refractionAmount == nil ||
-                    !$0.material.refractionTextureBinding.isRenderable
-                    ? nil : $0.material
+                $0.material.requestsRefraction ? $0.material : nil
             }
             let authoredRanges: [SIMD2<Float>] = refractingMaterials.compactMap {
                 material in
@@ -1276,21 +1288,22 @@ public struct GModMetalWorldTerrainMaterial: Sendable, Equatable {
             switch scroll.targetVariable {
             case "$basetexturetransform":
                 rows.base = transform
-                if lighting.baseTransform2 == nil { rows.second = transform }
+                if lighting.layerShader != .unlitMultiply && lighting.baseTransform2 == nil { rows.second = transform }
                 if detail != nil {
                     rows.detail = .init(row0: transform.row0 * lighting.detailScale,
                                         row1: transform.row1 * lighting.detailScale)
                 }
-            case "$basetexturetransform2": rows.second = transform
+            case "$basetexturetransform2" where lighting.layerShader != .unlitMultiply: rows.second = transform
+            case "$texture2transform" where lighting.layerShader == .unlitMultiply: rows.second = transform
             case "$bumptransform": rows.normal = transform
             case "$bumptransform2" where lighting.bump2 != nil: rows.aux = transform
             case "$envmapmasktransform" where lighting.mask != nil: rows.aux = transform
             case "$blendmasktransform": rows.blend = transform
-            case "$detailtexturetransform": rows.detail = transform
+            case "$detailtexturetransform" where !lighting.layerShader.usesDetailAlpha: rows.detail = transform
             default: break
             }
         }
-        if detail != nil { rows.normal = rows.base }
+        if detail != nil { rows.normal = lighting.layerShader.usesDetailAlpha ? rows.detail : rows.base }
         return rows
     }
     public let detail: GModMetalWorldDetailMaterial?
@@ -1334,8 +1347,13 @@ public struct GModMetalWorldTerrainMaterial: Sendable, Equatable {
             GModMetalSurfaceSourceMaterialResolver.makeUVTransform(matrix,scale:1) ?? .identity
         }
         baseUV = transform(lighting?.baseTransform)
-        secondUV = transform(lighting?.baseTransform2 ?? lighting?.baseTransform)
-        bumpUV = detail == nil ? transform(lighting?.bumpTransform) : baseUV
+        secondUV = transform(lighting?.baseTransform2 ?? (lighting?.layerShader == .unlitMultiply ? nil : lighting?.baseTransform))
+        // WorldTwoTextureBlend uses a shared detailOrBumpTexCoord interpolator.
+        if let detail {
+            bumpUV = lighting?.layerShader.usesDetailAlpha == true ? detail.textureTransform : baseUV
+        } else {
+            bumpUV = transform(lighting?.bumpTransform)
+        }
         auxiliaryUV = transform(lighting?.auxiliaryTransform)
         self.detail = detail
         self.vertexTransition = vertexTransition

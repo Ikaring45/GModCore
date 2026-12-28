@@ -227,7 +227,7 @@ extension SourceSwiftDynamics {
     }
 
     static func contactPressures(_ cores: inout [ImpactCore], _ rows: [PressureRow],
-                                 gravity: Float, coupled: Bool = false) -> [Float] {
+                                 gravity: Float, coupled: Bool = false, singlePlane: Bool = false) -> [Float] {
         guard !rows.isEmpty else { return [] }
         let input = cores
         var candidate: [Float]?
@@ -265,6 +265,39 @@ extension SourceSwiftDynamics {
         if let solution = candidate {
             x = solution
             for k in rows.indices where x[k] != 0 { rows[k].push(&cores,x[k]) }
+        } else if singlePlane && redundantPlane && input[first.i].invMass == 0 && input[first.j].invMass > 0 {
+            // On a fixed plane all impulses act along the same normal. Cache
+            // the body-space moment arms and advance only the three normal
+            // modes. This lets a singular patch converge without alternating
+            // which corner carries the load as the body comes to rest.
+            let n = first.impact.n
+            let b = input[first.j]
+            let axis = b.frame.inverse.rotate(n)
+            let arms = rows.map { cross($0.impact.rb,axis) }
+            let torque = arms.map { V($0.x*b.invI.x,$0.y*b.invI.y,$0.z*b.invI.z) }
+            let diagonal = arms.indices.map { b.invMass+arms[$0].dot(torque[$0]) }
+            let targets = rows.map { $0.target() }
+            var normalSpeed = n.dot(b.velocity), spin = b.spin
+            // Bound the solve and test complementarity in m/s. A released
+            // point may separate, but a loaded one must match its target.
+            for pass in 0..<80 {
+                var change: Float = 0
+                for i in rows.indices {
+                    let speed = normalSpeed + spin.dot(arms[i])
+                    let pressure = max(0,x[i]+(targets[i]-speed)/diagonal[i])
+                    let delta = pressure-x[i]
+                    normalSpeed += delta*b.invMass
+                    spin += torque[i]*delta
+                    x[i] = pressure
+                    change += abs(delta)
+                }
+                if change < 1e-6 { break }
+                if (pass+1).isMultiple(of:8) && rows.indices.allSatisfy({ i in
+                    let residual = targets[i] - (normalSpeed + spin.dot(arms[i]))
+                    return x[i] > 0 ? abs(residual) <= 1e-6 : residual <= 1e-6
+                }) { break }
+            }
+            for i in rows.indices where x[i] > 0 { rows[i].push(&cores,x[i]) }
         } else {
             // Singular manifolds or large islands use bounded projected
             // sweeps. They never need an unbounded dense allocation.

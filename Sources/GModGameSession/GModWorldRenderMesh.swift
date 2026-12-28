@@ -77,6 +77,7 @@ private struct GModWorldMaterialBucketKey: Hashable {
     var isReflectiveGlass: Bool = false
     var movingModel: Int? = nil
     var probePatch: String? = nil
+    var localProbePath: String? = nil
     var isSkyStaticProp: Bool = false
 }
 
@@ -680,6 +681,8 @@ public struct GModWorldMaterialRange: Sendable, Equatable {
     /// Generated `maps/<map>/..._<x>_<y>_<z>` cubemap variants can share one
     /// base material here while the original names remain diagnosable.
     public let sourceMaterialNames: [String]
+    /// Only for an unpatched env_cubemap. Explicit VMT paths take priority.
+    public let localProbePath: String?
     public let waterSurface: GModWorldWaterSurface?
     public let renderLayer: GModWorldRenderLayer
     /// True only when every index in this range was emitted from a BSP
@@ -696,6 +699,7 @@ public struct GModWorldMaterialRange: Sendable, Equatable {
         firstIndex: Int,
         indexCount: Int,
         sourceMaterialNames: [String] = [],
+        localProbePath: String? = nil,
         waterSurface: GModWorldWaterSurface? = nil,
         renderLayer: GModWorldRenderLayer = .world,
         isDisplacement: Bool = false,
@@ -707,6 +711,7 @@ public struct GModWorldMaterialRange: Sendable, Equatable {
         self.firstIndex = firstIndex
         self.indexCount = indexCount
         self.sourceMaterialNames = sourceMaterialNames
+        self.localProbePath = localProbePath
         self.waterSurface = waterSurface
         self.renderLayer = renderLayer
         self.isDisplacement = isDisplacement
@@ -1123,6 +1128,11 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
 
         var vertices: [GModWorldRenderVertex] = []
         vertices.reserveCapacity(allocationEstimate.worldVertexCount)
+        lazy var probes: SourceStudioReflectionLibrary? = {
+            guard let pak = try? SourceBSPPakFileSystem(bsp:bsp) else { return nil }
+            return SourceStudioReflectionLibrary(map:bsp,pak:pak)
+        }()
+        var batchCenters: [GModWorldMaterialBucketKey:(sum:SourceVector3,count:Int)] = [:]
         var materialIndices: [GModWorldMaterialBucketKey: [UInt32]] = [:]
         var materialVisibilitySpans:
             [GModWorldMaterialBucketKey: [GModWorldPendingVisibilitySpan]] = [:]
@@ -1283,10 +1293,21 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                 // Keep func_brush independently addressable if the console
                 // assigns it an angular mover later in this session.
                 movingModel: inline[faceIndex].flatMap { $0.kind != .vehicleClip ? $0.modelIndex : nil },
-                probePatch: fallbackMaterialName != nil && matchedWaterSurface == nil ? sourceMaterialName?.lowercased() : nil
+                probePatch: fallbackMaterialName != nil ? sourceMaterialName?.lowercased() : nil
             )
             if let matchedWaterSurface {
                 waterSurfaces[materialKey] = matchedWaterSurface
+            }
+            // An unpatched env_cubemap has no compiled face-to-probe binding.
+            // Select once per batch in BSP space, before any sky transform.
+            // Keep patched faces independent even when their base VMT is shared.
+            if fallbackMaterialName == nil && !resolverMaterialKey.isEmpty {
+                var center = batchCenters[materialKey] ?? (.zero,0)
+                for p in basePoints {
+                    center.sum = center.sum + SourceVector3(p.x,p.y,p.z)
+                    center.count += 1
+                }
+                batchCenters[materialKey] = center
             }
             resolverMaterialNames[materialKey] = resolverMaterialKey
             if materialIndices[materialKey] == nil {
@@ -1554,9 +1575,10 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                 maximum.x = max(maximum.x, bounds.maximum.x)
                 maximum.y = max(maximum.y, bounds.maximum.y)
                 maximum.z = max(maximum.z, bounds.maximum.z)
+                let localProbe = probes?.nearestPath(to:prop.origin)
                 for (draw, name) in zip(model.drawRanges, names) where draw.indexCount > 0 {
                     let key = GModWorldMaterialBucketKey(material: name, renderLayer: .sky3D,
-                        isDisplacement: false, isSkyStaticProp: true)
+                        isDisplacement: false, localProbePath: localProbe, isSkyStaticProp: true)
                     if materialIndices[key] == nil { materialOrder.append(key) }
                     sourceMaterialNames[key, default: []].insert(name)
                     let first = materialIndices[key]?.count ?? 0
@@ -1760,6 +1782,10 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
                     indexCount: grouped.count,
                     sourceMaterialNames: sourceMaterialNames[key, default: []].sorted {
                         $0.lowercased() < $1.lowercased()
+                    },
+                    localProbePath: key.localProbePath ?? batchCenters[key].flatMap { center -> String? in
+                        guard center.count > 0 else { return nil }
+                        return probes?.nearestPath(to:center.sum * (1 / Float(center.count)))
                     },
                     waterSurface: waterSurfaces[key],
                     renderLayer: key.renderLayer,

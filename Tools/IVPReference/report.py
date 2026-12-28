@@ -82,7 +82,7 @@ def condition_summary(folder, entries):
                              *[f"{maximum(k):.9g}" for k in "pvw"],
                              f"{max(r['rotation'][1] for r in rows):.9g}", contacts, sleeps])
 
-def render(folder, baseline=None, impacts=None, sounds=None):
+def render(folder, baseline=None, impacts=None, sounds=None, sliding=None):
     sets = []
     for label,groupIDs in [("同時多点接触",range(7)),("球関節とヒンジ",range(7,18))]:
         sets += group(folder,"coupled","coupled-swift",label,
@@ -122,6 +122,13 @@ def render(folder, baseline=None, impacts=None, sounds=None):
                   {i:["高速","低速","回転"][i//2]+" ・ 物体 "+str(1+i%2) for i in range(6)},24)
     sets += group(folder,"joint","joint-swift","関節",{i:f"条件 {i}" for i in range(3)},40)
     sets += group(folder,"reference","swift","単体",FREE,160)
+    if sliding:
+        for current, reference in [("world-swift.csv","reference.csv"), ("systems-swift.csv","systems.csv")]:
+            previous = samples(sliding/current)
+            native = samples(folder/reference)
+            for entry in sets:
+                if entry["file"] == current:
+                    add_baseline(entry,previous,native)
     condition_summary(folder,sets)
     payload = json.dumps(sets,ensure_ascii=False,allow_nan=False,separators=(",",":"))
     output = folder/"trajectories.html"
@@ -203,23 +210,27 @@ function refresh(){
  if(isLimit && prior==="pz")m.value=trace.id>=24&&trace.id<=27?"wx":"vx";
  el("meta").textContent=trace.file+"　条件 "+trace.id+"　"+series.length+" ステップ";
  const changed=series.flatMap((r,i)=>r.contacts && r.contacts[0]!==r.contacts[1]?[i+1]:[]);
- el("mismatch").hidden=!changed.length && trace.group!=="同時多点接触";
- if(!changed.length && trace.group==="同時多点接触")
+ el("mismatch").hidden=!series[0].contacts;
+ if(!changed.length && series[0].contacts)
   el("mismatch").textContent=series.length+" ステップすべてで接触点数が一致しました。位置差と姿勢差は個別に確認できます。";
  if(changed.length){
   const at=changed[0],counts=series[at-1].contacts;
   el("mismatch").textContent="接触点数が "+changed.length+" ステップで異なります。最初の差はステップ "+at+" で、C++ が "+counts[0]+" 点、Swift が "+counts[1]+" 点です。";
  }
- slider.max=series.length;slider.value=1+pos.indexOf(Math.max(...pos));
+ const previous=series.flatMap((r,i)=>r.contacts?.length===3 && r.contacts[0]!==r.contacts[2]?[i+1]:[]);
+ if(previous.length)
+   el("mismatch").textContent+=" 修正前は "+previous.length+" ステップで異なり、最初の差はステップ "+previous[0]+" でした。";
+ slider.max=series.length;slider.value=changed[0]||previous[0]||(1+pos.indexOf(Math.max(...pos)));
  if(!el("range").hidden && el("early").checked)slider.value=changed[0]||1;
  draw()
 }
 function category(){
  const list=traces.map((t,i)=>[i,t.name,t.group]).filter(t=>t[2]===g.value);fill(c,list);
  if(g.value==="連成・拘束")c.value=list[2][0];
+ if(g.value==="床・水中" && sliding)c.value=list.find(([i])=>traces[i].id===15)[0];
  if(g.value==="同時多点接触")c.value=list.find(([i])=>traces[i].id===43)[0];
  refresh();
- m.value=({"同時多点接触":"contacts","スライダー":"px","AdvBallsocket":"wz"})[g.value] || "pz";
+ m.value=({"同時多点接触":"contacts","床・水中":sliding?"contacts":"pz","スライダー":"px","AdvBallsocket":"wz"})[g.value] || "pz";
  draw()
 }
 function plotCenters(idx,limit,overlay){
@@ -295,6 +306,8 @@ el("summary").textContent=traces.reduce((n,t)=>n+t.rows.length,0).toLocaleString
 fill(g,groups.map(x=>[x,x]));g.onchange=category;c.onchange=refresh;el("compare").onchange=draw;m.onchange=draw;slider.oninput=draw;
 el("early").onchange=draw;
 chart.onpointerdown=e=>{slider.value=Math.round(1+(Number(slider.max)-1)*(e.offsetX-70)/(chart.clientWidth-85));draw()};
+const sliding=traces.some(t=>t.file==="world-swift.csv" && t.rows[0].contacts?.length===3);
+if(sliding)g.value="床・水中";
 window.addEventListener("resize",draw);category();
 </script></body></html>"""
 
@@ -304,5 +317,6 @@ if __name__ == "__main__":
     parser.add_argument("--baseline-edges",type=Path,help="Earlier Swift CSV for cases 12 through 19")
     parser.add_argument("--baseline-impacts",type=Path,help="Earlier Swift CSV for simultaneous contacts")
     parser.add_argument("--sounds",type=Path,help="Directory written by the IVP_SOUND_DIR sound test")
+    parser.add_argument("--baseline-sliding",type=Path,help="Previous Swift world and systems CSV directory")
     args = parser.parse_args()
-    render(args.folder,args.baseline_edges,args.baseline_impacts,args.sounds)
+    render(args.folder,args.baseline_edges,args.baseline_impacts,args.sounds,args.baseline_sliding)

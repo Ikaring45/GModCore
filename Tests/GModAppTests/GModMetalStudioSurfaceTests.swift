@@ -76,7 +76,7 @@ final class GModMetalStudioSurfaceTests: XCTestCase {
         XCTAssertEqual(loading.specular.x,1)
         let complete = GModMetalStudioRig.Parameters(range: range, resident: 6, eye: .zero,
                                                      modulation: .init(repeating: 1), alpha: 1)
-        XCTAssertEqual(MemoryLayout<GModMetalStudioRig.Parameters>.stride, 14*16)
+        XCTAssertEqual(MemoryLayout<GModMetalStudioRig.Parameters>.stride, 18*16)
         XCTAssertEqual(complete.surfaceFlags.x,0.5)
         XCTAssertEqual(complete.phong,.init(5,0,1,1))
         XCTAssertEqual(complete.specular.x,-1)
@@ -128,6 +128,166 @@ final class GModMetalStudioSurfaceTests: XCTestCase {
         let packed = GModMetalStudioRig.Parameters(range: range, resident: 0, eye: .zero,
                                                    modulation: .init(repeating: 1), alpha: 1)
         XCTAssertEqual(packed.fresnel.w,1)
+        XCTAssertEqual(packed.rim.w,0, "A masked-out normal is still authored for FASTPATH_NOBUMP")
         XCTAssertEqual(packed.eyeAndAlpha.w,0)
+    }
+
+    func testWantsSkinShaderAndEnvironmentMaskPrecedence() throws {
+        func shader(_ arguments: String) throws -> SourceStudioMaterialBindings {
+            let doc = try SourceVMTDocument.parse(source: """
+                VertexLitGeneric {
+                    "$basetexture" "models/base" "$envmap" "env_cubemap"
+                    "$envmapmask" "models/mask" "$phong" "1"
+                    "$phongexponenttexture" "models/exp" "$phongboost" "3"
+                    \(arguments)
+                }
+                """)
+            return .init(doc)
+        }
+        // The stock toolgun declares Phong but has neither a normal map,
+        // base alpha Phong mask nor light warp. Its RGB envmask must survive.
+        let generic = try shader("")
+        XCTAssertFalse(generic.effects().phong)
+        XCTAssertEqual(generic.environmentMask, "models/mask")
+        XCTAssertEqual(generic.environmentTint, .init(1,1,1))
+        XCTAssertEqual(generic.boost, 0)
+        XCTAssertNil(generic.exponent)
+        let skin = try shader(#""$bumpmap" "models/bump" "$normalmapalphaenvmapmask" "1""#)
+        XCTAssertTrue(skin.effects().phong)
+        XCTAssertEqual(skin.boost, 3)
+        XCTAssertTrue(skin.normalAlphaEnvironment)
+        XCTAssertNil(skin.environmentMask)
+        let warp = try shader(#""$lightwarptexture" "models/ramp""#)
+        XCTAssertTrue(warp.effects().phong)
+        XCTAssertEqual(warp.lightWarp, "models/ramp")
+        let conflict = SourceStudioMaterialBindings(try .parse(source: """
+            VertexLitGeneric { "$bumpmap" "models/bump" "$envmap" "env_cubemap"
+                "$basealphaenvmapmask" "1" "$alphatest" "1" }
+            """))
+        XCTAssertEqual(conflict.environmentTint, .zero)
+        XCTAssertNil(conflict.effects().alphaTest)
+    }
+
+    func testStudioTextureScrollAndDetailMatrixDriveShadowAndShading() throws {
+        let doc = try SourceVMTDocument.parse(source: """
+            VertexLitGeneric {
+                "$basetexture" "models/base" "$alphatest" "1" "$alphatestreference" "0.35"
+                "$detail" "models/detail" "$detailscale" "7" "$nofog" "1" "$flashlightnolambert" "1"
+                "$basetexturetransform" "center 0 0 scale 1 1 rotate 0 translate 4 5"
+                "$detailtexturetransform" "center 0 0 scale 3 2 rotate 90 translate 0.25 0.75"
+                "Proxies" { "TextureScroll" {
+                    "textureScrollVar" "$basetexturetransform" "textureScrollRate" "-0.25"
+                    "textureScrollAngle" "0" "textureScale" "2"
+                } }
+            }
+            """)
+        let fx = SourceStudioMaterialBindings(doc).effects()
+        let uv = GModMetalStudioRig.Coordinates(fx, time: 1)
+        XCTAssertEqual(uv.base0, .init(2,0,0.75,0.35))
+        XCTAssertEqual(uv.base1, .init(0,2,0,1))
+        XCTAssertEqual(uv.detail0.x, 0, accuracy: 0.0001)
+        XCTAssertEqual(uv.detail0.y, -2, accuracy: 0.0001)
+        XCTAssertEqual(uv.detail0.z * fx.detailScale, 1.75)
+        XCTAssertEqual(uv.detail0.w, 1)
+        XCTAssertEqual(uv.detail1.x, 3, accuracy: 0.0001)
+        XCTAssertEqual(uv.detail1.z * fx.detailScale, 5.25)
+        XCTAssertEqual(MemoryLayout<GModMetalStudioRig.Coordinates>.stride, 64)
+        let simple = SourceStudioMaterialBindings(try .parse(source: """
+            VertexLitGeneric {
+                "$basetexturetransform" "center 0 0 scale 3 2 rotate 0 translate 0.1 0.5"
+            }
+            """))
+        let same = GModMetalStudioRig.Coordinates(simple.effects(), time: 0)
+        XCTAssertEqual(same.detail0, .init(3,0,0.1,0))
+        XCTAssertEqual(same.detail1, .init(0,2,0.5,0))
+    }
+
+    func testMaterialModulationTintAndGenericLightWarp() throws {
+        let data: [String: Data] = [
+            "materials/models/unit.vmt": Data("""
+                VertexLitGeneric {
+                    "$basetexture" "models/base" "$color" "[0.5 1 2]" "$color2" "[0.5 0.6 0.75]"
+                    "$blendtintbybasealpha" "1" "$blendtintcoloroverbase" "0.7"
+                    "$lightwarptexture" "models/ramp" "$translucent" "1"
+                }
+                """.utf8),
+            "materials/models/base.vtf": texture(15),
+            "materials/models/ramp.vtf": texture(127)
+        ]
+        let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount: 8)
+        let range = try resource(reader,candidate:"models/unit",budget:&budget).drawRanges[0]
+        XCTAssertEqual(range.studioSurface?.maps.map(\.slot), [.diffuseRamp])
+        let p = GModMetalStudioRig.Parameters(range: range, resident: 128, eye: .zero,
+                                             modulation: .init(repeating: 1), alpha: 1)
+        XCTAssertEqual(p.tint.x, pow(Float(0.25),2.2), accuracy: 0.00001)
+        XCTAssertEqual(p.tint.y, pow(Float(0.6),2.2), accuracy: 0.00001)
+        XCTAssertEqual(p.tint.z, 1.5)
+        XCTAssertEqual(p.specular.w, 0.7)
+        XCTAssertEqual(p.eyeAndAlpha.w, 0)
+        XCTAssertEqual(p.warps, .init(1,0,0,0))
+    }
+
+    func testPackedVertexRetainsMirroredVVDTangentsAndRejectsNonfiniteInputs() throws {
+        let data: [String: Data] = [
+            "materials/models/demo.vmt": Data(#"VertexLitGeneric { "$basetexture" "models/base" }"#.utf8),
+            "materials/models/base.vtf": texture(15)
+        ]
+        let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount: 4)
+        let r = try resource(reader,candidate:"materials/models/demo.vmt",budget:&budget)
+        func convert(_ x: Float) throws -> GModMetalDynamicEntityResource {
+            let vertices = [Float(-1),1,0].map { sign in
+                GModMetalDynamicEntitySourceVertex(position: .init(1,2,3), normal: .init(0,0,1),
+                    textureCoordinate: .init(0.5,0.125), tangent: .init(x:x,y:0,z:0,w:sign))
+            }
+            let input = GModMetalDynamicEntityResourceInput(id: r.id, checksum: r.checksum, modelName: r.modelName,
+                lodIndex: 0, bodyValue: 0, skinFamilyIndex: 0, vertices: vertices, indices: [0,1,2], drawRanges: r.drawRanges)
+            let scene = try GModMetalDynamicEntityScene(
+                generation: .init(application: 1, lane: 1, sourceConnection: .init(rawValue: 1)),
+                revision: 1, resources: [input], instances: [])
+            return try XCTUnwrap(scene.resources.first)
+        }
+        let result = try convert(1)
+        XCTAssertEqual(result.geometryByteCount, 3 * 48 + 3 * 4)
+        XCTAssertEqual(result.vertices[0].metalLocalTangent, .init(0,0,-1,-1))
+        XCTAssertEqual(result.vertices[1].metalLocalTangent, .init(0,0,-1,1))
+        XCTAssertEqual(result.vertices[2].metalLocalTangent, .zero)
+        XCTAssertEqual(result.vertices[0].metalLocalPosition, .init(-2,3,-1))
+        XCTAssertEqual(result.vertices[0].metalLocalNormal, .init(0,1,0))
+        XCTAssertEqual(result.vertices[0].textureCoordinate, .init(0.5,0.125))
+        let packed = result.vertices.withUnsafeBytes { Array($0.bindMemory(to: Float.self).prefix(12)) }
+        XCTAssertEqual(packed, [-2,3,-1,-1, 0,1,0,-1, 0.5,0.125,0,0])
+        XCTAssertThrowsError(try convert(.nan))
+    }
+
+    func testSleeveColorAndSpecularClampReadOwnerInOrder() throws {
+        let data: [String: Data] = [
+            "materials/models/sleeve.vmt": Data("""
+                VertexLitGeneric {
+                    "$basetexture" "models/base" "$bumpmap" "models/normal" "$phong" "1"
+                    "$blendtintbybasealpha" "1" "$blendtintcoloroverbase" "0"
+                    Proxies {
+                        PlayerColor { resultVar "$color2" }
+                        Clamp { srcVar1 "$color2" min "0.5" max "0.2" resultVar "$phongtint" }
+                        Clamp { srcVar1 "$color2" min "0.01" max "1.5" resultVar "$color2" }
+                    }
+                }
+                """.utf8),
+            "materials/models/base.vtf": texture(15), "materials/models/normal.vtf": texture(127)
+        ]
+        let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount: 8)
+        let range = try resource(reader,candidate:"models/sleeve",budget:&budget).drawRanges[0]
+        let p = GModMetalStudioRig.Parameters(range: range, resident: 2, eye: .zero,
+            modulation: .init(repeating: 1), alpha: 1, playerColor: .init(0,0.45,2))
+        XCTAssertEqual(p.tint.x, pow(Float(0.01),2.2),accuracy: 0.00001)
+        XCTAssertEqual(p.tint.y, pow(Float(0.45),2.2),accuracy: 0.00001)
+        XCTAssertEqual(p.tint.z, 1.5)
+        XCTAssertEqual(p.specular, .init(0.2,0.45,0.5,0))
+        let other = GModMetalStudioRig.Parameters(range: range, resident: 2, eye: .zero,
+            modulation: .init(repeating: 1), alpha: 1)
+        XCTAssertEqual(other.specular, .init(1,1,1,0))
+        XCTAssertEqual(other.tint, .init(1,1,1,0))
     }
 }

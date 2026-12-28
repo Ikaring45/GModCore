@@ -123,69 +123,56 @@ extension GModStudioModelRepository {
         }
         let vehicleFile = path == "models/buggy.mdl" ? "jeep_test" : "jalopy"
         let script = try kind == .vehicle ? bytes("scripts/vehicles/" + vehicleFile + ".txt", 131_072) : nil
-        var textures: [String: SourceVTFDecodedImage] = [:]
+        var textures: [String: (image:SourceVTFDecodedImage,flags:SourceVTFTextureFlags)] = [:]
         var remaining = 96 * 1024 * 1024
-        func texture(_ key: String) throws -> SourceVTFDecodedImage {
+        func texture(_ key: String, frame: Int = 0) throws -> (image:SourceVTFDecodedImage,flags:SourceVTFTextureFlags) {
             let name = key.lowercased().replacingOccurrences(of: "\\", with: "/")
             guard (name.hasPrefix("models/") || name.hasPrefix("detail/") || name.hasPrefix("effects/") || name.hasPrefix("dev/")), !name.contains("..") else { throw SourceStudioRig.Failure.malformed(key) }
-            if let existing = textures[name] { return existing }
+            let requested = "\(frame):\(name)"
+            if let existing = textures[requested] { return existing }
             let file = try SourceVTFFile(data: bytes("materials/"+name+".vtf", 33_554_432))
+            let actualFrame = frame >= 0 && frame < file.frameCount ? frame : 0
+            let identity = "\(actualFrame):\(name)"
+            if let existing = textures[identity] { return existing }
             guard file.width <= 4096, file.height <= 4096, file.width * file.height <= remaining / 4 else {
                 throw SourceStudioRig.Failure.unsupported(name)
             }
-            let decoded = try file.decodeRGBA8()
+            let decoded = try file.decodeRGBA8(frame:actualFrame)
             remaining -= decoded.rgbaBytes.count
-            textures[name] = decoded
-            return decoded
+            textures[identity] = (decoded,file.flags)
+            return (decoded,file.flags)
+        }
+        let resolver = GMLuaSourceMaterialResolver(maximumEncodedMaterialByteCount: 131_072) { logicalPath in
+            guard case let .data(data) = reader.read(path: logicalPath, pathID: "GAME", maximumBytes: 131_072)
+            else { return nil }
+            return data
         }
         var materials: [SourceStudioRig.Material] = []
         for range in render.drawRanges {
-            var vmt: Data?
+            var material: SourceStudioMaterialBindings?
             for candidate in range.material.vmtCandidates {
-                if case let .data(data) = reader.read(path: candidate, pathID: "GAME", maximumBytes: 131_072) {
-                    vmt = data
+                if let doc = try resolver.studioMaterialDocument(named: candidate.lowercased()) {
+                    material = .init(doc)
                     break
                 }
             }
-            guard let vmt else { throw SourceStudioRig.Failure.missing(range.material.textureName) }
-            var parser = SourceKeyValuesParser(source: String(decoding: vmt, as: UTF8.self))
-            guard let root = try parser.parse().first, case let .object(entries) = root.value else {
-                throw SourceStudioRig.Failure.malformed(range.material.textureName)
+            guard let m = material else { throw SourceStudioRig.Failure.missing(range.material.textureName) }
+            guard let base = m.base else { throw SourceStudioRig.Failure.missing("$basetexture") }
+            let albedo = try texture(base,frame:m.textureFrame("$frame"))
+            func optionalMap(_ path: String?, _ variable: String? = nil) throws -> SourceVTFDecodedImage? {
+                guard let path else { return nil }
+                return try texture(path,frame:variable.map(m.textureFrame) ?? 0).image
             }
-            var flags = [String:String]()
-            for e in entries {
-                if case let .string(v) = e.value { flags[e.key.lowercased()] = v }
-            }
-            guard let base = flags["$basetexture"] else { throw SourceStudioRig.Failure.missing("$basetexture") }
-            let phong = flags["$phong"] == "1"
-            func value(_ key: String, _ fallback: Float) -> Float {
-                guard let token = flags[key], let x = Float(token), x.isFinite else { return fallback }
-                return x
-            }
-            func vector(_ key: String, _ fallback: SourceVector3) -> SourceVector3 {
-                let f = flags[key]?.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
-                    .split(whereSeparator: { $0.isWhitespace }).compactMap { Float($0) }.filter { $0.isFinite } ?? []
-                return f.count == 3 ? .init(f[0],f[1],f[2]) : fallback
-            }
-            let one = SourceVector3(1,1,1)
-            let env = flags["$envmap"]?.lowercased() == "env_cubemap"
-            let fresnel = vector("$phongfresnelranges",.init(0,0.5,1))
             materials.append(try .init(firstIndex: range.firstIndex, count: range.indexCount,
-                base: texture(base), bump: flags["$bumpmap"].map(texture),
-                exponent: flags["$phongexponenttexture"].map(texture),
-                boost: phong ? value("$phongboost",1) : 0, power: value("$phongexponent",0),
-                fresnel: fresnel, translucent: flags["$translucent"] == "1",
-                halfLambert: flags["$halflambert"] == "1",
-                tint: vector("$color2",one), environmentTint: env ? vector("$envmaptint",one) : .zero,
-                environmentMask: flags["$envmapmask"].map(texture),
-                environmentNormalAlpha: flags["$normalmapalphaenvmapmask"] == "1",
-                baseAlphaPhong: flags["$basemapalphaphongmask"] == "1", rimMask: flags["$rimmask"] == "1",
-                rimPower: max(1,value("$rimlightexponent",4)),
-                rimBoost: flags["$rimlight"] == "1" ? value("$rimlightboost",1) : 0,
-                effects: .init(shader: root.key, flags: flags,
-                    emissionMask: flags["$selfillummask"].map(texture), detail: flags["$detail"].map(texture),
-                    lightWarp: phong ? flags["$lightwarptexture"].map(texture) : nil,
-                    phongWarp: phong ? flags["$phongwarptexture"].map(texture) : nil)))
+                base: albedo.image, bump: optionalMap(m.bump,"$bumpframe"), exponent: optionalMap(m.exponent),
+                boost: m.boost, power: m.power, fresnel: m.fresnel, translucent: m.translucent,
+                halfLambert: m.halfLambert, tint: m.tint, environmentTint: m.environmentTint,
+                environmentMask: optionalMap(m.environmentMask,"$envmapmaskframe"),
+                environmentNormalAlpha: m.normalAlphaEnvironment,
+                baseAlphaPhong: m.baseAlphaPhong, rimMask: m.rimMask,
+                rimPower: m.rimPower, rimBoost: m.rimBoost,
+                effects: m.effects(emissionMask: optionalMap(m.emissionMask), detail: optionalMap(m.detail,"$detailframe"),
+                                   lightWarp: optionalMap(m.lightWarp), phongWarp: optionalMap(m.phongWarp), baseFlags:albedo.flags)))
         }
         return try SourceStudioRig(kind: kind, path: path, asset: asset, vertices: vertices,
             indices: render.indices, materials: materials, vehicleScript: script)

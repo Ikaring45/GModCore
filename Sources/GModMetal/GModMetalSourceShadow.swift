@@ -96,17 +96,53 @@ struct GModMetalSourceShadow {
 }
 
 extension GModMetalStudioRig {
+    /// The Skin and generic vertex shaders use the base matrix for every
+    /// dependent texture except detail. The same matrix drives alpha shadows.
+    struct Coordinates {
+        let base0, base1, detail0, detail1: SIMD4<Float>
+
+        init(_ effects: SourceStudioEffects?, time: Float) {
+            func rows(_ matrix: SourceVMTMatrix?, _ scroll: GMLuaSourceTextureScroll?,
+                      fallback: GModMetalWorldUVTransform) -> GModMetalWorldUVTransform {
+                if let scroll { return .init(scroll: scroll, time: time) }
+                guard let matrix else { return fallback }
+                return GModMetalSurfaceSourceMaterialResolver.makeUVTransform(matrix, scale: 1) ?? fallback
+            }
+            let base = rows(effects?.baseTransform, effects?.baseScroll, fallback: .identity)
+            let detail = rows(effects?.detailTransform, effects?.detailScroll, fallback: base)
+            // The detail scale multiplies translation as well as the basis.
+            // It remains in detailParams.x so it only runs once.
+            base0 = .init(base.row0, effects?.alphaTest ?? -1)
+            base1 = .init(base.row1, effects?.noFog == true ? 1 : 0)
+            detail0 = .init(detail.row0, effects?.flashlightNoLambert == true ? 1 : 0)
+            detail1 = .init(detail.row1, 0)
+        }
+    }
+
     /// Keep SIMD lane order identical to PADStudioParameters in MSL.
     struct Parameters {
         let eyeAndAlpha, phong, fresnel, tint, environment, rim: SIMD4<Float>
         let surfaceFlags, emission, glow, envControl, specular, detailParams, warps, detailTint: SIMD4<Float>
 
+        let coordinates: Coordinates
+
+        // CBaseShader::ComputeModulationColor multiplies the material's
+        // color and color2 before conversion to linear light.
+        private static func linearTint(_ e: SourceStudioEffects?, _ color2: SIMD3<Float>) -> SIMD3<Float> {
+            let c = e?.baseModulation ?? .init(1,1,1)
+            let product = SIMD3<Float>(c.x,c.y,c.z) * color2
+            func channel(_ v: Float) -> Float { v > 1 ? v : pow(max(v,0),2.2) }
+            return .init(channel(product.x), channel(product.y), channel(product.z))
+        }
+
         /// A missing optional texture leaves its branch disabled until that
         /// resource is resident. Base color is never sampled as a normal map.
         init(range: GModMetalDynamicEntityDrawRange, resident: UInt32,
-             eye: SIMD3<Float>, modulation: SIMD3<Float>, alpha: Float) {
+             eye: SIMD3<Float>, modulation: SIMD3<Float>, alpha: Float, time: Float = 0,
+             playerColor: SourceVector3? = nil) {
             let s = range.studioSurface
             let e = s?.effects
+            coordinates = .init(e, time: time)
             func has(_ slot: GModMetalStudioSurface.Slot) -> Bool {
                 resident & (1 << slot.rawValue) != 0
             }
@@ -117,11 +153,14 @@ extension GModMetalStudioRig {
             phong = .init(s?.boost ?? 0, s?.power ?? 0, has(.normal) ? 1 : 0, has(.exponent) ? 1 : 0)
             fresnel = .init((f.y-f.x)*2, f.y, (f.z-f.y)*2, s?.baseAlphaPhong == true ? 1 : 0)
             let c = s?.tint ?? .init(1,1,1)
-            let rgb = range.usesPlayerWeaponColor ? modulation : SIMD3<Float>(c.x,c.y,c.z) * modulation
-            tint = .init(rgb, s?.normalAlphaEnvironment == true && has(.normal) ? 1 : 0)
+            var rgb = range.usesPlayerWeaponColor ? modulation : SIMD3<Float>(c.x,c.y,c.z) * modulation
+            var spec = e?.specularTint ?? .init(1,1,1)
+            if let playerColor { s?.applyPlayerColor(playerColor, to: &rgb, specular: &spec) }
+            tint = .init(Self.linearTint(e, rgb), s?.normalAlphaEnvironment == true && has(.normal) ? 1 : 0)
             let env = s?.environmentTint ?? .zero
             environment = .init(env.x,env.y,env.z,has(.environmentMask) ? 1 : 0)
-            rim = .init(s?.rimBoost ?? 0,s?.rimPower ?? 4,s?.rimMask == true && has(.exponent) ? 1 : 0,0)
+            rim = .init(s?.rimBoost ?? 0,s?.rimPower ?? 4,s?.rimMask == true && has(.exponent) ? 1 : 0,
+                        e?.fastPhongNoBump == true ? 1 : 0)
             surfaceFlags = .init(e?.alphaTest ?? -1, (e?.opacity ?? 1) * alpha, range.usesUnlitShader ? 1 : 0,
                                  e?.tintReplacement == nil ? 0 : 1)
             let glowTint = e?.emissionTint ?? .zero
@@ -138,7 +177,6 @@ extension GModMetalStudioRig {
             glow = .init(1-bias,bias,max(0,v.z),v.y)
             envControl = .init(e?.contrast ?? 0,e?.saturation ?? 1,e?.baseAlphaEnvironment == true ? 1 : 0,
                                e?.invertPhongMask == true ? 1 : 0)
-            var spec = e?.specularTint ?? .init(1,1,1)
             if (spec.x < 0 && !has(.exponent)) || spec == .zero { spec = .init(1,1,1) }
             specular = .init(spec.x,spec.y,spec.z,e?.tintReplacement ?? 0)
             warps = .init(has(.diffuseRamp) ? 1 : 0,has(.specularRamp) ? 1 : 0,e?.envMapFresnel ?? 0,
@@ -147,15 +185,19 @@ extension GModMetalStudioRig {
                                  e?.detailFactor ?? 1,has(.detail) ? 1 : 0)
         }
 
-        init(_ m: SourceStudioRig.Material, eye: SIMD3<Float>) {
+        init(_ m: SourceStudioRig.Material, eye: SIMD3<Float>, time: Float = 0) {
             let e = m.effects, f = m.fresnel
-            eyeAndAlpha = SIMD4<Float>(eye, m.translucent ? 1 : 0)
+            coordinates = .init(e, time: time)
+            let alphaConsumed = e.emissionTint != nil || e.tintReplacement != nil ||
+                m.baseAlphaPhong || e.baseAlphaEnvironment
+            eyeAndAlpha = SIMD4<Float>(eye, m.translucent && !alphaConsumed ? 1 : 0)
             phong = .init(m.boost,m.power,m.bump == nil ? 0 : 1,m.exponent == nil ? 0 : 1)
             fresnel = .init((f.y-f.x)*2,f.y,(f.z-f.y)*2,m.baseAlphaPhong ? 1 : 0)
-            tint = .init(m.tint.x,m.tint.y,m.tint.z,m.environmentNormalAlpha ? 1 : 0)
+            let rgb = Self.linearTint(e, .init(m.tint.x,m.tint.y,m.tint.z))
+            tint = .init(rgb,m.environmentNormalAlpha && m.bump != nil ? 1 : 0)
             environment = .init(m.environmentTint.x,m.environmentTint.y,m.environmentTint.z,
                                 m.environmentMask == nil ? 0 : 1)
-            rim = .init(m.rimBoost,m.rimPower,m.rimMask ? 1 : 0,0)
+            rim = .init(m.rimBoost,m.rimPower,m.rimMask ? 1 : 0,e.fastPhongNoBump ? 1 : 0)
             surfaceFlags = .init(e.alphaTest ?? -1,e.opacity,e.unlit ? 1 : 0,e.tintReplacement == nil ? 0 : 1)
             let c = e.emissionTint ?? .zero
             let mode: Float = e.emissionTint == nil ? 0 : (e.emissionFresnel != nil ? 3 : (e.emissionMask != nil ? 2 : 1))
@@ -166,7 +208,8 @@ extension GModMetalStudioRig {
             let bias = v.y == 0 ? 0 : v.x / v.y
             glow = .init(1-bias,bias,max(0,v.z),v.y)
             envControl = .init(e.contrast,e.saturation,e.baseAlphaEnvironment ? 1 : 0,e.invertPhongMask ? 1 : 0)
-            specular = .init(e.specularTint.x,e.specularTint.y,e.specularTint.z,e.tintReplacement ?? 0)
+            let spec = e.specularTint.x < 0 && m.exponent == nil ? SourceVector3(1,1,1) : e.specularTint
+            specular = .init(spec.x,spec.y,spec.z,e.tintReplacement ?? 0)
             warps = .init(e.lightWarp == nil ? 0 : 1,e.phongWarp == nil ? 0 : 1,e.envMapFresnel,e.phong ? 1 : 0)
             detailParams = .init(e.detailScale,Float(e.detailMode),e.detailFactor,e.detail == nil ? 0 : 1)
         }

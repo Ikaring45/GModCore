@@ -148,6 +148,16 @@ extension SourceSwiftDynamics {
         return selected
     }
 
+    // A new hit can replace one core's single-pair slot while the older,
+    // separating pair is still in the friction band. Keep the surviving
+    // witness only while both cores still report the same live neighbour.
+    private static func retainedPair(_ a: Body, _ b: Body) -> PairLink? {
+        guard a.ivpNeighbours.contains(b.bodyID), b.ivpNeighbours.contains(a.bodyID) else { return nil }
+        if let pair = a.ivpPair, pair.first == a.bodyID, pair.second == b.bodyID { return pair }
+        if let pair = b.ivpPair, pair.first == a.bodyID, pair.second == b.bodyID { return pair }
+        return nil
+    }
+
     // Create the persistent friction graph before deciding which cores may
     // go to sleep. Moving jointed bones use the articulation's contact pass.
     func bridges(_ bodies: [ID:Body], ids: [ID], dt: Float, allowed: (ID,ID) -> Bool) throws -> [Bridge] {
@@ -176,7 +186,8 @@ extension SourceSwiftDynamics {
         for pair in pairs.candidatePairs {
             let i = free[pair.firstSourceOrder], j = free[pair.secondSourceOrder]
             guard let a = bodies[i], let b = bodies[j], allowed(i,j), allows(i,j) else { continue }
-            let known = a.ivpFriction[j] != nil && b.ivpNeighbours.contains(i)
+            let known = (a.ivpFriction[j] != nil && b.ivpNeighbours.contains(i)) ||
+                Self.retainedPair(a,b) != nil
             if !known && (a.linearVelocity-b.linearVelocity).length * dt > Self.frictionDistance { continue }
             let reach = known ? Self.releaseDistance : Self.frictionDistance + Self.tolerance*0.01
             let pa = ContactPose(a), pb = ContactPose(b)
@@ -630,6 +641,15 @@ extension SourceSwiftDynamics {
                     guard Self.containsProjection(projected, in: geometry[other]) else { continue }
                 }
                 contacts.append(row)
+            }
+            if start == contacts.count, let a = before[link.a], let b = before[link.b],
+               let pair = Self.retainedPair(a,b) {
+                for anchor in pair.anchors {
+                    let row = Support(i:i,j:j,pair:anchor,material:mat,elapsed:anchor.elapsed)
+                    guard let point = row.contact(cores,centers), point.distance >= -Self.tolerance,
+                          point.distance <= Self.releaseDistance else { continue }
+                    contacts.append(row)
+                }
             }
             if start == contacts.count && !link.points.isEmpty {
                 let a = try Trajectory(centers[i],cores[i],duration:0,inertia:inertia[i])

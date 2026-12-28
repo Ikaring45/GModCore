@@ -18,6 +18,7 @@ public struct GModMetalFirstPersonViewModelScene: Sendable, Equatable {
     /// Canonical Source Player weapon-colour vector. It is evaluated only for
     /// draw ranges carrying the exact supported material-proxy binding.
     public let weaponColor: SourceVector3
+    public let playerColor: SourceVector3
     public let resource: GModMetalDynamicEntityResource
     public let hands: GModMetalDynamicEntityResource?
     public let retainedGeometryByteCount: Int
@@ -33,6 +34,7 @@ public struct GModMetalFirstPersonViewModelScene: Sendable, Equatable {
         normalizedViewModelPath: String,
         sourceFieldOfViewDegrees: Float,
         weaponColor: SourceVector3,
+        playerColor: SourceVector3 = .init(1,1,1),
         resource sourceResource: GModMetalDynamicEntityResourceInput,
         hands: GModMetalDynamicEntityResourceInput? = nil,
         policy: GModMetalDynamicEntityScenePolicy = .initialIpadPropScene
@@ -53,6 +55,9 @@ public struct GModMetalFirstPersonViewModelScene: Sendable, Equatable {
         ) != nil else {
             throw GModMetalFirstPersonViewModelSceneError
                 .invalidSourceFieldOfView(sourceFieldOfViewDegrees)
+        }
+        guard playerColor.x.isFinite, playerColor.y.isFinite, playerColor.z.isFinite else {
+            throw GModMetalFirstPersonViewModelSceneError.invalidPlayerColor(playerColor)
         }
         guard weaponColor.x.isFinite,
               weaponColor.y.isFinite,
@@ -93,6 +98,7 @@ public struct GModMetalFirstPersonViewModelScene: Sendable, Equatable {
         self.normalizedViewModelPath = normalizedViewModelPath
         self.sourceFieldOfViewDegrees = sourceFieldOfViewDegrees
         self.weaponColor = weaponColor
+        self.playerColor = playerColor
         self.resource = resource
         self.hands = validated.resources.first { $0.id != sourceResource.id }
         retainedGeometryByteCount = validated.retainedGeometryByteCount
@@ -111,6 +117,7 @@ public enum GModMetalFirstPersonViewModelSceneError:
     case invalidWeaponClass(String)
     case invalidSourceFieldOfView(Float)
     case invalidWeaponColor(SourceVector3)
+    case invalidPlayerColor(SourceVector3)
     case viewModelResourceMismatch(expected: String, received: String)
     case validatedResourceUnavailable
 
@@ -122,6 +129,8 @@ public enum GModMetalFirstPersonViewModelSceneError:
             return "invalid first-person Weapon class '\(value)'"
         case let .invalidSourceFieldOfView(value):
             return "invalid first-person Source ViewModelFOV \(value)"
+        case let .invalidPlayerColor(value):
+            return "invalid first-person Source player color \(value)"
         case let .invalidWeaponColor(value):
             return "invalid first-person Source weapon color \(value)"
         case let .viewModelResourceMismatch(expected, received):

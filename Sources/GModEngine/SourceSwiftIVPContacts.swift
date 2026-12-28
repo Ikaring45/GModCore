@@ -56,13 +56,13 @@ extension SourceSwiftDynamics {
     }
 
     static func solvePressure(_ a: inout ImpactCore, _ b: inout ImpactCore,
-                              rows: inout [Row], previous: [Float], gravity: Float) {
+                              rows: inout [Row], previous: [Float], gravity: Float, singlePlane: Bool = false) {
         guard !rows.isEmpty else { return }
         let contacts = rows.indices.map { i in
             PressureRow(i:0,j:1,impact:rows[i].impact,gap:rows[i].separation,wasActive:previous[i] > 0)
         }
         var cores = [a,b]
-        let solution = contactPressures(&cores,contacts,gravity:gravity)
+        let solution = contactPressures(&cores,contacts,gravity:gravity,singlePlane:singlePlane)
         a = cores[0]
         b = cores[1]
         for i in rows.indices { rows[i].pressure = solution[i] }
@@ -71,7 +71,7 @@ extension SourceSwiftDynamics {
     // Maintain nonnegative contact pressure and retain the displacement of
     // a stuck friction point across PSIs. A separating point cannot pull.
     static func maintain(_ motion: inout ImpactCore, _ contacts: inout [Anchor],
-                         rows: inout [Row], incoming: ImpactCore, dt: Float, gravity: Float) {
+                         rows: inout [Row], incoming: ImpactCore, dt: Float, gravity: Float, singlePlane: Bool) {
         guard !rows.isEmpty else { return }
         var floor = ImpactCore()
         // IVP_Friction_System::fs_recalc_all_contact_points and the
@@ -151,7 +151,8 @@ extension SourceSwiftDynamics {
         }
         let order = contacts.indices.sorted { contacts[$0].loadedSteps > contacts[$1].loadedSteps }
         var sorted = order.map { rows[$0] }
-        solvePressure(&floor,&motion,rows:&sorted,previous:order.map { contacts[$0].lastPressure },gravity:gravity)
+        solvePressure(&floor,&motion,rows:&sorted,previous:order.map { contacts[$0].lastPressure },
+                      gravity:gravity,singlePlane:singlePlane)
         for (k,i) in order.enumerated() {
             rows[i].pressure = sorted[k].pressure
             contacts[i].loadedSteps = rows[i].pressure > 0 ? contacts[i].loadedSteps+1 : 0
@@ -295,6 +296,80 @@ extension SourceSwiftDynamics {
         return best
     }
 
+    // IVP_Hull_Manager tracks how much surface travel is still safe
+    // before a fresh distance query is required. Distances are in inches.
+    struct FloorHull: Equatable {
+        var remaining: Float
+        var support: Float
+        let deviation: Float
+    }
+
+    // A single convex ledge on a static plane has one closest-feature
+    // query, independent of the friction contacts already on that plane.
+    // Existing points continue to apply their load on every PSI.
+    private static func floorEvent(_ flight: Trajectory, _ vertices: [V], _ patch: Patch,
+                                   _ part: SourcePhysicsMeshPartSnapshot, _ pivot: V,
+                                   _ contacts: [Anchor], _ hull: inout FloorHull?) -> Hit? {
+        func sweep() -> Hit? {
+            nextEvent(flight,vertices:vertices,patches:[patch],active:contacts,afterImpact:false)
+        }
+        let height = patch.gap(flight.center)
+        let linear = flight.delta.length
+        let axis = flight.pose.inverse.rotate(patch.normal)
+        guard let arm = vertices.min(by: { $0.dot(axis) < $1.dot(axis) }) else { return nil }
+        let offset = arm.dot(axis)
+        let gap = height + offset
+        guard gap > 0, hull != nil || gap > tolerance + 2.1*linear else {
+            hull = nil
+            return sweep()
+        }
+
+        // IVP_Calc_Next_PSI_Solver::calc_psi_rotation_axis and upper_limit_asin.
+        // The vector part retains tiny rotations lost when acos(w) rounds to zero.
+        let q = flight.pose.inverse * flight.endPose
+        let square = q.x*q.x + q.y*q.y + q.z*q.z
+        let sine = square > 1e-10 ? square.squareRoot() : 0
+        let turn = 2 * sine * (1 + square * (1.0/6.0 + 0.40414 * square))
+        let deviation = hull?.deviation ?? Ledge(part,pivot:pivot).deviation
+        let travel = linear + turn * deviation
+        let step = travel * 1.00001
+        let angular = step - linear
+        if var old = hull {
+            // IVP_Mindist::mindist_hull_limit_exceeded_event. Project the
+            // centre displacement on the old plane and subtract the angular
+            // travel. Beyond six PSIs of clearance, renew without a new event.
+            old.remaining -= step
+            let estimate = height + old.support + old.remaining
+            if old.remaining >= 0 || estimate > 6 * travel {
+                if old.remaining < 0 { old.remaining = estimate - step }
+                old.support -= angular
+                hull = old
+                return nil
+            }
+            hull = nil
+        }
+        if gap > tolerance + 2.1 * travel {
+            hull = FloorHull(remaining:gap-tolerance-step,support:offset-angular,deviation:deviation)
+            return nil
+        }
+
+        // On a renewed exact search the closest point may already be
+        // inside the collision band. IVP_EH_SMALL_DELAY advances toward
+        // real_coll_dist before the push, retaining the rest of the PSI.
+        if gap <= tolerance && travel > 0 && !contacts.contains(where: { $0.arm == arm }) {
+            let extra = gap - tolerance * 0.1
+            let t: Float = extra > 0 ? 0.1*extra/travel + 1e-7 : 1e-5
+            if t < 1 {
+                let p = flight.point(arm,t)
+                if patch.contains(p) && patch.gap(p) < gap {
+                    let anchor = Anchor(arm:arm,normal:patch.normal,distance:patch.distance,surface:patch.material)
+                    return Hit(time:t,anchor:anchor)
+                }
+            }
+        }
+        return sweep()
+    }
+
     // Called with post-controller velocities and the unmodified start pose.
     // Return false for edge/edge candidates, so the host can run its SAT
     // sweep when no vertex intersects a finite face.
@@ -330,11 +405,14 @@ extension SourceSwiftDynamics {
                 rows.append(try Row(impact:impact(anchor),separation:gap))
             }
         }
+        let parts = body.creation.shape.parts
+        let singlePlane = saved != nil && parts.count == 1 && patches.count == 1 && !contacts.isEmpty
+        var hull = singlePlane ? saved?.floorHull : nil
         // When a slow body gains another support point, include that
         // feature in the pressure solve before moving the core. Repeated
         // separation impulses otherwise inject energy into resting stacks.
         let keeperSpeed = (2 * (2.3 - 1) * tolerance * inch * 9.81).squareRoot()
-        if !contacts.isEmpty && motion.velocity.length < keeperSpeed {
+        if hull == nil && !contacts.isEmpty && motion.velocity.length < keeperSpeed {
             for patch in patches {
                 for r in vertices where contacts.count < 16 {
                     let point = center + q.rotate(r)
@@ -350,7 +428,8 @@ extension SourceSwiftDynamics {
                 }
             }
         }
-        maintain(&motion,&contacts,rows:&rows,incoming:ImpactCore(start,orientation:q),dt:dt,gravity:gravity)
+        maintain(&motion,&contacts,rows:&rows,incoming:ImpactCore(start,orientation:q),dt:dt,
+                 gravity:gravity,singlePlane:singlePlane)
         var duration = dt
         var flight = try Trajectory(center,motion,duration:duration,inertia:inertia)
         // The simulation unit samples movement before queued collisions
@@ -360,7 +439,13 @@ extension SourceSwiftDynamics {
         var lastHit: Anchor?
         let radius = vertices.reduce(Float(0)) { max($0,$1.length) }
         while duration > dt * 1e-6 && count < 12 {
-            var event = nextEvent(flight,vertices:vertices,patches:patches,active:contacts,afterImpact:count>0)
+            var event: Hit?
+            if count == 0 && singlePlane && !contacts.isEmpty {
+                event = floorEvent(flight,vertices,patches[0],parts[0],local,contacts,&hull)
+            } else {
+                hull = nil
+                event = nextEvent(flight,vertices:vertices,patches:patches,active:contacts,afterImpact:count>0)
+            }
             if let last = lastHit, let patch = patches.first(where:last.matches),
                let part = body.creation.shape.parts.first(where:{ p in p.vertices.contains { $0-local == last.arm } }) {
                 let hull = Ledge(part,pivot:local)
@@ -450,7 +535,7 @@ extension SourceSwiftDynamics {
         let end = flight.center + flight.delta
         body.ivpPhase = .init(sampled:body.transform,
                               exactCenter:SIMD3(Double(end.x),Double(end.y),Double(end.z)),
-                              orientation:flight.endPose)
+                              orientation:flight.endPose,floorHull:hull)
         return true
     }
 }

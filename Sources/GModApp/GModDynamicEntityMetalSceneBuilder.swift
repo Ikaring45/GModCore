@@ -655,7 +655,8 @@ private extension GModDynamicEntityMetalSceneBuilder {
                 textureCoordinate: SIMD2<Float>(
                     $0.textureCoordinate.u,
                     $0.textureCoordinate.v
-                )
+                ),
+                tangent: $0.tangent
             )
         }
         let drawRanges = source.model.drawRanges.map { range in

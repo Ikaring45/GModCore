@@ -210,6 +210,17 @@ final class GModFirstPersonViewModelSceneTests: XCTestCase {
             colored.projection?.weaponColor,
             SourceVector3(0.3, 1.8, 2.1)
         )
+        let sleeves = playerSnapshot(
+            index: 1, activeWeapon: weapon,
+            playerColor: SourceVector3(0.2, 0.4, 0.7), weaponColor: SourceVector3(0.3, 1.8, 2.1)
+        )
+        XCTAssertTrue(try projector.update(
+            clientEntities: [sleeves, weapon], localPlayerEntryIndex: 1,
+            cursor: cursor(sequence: 3), definitionResolver: { _ in self.definition() }
+        ))
+        let changed = try XCTUnwrap(projector.snapshot(ifChangedFrom: colored.revision))
+        XCTAssertEqual(changed.projection?.playerColor, SourceVector3(0.2, 0.4, 0.7))
+        XCTAssertEqual(changed.projection?.weaponColor, colored.projection?.weaponColor)
     }
 
     private func definition() -> GMLuaScriptedWeaponRenderDefinition {
@@ -237,6 +248,7 @@ final class GModFirstPersonViewModelSceneTests: XCTestCase {
     private func playerSnapshot(
         index: Int,
         activeWeapon: SourceCanonicalEntitySnapshot?,
+        playerColor: SourceVector3 = SourceVector3(1, 1, 1),
         weaponColor: SourceVector3 = SourceVector3(1, 1, 1)
     ) -> SourceCanonicalEntitySnapshot {
         let inventory: SourceCanonicalWeaponInventory
@@ -264,6 +276,7 @@ final class GModFirstPersonViewModelSceneTests: XCTestCase {
             isNetworkable: true,
             revision: 1,
             playerColorState: SourceCanonicalPlayerColorState(
+                playerColor: playerColor,
                 weaponColor: weaponColor
             ),
             weaponInventory: inventory

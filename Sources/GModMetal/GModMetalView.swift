@@ -590,6 +590,9 @@ public struct GModMetalView:
             /// 0 solid, 1 normal, 2/3 DuDv, 4/5 DX80 normal + DuDv.
             /// Modes 3 and 5 use Source's signed V8U8 encoding.
             let cameraForwardAndDistortionEncoding: SIMD4<Float>
+            /// Start, end, fixed Fresnel (-1 for view dependent), pass (0/1/2).
+            var cubeParameters = SIMD4<Float>.zero
+            var cubeTint = SIMD4<Float>.zero
         }
 
         /// Secondary bindings used by LightmappedGeneric and
@@ -663,11 +666,7 @@ public struct GModMetalView:
 
         /// Resource-local Studio vertex. The entity pose is supplied separately
         /// so transform-only publications never rebuild or upload geometry.
-        private struct DynamicEntityGPUVertex {
-            let position: SIMD4<Float>
-            let normal: SIMD4<Float>
-            let uv: SIMD2<Float>
-        }
+        private typealias DynamicEntityGPUVertex = GModMetalDynamicEntityVertex
 
         private struct DynamicEntityTransformUniforms {
             let metalXAxis: SIMD4<Float>
@@ -4474,8 +4473,7 @@ public struct GModMetalView:
                         material,
                         surface: surface,
                         cameraZ: skyCameraZ
-                      ), material.reflectionAmount != nil ||
-                        material.refractionAmount != nil else { continue }
+                      ), material.hasSurfacePass else { continue }
                 let normalUV = material.normalUV(at: scene.sourceFixedTime)
                 let targetFlags: Float =
                     (material.reflectionAmount == nil ? 0 : 1) +
@@ -4514,6 +4512,7 @@ public struct GModMetalView:
                         material.shaderDistortionMode
                     )
                 )
+                bindWaterEnvironment(material,uniforms:&uniforms,encoder:encoder,device:device)
                 withUnsafeBytes(of: &uniforms) { bytes in
                     guard let address = bytes.baseAddress else { return }
                     encoder.setFragmentBytes(
@@ -5118,8 +5117,7 @@ public struct GModMetalView:
                     continue
                 }
 
-                guard material.reflectionAmount != nil ||
-                        material.refractionAmount != nil else {
+                guard material.hasSurfacePass else {
                     waterMissingMaterialRangeCount += 1
                     continue
                 }
@@ -5161,6 +5159,7 @@ public struct GModMetalView:
                         material.shaderDistortionMode
                     )
                 )
+                bindWaterEnvironment(material,uniforms:&uniforms,encoder:encoder,device:device)
                 withUnsafeBytes(of: &uniforms) { bytes in
                     guard let address = bytes.baseAddress else { return }
                     encoder.setFragmentBytes(
@@ -5317,8 +5316,8 @@ public struct GModMetalView:
             for range in scene.materialRanges where
                 range.renderLayer == .world && range.waterSurface != nil {
                 guard let surface = range.waterSurface,
-                      surface.surfaceZ.bitPattern == plan.sourceSurfaceZ.bitPattern,
-                      let material = range.waterMaterial else {
+                      let material = range.waterMaterial,
+                      plan.includes(surface:surface,material:material) else {
                     missing += 1
                     continue
                 }
@@ -5329,8 +5328,7 @@ public struct GModMetalView:
                 ) else { continue }
                 let reflectionAmount = material.reflectionAmount ?? 0
                 let refractionAmount = material.refractionAmount ?? 0
-                guard material.reflectionAmount != nil ||
-                        material.refractionAmount != nil else {
+                guard material.hasSurfacePass else {
                     missing += 1
                     continue
                 }
@@ -5372,6 +5370,7 @@ public struct GModMetalView:
                         material.shaderDistortionMode
                     )
                 )
+                bindWaterEnvironment(material,uniforms:&waterUniforms,encoder:encoder,device:device)
                 withUnsafeBytes(of: &waterUniforms) { bytes in
                     guard let address = bytes.baseAddress else { return }
                     encoder.setFragmentBytes(
@@ -5582,7 +5581,8 @@ public struct GModMetalView:
                     )
                     encoder.setFragmentBytes(&appearance, length: MemoryLayout<DynamicEntityAppearanceUniforms>.stride, index: 2)
                     guard bindStudioSurface(range, fallback: cached.texture, firstPerson: true,
-                                            eye: .zero, modulation: multiplier, alpha: 1, device: device,
+                                            eye: .zero, modulation: multiplier, alpha: 1,
+                                            playerColor: hands ? scene.playerColor : nil, device: device,
                                             encoder: encoder) else { continue }
                     let sampler = samplerStateForWorldTexture(
                         for: GModMetalWorldSamplerConfiguration(
@@ -5611,13 +5611,7 @@ public struct GModMetalView:
             resource: GModMetalDynamicEntityResource,
             device: MTLDevice
         ) -> CachedDynamicEntityGeometry? {
-            let vertices = resource.vertices.map { vertex in
-                DynamicEntityGPUVertex(
-                    position: SIMD4<Float>(vertex.metalLocalPosition, 1),
-                    normal: SIMD4<Float>(vertex.metalLocalNormal, 0),
-                    uv: vertex.textureCoordinate
-                )
-            }
+            let vertices = resource.vertices
             let vertexBytes = vertices.count.multipliedReportingOverflow(
                 by: MemoryLayout<DynamicEntityGPUVertex>.stride
             )
@@ -6006,8 +6000,8 @@ public struct GModMetalView:
                 encoder.setVertexBuffer(resource.vertices,offset:0,index:0)
                 guard GModMetalStudioRig.bindPalette(pose, encoder: encoder) else { return }
                 for (i,m) in pose.model.materials.enumerated() where !m.effects.noShadow && !m.translucent {
-                    var cutoff: Float = m.effects.alphaTest ?? -1
-                    encoder.setFragmentBytes(&cutoff,length:MemoryLayout<Float>.stride,index:0)
+                    var uv = GModMetalStudioRig.Coordinates(m.effects, time: activeWorldScene?.sourceFixedTime ?? 0)
+                    encoder.setFragmentBytes(&uv,length:MemoryLayout<GModMetalStudioRig.Coordinates>.stride,index:0)
                     encoder.setFragmentTexture(resource.textures[i].base,index:0)
                     encoder.drawIndexedPrimitives(type:.triangle,indexCount:m.count,indexType:.uint32,
                         indexBuffer:resource.indices,indexBufferOffset:m.firstIndex * MemoryLayout<UInt32>.stride)
@@ -6025,12 +6019,13 @@ public struct GModMetalView:
                 else { return }
                 for range in resource.drawRanges where range.blendMode(for: .opaque) == .opaque &&
                     range.studioSurface?.effects.noShadow != true {
-                    if var cutoff = range.studioSurface?.effects.alphaTest {
+                    if let effects = range.studioSurface?.effects, effects.alphaTest != nil {
                         guard let bitmap = range.materialResolution.bitmap,
                               let cached = cachedDynamicEntityTextures[Self.dynamicEntityTextureKey(bitmap: bitmap)],
                               cached.bitmap == bitmap else { continue }
                         encoder.setRenderPipelineState(pipelines.propCutout)
-                        encoder.setFragmentBytes(&cutoff, length: MemoryLayout<Float>.stride, index: 0)
+                        var uv = GModMetalStudioRig.Coordinates(effects, time: activeWorldScene?.sourceFixedTime ?? 0)
+                        encoder.setFragmentBytes(&uv, length: MemoryLayout<GModMetalStudioRig.Coordinates>.stride, index: 0)
                         encoder.setFragmentTexture(cached.texture, index: 0)
                     } else {
                         encoder.setRenderPipelineState(pipelines.prop)
@@ -6158,6 +6153,27 @@ public struct GModMetalView:
         }
         private var worldCubes: [ObjectIdentifier:StudioCubeTexture] = [:]
         private var emptyWorldCube: StudioCubeTexture?
+
+        private func worldCubeTexture(_ sample: SourceStudioCube?, device: MTLDevice) -> StudioCubeTexture? {
+            if emptyWorldCube == nil { emptyWorldCube = StudioCubeTexture(device:device,sample:nil) }
+            guard let sample else { return nil }
+            let key = ObjectIdentifier(sample)
+            if worldCubes[key] == nil { worldCubes[key] = StudioCubeTexture(device:device,sample:sample) }
+            return worldCubes[key]
+        }
+
+        private func bindWaterEnvironment(
+            _ material: GModMetalWorldWaterMaterial, uniforms: inout WorldWaterUniforms,
+            encoder: MTLRenderCommandEncoder, device: MTLDevice
+        ) {
+            let cube = worldCubeTexture(material.environmentProbe, device:device)
+            encoder.setFragmentTexture(cube?.texture ?? emptyWorldCube?.texture,index:7)
+            guard cube != nil, let environment = material.optics.environment else { return }
+            uniforms.cubeParameters = .init(environment.start,environment.end,
+                environment.fixedFresnel ?? -1,environment.standalone ? 1 : 2)
+            uniforms.cubeTint = .init(environment.tint,1)
+        }
+
         private var studioCubes: [StudioCubeTexture] = []
         private var eyeStudioCube: StudioCubeTexture?
         private var propStudioCubes: [ObjectIdentifier: StudioCubeTexture] = [:]
@@ -6168,7 +6184,7 @@ public struct GModMetalView:
             _ range: GModMetalDynamicEntityDrawRange,
             fallback: MTLTexture, firstPerson: Bool, objectProbe: SourceStudioCube? = nil,
             eye: SIMD3<Float>, modulation: SIMD3<Float>, alpha: Float,
-            device: MTLDevice, encoder: MTLRenderCommandEncoder
+            playerColor: SourceVector3? = nil, device: MTLDevice, encoder: MTLRenderCommandEncoder
         ) -> Bool {
             let surface = range.studioSurface
             let probe = activeDynamics.viewModelReflection
@@ -6204,7 +6220,8 @@ public struct GModMetalView:
                 encoder.setFragmentTexture(texture, index: slot.rawValue)
             }
             var params = StudioParameters(range: range, resident: resident, eye: eye,
-                                          modulation: modulation, alpha: alpha)
+                                          modulation: modulation, alpha: alpha,
+                                          time: activeWorldScene?.sourceFixedTime ?? 0, playerColor: playerColor)
             encoder.setFragmentBytes(&params, length: MemoryLayout<StudioParameters>.stride, index: 3)
             return true
         }
@@ -6537,7 +6554,7 @@ public struct GModMetalView:
                         encoder.setFragmentTexture(t.mask, index: 3)
                         var a = DynamicEntityAppearanceUniforms(displayRGBAndAlpha: SIMD4<Float>(repeating: 1),
                                                                ambient: pose.ambient, litColor: m.halfLambert)
-                        var params = StudioParameters(m, eye: eye)
+                        var params = StudioParameters(m, eye: eye, time: activeWorldScene?.sourceFixedTime ?? 0)
                         encoder.setFragmentBytes(&a, length: MemoryLayout<DynamicEntityAppearanceUniforms>.stride, index: 2)
                         encoder.setFragmentBytes(&params, length: MemoryLayout<StudioParameters>.stride, index: 3)
                         encoder.drawIndexedPrimitives(type: .triangle, indexCount: m.count, indexType: .uint32,
@@ -6827,13 +6844,7 @@ public struct GModMetalView:
                     return
                 }
 
-                let vertices = resource.vertices.map { vertex in
-                    DynamicEntityGPUVertex(
-                        position: SIMD4<Float>(vertex.metalLocalPosition, 1),
-                        normal: SIMD4<Float>(vertex.metalLocalNormal, 0),
-                        uv: vertex.textureCoordinate
-                    )
-                }
+                let vertices = resource.vertices
                 let vertexBuffer = vertices.withUnsafeBytes { bytes -> MTLBuffer? in
                     guard let address = bytes.baseAddress else { return nil }
                     return device.makeBuffer(
@@ -7245,13 +7256,7 @@ public struct GModMetalView:
             // ENVMAPMASK and BUMPMAP2 are mutually exclusive in the DX9 shader.
             let aux = bindNormal(layer?.bump2 ?? layer?.mask,6)
             let bump2: Float = layer?.bump2 != nil ? aux : 0
-            var cube: StudioCubeTexture?
-            if let sample = layer?.probe {
-                let key = ObjectIdentifier(sample)
-                if worldCubes[key] == nil { worldCubes[key] = StudioCubeTexture(device:device,sample:sample) }
-                cube = worldCubes[key]
-            }
-            if emptyWorldCube == nil { emptyWorldCube = StudioCubeTexture(device:device,sample:nil) }
+            let cube = worldCubeTexture(layer?.probe, device:device)
             encoder.setFragmentTexture(cube?.texture ?? emptyWorldCube?.texture,index:7)
             let uv = layer?.coordinates(at: activeWorldScene?.sourceFixedTime ?? 0)
             let detailTransform = uv?.detail ?? .identity
@@ -7280,7 +7285,7 @@ public struct GModMetalView:
             if let uv, let fx = layer?.lighting {
                 uniforms.modulation = fx.modulation
                 uniforms.alphaOptions = .init(fx.usesTextureAlpha ? 1 : 0, fx.additive ? 1 : 0,
-                                              fx.maskedBlending ? 1 : 0, 0)
+                                              fx.maskedBlending ? 1 : 0, Float(fx.layerShader.rawValue))
                 uniforms.outlineLimits = fx.outlineLimits
                 uniforms.outlineColor = fx.outlineColor
                 uniforms.edge = fx.edge
@@ -8042,9 +8047,9 @@ public struct GModMetalView:
 
         struct DynamicEntityVertex
         {
-            float4 position;
-            float4 normal;
-            float2 uv;
+            float4 positionSign;
+            float4 normalTangentZ;
+            float4 uvTangentXY;
         };
 
         struct DynamicEntityTransform
@@ -8087,6 +8092,7 @@ public struct GModMetalView:
             float4 fogStartEndAboveAndEnabled;
             float4 extraNormalScrollRates;
             float4 cameraForwardAndDistortionEncoding;
+            float4 cubeParameters, cubeTint;
         };
 
         struct WorldTerrainUniforms
@@ -8124,6 +8130,7 @@ public struct GModMetalView:
             float2 lightmapUV;
             float displacementAlpha;
             float3 seamlessWeights;
+            float4 studioTangent;
         };
 
         vertex WorldVertexOutput worldVertexMain(
@@ -8158,6 +8165,7 @@ public struct GModMetalView:
             output.uv = sourceVertex.uv;
             output.lightmapUV = sourceVertex.lightmapUV;
             output.displacementAlpha = sourceVertex.sourceParameters.x;
+            output.studioTangent = float4(0.0f);
             return output;
         }
 
@@ -8177,20 +8185,25 @@ public struct GModMetalView:
         {
             DynamicEntityVertex sourceVertex = vertices[vertexID];
             float3 worldPosition = model.metalTranslation.xyz
-                + model.metalXAxis.xyz * sourceVertex.position.x
-                + model.metalYAxis.xyz * sourceVertex.position.y
-                + model.metalZAxis.xyz * sourceVertex.position.z;
+                + model.metalXAxis.xyz * sourceVertex.positionSign.x
+                + model.metalYAxis.xyz * sourceVertex.positionSign.y
+                + model.metalZAxis.xyz * sourceVertex.positionSign.z;
             float3 worldNormal = normalize(
-                model.metalXAxis.xyz * sourceVertex.normal.x
-                + model.metalYAxis.xyz * sourceVertex.normal.y
-                + model.metalZAxis.xyz * sourceVertex.normal.z
+                model.metalXAxis.xyz * sourceVertex.normalTangentZ.x
+                + model.metalYAxis.xyz * sourceVertex.normalTangentZ.y
+                + model.metalZAxis.xyz * sourceVertex.normalTangentZ.z
             );
             WorldVertexOutput output;
             output.position = uniforms.viewProjection
                 * float4(worldPosition, 1.0);
             output.worldPosition = worldPosition;
             output.normal = worldNormal;
-            output.uv = sourceVertex.uv;
+            output.studioTangent = float4(
+                model.metalXAxis.xyz * sourceVertex.uvTangentXY.z
+                + model.metalYAxis.xyz * sourceVertex.uvTangentXY.w
+                + model.metalZAxis.xyz * sourceVertex.normalTangentZ.w,
+                sourceVertex.positionSign.w);
+            output.uv = sourceVertex.uvTangentXY.xy;
             output.lightmapUV = float2(0.0);
             output.seamlessWeights = float3(0.0f);
             output.displacementAlpha = 0.0;
@@ -8215,12 +8228,14 @@ public struct GModMetalView:
             // belongs in this pass.
             DynamicEntityVertex sourceVertex = vertices[vertexID];
             WorldVertexOutput output;
-            output.position = uniforms.viewProjection * sourceVertex.position;
+            output.position = uniforms.viewProjection * float4(sourceVertex.positionSign.xyz, 1.0f);
             // Preserve the camera-space projection but evaluate the view ray,
             // tangent frame and cube lookup in the same axes as the normals.
-            output.worldPosition = (cameraToWorld * float4(sourceVertex.position.xyz,0.0f)).xyz;
-            output.normal = normalize((cameraToWorld * float4(sourceVertex.normal.xyz, 0.0f)).xyz);
-            output.uv = sourceVertex.uv;
+            output.worldPosition = (cameraToWorld * float4(sourceVertex.positionSign.xyz,0.0f)).xyz;
+            output.normal = normalize((cameraToWorld * float4(sourceVertex.normalTangentZ.xyz, 0.0f)).xyz);
+            float4 tangent = float4(sourceVertex.uvTangentXY.zw, sourceVertex.normalTangentZ.w, 0.0f);
+            output.studioTangent = float4((cameraToWorld * tangent).xyz, sourceVertex.positionSign.w);
+            output.uv = sourceVertex.uvTangentXY.xy;
             output.lightmapUV = float2(0.0);
             output.seamlessWeights = float3(0.0f);
             output.displacementAlpha = 0.0;
@@ -8474,6 +8489,16 @@ public struct GModMetalView:
             return gmodSampleTerrainTexture(tex,state,gmodTerrainUV(input.uv,row0,row1),lod);
         }
 
+        inline float3 padLayerAlbedo(float3 base, float4 layer, int shader)
+        {
+            if (shader == 1) return base * layer.rgb;
+            if (shader == 3) {
+                float3 mask = saturate(saturate(2.0f * base) * layer.a + (1.0f - layer.a));
+                return layer.rgb * mask;
+            }
+            return mix(base,layer.rgb,layer.a);
+        }
+
         float4 gmodSampleTerrainBase(
             WorldVertexOutput input,
             constant WorldTerrainUniforms &terrain,
@@ -8501,6 +8526,14 @@ public struct GModMetalView:
             // the two bases' blended alpha, before any detail operation.
             float baseAlpha = baseColor.a;
             reflectionAlpha = baseAlpha;
+            int layerShader = int(terrain.alphaOptions.w);
+            if (layerShader == 1) {
+                float4 second = float4(1.0f);
+                if (terrain.controls.w > 0.5f)
+                    second = padMappedTexture(input,0.0f,terrain.second0,terrain.second1,
+                        baseTexture2,baseSampler2,usesDisplacementLOD);
+                return float4(padLayerAlbedo(baseColor.rgb,second,layerShader),1.0f);
+            }
             if (terrain.controls.w > 0.5)
             {
                 blendFactor = terrain.alphaOptions.z > 0.5f ? 0.5f : saturate(input.displacementAlpha);
@@ -8541,7 +8574,9 @@ public struct GModMetalView:
                     detailUV,
                     usesDisplacementLOD
                 );
-                #ifdef PAD_SOURCE_COMMON
+                        if (layerShader >= 2)
+                    return float4(padLayerAlbedo(baseColor.rgb,detailColor,layerShader),baseAlpha);
+        #ifdef PAD_SOURCE_COMMON
                 detailColor = PADLMTint(detailColor,float4(terrain.detailTint.rgb,1.0f));
                 #endif
                 baseColor = gmodApplyDetailBeforeLighting(
@@ -8862,7 +8897,7 @@ public struct GModMetalView:
                     float3 c1 = baked.sample(lightSampler,input.lightmapUV+stepUV,level(0.0f)).rgb;
                     float3 c2 = baked.sample(lightSampler,input.lightmapUV+2.0f*stepUV,level(0.0f)).rgb;
                     float3 c3 = baked.sample(lightSampler,input.lightmapUV+3.0f*stepUV,level(0.0f)).rgb;
-                    light = PADBumpedLight(localN,false,c1,c2,c3,float3(1.0f));
+                    light = PADBumpedLight(localN,false,c1,c2,c3,float3(1.0f),false);
                 }
                 diffuse = paint.rgb * light;
                 alpha = paint.a;
@@ -8964,7 +8999,8 @@ public struct GModMetalView:
                 gmodWorldEnvironmentLight(input.normal, uniforms) + projected;
             float3 litColor = sample.rgb * terrain.modulation.rgb * irradiance;
             if (terrain.emission.w > 0.5f)
-                litColor = mix(litColor,terrain.emission.rgb * sample.rgb,sample.a);
+                litColor = mix(litColor,terrain.emission.rgb * sample.rgb *
+                    (terrain.alphaOptions.w >= 2.0f ? terrain.modulation.rgb : float3(1.0f)),sample.a);
             litColor += padWorldProbe(input,terrain,uniforms.fogCameraEye.xyz,normalSample,reflectionAlpha,
                                       worldProbe,bumpMap2,normalSampler2);
             litColor = gmodApplyDetailAfterLighting(
@@ -9088,7 +9124,7 @@ public struct GModMetalView:
                     float2 detailUV = gmodTerrainUV(input.uv,terrain.detailRow0,terrain.detailRow1);
                     detail = 2.0f*terrain.detailTint.rgb*gmodSampleTerrainTexture(detailTexture,detailSampler,detailUV,lod).rgb;
                 }
-                bakedLight = PADBumpedLight(n,ssbump,c1,c2,c3,detail);
+                bakedLight = PADBumpedLight(n,ssbump,c1,c2,c3,detail,terrain.alphaOptions.w >= 2.0f);
             }
             if (terrain.mapping.w == 2.0f) {
                 float coordinate = PADWarpCoordinate(bakedLight);
@@ -9104,7 +9140,8 @@ public struct GModMetalView:
             float3 irradiance = terrain.flags.w > 0.5f ? float3(1.0f) : bakedLight + projected;
             float3 litColor = base.rgb * terrain.modulation.rgb * irradiance;
             if (terrain.emission.w > 0.5f)
-                litColor = mix(litColor,terrain.emission.rgb * base.rgb,base.a);
+                litColor = mix(litColor,terrain.emission.rgb * base.rgb *
+                    (terrain.alphaOptions.w >= 2.0f ? terrain.modulation.rgb : float3(1.0f)),base.a);
             litColor += padWorldProbe(input,terrain,uniforms.fogCameraEye.xyz,normalSample,reflectionAlpha,
                                       worldProbe,bumpMap2,normalSampler2);
             litColor = gmodApplyDetailAfterLighting(
@@ -9177,10 +9214,20 @@ public struct GModMetalView:
             float4 tangent;
             float2 uv;
         };
+        struct PADStudioCoordinates {
+            float4 base0, base1, detail0, detail1;
+        };
+
+        inline float2 padStudioUV(float2 uv, float4 row0, float4 row1) {
+            float3 p = float3(uv, 1.0f);
+            return float2(dot(row0.xyz, p), dot(row1.xyz, p));
+        }
+
         struct PADStudioParameters
         {
             float4 eyeAndAlpha, phong, fresnel, tint, environment, rim;
             float4 surfaceFlags, emission, glow, envControl, specular, detailParams, warps, detailTint;
+            PADStudioCoordinates coordinates;
         };
 
         inline float3 padStudioTransform(float4 x, float4 y, float4 z, float4 value)
@@ -9239,25 +9286,30 @@ public struct GModMetalView:
             input.lightmapUV = float2(0);
             input.displacementAlpha = 0;
             gmodApplyWorldClip(input,uniforms);
-            float4 base = albedo.sample(surface,studio.uv);
+            float2 baseUV = padStudioUV(studio.uv, params.coordinates.base0, params.coordinates.base1);
+            float4 base = albedo.sample(surface,baseUV);
             #ifdef PAD_SOURCE_COMMON
             float4 detailColor = float4(1);
             if (params.detailParams.w > 0.5f) {
-                detailColor = detailMap.sample(surface,studio.uv * params.detailParams.x);
+                float2 uv = padStudioUV(studio.uv, params.coordinates.detail0, params.coordinates.detail1);
+                detailColor = detailMap.sample(surface,uv * params.detailParams.x);
                 detailColor = PADVertexDetail(detailColor,params.detailTint.rgb);
                 base = TextureCombine(base,detailColor,int(params.detailParams.y),params.detailParams.z);
             }
             #endif
             if (base.a < params.surfaceFlags.x) discard_fragment();
             float3 n = normalize(studio.normal);
-            float mask = base.a;
-            if (params.phong.z > 0.5f && abs(studio.tangent.w) > 0.5f && (params.warps.w < 0.5f || params.fresnel.w < 0.5f)) {
-                float4 texel = bump.sample(surface,studio.uv);
-                float3 ts = 2.0f*texel.rgb-1.0f;
-                float3 t = normalize(studio.tangent.xyz - n*dot(studio.tangent.xyz,n));
-                float3 b = cross(n,t)*studio.tangent.w;
-                n = normalize(ts.x*t + ts.y*b + ts.z*n);
+            float mask = 1.0f;
+            if (params.phong.z > 0.5f && (params.warps.w < 0.5f || params.fresnel.w < 0.5f)) {
+                float4 texel = bump.sample(surface,baseUV);
                 mask = texel.a;
+                float3 ts = 2.0f*texel.rgb-1.0f;
+                float3 t = studio.tangent.xyz - n*dot(studio.tangent.xyz,n);
+                if (abs(studio.tangent.w) > 0.5f && dot(t,t) > 1.0e-20f && dot(ts,ts) > 1.0e-12f) {
+                    t = normalize(t);
+                    float3 b = cross(n,t)*sign(studio.tangent.w);
+                    n = normalize(ts.x*t + ts.y*b + ts.z*n);
+                }
             }
             float3 toEye = params.eyeAndAlpha.xyz - studio.worldPosition;
             float3 view = toEye * rsqrt(max(dot(toEye,toEye),1.0e-12f));
@@ -9271,7 +9323,8 @@ public struct GModMetalView:
             float3 perLight[4] = {};
             for (int i=0; i<4; ++i) {
                 if (params.surfaceFlags.z > 0.5f || projector.lights[i].options.x == 0.0f) break;
-                perLight[i] = padProjectedLight(studio.worldPosition,n,-1.0f,projector.lights[i],flashCookie[i],flashDepth[i]);
+                float lambert = params.coordinates.detail0.w > 0.5f ? 1.0f : -1.0f;
+                perLight[i] = padProjectedLight(studio.worldPosition,n,lambert,projector.lights[i],flashCookie[i],flashDepth[i]);
                 projected += perLight[i];
             }
             float3 lightTerm = padStudioLight(n,uniforms,appearance);
@@ -9286,43 +9339,51 @@ public struct GModMetalView:
                 lightTerm += uniforms.directLinearRGB.xyz * (warped - PADStudioCosine(n,direct,appearance.flags.y>0.5f));
             }
             #endif
-            float3 color = params.surfaceFlags.z > 0.5f ? diffuse : diffuse * (lightTerm + projected);
+            float3 color = params.surfaceFlags.z > 0.5f ? diffuse : diffuse * lightTerm;
             #ifdef PAD_SOURCE_COMMON
             if (params.emission.w > 3.5f) {
-                color = PADEnvMaskEmission(color,diffuse,params.emission.rgb,envMask.sample(surface,studio.uv));
+                color = PADEnvMaskEmission(color,diffuse,params.emission.rgb,envMask.sample(surface,baseUV));
             } else if (params.emission.w > 2.5f) {
                 color = PADSelfIllumFresnel(color,base,diffuse,normalize(studio.normal),view,
                                               params.glow,params.emission.rgb);
             } else if (params.emission.w > 0.5f) {
-                float3 m = params.emission.w > 1.5f ? selfIllumMap.sample(surface,studio.uv).rgb : base.aaa;
+                float3 m = params.emission.w > 1.5f ? selfIllumMap.sample(surface,baseUV).rgb : base.aaa;
                 color = PADSelfIllum(color,params.emission.rgb,diffuse,m);
             }
             if (params.detailParams.w > 0.5f)
                 color = TextureCombinePostLighting(color,detailColor,int(params.detailParams.y),params.detailParams.z);
             #endif
+            // A projected light is a separate additive pass. Self-illumination
+            // and post-lighting detail must not attenuate its contribution.
+            color += diffuse * projected;
             if (any(params.environment.rgb > 0.0f)) {
                 float3 r = reflect(-view,n);
                 constexpr sampler probeFilter(coord::normalized,address::clamp_to_edge,filter::linear,mip_filter::linear);
                 float3 reflection = envCube.sample(probeFilter,float3(-r.z,-r.x,r.y)).rgb;
-                float3 m = params.environment.w > 0.5f ? envMask.sample(surface,studio.uv).rgb :
-                    float3(params.tint.w > 0.5f ? mask : (params.envControl.z > 0.5f ? 1.0f-base.a : 1.0f));
+                float3 m = params.environment.w > 0.5f ? envMask.sample(surface,baseUV).rgb : float3(1.0f);
+                if (params.tint.w > 0.5f) m *= mask;
+                if (params.envControl.z > 0.5f) m *= 1.0f - base.a;
                 #ifdef PAD_SOURCE_COMMON
-                if (params.warps.w > 0.5f && params.environment.w < 0.5f) {
+                if (params.warps.w > 0.5f) {
                     m = float3(PADSkinEnvironment(base.a,specMask,params.tint.w,params.envControl.w,
                         params.emission.w == 3.0f,params.warps.z,fresnel));
                 }
                 #endif
                 float3 reflected = params.environment.rgb * reflection * m;
                 #ifdef PAD_SOURCE_COMMON
-                reflected = PADEnvMapAdjust(reflected,params.envControl.x,params.envControl.y);
+                if (params.warps.w < 0.5f)
+                    reflected = PADEnvMapAdjust(reflected,params.envControl.x,params.envControl.y);
                 #endif
                 color += reflected;
             }
             #ifdef PAD_SOURCE_COMMON
-            if (params.phong.x > 0.0f) {
-                float4 ex = params.phong.w > 0.5f ? gloss.sample(surface,studio.uv) : float4(1);
+            if (params.phong.x > 0.0f || params.rim.x > 0.0f) {
+                // Skin binds TEXTURE_WHITE when no exponent map is present.
+                // FASTPATH_NOBUMP alone takes max(constantExponent, 0).
+                float4 ex = params.phong.w > 0.5f ? gloss.sample(surface,baseUV) : float4(1);
                 float power = params.phong.y;
-                if (params.phong.w > 0.5f && power <= 0.0f) power = 1.0f + 149.0f * ex.r;
+                bool fastNoBump = params.rim.w > 0.5f;
+                if (!fastNoBump && power <= 0.0f) power = 1.0f + 149.0f * ex.r;
                 bool doWarp = params.warps.y > 0.5f;
                 float multiplier = specMask * params.phong.x * (doWarp ? 1.0f : fresnel);
                 float rim = PADStudioRimFresnel(n,view) * (params.rim.z > 0.5f ? ex.a : 1.0f);
@@ -9357,7 +9418,9 @@ public struct GModMetalView:
             }
             #endif
             float alpha = params.surfaceFlags.y * (params.eyeAndAlpha.w > 0.5f ? base.a : 1.0f);
-            return gmodWorldFogOutput(input,uniforms,color,alpha);
+            float4 result = gmodWorldFogOutput(input,uniforms,color,alpha);
+            if (params.coordinates.base1.w > 0.5f) result.rgb = color;
+            return result;
         }
 
         fragment float4 padStudioFragmentMain(
@@ -9384,9 +9447,9 @@ public struct GModMetalView:
                 selfIllumMap, detailMap, diffuseRamp, phongRamp);
         }
 
-        // Bind-pose and CPU-skinned meshes only carry positions, normals
-        // and UVs. Recover a tangent frame from the same triangle, including
-        // mirrored UV islands. Degenerate UVs leave the normal unperturbed.
+        // Keep the authored tangent through bind pose and CPU skinning.
+        // Only meshes with absent or degenerate tangents need the UV fallback.
+        // Evaluate derivatives before branching so neighbouring lanes agree.
         inline PADStudioOutput padSingleBoneSurface(WorldVertexOutput input)
         {
             PADStudioOutput studio;
@@ -9402,8 +9465,14 @@ public struct GModMetalView:
             float3 b = (dy * du.x - dx * dv.x) * sign(det);
             t -= dot(t,n) * n;
             float t2 = dot(t,t);
-            studio.tangent = t2 > 1.0e-20f
-                ? float4(t * rsqrt(t2), sign(dot(cross(n,t),b))) : float4(0.0f);
+            float3 authored = input.studioTangent.xyz;
+            authored -= dot(authored,n) * n;
+            if (abs(input.studioTangent.w) > 0.5f && dot(authored,authored) > 1.0e-20f) {
+                studio.tangent = float4(authored, sign(input.studioTangent.w));
+            } else {
+                studio.tangent = t2 > 1.0e-20f
+                    ? float4(t * rsqrt(t2), sign(dot(cross(n,t),b))) : float4(0.0f);
+            }
             return studio;
         }
 
@@ -9462,20 +9531,22 @@ public struct GModMetalView:
 
         fragment void padPropShadowCutout(
             WorldVertexOutput input [[stage_in]],
-            constant float &threshold [[buffer(0)]],
+            constant PADStudioCoordinates &coordinates [[buffer(0)]],
             texture2d<float> albedo [[texture(0)]])
         {
             constexpr sampler surface(coord::normalized,address::repeat,filter::linear,mip_filter::linear);
-            if (albedo.sample(surface,input.uv).a < threshold) discard_fragment();
+            float2 uv = padStudioUV(input.uv, coordinates.base0, coordinates.base1);
+            if (albedo.sample(surface,uv).a < coordinates.base0.w) discard_fragment();
         }
 
         fragment void padShadowCutout(
             PADStudioOutput input [[stage_in]],
-            constant float &threshold [[buffer(0)]],
+            constant PADStudioCoordinates &coordinates [[buffer(0)]],
             texture2d<float> albedo [[texture(0)]])
         {
             constexpr sampler surface(coord::normalized,address::repeat,filter::linear);
-            if (threshold >= 0.0f && albedo.sample(surface,input.uv).a < threshold) discard_fragment();
+            float2 uv = padStudioUV(input.uv, coordinates.base0, coordinates.base1);
+            if (coordinates.base0.w >= 0.0f && albedo.sample(surface,uv).a < coordinates.base0.w) discard_fragment();
         }
 
         struct PADShadowProjection {
@@ -9860,49 +9931,113 @@ public struct GModMetalView:
             return float4(linear,opacity);
         }
 
-        fragment float4 worldWaterSolidFragmentMain(
-            WorldVertexOutput input [[stage_in]],
-
-            constant WorldUniforms &uniforms
-                [[buffer(1)]],
-
-            constant WorldWaterUniforms &water
-                [[buffer(2)]]
+        float3 gmodWaterWorldNormal(
+            WorldVertexOutput input,
+            float3 tangentNormal
         )
         {
-            return gmodWorldFogOutput(
-                input,
-                uniforms,
-                gmodDecodeDisplaySRGB(water.fogColorAndAlpha.rgb) *
-                    water.fogColorAndAlpha.a,
-                water.fogColorAndAlpha.a
+            float3 surfaceNormal = normalize(input.normal);
+            float3 positionDX = dfdx(input.worldPosition);
+            float3 positionDY = dfdy(input.worldPosition);
+            float2 uvDX = dfdx(input.uv);
+            float2 uvDY = dfdy(input.uv);
+            float3 perpendicularDY = cross(positionDY, surfaceNormal);
+            float3 perpendicularDX = cross(surfaceNormal, positionDX);
+            float3 tangent = perpendicularDY * uvDX.x
+                + perpendicularDX * uvDY.x;
+            float3 bitangent = perpendicularDY * uvDX.y
+                + perpendicularDX * uvDY.y;
+            float maximumLengthSquared = max(
+                dot(tangent, tangent),
+                dot(bitangent, bitangent)
             );
+            if (maximumLengthSquared <= 1.0e-12)
+            {
+                return surfaceNormal;
+            }
+            float inverseLength = rsqrt(maximumLengthSquared);
+            return normalize(
+                tangent * (tangentNormal.x * inverseLength)
+                + bitangent * (tangentNormal.y * inverseLength)
+                + surfaceNormal * tangentNormal.z
+            );
+        }
+
+        inline float4 padWaterNormalTexel(WorldVertexOutput input, constant WorldWaterUniforms &water,
+            texture2d<float> normalTexture, sampler normalSampler, float2 animatedUV, uint mode)
+        {
+            float sourceTime = water.normalRow0.w;
+            float4 texel = normalTexture.sample(normalSampler, animatedUV);
+            float4 rates = water.extraNormalScrollRates;
+            if (mode == 1u && abs(rates.x) > 0.0)
+            {
+                // Water_vs20 uses rotated, then transposed, untransformed UVs.
+                float2 a = 0.1 * float2(input.uv.x + input.uv.y, input.uv.y - input.uv.x);
+                float2 b = 0.45 * input.uv.yx;
+                float4 extraA = normalTexture.sample(normalSampler, a + rates.xy * sourceTime);
+                float4 extraB = normalTexture.sample(normalSampler, b + rates.zw * sourceTime);
+                texel = (texel + extraA + extraB) * 0.33;
+            }
+
+            return texel;
+        }
+
+        inline float padCheapWaterWeight(float eyeDotNormal, float distanceToEye,
+            float4 parameters, float shoreDepth, bool blend)
+        {
+            float f = 1.0f - saturate(eyeDotNormal);
+            float fresnel = parameters.z < 0.0f ? f * f * f * f * f : parameters.z;
+            if (!blend) return fresnel;
+            float width = parameters.y - parameters.x;
+            float fade = abs(width) > 1.0e-6f ? saturate((distanceToEye - parameters.x) / width)
+                : (distanceToEye >= parameters.y ? 1.0f : 0.0f);
+            return saturate(fresnel + fade) * saturate((shoreDepth - 0.05f) * 20.0f);
+        }
+
+        inline float3 padCheapWater(WorldVertexOutput input, constant WorldWaterUniforms &water,
+            float3 tangentNormal, texturecube<float> envCube, float3 underlay, float shoreDepth, bool refracting)
+        {
+            if (water.cubeParameters.w < 0.5f) return underlay;
+            float3 eye = water.cameraEyeAndTargetFlags.xyz - input.worldPosition;
+            float dist = length(eye);
+            float3 view = eye / max(dist,1.0e-6f);
+            float3 n = gmodWaterWorldNormal(input,tangentNormal);
+            float3 r = reflect(-view,n);
+            constexpr sampler filterCube(coord::normalized,address::clamp_to_edge,filter::linear,mip_filter::linear);
+            float3 reflected = envCube.sample(filterCube,float3(-r.z,-r.x,r.y)).rgb * water.cubeTint.rgb;
+            bool blend = refracting && water.cubeParameters.w > 1.5f;
+            float weight = padCheapWaterWeight(dot(view,n),dist,water.cubeParameters,shoreDepth,blend);
+            return mix(underlay,reflected,weight);
+        }
+
+        fragment float4 worldWaterSolidFragmentMain(
+            WorldVertexOutput input [[stage_in]],
+            constant WorldUniforms &uniforms [[buffer(1)]],
+            constant WorldWaterUniforms &water [[buffer(2)]],
+            texturecube<float> envCube [[texture(7)]]
+        )
+        {
+            float3 fog = gmodDecodeDisplaySRGB(water.fogColorAndAlpha.rgb);
+            float3 color = padCheapWater(input,water,float3(0,0,1),envCube,fog,1.0f,false);
+            return gmodWorldFogOutput(input,uniforms,color,water.fogColorAndAlpha.a);
         }
 
         fragment float4 worldWaterNormalFragmentMain(
             WorldVertexOutput input [[stage_in]],
-
-            constant WorldUniforms &uniforms
-                [[buffer(1)]],
-
-            constant WorldWaterUniforms &water
-                [[buffer(2)]],
-
+            constant WorldUniforms &uniforms [[buffer(1)]],
+            constant WorldWaterUniforms &water [[buffer(2)]],
+            texturecube<float> envCube [[texture(7)]],
             texture2d<float> normalTexture [[texture(0)]],
-
             sampler normalSampler [[sampler(0)]]
         )
         {
-            // The retained normal is meaningful only once scene-color targets
-            // exist. The fallback keeps the authored fog visible and does not
-            // invent a separate water light vector.
-            return gmodWorldFogOutput(
-                input,
-                uniforms,
-                gmodDecodeDisplaySRGB(water.fogColorAndAlpha.rgb) *
-                    water.fogColorAndAlpha.a,
-                water.fogColorAndAlpha.a
-            );
+            float3 fog = gmodDecodeDisplaySRGB(water.fogColorAndAlpha.rgb);
+            float3 n = float3(0,0,1);
+            if (water.cubeParameters.w > 0.5f && water.cameraForwardAndDistortionEncoding.w == 1.0f) {
+                n = padWaterNormalTexel(input,water,normalTexture,normalSampler,input.uv,1u).rgb * 2.0f - 1.0f;
+            }
+            float3 color = padCheapWater(input,water,n,envCube,fog,1.0f,false);
+            return gmodWorldFogOutput(input,uniforms,color,water.fogColorAndAlpha.a);
         }
 
         // viewpostprocess: sixteen nonlinear luminance ranges, measured in
@@ -10057,46 +10192,16 @@ public struct GModMetalView:
             return gmodWorldOutput(scene.rgb, scene.a);
         }
 
-        float3 gmodWaterWorldNormal(
-            WorldVertexOutput input,
-            float3 tangentNormal
-        )
-        {
-            float3 surfaceNormal = normalize(input.normal);
-            float3 positionDX = dfdx(input.worldPosition);
-            float3 positionDY = dfdy(input.worldPosition);
-            float2 uvDX = dfdx(input.uv);
-            float2 uvDY = dfdy(input.uv);
-            float3 perpendicularDY = cross(positionDY, surfaceNormal);
-            float3 perpendicularDX = cross(surfaceNormal, positionDX);
-            float3 tangent = perpendicularDY * uvDX.x
-                + perpendicularDX * uvDY.x;
-            float3 bitangent = perpendicularDY * uvDX.y
-                + perpendicularDX * uvDY.y;
-            float maximumLengthSquared = max(
-                dot(tangent, tangent),
-                dot(bitangent, bitangent)
-            );
-            if (maximumLengthSquared <= 1.0e-12)
-            {
-                return surfaceNormal;
-            }
-            float inverseLength = rsqrt(maximumLengthSquared);
-            return normalize(
-                tangent * (tangentNormal.x * inverseLength)
-                + bitangent * (tangentNormal.y * inverseLength)
-                + surfaceNormal * tangentNormal.z
-            );
-        }
-
         float4 gmodWaterRenderTargetComposite(
             WorldVertexOutput input,
             constant WorldWaterUniforms &water,
             float3 tangentNormal,
+            float3 cubeNormal,
             float2 distortionOffset,
             float distortionAlpha,
             texture2d<float> refractionColor,
-            texture2d<float> reflectionColor
+            texture2d<float> reflectionColor,
+            texturecube<float> envCube
         )
         {
             constexpr sampler sceneSampler(
@@ -10124,6 +10229,8 @@ public struct GModMetalView:
                     baseUV
                 ).a;
             }
+            // WaterCheap uses the shore depth before the expensive pass distorts its UVs.
+            float shoreDepth = waterFogDepthValue;
             float2 amounts = water.sourceAmountsAndViewport.xy;
             // `water_ps2x_helper.h` scales both dependent UV amounts by the
             // unwarped depth target for Water materials without `$basetexture`.
@@ -10215,6 +10322,7 @@ public struct GModMetalView:
             {
                 composed = refracted;
             }
+            composed = padCheapWater(input,water,cubeNormal,envCube,composed,shoreDepth,hasRefraction);
             return float4(composed,1.0f);
         }
 
@@ -10222,17 +10330,19 @@ public struct GModMetalView:
             WorldVertexOutput input [[stage_in]],
             constant WorldWaterUniforms &water [[buffer(2)]],
             texture2d<float> refractionColor [[texture(2)]],
-            texture2d<float> reflectionColor [[texture(3)]]
+            texture2d<float> reflectionColor [[texture(3)]],
+            texturecube<float> envCube [[texture(7)]]
         )
         {
             return gmodWaterRenderTargetComposite(
                 input,
                 water,
                 float3(0.0, 0.0, 1.0),
+                float3(0.0, 0.0, 1.0),
                 float2(0.0),
                 1.0,
                 refractionColor,
-                reflectionColor
+                reflectionColor, envCube
             );
         }
 
@@ -10244,24 +10354,13 @@ public struct GModMetalView:
             sampler uvSampler [[sampler(1)]],
             sampler normalSampler [[sampler(0)]],
             texture2d<float> refractionColor [[texture(2)]],
-            texture2d<float> reflectionColor [[texture(3)]]
+            texture2d<float> reflectionColor [[texture(3)]],
+            texturecube<float> envCube [[texture(7)]]
         )
         {
-            float sourceTime = water.normalRow0.w;
             float2 animatedUV = gmodTerrainUV(input.uv,water.normalRow0,water.normalRow1);
             uint mode = uint(max(water.cameraForwardAndDistortionEncoding.w, 0.0) + 0.5);
-            float4 texel = normalTexture.sample(normalSampler, animatedUV);
-            float4 rates = water.extraNormalScrollRates;
-            if (mode == 1u && abs(rates.x) > 0.0)
-            {
-                // Water_vs20 uses rotated, then transposed, untransformed UVs.
-                float2 a = 0.1 * float2(input.uv.x + input.uv.y, input.uv.y - input.uv.x);
-                float2 b = 0.45 * input.uv.yx;
-                float4 extraA = normalTexture.sample(normalSampler, a + rates.xy * sourceTime);
-                float4 extraB = normalTexture.sample(normalSampler, b + rates.zw * sourceTime);
-                texel = (texel + extraA + extraB) * 0.33;
-            }
-
+            float4 texel = padWaterNormalTexel(input,water,normalTexture,normalSampler,animatedUV,mode);
             bool onlyDuDv = mode == 2u || mode == 3u;
             float3 normal = onlyDuDv ? float3(0, 0, 1) : texel.rgb * 2.0 - 1.0;
             float2 offset = normal.xy;
@@ -10275,8 +10374,15 @@ public struct GModMetalView:
                     : rg * 2.0 - 1.0;
                 alpha = 1.0;
             }
+            // WaterCheap_vs20 deliberately bypasses BUMPTRANSFORM for the
+            // first sample. It still uses the two scrolling extra samples.
+            float3 cubeNormal = normal;
+            if (water.cubeParameters.w > 0.5f && mode == 1u) {
+                cubeNormal = padWaterNormalTexel(input,water,normalTexture,normalSampler,input.uv,mode).rgb
+                    * 2.0f - 1.0f;
+            }
             return gmodWaterRenderTargetComposite(
-                input, water, normal, offset, alpha, refractionColor, reflectionColor
+                input, water, normal, cubeNormal, offset, alpha, refractionColor, reflectionColor, envCube
             );
         }
 

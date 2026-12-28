@@ -473,6 +473,7 @@ private extension GModFirstPersonViewModelMetalSceneBuilder {
                 sourceFieldOfViewDegrees:
                     projection.viewModelFieldOfViewDegrees,
                 weaponColor: projection.weaponColor,
+                playerColor: projection.playerColor,
                 resource: resourceInput,
                 hands: handGeometry,
                 policy: policy.metalScene
@@ -548,6 +549,7 @@ private extension GModFirstPersonViewModelMetalSceneBuilder {
             scene.sourceFieldOfViewDegrees ==
                 projection.viewModelFieldOfViewDegrees &&
             scene.weaponColor == projection.weaponColor &&
+            scene.playerColor == projection.playerColor &&
             scene.resource.id == resourceID
     }
 
@@ -566,7 +568,8 @@ private extension GModFirstPersonViewModelMetalSceneBuilder {
                 textureCoordinate: SIMD2<Float>(
                     $0.textureCoordinate.u,
                     $0.textureCoordinate.v
-                )
+                ),
+                tangent: $0.tangent
             )
         }
         let ranges = source.model.drawRanges.map { range in
