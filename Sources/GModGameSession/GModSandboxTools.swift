@@ -392,14 +392,16 @@ final class GModSandboxTools {
         case .socket:
             let pivot = second.transform.inverseTransformPointToLocal(pa)
             call = "Ballsocket(\(pair),\(vec(pivot)),0,0,1)"
-        case .slider: call = "Slider(\(pair),\(local),1,'cable/rope')"
+        // Construction projects these guides from the committed body poses
+        // in snapshot(). Width zero requests only the underlying constraints.
+        case .slider: call = "Slider(\(pair),\(local),0,'cable/rope')"
         case .advanced:
             call = "AdvBallsocket(\(pair),\(local),0,0,-45,-45,-45,45,45,45,0,0,0,0,1)"
         case .pulley:
             let z = max(pa.z,pb.z)+64
             let left = V(pa.x,pa.y,z), right = V(pb.x,pb.y,z)
             guides = (left,right)
-            call = "Pulley(\(pair),\(local),\(vec(left)),\(vec(right)),0,true,2,'cable/rope')"
+            call = "Pulley(\(pair),\(local),\(vec(left)),\(vec(right)),0,true,0,'cable/rope')"
         default: return
         }
         // Route through the same public Lua helpers as an addon. The call is

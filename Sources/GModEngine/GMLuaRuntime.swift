@@ -134,6 +134,7 @@ public final class GMLuaRuntime {
     private var clientLuaFileStorage: [String] = []
     private var compatibilityGapStorage: [String] = []
     private var bootstrapInstallationError: Error?
+    let playerMoveRoots = SourceMoveHookRoots()
 
     public var includedFiles: [String] { includedFileStorage }
     public var clientLuaFiles: [String] { clientLuaFileStorage }

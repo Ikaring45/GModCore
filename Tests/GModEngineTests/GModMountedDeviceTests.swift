@@ -112,6 +112,18 @@ final class GModMountedDeviceTests: XCTestCase {
         let final = try step()
         XCTAssertEqual(final.count,8)
         XCTAssertEqual(final.filter { $0.isRigid }.count,3)
+        try check("assert(#ents.FindByClass('keyframe_rope') == 8)")
+        try session.executeClientConsoleCommandLine("gmod_undo")
+        try step()
+        let undone = try step()
+        XCTAssertEqual(undone.count,5)
+        XCTAssertTrue(undone.allSatisfy { !$0.isRigid })
+        try check("assert(#ents.FindByClass('keyframe_rope') == 5)")
+        try check("cables.a:Remove()")
+        try step()
+        try step()
+        XCTAssertTrue(try step().isEmpty)
+        try check("assert(#ents.FindByClass('keyframe_rope') == 0)")
     }
 
     func testMountedSpringControllerDirectionsPhaseAndRemoval() throws {

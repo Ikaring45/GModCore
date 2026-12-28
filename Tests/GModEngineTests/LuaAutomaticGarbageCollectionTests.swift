@@ -2,6 +2,27 @@ import XCTest
 import GModLua
 
 final class LuaAutomaticGarbageCollectionTests: XCTestCase {
+    func testHookVarargsRemainLiveDuringCollectionAndExpireOnReturn() throws {
+        let state = LuaState(output: { _ in })
+        try state.execute("""
+            local weak = setmetatable({}, {__mode="v"})
+            local function payload()
+                local t = {token = 173}
+                weak[1] = t
+                return t
+            end
+            local function dispatch(event, ...)
+                collectgarbage("collect")
+                local object, middle, last = ...
+                assert(event == "SetupMove" and object.token == 173 and object == weak[1])
+                assert(middle == nil and last.code == 321)
+            end
+            dispatch("SetupMove", payload(), nil, {code=321})
+            collectgarbage("collect")
+            assert(weak[1] == nil)
+            """)
+    }
+
     func testTraceTableComputedKeysAndEarlierArgumentsSurviveNestedCollection() throws {
         let state = LuaState(output: { _ in })
         try state.execute("""

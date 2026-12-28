@@ -131,4 +131,35 @@ final class SourceMoveHookTests: XCTestCase {
             assert(LocalPlayer():GetVelocity().x == 12)
             """, sourceName: "=(replicated override)")
     }
+
+    func testCommandSurvivesCollectionBetweenMovementHooks() throws {
+        let session = try makeSession()
+        defer { _ = try? session.close() }
+        let runtime = session.serverRuntime
+        let player = try XCTUnwrap(runtime.entityRegistry?.canonicalIdentity(at: 7))
+        try runtime.execute("""
+            hook.Add("SetupMove", "test.commandgc", function(p, move, cmd)
+                collectgarbage("collect")
+                assert(move:GetButtons() == cmd:GetButtons())
+            end)
+            hook.Add("FinishMove", "test.commandgc", function(p, move)
+                assert(move:GetMaxSpeed() == 200)
+                finishedMove = move
+            end)
+            """, sourceName: "=(command roots)")
+        var failures: [String] = []
+        _ = try runtime.runPlayerMovement(player: player, from: session.playerWalkState,
+            command: SourceUserCommand(commandNumber: 100, tickCount: 100),
+            oldButtons: [], maximumSpeed: 200, failure: { failures.append($0) }
+        ) { state, command, _ in
+            // No Lua frame owns the movement data during native simulation.
+            try runtime.execute("collectgarbage('collect')", sourceName: "=(simulation GC)")
+            return SourceWorldWalkTick(commandNumber: command.commandNumber, state: state,
+                bumpCount: 0, collisionCount: 0, didSnapToGround: false)
+        }
+        XCTAssertEqual(failures, [])
+        try runtime.execute("""
+            assert(finishedMove ~= nil and not pcall(function() finishedMove:GetButtons() end))
+            """, sourceName: "=(command expired)")
+    }
 }

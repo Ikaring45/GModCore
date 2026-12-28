@@ -18,6 +18,28 @@ private final class SourceLuaMove {
     }
 }
 
+/// The host owns these arguments across separate Lua calls. Swift ARC keeps
+/// userdata alive but cannot prevent Lua's collector from clearing its
+/// metatable. Keep one provider per server runtime, never one per tick.
+final class SourceMoveHookRoots: @unchecked Sendable {
+    // Commands are serialized on the server lane. Preserve outer frames if a
+    // native callback starts a nested simulation before FinishMove.
+    private var stack: [LuaValue] = []
+    private var installed = false
+
+    func push(player: LuaValue, move: LuaValue, command: LuaValue, state: LuaState) {
+        stack.append(contentsOf: [player, move, command])
+        if !installed {
+            installed = true
+            state.registerGarbageCollectionRootProvider { [weak self] in self?.stack ?? [] }
+        }
+    }
+
+    func pop() {
+        stack.removeLast(3)
+    }
+}
+
 extension GMLuaRuntime {
     public func installPlayerMoveMethods() throws {
         guard let types = typeSystem, let meta = types.metatable(named: "CMoveData"),
@@ -140,7 +162,9 @@ extension GMLuaRuntime {
         let mv = try types.makeObject(metaName: "CMoveData", payload: data)
         let cmd = try types.makeObject(metaName: "CUserCmd",
                                        payload: SourceCanonicalUserCommandValue(player: player, command: command))
+        playerMoveRoots.push(player: ply, move: mv, command: cmd, state: state)
         defer {
+            playerMoveRoots.pop()
             GMLuaTypeSystem.typedObject(from: mv)?.isValid = false
             GMLuaTypeSystem.typedObject(from: cmd)?.isValid = false
         }

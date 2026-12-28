@@ -1635,7 +1635,11 @@ public final class GModPlayableSession {
                 ? try GMLuaSandboxDevices(runtime: server, host: sourceAdapter, graph: toolConstraintGraph,
                                            resolveImage: { loadedStudioModelRepository?.projectorCookie($0) })
                 : nil
-            loadedToolDevices?.ropeStore = loadedServerRopeConstraintBridge.store
+            // The bundled map provides physical rope projection without the
+            // external Studio/material assets used by keyframe_rope.
+            if loadedStudioModelRepository != nil {
+                loadedToolDevices?.ropeStore = loadedServerRopeConstraintBridge.store
+            }
             Self.logStartupReport(serverStartup, logger: logger)
             // Stock Sandbox owns the public reload hook and calls this Player
             // method. Replace its bundled body exactly once after gamemode

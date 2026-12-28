@@ -118,6 +118,9 @@ public final class GMLuaSandboxDevices {
         let visualOnly = args.isEmpty
         let record: SourceCanonicalConstraintRecord?
         if visualOnly {
+            // No independent keyframe entities without a mounted material
+            // source. The physics bridge still projects its own length lines.
+            guard ropeStore != nil else { return [.boolean(false)] }
             record = nil
         } else {
             guard args.count == 3,

@@ -1486,7 +1486,10 @@ public final class LuaState {
                 name: callName,
                 nameWhat: callNameWhat,
                 isTailCall: false,
-                temporaries: [],
+                // Varargs are not named locals. Keep them in this activation's
+                // root set, including while a coroutine is suspended, without
+                // extending their lifetime through a captured environment.
+                temporaries: extra,
                 // A newly-entered Lua frame has not executed its definition
                 // line yet. Keeping this distinct prevents a hook installed
                 // by the call event from suppressing the first body line.

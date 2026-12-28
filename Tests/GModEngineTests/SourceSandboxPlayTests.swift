@@ -93,6 +93,8 @@ final class SourceSandboxPlayTests: XCTestCase {
             XCTAssertTrue(undone.propPhysics.fixedConstraints.isEmpty)
             XCTAssertTrue(undone.propPhysics.lengthConstraints.isEmpty)
             XCTAssertTrue(undone.propPhysics.jointConstraints.isEmpty)
+            try s.serverRuntime.execute("assert(#ents.FindByClass('keyframe_rope') == 0)",
+                                        sourceName: "=(no orphaned construction guides after undo)")
         }
         try step(s,"pad_tool rope",yaw:a)
         try step(s,"pad_action",yaw:a)
