@@ -27,29 +27,27 @@ Garry's Mod の Lua とゲーム素材を、iPad の Swift / Metal 上で動か�
 
 </details>
 
-## 0.1.87　Q / C の切り替え、オプション、ロードと Sandbox
+## 0.1.88　iPad 用アプリ、Q メニュー、描画と物理
 
-青地に白い「i」のアイコンは、[ソース同梱版](https://github.com/Ikaring45/GModCore/releases/download/0.1.87/GarrysPAD-0.1.87-Sources.swiftpm.zip) と [GitHub 依存版](https://github.com/Ikaring45/GModCore/releases/download/0.1.87/GarrysPAD-0.1.87-Playgrounds.swiftpm.zip) に設定済みです。既存の App はパッケージの更新で新しい画面を利用できます。ホーム画面のアイコンは、その App 自身の設定に従います。
+**[iPad 用アプリをダウンロードする](https://github.com/Ikaring45/GModCore/releases/download/0.1.88/GarrysPAD-0.1.88-Playgrounds.swiftpm.zip)**　iPadOS 26 以降の Swift Playgrounds 向けです。初回は GitHub への接続が必要です。
 
-起動直後は歯車から、Home とポーズ中は「オプション」からゲーム、キーボード、マウス、オーディオ、ビデオなどの設定を開けます。変更は保存されます。Q / C を連続して押したときは最後の操作を反映します。
+1. 「ファイル」でアプリの ZIP だけを新しいフォルダに展開します。同名の書類を上書きしないでください。
+2. `Garry's PAD.swiftpm` を Swift Playgrounds で開きます。GModCore 0.1.88 の取得後、▶ を押します。
+3. コンテンツ選択で、手持ちの `GarrysPAD_Content_Playable.zip` を**展開せずに**選びます。
 
-gm_construct と gm_flatgrass の空には各マップの色と雲を反映します。gm_construct の遠景では ZIP の Studio モデルを読み込みます。地上から水面を見たときも、視点が水中にない限り遠景を表示します。
+Git の取得でエラーが出る場合は [Swift ソース同梱版](https://github.com/Ikaring45/GModCore/releases/download/0.1.88/GarrysPAD-0.1.88-Sources.swiftpm.zip) を使えます。こちらを展開した書類名は `Garry's PAD Local.swiftpm` です。どちらにも同じ 0.1.88 の修正が入ります。ゲームのコンテンツ ZIP は別途必要です。
 
-ホーム右上の「コンテンツ」から ZIP の切り替えや全件検証ができます。アドオンの選択と有効化は「アドオン」で行います。
+既存の App は GModCore の依存先を **0.1.88** に更新し、製品 `GModApp` を選びます。[ContentView.swift](Apps/GarrysPADPlayground/ContentView.swift) が `GModMainView()` を表示していればコードの変更は不要です。既存 App のアイコンはそのままです。
 
-これまで使っていた **`GarrysPAD_Content_Playable.zip` をそのまま使えます**。物理 JSON の追加は不要です。
+## プレイを始める
 
-1. Swift Playgrounds の既存の App では、`https://github.com/Ikaring45/GModCore.git` を **0.1.87** に更新し、製品 `GModApp` を使います。[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.1.87/Apps/GarrysPADPlayground/ContentView.swift) が `GModMainView()` を表示していれば、コードの変更は不要です。
-2. ▶ を押して、初回は「ファイル」で **`GarrysPAD_Content_Playable.zip` を展開せずに選びます**。保存済みのアクセス権が有効なら自動で開きます。
-3. Home から新規ゲームを開き、`gm_construct` または `gm_flatgrass` を選んで開始します。ロード画面を経て、ゲーム内で Q と C を使えます。
-
-新しい App を開く場合は [Swift ソース同梱版](https://github.com/Ikaring45/GModCore/releases/download/0.1.87/GarrysPAD-0.1.87-Sources.swiftpm.zip) か [小容量の GitHub 依存版](https://github.com/Ikaring45/GModCore/releases/download/0.1.87/GarrysPAD-0.1.87-Playgrounds.swiftpm.zip) をダウンロードします。**アプリの .swiftpm.zip だけを展開**し、出てきた .swiftpm を開いて手順 2 に進みます。ソース同梱版なら Git の取得は不要です。
+Home から新規ゲームを開き、`gm_construct` または `gm_flatgrass` を選んで開始します。起動直後は歯車から、Home とポーズ中は「オプション」から設定を開けます。ホーム右上の「コンテンツ」で ZIP の切り替えと全件検証、「アドオン」でアドオンの選択と有効化ができます。
 
 ### Sandbox
 
 Q の **Weapons** から武器を装備できます。**NPCs** や **Vehicles** を選ぶと、その種類のアイコンから生成できます。既定リストのない ZIP では Props 内に **Ragdolls** も表示されます。車体に近づいて USE で乗り降りします。Toolgun の装置は左上のテンキーから操作できます。Q の Saves にローカルのセーブとロードを追加しました。
 
-[0.1.87 の操作と対応範囲](RELEASE_NOTES_0.1.87.md) ・ [複製と保存](Docs/SandboxSaves.md)
+[0.1.88 の変更と導入](RELEASE_NOTES_0.1.88.md) ・ [複製と保存](Docs/SandboxSaves.md)
 
 ### Prop と Physgun
 
@@ -103,7 +101,7 @@ CLIENT / MENU の `steamworks.ShouldMountAddon` と `steamworks.FileInfo` は選
 
 モデルの取り付け位置には静止姿勢を使います。アニメーション中のボーン追従、すべてのマテリアル表現、すべての GLua API、ネイティブ拡張やマルチプレイの完全互換は未達です。アドオンの取得成功だけでは Lua の動作は保証できません。
 
-[0.1.87 の変更](RELEASE_NOTES_0.1.87.md) ・ [0.1.85 の変更](RELEASE_NOTES_0.1.85.md) ・ [0.1.84 の変更](RELEASE_NOTES_0.1.84.md) ・ [0.1.83 の変更](RELEASE_NOTES_0.1.83.md) ・ [0.1.82 の Lua とプレイ操作](RELEASE_NOTES_0.1.82.md) ・ [Source との比較](Docs/SourceParity.md)
+[0.1.88 の変更](RELEASE_NOTES_0.1.88.md) ・ [0.1.87 の変更](RELEASE_NOTES_0.1.87.md) ・ [0.1.85 の変更](RELEASE_NOTES_0.1.85.md) ・ [0.1.84 の変更](RELEASE_NOTES_0.1.84.md) ・ [0.1.83 の変更](RELEASE_NOTES_0.1.83.md) ・ [0.1.82 の Lua とプレイ操作](RELEASE_NOTES_0.1.82.md) ・ [Source との比較](Docs/SourceParity.md)
 
 ### カメラの操作
 
