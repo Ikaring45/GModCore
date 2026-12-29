@@ -1,4 +1,4 @@
-name: Link and exercise the one-target Quick app
+name: Check Quick launch on the iPadOS 26 simulator
 on:
   workflow_dispatch:
     inputs:
@@ -6,7 +6,7 @@ on:
         description: Successful Quick static Swift library run
         required: true
   push:
-    branches: ["codex/ipad-validation-0.2.5"]
+    branches: ["codex/ipad-validation-0.2.5-sim"]
     paths:
       - "Tools/LowMemoryPlaygrounds/quick.py"
       - ".github/workflows/validate-quick.yml"
@@ -19,11 +19,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - sdk: iphoneos
-            host: macos-15-intel
-            triple: arm64-apple-ios16.0
           - sdk: iphonesimulator
-            host: macos-15
+            host: macos-26
             triple: arm64-apple-ios16.0-simulator
     runs-on: ${{ matrix.host }}
     timeout-minutes: 55
