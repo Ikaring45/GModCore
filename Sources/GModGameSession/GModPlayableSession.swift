@@ -1730,6 +1730,7 @@ public final class GModPlayableSession {
                     mapName: configuration.map.rawValue, playerIndex: configuration.playerEntityIndex,
                     welds: loadedServerWeldConstraintBridge, ropes: loadedServerRopeConstraintBridge,
                     pairs: loadedServerNoCollideConstraintBridge, physics: loadedPhysicsEnvironment,
+                    weaponGameplay: loadedWeaponGameplayController,
                     studioResolver: { kind, path in
                         guard let loadedStudioModelRepository else { throw SourceStudioRig.Failure.missing(path) }
                         return try loadedStudioModelRepository.dynamicsModel(kind, modelPath: path)

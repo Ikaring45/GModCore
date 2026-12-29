@@ -907,6 +907,16 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
         try createCanonicalInstance(kind:kind, className:nil, at:entryIndex, state:state, playerUserID:playerUserID)
     }
 
+    // Stage a missing item without changing ownership until the whole save
+    // has been validated and the new scene has been constructed.
+    func createSavedWeapon(_ name: String, for player: SourceCanonicalEntityIdentity) throws -> SourceCanonicalEntityIdentity {
+        var state = SourceCanonicalEntityState.defaults(for: .weapon)
+        state.creator = player
+        state.isNotSolid = true
+        return try createCanonicalInstance(kind: .weapon, className: name, at: nil, state: state,
+                                           playerUserID: nil).identity
+    }
+
     func createSandboxInstance(_ name: String) throws -> SourceCanonicalEntitySnapshot {
         var state = SourceCanonicalEntityState.defaults(for: .propPhysics)
         if SandboxActorClass.isWalkingBody(name) {

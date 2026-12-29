@@ -1,15 +1,21 @@
-# Sandbox のローカル保存
+# Local Sandbox saves
 
-Q メニューの Saves タブで「Save game」を押すと、プレイ中のマップ名と時刻が一覧に加わります。同じマップの行で「Load」を押すと、現在の物理プロップを保存時の配置に戻します。ページごとに最大 8 件を表示します。
+Use **Q → Saves → Save game** or `gm_save`. Choose **Load** on a save for the current map, or run `gm_load saves/<name>.gms`. The menu displays up to eight saves per page. The host stores files under `saves` in the configured `sandboxSaveDirectory`. Without that directory they live only in the session.
 
-コンソールからは `gm_save` と `gm_load saves/<ファイル名>.gms` が使えます。アプリ側で `GModPlayableSessionConfiguration.sandboxSaveDirectory` を指定すると、そのフォルダの `saves` にデータと表示名が保存されます。未指定時の保存先はセッション内のメモリです。
+## What comes back
 
-## 保存される状態
+- Player position, view, movement mode, health, armor and reserve ammunition.
+- In the gameplay preview after 0.2.6, the ordered weapon list, selected weapon and both magazines. A missing weapon needs a weapon definition in the mounted content. An empty inventory restores as empty. Older saves that lack the loadout field keep the current inventory.
+- Physics props, appearance, frozen and gravity settings, supported constraints and world anchors.
+- Supported actors, including NPC health and squad settings, vehicle wheel and chassis state, and ragdoll body poses when their Studio data is available.
 
-- プレイヤーの位置、向き、移動モード
-- 物理ボディがある `prop_physics` のモデル、位置、向き、スキン、ボディグループ、色、マテリアル、固定と重力の設定
-- 複製に対応する拘束の両端と各種設定。ワールドに固定したロープの座標も含みます。
+The game reuses owned weapons and can reclaim a matching weapon the player dropped. It creates missing weapons before replacing the scene and checks each saved class against the current game. Loading clears ongoing native shots, reloads, charges and zoom. It does not replay an in-progress attack.
 
-Duplicator の右クリックで連結したプロップをコピーし、左クリックで配置できます。貼り付けでは新しいエンティティ番号に拘束をつなぎ直します。保存ファイルは、マップ名と LZMA 圧縮した JSON を収めたローカル形式です。モデルやテクスチャは保存ファイルに含まれないため、復元時にも同じコンテンツをマウントしてください。
+Local saves contain a map name and compressed JSON. They reference installed assets, so keep the same content pack mounted. Custom Lua variables, scripted device wiring, temporary NPC relationship overrides and arbitrary PC or Workshop saves are outside this format. The Duplicator still copies connected physics props separately from the player and the world.
 
-NPC、車両、ラグドール、デバイス、武器の所持状態、アドオン独自の Lua 変数は保存対象外です。PC 版や Workshop の任意のセーブファイルの読み込みには対応していません。
+## Check a save
+
+1. Equip two weapons and partly empty a magazine. Save with the second weapon selected.
+2. Drop the first weapon, remove the second and equip another one.
+3. Load the save on the same map. Check the order, selected weapon, both clips and reserve ammo after the next tick.
+4. Load again. The inventory and ammunition should stay the same.

@@ -9,11 +9,13 @@ extension SourceCanonicalDuplicatorGLuaBridge {
                                 ropes: SourceCanonicalRopeConstraintGLuaBridge,
                                 pairs: SourceCanonicalNoCollideConstraintGLuaBridge,
                                 physics: SourceDeterministicPhysicsEnvironment? = nil,
+                                weaponGameplay: SourceCanonicalWeaponGameplayController? = nil,
                                 studioResolver: (@Sendable (SourceStudioRig.Kind, String) throws -> SourceStudioRig)? = nil) throws {
         stores = .init(welds: welds, ropes: ropes, pairs: pairs)
         let session = SourceSandboxSaveGame(server: server, client: client, host: host, files: files,
                                             bridge: self, mapName: mapName, playerIndex: playerIndex)
         session.physics = physics
+        session.weaponGameplay = weaponGameplay
         session.studioResolver = studioResolver
         try session.install()
     }
@@ -26,6 +28,7 @@ private final class SourceSandboxSaveGame: @unchecked Sendable {
     weak var client: GMLuaRuntime?
     weak var host: GMLuaSourceRuntimeAdapter?
     weak var bridge: SourceCanonicalDuplicatorGLuaBridge?
+    weak var weaponGameplay: SourceCanonicalWeaponGameplayController?
     weak var physics: SourceDeterministicPhysicsEnvironment?
     var studioResolver: (@Sendable (SourceStudioRig.Kind, String) throws -> SourceStudioRig)?
     let files: GMLuaMountedFileSystem
@@ -134,15 +137,22 @@ private final class SourceSandboxSaveGame: @unchecked Sendable {
         let remove = try c.get(entity,"Remove")
         guard remove.isTruthy else { throw LuaError.runtime("missing Entity:Remove") }
         var created: [SourceCanonicalEntityIdentity] = []
+        var stagedWeapons: [WeaponID] = []
         var committed = false
         defer {
             if !committed {
+                for id in stagedWeapons.reversed() {
+                    _ = try? host.markCanonicalEntityForRemoval(id)
+                }
                 for id in created.reversed() {
                     discardRig(id)
                     guard c.registry.canonicalSnapshot(at: id.entryIndex)?.identity == id else { continue }
                     _ = try? c.state.call(remove, arguments: [c.registry.entity(at: id.entryIndex)])
                 }
             }
+        }
+        let loadout = try stats?.loadout.map {
+            try prepareLoadout($0, player: player, codec: c, host: host, staged: &stagedWeapons)
         }
         for actor in actors ?? [] {
             try spawnActor(actor, codec: c, entity: entity, host: host,
@@ -156,7 +166,21 @@ private final class SourceSandboxSaveGame: @unchecked Sendable {
             _ = try c.state.call(remove, arguments: [c.registry.entity(at: id.entryIndex)])
         }
         for actor in oldActors { discardRig(actor.identity) }
+        if let loadout {
+            for (id, item) in loadout.weapons {
+                _ = try host.updateCanonicalEntity(id) { weapon in
+                    weapon.isNotSolid = true
+                    weapon.motion.linearVelocity = .zero
+                    weapon.weaponRuntime.clip1 = item.primary
+                    weapon.weaponRuntime.clip2 = item.secondary
+                    weapon.weaponRuntime.nextPrimaryFire = 0
+                    weapon.weaponRuntime.nextSecondaryFire = 0
+                    weapon.weaponRuntime.pendingSecondaryOwner = nil
+                }
+            }
+        }
         _ = try host.updateCanonicalEntity(player.identity) { state in
+            if let loadout { state.weaponInventory = loadout.inventory }
             state.transform = .init(origin: pos, angles: ang)
             state.moveType = move
             state.motion.linearVelocity = .zero
@@ -172,12 +196,17 @@ private final class SourceSandboxSaveGame: @unchecked Sendable {
                 state.playerAmmoState = stats.reserve
             }
         }
+        if let loadout {
+            weaponGameplay?.restoreLoadout(loadout.inventory)
+            for id in loadout.removed { _ = try host.markCanonicalEntityForRemoval(id) }
+        }
         host.sandboxLoadRevision &+= 1
     }
 
     private struct PlayerStats {
         let health, maximumHealth, armor, maximumArmor: Int32
         let reserve: SourceCanonicalPlayerAmmoState
+        let loadout: SavedLoadout?
     }
 
     private func savePlayerStats(_ player: SourceCanonicalEntitySnapshot, codec c: SourceDuplicatorCodec,
@@ -193,6 +222,7 @@ private final class SourceSandboxSaveGame: @unchecked Sendable {
             try c.state.setRawTableValue(.number(Double(entry.count)), for: .number(Double(entry.typeID)), in: reserve)
         }
         try c.set(stats,"ReserveAmmo",.table(reserve))
+        try saveLoadout(player, codec: c, stats: stats)
         try c.set(body,"Stats",.table(stats))
     }
 
@@ -230,7 +260,8 @@ private final class SourceSandboxSaveGame: @unchecked Sendable {
         let reserve = SourceCanonicalPlayerAmmoState(entries:entries)
         guard reserve.isValid else { throw LuaError.runtime("save: malformed reserve ammo") }
         return try PlayerStats(health:integer("Health"), maximumHealth:integer("MaxHealth"),
-                               armor:integer("Armor"), maximumArmor:integer("MaxArmor"), reserve:reserve)
+                               armor:integer("Armor"), maximumArmor:integer("MaxArmor"), reserve:reserve,
+                               loadout: readLoadout(c.get(stats, "Loadout")))
     }
 
     // The stock Saves panel seeks to byte four and reads the map as one line.
@@ -559,5 +590,125 @@ private extension SourceSandboxSaveGame {
                 state.isNotSolid = false
             }
         }
+    }
+}
+
+// Weapon identities are local to one session. Store class names and magazine
+// contents, and resolve them against the mounted game before changing the map.
+private struct SavedLoadout: Codable {
+    struct Item: Codable {
+        let name: String
+        let primary: Int32
+        let secondary: Int32
+    }
+
+    let version: Int
+    let weapons: [Item]
+    let selected: String?
+
+    func validate() throws {
+        guard version == 1, weapons.count <= 256,
+              Set(weapons.map { $0.name.lowercased() }).count == weapons.count,
+              selected.map({ active in weapons.contains { $0.name == active } }) ?? true,
+              weapons.allSatisfy({
+                  SourceCanonicalEntityKind.isStructurallyValidWeaponClassName($0.name)
+                      && $0.primary >= -1 && $0.secondary >= -1
+              }) else {
+            throw LuaError.runtime("save: invalid weapon inventory")
+        }
+    }
+}
+
+private extension SourceSandboxSaveGame {
+    typealias WeaponID = SourceCanonicalEntityIdentity
+
+    struct PreparedLoadout {
+        let inventory: SourceCanonicalWeaponInventory
+        let weapons: [(WeaponID, SavedLoadout.Item)]
+        let removed: [WeaponID]
+    }
+
+    func saveLoadout(_ player: SourceCanonicalEntitySnapshot, codec c: SourceDuplicatorCodec,
+                     stats: LuaTable) throws {
+        let inventory = player.weaponInventory
+        let weapons = try inventory.weapons.map { record -> SavedLoadout.Item in
+            guard let weapon = host?.canonicalSnapshot(for: record.identity), weapon.kind == .weapon,
+                  weapon.lifecycle == .active || weapon.lifecycle == .spawned else {
+                throw LuaError.runtime("save: missing inventory weapon")
+            }
+            return .init(name: record.className, primary: weapon.weaponRuntime.clip1,
+                         secondary: weapon.weaponRuntime.clip2)
+        }
+        let selected = inventory.activeWeapon.flatMap { inventory.weapon(identity: $0)?.className }
+        let loadout = SavedLoadout(version: 1, weapons: weapons, selected: selected)
+        try loadout.validate()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let bytes = try encoder.encode(loadout)
+        try c.set(stats, "Loadout", .string(LuaString(bytes: Array(bytes))))
+    }
+
+    func readLoadout(_ value: LuaValue) throws -> SavedLoadout? {
+        if case .nilValue = value { return nil }
+        guard case let .string(bytes) = value, bytes.count <= 512 * 1024 else {
+            throw LuaError.runtime("save: invalid weapon data")
+        }
+        let result = try JSONDecoder().decode(SavedLoadout.self, from: Data(bytes.bytes))
+        try result.validate()
+        return result
+    }
+
+    func prepareLoadout(_ saved: SavedLoadout, player: SourceCanonicalEntitySnapshot,
+                        codec c: SourceDuplicatorCodec, host: GMLuaSourceRuntimeAdapter,
+                        staged: inout [WeaponID]) throws -> PreparedLoadout {
+        let old = player.weaponInventory
+        var available = [String: WeaponID]()
+        for record in old.weapons {
+            guard let weapon = host.canonicalSnapshot(for: record.identity), weapon.kind == .weapon,
+                  weapon.lifecycle == .active || weapon.lifecycle == .spawned else {
+                throw LuaError.runtime("save: stale inventory weapon")
+            }
+            available[record.className.lowercased()] = record.identity
+        }
+        // Reclaim a dropped player-owned weapon instead of producing a duplicate.
+        // Never take a map pickup or an item from another player's inventory.
+        let entities = c.registry.canonicalEntitySnapshots
+        let owned = Set(entities.filter { $0.kind == .player }.flatMap { $0.weaponInventory.weapons.map(\.identity) })
+        for weapon in entities where weapon.kind == .weapon && weapon.creator == player.identity
+            && !weapon.isNotSolid && !owned.contains(weapon.identity)
+            && (weapon.lifecycle == .active || weapon.lifecycle == .spawned) {
+            let name = weapon.className.lowercased()
+            if available[name] == nil { available[name] = weapon.identity }
+        }
+        for item in saved.weapons where available[item.name.lowercased()] == nil {
+            guard let server else { throw LuaError.runtime("save: game unavailable") }
+            if case let .table(library) = c.state.getGlobal("weapons"),
+               case .table? = try c.state.call(c.get(library, "Get"), arguments: [.string(LuaString(item.name))]).first {
+                continue
+            }
+            guard try server.nativeWeaponSelectionMetadata(className: item.name) != nil else {
+                throw LuaError.runtime("save: weapon unavailable: \(item.name)")
+            }
+        }
+        var records = [SourceCanonicalWeaponRecord]()
+        var resolved = [(WeaponID, SavedLoadout.Item)]()
+        var active: WeaponID?
+        for item in saved.weapons {
+            let id: WeaponID
+            if let existing = available[item.name.lowercased()] {
+                id = existing
+            } else {
+                id = try host.createSavedWeapon(item.name, for: player.identity)
+                staged.append(id)
+                _ = try host.spawnCanonicalEntity(id)
+                _ = try host.activateCanonicalEntity(id)
+            }
+            records.append(.init(identity: id, className: item.name))
+            resolved.append((id, item))
+            if item.name == saved.selected { active = id }
+        }
+        let keep = Set(records.map(\.identity))
+        return PreparedLoadout(inventory: .init(weapons: records, activeWeapon: active),
+                               weapons: resolved, removed: old.weapons.map(\.identity).filter { !keep.contains($0) })
     }
 }

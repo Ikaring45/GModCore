@@ -920,6 +920,18 @@ final class SourceNativeWeaponGameplay {
         try sound(owner.identity, pending.script.sounds["double_shot"] ?? pending.script.sounds["double"])
     }
 
+    func resetForLoad() {
+        // A delayed shot, reload or thrown projectile belongs to the old world.
+        for index in shots.indices.reversed() { retire(index) }
+        effects.removeAll(keepingCapacity: true)
+        held = nil
+        reload = nil
+        charging = nil
+        baitWindup = nil
+        scoped = nil
+        guided = true
+    }
+
     func tick(_ owner:Entity) throws {
         let dt = SourceGlobalVars.intervalPerTick
         for index in effects.indices { effects[index].remaining -= dt }

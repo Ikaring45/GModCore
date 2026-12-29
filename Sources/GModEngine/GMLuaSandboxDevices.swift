@@ -242,7 +242,7 @@ public final class GMLuaSandboxDevices {
             gmod_wheel = true, gmod_lamp = true, gmod_dynamite = true, gmod_hoverball = true
         }
         local active, springs, motors = {}, {}, {}
-        local selectedCamera, heldButton
+        local selectedCamera
         local function flag(x) return x == true or x == 1 end
         local function num(x, fallback, low, high)
             if type(x) ~= "number" or x ~= x then return fallback end
@@ -296,6 +296,68 @@ public final class GMLuaSandboxDevices {
             if down or e.drive==dir then e:Switch(down) end
             return true
         end
+        -- A button can disappear through undo, or its key can be reassigned
+        -- while pressed. Remember the original output independently of the
+        -- entity so those transitions can still deliver a matching key-up.
+        local pressedButtons, outputs = {}, {}
+        local function output(player,key,button,down)
+            local keys=outputs[player]
+            local state=keys and keys[key]
+            if down then
+                if not keys then keys={} outputs[player]=keys end
+                if state then
+                    state.holders[button or player]=true
+                    return
+                end
+                state={source=button~=nil,holders={[button or player]=true}}
+                keys[key]=state
+                numpad.Activate(player,key,state.source)
+            elseif state then
+                state.holders[button or player]=nil
+                if next(state.holders) then return end
+                keys[key]=nil
+                if not next(keys) then outputs[player]=nil end
+                if valid(player) then numpad.Deactivate(player,key,state.source) end
+            elseif not button then
+                -- Preserve releases for presses issued directly by an addon.
+                numpad.Deactivate(player,key)
+            end
+        end
+        local function releaseButton(e)
+            local press=pressedButtons[e]
+            if not press then return end
+            pressedButtons[e]=nil
+            if valid(e) then e:Switch(false) end
+            output(press.player,press.key,e,false)
+        end
+        local function installButton(t)
+            local function binding(name)
+                t["Set"..name]=function(self,value)
+                    if self[name]~=value then releaseButton(self) end
+                    self[name]=value
+                end
+            end
+            binding("Player")
+            binding("Key")
+            binding("IsToggle")
+            t.Toggle=function(self,on,activator)
+                if on==nil then on=not self:GetOn() end
+                if not flag(on) then
+                    if pressedButtons[self] then releaseButton(self)
+                    elseif self:GetOn() then self:Switch(false) end
+                    return true
+                end
+                if pressedButtons[self] then return true end
+                local owner=self:GetPlayer()
+                if not valid(owner) or not owner:IsPlayer() then owner=activator end
+                if not valid(owner) or not owner:IsPlayer() then return false end
+                local key=self:GetKey()
+                pressedButtons[self]={player=owner,key=key}
+                self:Switch(true)
+                output(owner,key,self,true)
+                return true
+            end
+        end
         local function installDevice(e,kind)
             local t=e:GetTable()
             for _,member in ipairs(members) do member(t) end
@@ -307,13 +369,11 @@ public final class GMLuaSandboxDevices {
                 if on==nil then on=not self:GetOn() end
                 if self:GetOn()==on then return true end
                 self:Switch(on)
-                if kind=="gmod_button" and valid(self:GetPlayer()) then
-                    if on then numpad.Activate(self:GetPlayer(),self:GetKey(),true)
-                    else numpad.Deactivate(self:GetPlayer(),self:GetKey(),true) end
-                end
                 return true
             end
-            if kind=="gmod_lamp" then
+            if kind=="gmod_button" then
+                installButton(t)
+            elseif kind=="gmod_lamp" then
                 t.UpdateLight=function(self)
                     local info=list.GetEntry("LampModels",self:GetModel()) or {}
                     self.lightOffset=(info.Offset or Vector(5,0,0))-Vector(5,0,0)
@@ -358,11 +418,16 @@ public final class GMLuaSandboxDevices {
                     if body then body:EnableMotion(not self.Locked) end
                 end
             end
-            t.Use=function(self,activator)
+            t.Use=function(self,activator,caller,useType)
                 if not valid(activator) or not activator:IsPlayer() then return end
                 if kind=="gmod_button" then
-                    if flag(self:GetIsToggle()) then self:Toggle()
-                    else self:Toggle(true) heldButton=self end
+                    -- The fixed-tick input path sends only the rising edge.
+                    -- Scripted ONOFF_USE calls can also send explicit USE_OFF.
+                    if flag(self:GetIsToggle()) then
+                        if useType==nil or useType==1 then self:Toggle(not self:GetOn(),activator) end
+                    else
+                        self:Toggle(useType~=0,activator)
+                    end
                 elseif kind=="gmod_wheel" then
                     self:SetDirection(-self:GetDirection())
                     self:DoDirectionEffect()
@@ -837,11 +902,14 @@ public final class GMLuaSandboxDevices {
                 if active[tr.Entity] and valid(tr.Entity) and (tr.HitPos-player:EyePos()):Length()<=96 then
                     tr.Entity:Use(player)
                 end
-            elseif not use and heldButton then
-                if valid(heldButton) then heldButton:Toggle(false) end
-                heldButton=nil
             end
             used=use
+            for e,press in pairs(pressedButtons) do
+                if not valid(e) or not valid(press.player) or not e:GetOn()
+                    or (not use and not flag(e:GetIsToggle())) then
+                    releaseButton(e)
+                end
+            end
             for e,kind in pairs(active) do
                 if valid(e) then drive(e,kind,dt) else active[e]=nil end
             end
@@ -850,7 +918,7 @@ public final class GMLuaSandboxDevices {
             drawCables()
         end
         local function key(p,code,down)
-            if down then numpad.Activate(p,code) else numpad.Deactivate(p,code) end
+            output(p,code,nil,down)
         end
         return step,key
     end

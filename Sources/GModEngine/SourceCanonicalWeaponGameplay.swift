@@ -637,6 +637,15 @@ public final class SourceCanonicalWeaponGameplayController {
     private let runtime: GMLuaRuntime
     private weak var host: (any SourceCanonicalEntityLuaHost)?
     private var initialized: Set<SourceCanonicalEntityIdentity> = []
+    // A re-created weapon still needs SetupDataTables, Initialize and Equip.
+    // Keep the restored clips through that one initialization, including zero.
+    private var restoredWeapons = Set<SourceCanonicalEntityIdentity>()
+
+    func restoreLoadout(_ inventory: SourceCanonicalWeaponInventory) {
+        restoredWeapons = Set(inventory.weapons.map(\.identity)).subtracting(initialized)
+        native.resetForLoad()
+    }
+
     private let native: SourceNativeWeaponGameplay
     public var nativeWeaponLines: [SourceSandboxLine] { native.renderLines }
     public func presentNativeProjectiles(in client: GMLuaRuntime) { native.present(in: client) }
@@ -848,13 +857,24 @@ public final class SourceCanonicalWeaponGameplayController {
                     named: "Secondary",
                     in: table
                 )
-                _ = try host.updateCanonicalEntity(weapon.identity) {
-                    $0.weaponRuntime.clip1 = primaryClip
-                    $0.weaponRuntime.clip2 = secondaryClip
+                let restored = restoredWeapons.remove(weapon.identity) != nil
+                if !restored {
+                    _ = try host.updateCanonicalEntity(weapon.identity) {
+                        $0.weaponRuntime.clip1 = primaryClip
+                        $0.weaponRuntime.clip2 = secondaryClip
+                    }
                 }
                 _ = try call(.setupDataTables, on: weapon)
                 _ = try call(.initialize, on: weapon)
                 _ = try call(.equip, on: weapon, arguments: [playerValue])
+                if restored, let current = host.canonicalSnapshot(for: weapon.identity),
+                   current.weaponRuntime.clip1 != weapon.weaponRuntime.clip1 ||
+                    current.weaponRuntime.clip2 != weapon.weaponRuntime.clip2 {
+                    _ = try host.updateCanonicalEntity(weapon.identity) {
+                        $0.weaponRuntime.clip1 = weapon.weaponRuntime.clip1
+                        $0.weaponRuntime.clip2 = weapon.weaponRuntime.clip2
+                    }
+                }
                 initialized.insert(weapon.identity)
                 newlyInitialized.append(weapon.identity)
             } catch {
@@ -880,8 +900,12 @@ public final class SourceCanonicalWeaponGameplayController {
         let currentActive = player.weaponInventory.activeWeapon
         var transitionCount = 0
         if previousActive != currentActive {
+            // Strip and save restoration may retire the old weapon before
+            // this tick. Holster can mutate a live SWEP, including a drop,
+            // but a pending removal no longer accepts state changes.
             if let previousActive,
                let oldWeapon = host.canonicalSnapshot(for: previousActive),
+               oldWeapon.lifecycle == .active || oldWeapon.lifecycle == .spawned,
                initialized.contains(previousActive) {
                 do {
                     let newValue = currentActive.flatMap {

@@ -166,6 +166,58 @@ return function(create,sequence,navigate)
         gmod_light=true,gmod_lamp=true,gmod_thruster=true,gmod_wheel=true,gmod_dynamite=true}
     local instance, actor = {}, {}
     local teamof,report
+    D_ER,D_HT,D_FR,D_LI,D_NU=D_ER or 0,D_HT or 1,D_FR or 2,D_LI or 3,D_NU or 4
+    local dispositions={D_ER=D_ER,D_HT=D_HT,D_FR=D_FR,D_LI=D_LI,D_NU=D_NU}
+    -- An entity exception takes precedence over the class rule. Priority
+    -- ranks separate visible enemies, not writes to the same relationship.
+    -- The decision loop has already validated its actor and knows its
+    -- faction. Reuse that information across both target and lane scans.
+    local function relationship(s,target,side)
+        local rule=s.SandboxEntityRelations and s.SandboxEntityRelations[target]
+        if not rule and s.SandboxClassRelations then
+            local class=target:IsPlayer() and "player" or target:GetClass()
+            rule=s.SandboxClassRelations[class]
+        end
+        if rule then return rule.disposition,rule.priority end
+        local otherSide=teamof(target)
+        if side==0 or otherSide==0 then return D_NU,0 end
+        return side==otherSide and D_LI or D_HT,0
+    end
+    local function disposition(s,target)
+        if not IsValid(target) or not (actor[target] or target:IsNPC() or target:IsPlayer()) then
+            return D_NU
+        end
+        return (relationship(s,target,teamof(s)))
+    end
+    local function setRule(s,rules,key,kind,priority)
+        if kind==D_ER then
+            rules[key]=nil
+        elseif kind==D_HT or kind==D_FR or kind==D_LI or kind==D_NU then
+            rules[key]={disposition=kind,priority=tonumber(priority) or 0}
+        else return end
+        -- Reevaluate even before the next scheduled decision. A truce
+        -- cancels a pending melee strike and vacates the squad's fire slot.
+        s.SandboxDecision=0
+        if s.SandboxEnemy and disposition(s,s.SandboxEnemy)~=D_HT then
+            s:ClearEnemyMemory()
+        end
+    end
+    local function addEntityRelationship(s,target,kind,priority)
+        if not IsValid(target) or s==target then return end
+        if not s.SandboxEntityRelations then
+            s.SandboxEntityRelations=setmetatable({},{__mode="k"})
+        end
+        setRule(s,s.SandboxEntityRelations,target,kind,priority)
+    end
+    local function addRelationship(s,definition)
+        if type(definition)~="string" then return end
+        local class,kind,priority=string.match(definition,"^%s*(%S+)%s+(%S+)%s*([%-]?%d*)%s*$")
+        if not class then return end
+        local code=dispositions[string.upper(kind)] or tonumber(kind)
+        if not code then return end
+        if not s.SandboxClassRelations then s.SandboxClassRelations={} end
+        setRule(s,s.SandboxClassRelations,string.lower(class),code,priority)
+    end
     local function squad(e)
         local name=e.SandboxKeys and e.SandboxKeys.squadname
         if type(name)=="string" and name~="" then return string.lower(name) end
@@ -366,10 +418,10 @@ return function(create,sequence,navigate)
         end
         ent.IsRagdoll=function(s) return s:GetClass()=="prop_ragdoll" end
         ent.IsNextBot=function(s) return s.SandboxBot==true end
-        ent.Disposition=function(s,target)
-            if not IsValid(target) or not (target:IsNPC() or target:IsPlayer()) then return D_NU or 4 end
-            if teamof(s)==0 or teamof(target)==0 then return D_NU or 4 end
-            return teamof(s)==teamof(target) and (D_LI or 3) or (D_HT or 1)
+        ent.Disposition=disposition
+        if ent:IsNPC() then
+            ent.AddRelationship=addRelationship
+            ent.AddEntityRelationship=addEntityRelationship
         end
         ent.GetSquad=function(s) return squad(s) or "" end
         ent.SetSquad=function(s,name) s:SetKeyValue("squadname",name or "") end
@@ -392,6 +444,7 @@ return function(create,sequence,navigate)
             if enemy and enemy~=s.SandboxEnemy then return end
             release(s)
             s.SandboxMelee=nil
+            s.SandboxFear=nil
             s.SandboxVisualTime=nil
             s.SandboxRestUntil=nil
             s.SandboxTactic=nil
@@ -430,6 +483,7 @@ return function(create,sequence,navigate)
         end
         ent.GetNPCState=function(s)
             if s:Health()<=0 then return NPC_STATE_DEAD end
+            if IsValid(s.SandboxFear) then return NPC_STATE_ALERT end
             if not IsValid(s.SandboxEnemy) then return NPC_STATE_IDLE end
             return s.SandboxSight and NPC_STATE_COMBAT or NPC_STATE_ALERT
         end
@@ -509,13 +563,14 @@ return function(create,sequence,navigate)
     -- by Sandbox, including their overflow suffixes and allegiance changes.
     report=function(observer,enemy,pos)
         local name,side=squad(observer),teamof(observer)
-        if not name or side==0 or side==teamof(enemy) then return end
+        if not name or side==0 or observer:Disposition(enemy)~=D_HT then return end
         local now=CurTime()
         for e in pairs(actor) do
             if e~=observer and e~=enemy and IsValid(e) and squad(e)==name
                 and not e.SandboxBot and not e.SandboxSight
                 and (e.SandboxEnemy~=enemy or e.SandboxReportTime~=now)
                 and teamof(e)==side and e:Health()>0
+                and e:Disposition(observer)==D_LI and e:Disposition(enemy)==D_HT
                 and (e.SandboxEnemy==enemy or not IsValid(e.SandboxEnemy)
                     or (e.SandboxForget or 0)<=now) then
                 e:UpdateEnemyMemory(enemy,pos,observer)
@@ -801,13 +856,13 @@ return function(create,sequence,navigate)
     local function friendlyPositions(e,ply,side,origin,distance)
         local friends={}
         local function add(other)
-            if other==e or not IsValid(other) or teamof(other)~=side or other:Health()<=0 then return end
+            if other==e or not IsValid(other) or other:Health()<=0 or relationship(e,other,side)~=D_LI then return end
             local p=other:GetPos()
             if (p-origin):Length()>distance+320 then return end
             local small=string.find(other:GetClass(),"headcrab")
             friends[#friends+1]={pos=p+Vector(0,0,small and 9 or 36),width=small and 18 or 32}
         end
-        if side==1 then add(ply) end
+        add(ply)
         for other in pairs(actor) do add(other) end
         return friends
     end
@@ -1117,7 +1172,7 @@ return function(create,sequence,navigate)
             if enabled("ai_disabled") then e.SandboxJump=nil else airborne(e,now) return end
         end
         if (e.SandboxDecision or 0)>now then
-            if e.SandboxHeading and IsValid(e.SandboxEnemy) then
+            if e.SandboxHeading and (IsValid(e.SandboxEnemy) or IsValid(e.SandboxFear)) then
                 moveToward(e,e.SandboxHeading,e.SandboxSpeed)
             end
             return
@@ -1139,27 +1194,52 @@ return function(create,sequence,navigate)
         local ignorePlayers=enabled("ai_ignoreplayers")
         local function hostile(other)
             if not IsValid(other) or other==e or other:Health()<=0 then return false end
-            if other:IsPlayer() and (ignorePlayers or not other:Alive()) then return false end
-            local t=teamof(other)
-            return t~=0 and t~=side
+            if other:IsPlayer() then
+                if ignorePlayers or not other:Alive() then return false end
+            elseif not actor[other] and not other:IsNPC() then return false end
+            local kind,priority=relationship(e,other,side)
+            return kind==D_HT,priority,kind==D_FR
         end
-        local target,dist,impact=nil,1600
+        local target,dist,impact,bestPriority,flee
         local function consider(other)
-            if not hostile(other) then return end
+            local enemy,priority,feared=hostile(other)
+            if (not enemy and not feared) or (target and priority<bestPriority) then return end
             local dest=other:GetPos()
             local d=(dest-pos):Length()
-            if d>=dist then return end
+            if d>=1600 or (feared and d>=512) then return end
+            if target and priority==bestPriority and
+                (d>dist or (d==dist and other:EntIndex()>=target:EntIndex())) then return end
             -- A closer enemy behind cover must not mask a visible one.
             local point=dest+Vector(0,0,string.find(other:GetClass(),"headcrab") and 9 or 24)
             local tr=util.TraceLine({start=eye,endpos=point,filter=e,mask=MASK_SHOT})
             if not tr.StartSolid and (not tr.Hit or tr.Entity==other) then
                 target=other
+                flee=feared
+                bestPriority=priority
                 dist=d
                 impact=tr.Hit and tr.HitPos or point
             end
         end
         if not ignorePlayers then consider(ply) end
         for other in pairs(actor) do consider(other) end
+        if flee then
+            -- A feared actor is a danger, never a firing target or a
+            -- squad sighting. Reevaluate once the line of sight is lost.
+            e:ClearEnemyMemory()
+            e.SandboxFear=target
+            e.SandboxDecision=now+0.1
+            if stationary[c] then stop(e) return end
+            local away=pos-target:GetPos()
+            if not e.SandboxFlying then away.z=0 end
+            if away:Length()<0.01 then away=Vector(1,0,0) end
+            local escape=steer(e,pos+away:GetNormalized()*192,{points={},index=1},nil)
+            if (escape-pos):Dot(away)<=0 then stop(e) return end
+            e.SandboxHeading=escape
+            e.SandboxSpeed=180
+            moveToward(e,escape,e.SandboxSpeed)
+            return
+        end
+        e.SandboxFear=nil
         if target then
             e:UpdateEnemyMemory(target,target:GetPos())
             e.SandboxVisualTime=now

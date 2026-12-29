@@ -221,6 +221,35 @@ final class GModNativeWeaponGameplayTests: XCTestCase {
         }
     }
 
+    func testSandboxLoadCancelsPendingChargeAndRetiresLiveProjectiles() throws {
+        let game = try session()
+        defer { _ = try? game.close() }
+        try step(game)
+        try equip("weapon_ar2", in: game)
+        try game.serverRuntime.execute("""
+            PRE_CHARGE = gmsave.SaveMap()
+            SAVED_ROUNDS = Player(1):GetAmmoCount("AR2AltFire")
+            assert(SAVED_ROUNDS > 0)
+            """, sourceName: "=(save before charge)")
+        try step(game, .attack2)
+        XCTAssertNotNil(try find("weapon_ar2", in: game).weaponRuntime.pendingSecondaryOwner)
+        try game.serverRuntime.execute("assert(gmsave.LoadMap(PRE_CHARGE))", sourceName: "=(interrupt charge)")
+        XCTAssertNil(try find("weapon_ar2", in: game).weaponRuntime.pendingSecondaryOwner)
+        for _ in 0..<40 { try step(game) }
+        XCTAssertEqual(game.nativeProjectileCount, 0)
+        try game.serverRuntime.execute("assert(Player(1):GetAmmoCount('AR2AltFire')==SAVED_ROUNDS)",
+                                       sourceName: "=(verify interrupted charge)")
+        try step(game, .attack2)
+        for _ in 0..<38 { try step(game) }
+        XCTAssertEqual(game.nativeProjectileCount, 1)
+        try game.serverRuntime.execute("assert(gmsave.LoadMap(PRE_CHARGE))", sourceName: "=(clear projectile)")
+        XCTAssertEqual(game.nativeProjectileCount, 0)
+        let next = try step(game)
+        XCTAssertFalse(next.dynamics.sandbox.lines.contains { $0.kind == .projectile })
+        try game.serverRuntime.execute("assert(Player(1):GetAmmoCount('AR2AltFire')==SAVED_ROUNDS)",
+                                       sourceName: "=(verify projectile rollback)")
+    }
+
     func testMountedAR2ChargeDefersAmmoAndPreventsHolsteringUntilRelease() throws {
         let game = try session()
         defer { _ = try? game.close() }
