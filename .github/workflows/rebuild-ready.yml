@@ -1,0 +1,42 @@
+name: Rebuild Ready libraries for iPadOS
+on:
+  workflow_dispatch:
+  push:
+    branches: ["codex/ipad-validation-0.2.2"]
+    paths: [".github/workflows/rebuild-ready.yml"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sdk: iphoneos
+            host: macos-15-intel
+          - sdk: iphonesimulator
+            host: macos-15
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 55
+    env:
+      GMOD_BUILD_FROM_SOURCE: "1"
+      SDK: ${{ matrix.sdk }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile the full Swift sources and package an arm64 library
+        run: |
+          xcodebuild -version
+          bash Tools/PrebuiltPlaygrounds/build-slice.sh "$SDK" "$RUNNER_TEMP/slice"
+          cd "$RUNNER_TEMP/slice"
+          xcodebuild -create-xcframework -library "$PWD/$SDK/libPADRuntime.a" \
+            -headers "$GITHUB_WORKSPACE/Tools/PrebuiltPlaygrounds/Headers" \
+            -output "$PWD/PADRuntime.xcframework"
+          shasum -a 256 "$SDK/libPADRuntime.a"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ready-${{ matrix.sdk }}
+          path: ${{ runner.temp }}/slice/PADRuntime.xcframework
+          if-no-files-found: error
+          retention-days: 7

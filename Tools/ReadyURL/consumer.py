@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -73,7 +74,12 @@ def check_resources(app):
             path = entry["logicalPath"]
             if folder == "Maps":
                 path = path.split("/", 1)[1]
-            raw = (data / folder / path).read_bytes()
+            if folder == "Maps" and path.endswith(".nav"):
+                with zipfile.ZipFile(data / "ReadyNavigation.zip") as nav:
+                    raw = nav.read(entry["logicalPath"])
+            else:
+                raw = (data / path if folder == "Maps" else data / folder / path).read_bytes()
+            assert len(raw) == entry["byteCount"]
             assert hashlib.sha256(raw).hexdigest() == entry["sha256"], path
     ui = app / "GModCore_GModApp.bundle"
     assert (ui / "GModFonts.manifest.json").is_file() and (ui / "GarrysPADMark.png").is_file()

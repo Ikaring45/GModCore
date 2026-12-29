@@ -32,6 +32,7 @@ var targets: [Target] = platformImageDecodeTargets + [
     .target(
         name: "GModGameAssets",
         path: "Sources/GModGameAssets",
+        exclude: ["Resources/ReadyNavigation.zip"],
         resources: [
             .copy("Resources/ClientContent"),
             .copy("Resources/Maps"),
@@ -189,11 +190,15 @@ if Context.environment["GMOD_BUILD_FROM_SOURCE"] != "1" {
         .target(
             name: "GModGameAssets",
             path: "Sources/GModGameAssets",
-            exclude: implementationFiles("GModGameAssets", keeping: "ReadyResources.swift"),
+            exclude: implementationFiles("GModGameAssets", keeping: "ReadyResources.swift")
+                + ["Resources/Maps/gm_construct.nav", "Resources/Maps/gm_flatgrass.nav"],
             sources: ["ReadyResources.swift"],
             resources: [
                 .copy("Resources/ClientContent"),
-                .copy("Resources/Maps"),
+                .copy("Resources/Maps/gm_construct.bsp"),
+                .copy("Resources/Maps/gm_flatgrass.bsp"),
+                .copy("Resources/Maps/graphs"),
+                .copy("Resources/ReadyNavigation.zip"),
                 .copy("Resources/GModClientContentManifest.json"),
                 .copy("Resources/GModGameAssetManifest.json"),
                 .copy("Resources/GModSourceMaterialAllowlist.json")

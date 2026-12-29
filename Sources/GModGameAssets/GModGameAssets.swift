@@ -249,7 +249,42 @@ public enum GModGameAssets {
         case .ain:
             relativePath = "Maps/graphs/\(map.rawValue).ain"
         }
-        return try resourceURL(relativePath: relativePath)
+        // A normal source build keeps the original Maps directory. In the
+        // URL package Xcode copies the BSPs and graph folder individually.
+        if let url = try? resourceURL(relativePath: relativePath) { return url }
+        if kind == .nav {
+            let data = try navigationData(for: map)
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("GModCore-Navigation", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let file = directory.appendingPathComponent("\(map.rawValue).nav")
+            try data.write(to: file, options: .atomic)
+            return file
+        }
+        return try resourceURL(relativePath: String(relativePath.dropFirst("Maps/".count)))
+    }
+
+    // The NAV file magic is the same as a 32-bit Mach-O header. Copying raw NAV
+    // files in a Release consumer can cause Xcode to run strip on game data.
+    // The stored archive preserves the exact bytes. Only the URL API needs a
+    // temporary file; gameplay reads a single bounded entry directly.
+    private static func navigationData(for map: GModBundledMap) throws -> Data {
+        let path = "maps/\(map.rawValue).nav"
+        guard let item = try manifest().assets.first(where: { $0.logicalPath == path }),
+              (1...32 * 1024 * 1024).contains(item.byteCount) else {
+            throw GModGameAssetError.invalidManifest(path)
+        }
+        let archive = try GarrysPADContentPack(
+            url: resourceURL(relativePath: "ReadyNavigation.zip"),
+            requirePlayableContent: false
+        )
+        let bytes = try archive.data(for: path, maximumByteCount: UInt64(item.byteCount))
+        var hash = GModContentSHA256()
+        hash.update(bytes)
+        guard bytes.count == item.byteCount, hash.hexadecimalDigest() == item.sha256 else {
+            throw GModGameAssetError.invalidManifest(path)
+        }
+        return bytes
     }
 
     public static func data(
@@ -257,6 +292,9 @@ public enum GModGameAssets {
         kind: GModBundledMapAssetKind,
         mappedIfSafe: Bool = true
     ) throws -> Data {
+        if kind == .nav, (try? resourceURL(relativePath: "Maps/\(map.rawValue).nav")) == nil {
+            return try navigationData(for: map)
+        }
         let assetURL = try url(for: map, kind: kind)
         if kind == .bsp {
             let values = try assetURL.resourceValues(forKeys: [.fileSizeKey])
