@@ -1,0 +1,14 @@
+{
+  "pins": [
+    {
+      "identity": "gmodcore",
+      "kind": "remoteSourceControl",
+      "location": "https://github.com/Ikaring45/GModCore",
+      "state": {
+        "revision": "e0296c38899655a805859fe4904ef78e007682f9",
+        "version": "0.2.4"
+      }
+    }
+  ],
+  "version": 2
+}

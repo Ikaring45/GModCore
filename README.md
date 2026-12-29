@@ -10,6 +10,8 @@ Use **GModApp** from the Swift package below. Version **0.2.4** builds the six r
 https://github.com/Ikaring45/GModCore
 ```
 
+[Open an existing .swiftpm document](#app-documents-for-ipados-26) · [Troubleshooting](#if-setup-stops)
+
 ### Update an existing project
 
 1. Open your existing URL-based app playground. Update **GModCore** to **0.2.4** and enable **GModApp**.
@@ -46,12 +48,16 @@ struct ContentView: View {
 | `No such module 'GModApp'` | Confirm the package has finished resolving and the **GModApp** product is enabled. |
 | A duplicate `ContentView` error | Keep one `struct ContentView` and one `@main` app. Replace the old view in its original file. |
 
-### Optional iPadOS 26 projects
+### App documents for iPadOS 26
 
-- [URL starter](https://github.com/Ikaring45/GModCore/releases/download/0.2.4/GarrysPAD-0.2.4-Playgrounds.swiftpm.zip) includes the app view and the package reference. It starts at 0.2.4 and permits later 0.2.x updates.
-- [Compact source app](https://github.com/Ikaring45/GModCore/releases/download/0.2.4/GarrysPAD-0.2.4-Compact.swiftpm.zip) includes the six Swift modules and their resources. It needs no Git fetch. Skip the package-add step in this app.
+- [GarrysPAD-Compact.swiftpm](https://github.com/Ikaring45/GModCore/tree/main/Playgrounds/0.2.4/GarrysPAD-Compact.swiftpm) includes the six Swift libraries and their resources. It requests fewer compiler jobs, works without a Git fetch and has no external dependencies. **Do not add GModCore to this document.**
+- [GarrysPAD-URL.swiftpm](https://github.com/Ikaring45/GModCore/tree/main/Playgrounds/0.2.4/GarrysPAD-URL.swiftpm) is the smaller starter. It uses the iPad app template with the view and package reference included. Its lock file selects 0.2.4 and allows updates within 0.2.x.
 
-Extract **one app archive** in Files and open the resulting `.swiftpm` document. Keep the separate game content ZIP compressed. The SDK build and iPad Simulator checks cannot establish performance or compatibility on a physical iPad running Swift Playgrounds.
+These links show the **unpacked folders** on GitHub. To open one from an existing checkout or a synced drive, copy the complete `.swiftpm` document to **On My iPad** in Files. Keep its hidden `.swiftpm/playgrounds` folder. Open the document in Swift Playgrounds and tap **Run**. If you only have Safari, follow the package URL steps above in a new App.
+
+If **Garry’s PAD Local** stays on the Swift logo before the editor appears, let the entire document finish downloading first. The new Compact document includes the iPad workspace and a manifest cache rebuilt for the local targets. It contains about 2,600 files. If it still stalls, keep the original and try the small URL starter or a new App with the package URL. The first build still compiles the full game. Keep the separate game content ZIP compressed.
+
+The SDK build and iPad Simulator checks cannot establish performance or compatibility on a physical iPad running Swift Playgrounds.
 
 <p align="center">
   <a href="Docs/Screenshots/loading.jpg"><img src="Docs/Screenshots/loading.jpg" width="32%" alt="Loading gm_construct in Sandbox"></a>
