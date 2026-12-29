@@ -1,7 +1,6 @@
 import Combine
 import Foundation
 import GModEngine
-import GModGameAssets
 import GModGameSession
 import GModMetal
 import SwiftUI
@@ -300,10 +299,7 @@ final class GModDermaMenuModel: ObservableObject {
             permissionSessionTransportIdentity = permissionIdentity
 
             do {
-                let files = try GMLuaHostDirectoryFileSystem(
-                    rootURL: GModGameAssets.clientContentRootURL(),
-                    writable: false
-                )
+                let files = try GModBundledClientFiles.lua()
                 let diagnosticGeneration = sessionGeneration
                 let replacement = runtimeFactory.makeMenuSession(
                     fileSystem: files,

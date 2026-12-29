@@ -24,7 +24,9 @@ xcodebuild build -quiet -project Apps/GarrysPAD/GarrysPAD.xcodeproj \
 
 # Reuse the six optimized, relocatable module objects from the actual app link.
 out="$dir/$sdk"
-swiftc -O -parse-as-library -emit-object -module-name PADAdapter \
+extra=()
+if [[ "${PAD_QUICK:-0}" == 1 ]]; then extra+=("-DPAD_QUICK"); fi
+swiftc -O ${extra[@]+"${extra[@]}"} -parse-as-library -emit-object -module-name PADAdapter \
     -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" -target "$target" \
     -I "$products" "$here/Adapter.swift" -o "$out/Adapter.o"
 objects=("$out/Adapter.o")

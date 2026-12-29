@@ -9,6 +9,16 @@ var products: [Product] = []
 var engineDependencies: [Target.Dependency] = ["GModLua"]
 var targets: [Target] = []
 
+// Playgrounds copies the client data as a single resource. Developer tests
+// exercise the original loose-file mount and the packed reader independently.
+#if os(Windows) || os(Linux) // Loose client resources
+let clientResource = "Resources/ClientContent"
+let unusedClientResource = "Resources/ClientContent.zip"
+#else
+let clientResource = "Resources/ClientContent.zip"
+let unusedClientResource = "Resources/ClientContent"
+#endif
+
 #if os(Windows) || os(Linux)
 engineDependencies.append("GModImageDecode")
 targets.append(
@@ -29,9 +39,9 @@ targets += [
     .target(
         name: "GModGameAssets",
         path: "Sources/GModGameAssets",
-        exclude: ["Resources/Maps/gm_construct.nav", "Resources/Maps/gm_flatgrass.nav"],
+        exclude: ["Resources/Maps/gm_construct.nav", "Resources/Maps/gm_flatgrass.nav", unusedClientResource],
         resources: [
-            .copy("Resources/ClientContent"),
+            .copy(clientResource),
             .copy("Resources/Maps/gm_construct.bsp"),
             .copy("Resources/Maps/gm_flatgrass.bsp"),
             .copy("Resources/Maps/graphs"),

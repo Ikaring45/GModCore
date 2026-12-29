@@ -13,7 +13,7 @@ def update(mode):
     if text.count(PUBLIC) + text.count(DEVELOPER) != 1:
         raise SystemExit("Unexpected Package.swift layout")
     if mode == "check":
-        if PUBLIC not in text or any(s in text for s in (
+        if PUBLIC not in text or "#if true // Loose client resources" in text or any(s in text for s in (
             "Context.", "FileManager", "#filePath", "ProcessInfo", "import Foundation",
             "binaryTarget", "PADRuntime", ".xcframework"
         )):
@@ -25,6 +25,14 @@ def update(mode):
         text = text.replace(DEVELOPER, PUBLIC)
     else:
         raise SystemExit("Use check, developer or public")
+    loose = "#if os(Windows) || os(Linux) // Loose client resources"
+    dev_loose = "#if true // Loose client resources"
+    if text.count(loose) + text.count(dev_loose) != 1:
+        raise SystemExit("Unexpected client resource configuration")
+    if mode == "developer":
+        text = text.replace(loose, dev_loose)
+    elif mode == "public":
+        text = text.replace(dev_loose, loose)
     if text.encode() != current:
         MANIFEST.write_bytes(text.encode())
 

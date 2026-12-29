@@ -3032,10 +3032,7 @@ public final class GModPlayableSession {
         if let bundledFileSystemForTesting {
             bundled = bundledFileSystemForTesting
         } else {
-            bundled = try GMLuaHostDirectoryFileSystem(
-                rootURL: GModGameAssets.clientContentRootURL(),
-                writable: false
-            )
+            bundled = try GModBundledClientFiles.lua()
         }
         let writable = try LuaMemoryFileSystem()
         var mounts = [
@@ -3108,9 +3105,7 @@ public final class GModPlayableSession {
         if let bundledProviderForTesting {
             bundledProvider = bundledProviderForTesting
         } else {
-            bundledProvider = try SourceHostDirectoryProvider(
-                rootURL: GModGameAssets.clientContentRootURL()
-            )
+            bundledProvider = try GModBundledClientFiles.source()
         }
 
         let fileSystem = SourceSearchPathFileSystem()

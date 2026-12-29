@@ -2,8 +2,8 @@ name: Validate GModApp from the public Git URL
 on:
   workflow_dispatch:
   push:
-    branches: ["codex/ipad-validation-0.2.4"]
-    tags: ["0.2.4"]
+    branches: ["codex/ipad-validation-0.2.5"]
+    tags: ["0.2.5"]
     paths:
       - "Package.swift"
       - "Sources/**/*.swift"

@@ -79,7 +79,15 @@ def check_resources(app):
     client = json.loads((data / "GModClientContentManifest.json").read_bytes())
     maps = json.loads((data / "GModGameAssetManifest.json").read_bytes())["assets"]
     assert len(maps) == 6 and len(client["files"]) == 2162
-    for folder, items in [("ClientContent", client["files"]), ("Maps", maps)]:
+    assert not (data / "ClientContent").exists()
+    with zipfile.ZipFile(data / "ClientContent.zip") as packed:
+        assert len(packed.namelist()) == len(client["files"])
+        for entry in client["files"]:
+            path = "garrysmod/" + entry["logicalPath"]
+            assert packed.getinfo(path).compress_type == zipfile.ZIP_STORED
+            raw = packed.read(path)
+            assert len(raw) == entry["byteCount"] and hashlib.sha256(raw).hexdigest() == entry["sha256"], path
+    for folder, items in [("Maps", maps)]:
         for entry in items:
             path = entry["logicalPath"]
             if folder == "Maps":

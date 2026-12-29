@@ -1,6 +1,31 @@
 import Foundation
 import GModEngine
+import GModGameAssets
 import GModLua
+
+/// A shared, read-only base layer. User-selected packs and add-ons remain
+/// separate mounts with their existing precedence and lifetimes.
+public enum GModBundledClientFiles {
+    private static let packed = Result { () throws -> GModContentPackGameFileSystem? in
+        guard let pack = try GModGameAssets.packedClientContent() else { return nil }
+        return try GModContentPackGameFileSystem(
+            source: GModContentPackAssetSource(pack: pack),
+            bundledPaths: GModGameAssets.clientContentManifest().files.map(\.logicalPath)
+        )
+    }
+
+    public static func lua() throws -> any LuaVirtualFileSystem & Sendable {
+        if let files = try packed.get() { return files }
+        return try GMLuaHostDirectoryFileSystem(
+            rootURL: GModGameAssets.clientContentRootURL(), writable: false
+        )
+    }
+
+    static func source() throws -> any SourceFileProvider {
+        if let files = try packed.get() { return GModContentPackSourceFileProvider(fileSystem: files) }
+        return try SourceHostDirectoryProvider(rootURL: GModGameAssets.clientContentRootURL())
+    }
+}
 
 /// Allocation and indexing limits for the read-only GAME projection of one
 /// validated Garry's PAD content pack.
@@ -83,9 +108,17 @@ public final class GModContentPackGameFileSystem:
     private let directories: [String: String]
     private let children: [String: [LuaVirtualFileSystemEntry]]
 
-    public init(
+    public convenience init(
         source: GModContentPackAssetSource,
         limits: GModContentPackGameFileSystemLimits = .init()
+    ) throws {
+        try self.init(source: source, limits: limits, bundledPaths: [])
+    }
+
+    init(
+        source: GModContentPackAssetSource,
+        limits: GModContentPackGameFileSystemLimits = .init(),
+        bundledPaths: [String]
     ) throws {
         guard limits.maximumIndexedEntryCount >= 0,
               limits.maximumPathByteCount >= 0,
@@ -99,6 +132,12 @@ public final class GModContentPackGameFileSystem:
         var scannedPathByteCount: UInt64 = 0
         var layers: [CandidateLayer] = []
 
+        // The ZIP reader folds names. Use the validated manifest spelling for
+        // directory listings, including DPanPanel.lua and GModDefault.png.
+        var spelling: [String: String] = [:]
+        for path in bundledPaths where path != path.lowercased() {
+            spelling["garrysmod/" + path.lowercased()] = path
+        }
         for root in ["garrysmod", "platform", "sourceengine"] {
             let prefix = root + "/"
             let paths = source.pack.entries.values.lazy
@@ -108,7 +147,7 @@ public final class GModContentPackGameFileSystem:
             var layerRecords: [FileRecord] = []
             layerRecords.reserveCapacity(paths.count)
             for packPath in paths {
-                let logicalPath = String(packPath.dropFirst(prefix.count))
+                let logicalPath = spelling[packPath] ?? String(packPath.dropFirst(prefix.count))
                 try Self.account(
                     logicalPath,
                     count: &scannedEntryCount,

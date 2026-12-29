@@ -389,15 +389,52 @@ public enum GModGameAssets {
         try cachedClientRoot.get()
     }
 
+    private static let clientDirectory = try? resourceDirectoryURL(relativePath: "ClientContent")
+    private static let temporaryClientRoot = FileManager.default.temporaryDirectory
+        .appendingPathComponent("GModCore-Client-\(UUID().uuidString)", isDirectory: true)
+
+    // Only callers explicitly requesting the whole directory pay to materialize
+    // it. MENU and the game mount the packed files directly in the iPad document.
     private static let cachedClientRoot = Result {
-        try resourceDirectoryURL(relativePath: "ClientContent")
+        if let clientDirectory { return clientDirectory }
+        for file in try clientContentManifest().files {
+            _ = try clientContentURL(for: file.logicalPath)
+        }
+        return temporaryClientRoot
+    }
+
+    /// The lightweight app groups its read-only base files in a single stored
+    /// ZIP. Keep the normal directory layout authoritative when it is present.
+    public static func packedClientContent() throws -> GarrysPADContentPack? {
+        try cachedClientPack.get()
+    }
+
+    private static let cachedClientPack = Result { () throws -> GarrysPADContentPack? in
+        guard clientDirectory == nil else { return nil }
+        let pack = try GarrysPADContentPack(
+            url: resourceURL(relativePath: "ClientContent.zip"),
+            requirePlayableContent: false
+        )
+        let manifest = try clientContentManifest()
+        guard pack.entries.count == manifest.fileCount else {
+            throw GModGameAssetError.invalidManifest("ClientContent.zip entry count")
+        }
+        for file in manifest.files {
+            guard let entry = try pack.entry(for: "garrysmod/" + file.logicalPath),
+                  entry.compressionMethod == 0,
+                  entry.uncompressedByteCount == UInt64(file.byteCount),
+                  entry.compressedByteCount == entry.uncompressedByteCount else {
+                throw GModGameAssetError.invalidManifest(file.logicalPath)
+            }
+        }
+        return pack
     }
 
     // Only the read-only app resources participate. Files, addons and Workshop
     // mounts can change at runtime and must never be cached in this index.
     private struct ClientIndex: Sendable {
         let manifest: GModBundledClientContentManifest
-        let paths: [String: String]
+        let paths: [String: Int]
     }
 
     private static let cachedClientIndex = Result { try loadClientIndex() }
@@ -432,11 +469,11 @@ public enum GModGameAssets {
                     "client-content fileCount does not match its entries"
                 )
             }
-            var paths = [String: String](minimumCapacity: decoded.fileCount)
+            var paths = [String: Int](minimumCapacity: decoded.fileCount)
             var byteCount = 0
-            for file in decoded.files {
+            for (offset, file) in decoded.files.enumerated() {
                 let folded = file.logicalPath.lowercased()
-                guard paths.updateValue(file.logicalPath, forKey: folded) == nil else {
+                guard paths.updateValue(offset, forKey: folded) == nil else {
                     throw GModGameAssetError.invalidManifest(
                         "client-content paths collide under Source case folding"
                     )
@@ -493,20 +530,39 @@ public enum GModGameAssets {
         }
     }
 
-    /// Resolves one manifest-style logical path without allowing traversal out
-    /// of the immutable resource root.
-    public static func clientContentURL(for logicalPath: String) throws -> URL {
+    private static func clientFile(for logicalPath: String) throws -> GModBundledClientContentFile {
         // The index contains only canonical paths checked during manifest load.
         // Resolve every component case-insensitively, including the Source root.
         let folded = logicalPath.lowercased()
         let index = try cachedClientIndex.get()
-        guard let path = index.paths[folded] else {
+        guard let offset = index.paths[folded] else {
             try validateClientContentPath(
                 logicalPath, folded: folded, sourceMaterialPaths: sourceMaterialPaths()
             )
             throw GModGameAssetError.missingResource("ClientContent/\(logicalPath)")
         }
-        let candidate = try clientContentRootURL().appendingPathComponent(path, isDirectory: false)
+        return index.manifest.files[offset]
+    }
+
+    /// Resolves one manifest-style logical path without allowing traversal out
+    /// of the immutable resource root.
+    public static func clientContentURL(for logicalPath: String) throws -> URL {
+        let file = try clientFile(for: logicalPath)
+        guard let clientDirectory else {
+            let bytes = try clientContentData(for: file.logicalPath)
+            var hash = GModContentSHA256()
+            hash.update(bytes)
+            guard hash.hexadecimalDigest() == file.sha256 else {
+                throw GModGameAssetError.invalidManifest(file.logicalPath)
+            }
+            let url = temporaryClientRoot.appendingPathComponent(file.logicalPath)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+            )
+            try bytes.write(to: url, options: .atomic)
+            return url
+        }
+        let candidate = clientDirectory.appendingPathComponent(file.logicalPath, isDirectory: false)
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(
             atPath: candidate.path,
@@ -521,7 +577,13 @@ public enum GModGameAssets {
         for logicalPath: String,
         mappedIfSafe: Bool = true
     ) throws -> Data {
-        try Data(
+        if let pack = try packedClientContent() {
+            let file = try clientFile(for: logicalPath)
+            return try pack.data(
+                for: "garrysmod/" + file.logicalPath, maximumByteCount: UInt64(file.byteCount)
+            )
+        }
+        return try Data(
             contentsOf: clientContentURL(for: logicalPath),
             options: mappedIfSafe ? .mappedIfSafe : []
         )

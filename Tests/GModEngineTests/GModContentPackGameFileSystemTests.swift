@@ -6,6 +6,32 @@ import GModLua
 @testable import GModGameSession
 
 final class GModContentPackGameFileSystemTests: XCTestCase {
+    func testPackedClientLayerKeepsManifestCaseAndNeedsNoBundledMaps() throws {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ClientContent-\(UUID().uuidString).zip")
+        let paths = ["lua/vgui/DPanPanel.lua", "materials/gwenskin/GModDefault.png"]
+        let files = Dictionary(uniqueKeysWithValues: paths.map { ("garrysmod/" + $0, Data($0.utf8)) })
+        try makeStoredZIP(files).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        XCTAssertThrowsError(try GarrysPADContentPack(url: file))
+        let pack = try GarrysPADContentPack(url: file, requirePlayableContent: false)
+        let layer = try GModContentPackGameFileSystem(
+            source: GModContentPackAssetSource(pack: pack), bundledPaths: paths
+        )
+        let source = GModContentPackSourceFileProvider(fileSystem: layer)
+        for path in paths {
+            let directory = (path as NSString).deletingLastPathComponent
+            let name = (path as NSString).lastPathComponent
+            XCTAssertEqual(try layer.listDirectory(at: directory).map(\.name), [name])
+            XCTAssertEqual(try source.listDirectory(at: directory).map(\.name), [name])
+            XCTAssertEqual(try layer.readFile(at: path.lowercased()), Data(path.utf8))
+            XCTAssertEqual(try source.readFile(at: path.uppercased()), Data(path.utf8))
+            XCTAssertThrowsError(try layer.readFile(at: path, maximumBytes: 1))
+            XCTAssertThrowsError(try layer.writeFile(Data(), at: path))
+        }
+    }
+
     func testLooseRootsAndNestedVPKFormOneCaseInsensitiveReadOnlyGameView()
         throws
     {

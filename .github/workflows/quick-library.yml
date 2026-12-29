@@ -1,0 +1,53 @@
+name: Build Quick static Swift library
+on:
+  push:
+    branches: ["codex/ipad-validation-0.2.5"]
+    paths:
+      - "Package.swift"
+      - "Sources/**"
+      - "Tools/PrebuiltPlaygrounds/**"
+      - ".github/workflows/quick-library.yml"
+permissions:
+  contents: read
+jobs:
+  library:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sdk: iphoneos
+            host: macos-15-intel
+          - sdk: iphonesimulator
+            host: macos-15
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 60
+    env:
+      SDK: ${{ matrix.sdk }}
+      READY_LIBRARY_ONLY: "1"
+      PAD_QUICK: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build all Swift libraries and link the original app
+        run: |
+          python3 Tools/ReadyURL/client.py
+          bash Tools/PrebuiltPlaygrounds/build-slice.sh "$SDK" "$RUNNER_TEMP/slice"
+          cd "$RUNNER_TEMP/slice"
+          mkdir -p Quick/Resources
+          cp "$SDK/libPADRuntime.a" Quick/libGarrysPAD.a
+          xcrun nm -gU Quick/libGarrysPAD.a > symbols.txt
+          grep ' _GarrysPADQuickRoot$' symbols.txt
+          for bundle in GModApp GModGameAssets GModEngine; do
+            src="derived-$SDK/Build/Products/Release-$SDK/GarrysPAD.app/GModCore_$bundle.bundle"
+            cp -R "$src" Quick/Resources/
+          done
+          shasum -a 256 Quick/libGarrysPAD.a
+          (cd Quick && zip -qr ../Quick.zip .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Quick-${{ matrix.sdk }}
+          path: ${{ runner.temp }}/slice/Quick.zip
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
