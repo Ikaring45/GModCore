@@ -1,0 +1,51 @@
+name: Verify the standalone Compact source app
+on:
+  workflow_dispatch:
+  push:
+    branches: ["codex/ipad-validation-0.2.3"]
+    paths:
+      - "Tools/IVPReference/playgrounds.py"
+      - ".github/workflows/validate-compact.yml"
+permissions:
+  contents: read
+jobs:
+  compact:
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the offline document from the same sources
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/template.zip" \
+            https://github.com/Ikaring45/GModCore/releases/download/0.2.0/GarrysPAD-0.2.0-Playgrounds.swiftpm.zip
+          echo "cb1f7f156dece1af2ca30e2cb3fb0ed7ff4b2ba94640cdf42a716a9e4c70091d  $RUNNER_TEMP/template.zip" | shasum -a 256 -c -
+          python3 -B Tools/IVPReference/playgrounds.py "$RUNNER_TEMP/document" --compact --ipad-host "$RUNNER_TEMP/template.zip"
+      - name: Parse the Apple document and compile the six Swift libraries for arm64
+        run: |
+          cd "$RUNNER_TEMP/document/Garry's PAD Local.swiftpm"
+          swiftc -frontend -parse -target arm64-apple-ios26.0 Package.swift
+          # The CLI lacks AppleProductTypes. Only replace the product in the
+          # validation copy. The verified ZIP keeps its application manifest.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('Package.swift')
+          text = p.read_text().replace('import AppleProductTypes', '')
+          assert 'binaryTarget' not in text and 'Context.' not in text
+          assert text.count('.unsafeFlags') == 6
+          text = (text[:text.index('    products: [')] +
+                  '    products: [.executable(name: "Local", targets: ["AppModule"])],\n' +
+                  text[text.index('    targets: [\n        .executableTarget('):])
+          p.write_text(text)
+          PY
+          swift build --scratch-path "$RUNNER_TEMP/compact-build" \
+            --triple arm64-apple-ios16.0 --sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            --target GModApp -c debug --jobs 8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Compact-Playgrounds
+          path: ${{ runner.temp }}/document/*.swiftpm.zip
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error

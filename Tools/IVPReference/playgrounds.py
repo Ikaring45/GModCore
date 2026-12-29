@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import shutil
+import sys
 import subprocess
 import tempfile
 import zipfile
@@ -13,7 +14,10 @@ v = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("output", type=Path, help="New output directory")
 parser.add_argument("--ipad-host", type=Path, help="Use a Garry's PAD app ZIP saved by Playgrounds on iPadOS 26")
+parser.add_argument("--compact", action="store_true", help="Build the low-concurrency local source app")
 args = parser.parse_args()
+if args.compact and not args.ipad_host:
+    parser.error("--compact needs --ipad-host")
 p = args.output.resolve()
 p.mkdir(exist_ok=True, parents=True)
 name = "Garry's PAD Local.swiftpm" if args.ipad_host else "GarrysPAD-0.2.3-Sources.swiftpm"
@@ -82,6 +86,7 @@ if args.ipad_host:
             files[path] = host.read(entry)
     if b"import GModApp" not in files["ContentView.swift"] or b"@main" not in files["MyApp.swift"]:
         raise SystemExit("Expected the Garry's PAD iPad host")
+    files["ContentView.swift"] = (v/"Apps/GarrysPADPlayground/ContentView.swift").read_bytes()
     (dest/"Resources").mkdir(parents=True)
     manifest = """// swift-tools-version: 5.9
 
@@ -145,6 +150,14 @@ else:
         }
     }
     """).encode()
+if args.compact:
+    sys.path.insert(0, str(v / "Tools/LowMemoryPlaygrounds"))
+    from prepare import settings
+    manifest = settings(manifest, "Compact")
+    # The standalone app never needs the prebuilt bridge or unpacked NAVs.
+    manifest = "\n".join(line for line in manifest.split("\n")
+                         if "exclude: [\"Ready" not in line)
+    assert "ReadyNavigation.zip" in manifest and "ReadyRoot" not in manifest
 assert manifest.count('.target(')==6 and '.binaryTarget(' not in manifest and 'PADIVP' not in manifest
 files['Package.swift']=manifest.encode()+b'\n'
 dirs=['GModEngine','GModLua','GModGameSession','GModApp','GModMetal','GModGameAssets']
@@ -159,6 +172,9 @@ if untracked:
     raise SystemExit(f"Swift files missing from the package index: {sorted(untracked)}")
 assert "Sources/GModEngine/SourceSwiftIVPArticulation.swift" in paths
 for rel in paths:
+    if args.compact and (Path(rel).name in ("ReadyRoot.swift", "ReadyResources.swift")
+                          or rel.endswith(".nav")):
+        continue
     f=v/rel
     assert f.is_file(),rel
     assert f.suffix.lower() not in ['.cpp','.h','.c','.a','.dylib','.mm','.m','.hpp','.cxx','.so'],rel
@@ -169,7 +185,7 @@ for rel, data in files.items():
     if not file.exists() or file.read_bytes()!=data:file.write_bytes(data)
 swift = shutil.which("swift-package")
 if not swift:
-    raise SystemExit("swift-package is required to verify the manifest")
+    swift = subprocess.check_output(["xcrun", "--find", "swift-package"], text=True).strip()
 def dump_package(directory):
     return subprocess.check_output([str(Path(swift).resolve()), '--package-path', str(directory), 'dump-package'])
 
@@ -190,7 +206,7 @@ assert len(graph['targets'])==7 and not graph['dependencies']
 assert {a['name'] for a in graph['targets']}==set(dirs+['AppModule'])
 assert not [a for a in graph['targets'] if a['type'] not in ('regular','executable')]
 (p/'swiftpm-graph.json').write_bytes(raw)
-z=p/(name+'.zip')
+z=p/("GarrysPAD-0.2.3-Compact.swiftpm.zip" if args.compact else name+".zip")
 with zipfile.ZipFile(z,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=5) as output:
     if args.ipad_host:
         folders = ["", "Resources/", "Sources/", "Notices/", "Assets.xcassets/"]
