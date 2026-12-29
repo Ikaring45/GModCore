@@ -1,0 +1,34 @@
+name: Build Ready arm64 simulator slice
+on:
+  workflow_dispatch:
+  push:
+    branches: ["codex/ipad-validation-0.2.2"]
+    paths:
+      - ".github/workflows/ready-simulator.yml"
+permissions:
+  contents: read
+jobs:
+  simulator:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      GMOD_BUILD_FROM_SOURCE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the simulator library from the same game and adapter sources
+        run: |
+          xcodebuild -version
+          bash Tools/PrebuiltPlaygrounds/build-slice.sh iphonesimulator "$RUNNER_TEMP/slice"
+          cd "$RUNNER_TEMP/slice"
+          xcodebuild -create-xcframework -library "$PWD/iphonesimulator/libPADRuntime.a" \
+            -headers "$GITHUB_WORKSPACE/Tools/PrebuiltPlaygrounds/Headers" \
+            -output "$PWD/PADRuntime.xcframework"
+          shasum -a 256 iphonesimulator/libPADRuntime.a
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ready-Simulator
+          path: ${{ runner.temp }}/slice/PADRuntime.xcframework
+          if-no-files-found: error
+          retention-days: 7
