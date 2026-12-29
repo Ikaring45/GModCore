@@ -176,6 +176,40 @@ final class GModNativeWeaponGameplayTests: XCTestCase {
         XCTAssertEqual(player.weaponInventory.activeWeapon, try find(name, in: session).identity)
     }
 
+    func testTracerIsMovingBoundedAndClampedToImpact() throws {
+        let ray = SourceSandboxLine(start: .zero, end: .init(1024,0,0), kind: .tracer)
+        let first = try XCTUnwrap(SourceNativeWeaponGameplay.visibleSegment(ray, remaining: 0.045))
+        let second = try XCTUnwrap(SourceNativeWeaponGameplay.visibleSegment(ray, remaining: 0.030))
+        XCTAssertEqual(first.start, .zero)
+        XCTAssertEqual(first.end, .init(96,0,0))
+        XCTAssertGreaterThan(second.start.x, first.start.x)
+        XCTAssertLessThanOrEqual(second.end.x, ray.end.x)
+        let close = SourceSandboxLine(start: .zero, end: .init(24,0,0), kind: .tracer)
+        XCTAssertEqual(SourceNativeWeaponGameplay.visibleSegment(close, remaining: 0.045), close)
+        XCTAssertNil(SourceNativeWeaponGameplay.visibleSegment(close, remaining: 0.030))
+        XCTAssertNil(SourceNativeWeaponGameplay.visibleSegment(ray, remaining: 0))
+    }
+
+    func testMountedBulletHitsUseAuthoredWorldAndCrateMaterials() throws {
+        let game = try session()
+        defer { _ = try? game.close() }
+        try step(game, pitch: 25)
+        try equip("weapon_pistol", in: game, pitch: 25)
+        let world = try step(game, .attack, pitch: 25).dynamics.sandbox
+        let mark = try XCTUnwrap(world.decals.last)
+        XCTAssertNil(mark.entity)
+        XCTAssertNotNil(world.effectTextures[mark.material])
+        try game.clientRuntime.execute("""
+            RunConsoleCommand("gm_spawn","models/props_junk/wood_crate001a.mdl","0","")
+            """, sourceName: "=(impact target)")
+        for _ in 0..<10 { try step(game, pitch: 25) }
+        let crate = try XCTUnwrap(game.sourceAdapter.canonicalEntitySnapshots.first { $0.kind == .propPhysics })
+        let prop = try step(game, .attack, pitch: 25).dynamics.sandbox
+        let hole = try XCTUnwrap(prop.decals.first(where: { $0.entity == crate.identity }))
+        XCTAssertTrue(hole.material.hasPrefix("decals/wood/shot"), hole.material)
+        XCTAssertNotNil(prop.effectTextures[hole.material])
+    }
+
     func testMountedHitscanClipsReloadDoubleBarrelAutomaticFireAndMelee() throws {
         let game = try session()
         defer { _ = try? game.close() }
@@ -318,6 +352,28 @@ final class GModNativeWeaponGameplayTests: XCTestCase {
         }
         XCTAssertTrue(blasted)
         XCTAssertLessThan(game.nativeProjectileCount, 5)
+    }
+
+    func testMountedCrowbarDropsOutOfViewAndSettlesOnWorld() throws {
+        let game = try session()
+        defer { _ = try? game.close() }
+        try step(game, pitch: 0)
+        try equip("weapon_crowbar", in: game, pitch: 0)
+        let player = try XCTUnwrap(game.sourceAdapter.canonicalEntitySnapshots.first { $0.kind == .player })
+        let eye = player.transform.origin + player.viewOffset
+        XCTAssertTrue(try game.dropActiveWeapon())
+        let initial = try find("weapon_crowbar", in: game)
+        XCTAssertGreaterThan(initial.transform.origin.x - eye.x, 20)
+        XCTAssertFalse(initial.isNotSolid)
+        for _ in 0..<90 { try step(game, pitch: 0) }
+        let landed = try find("weapon_crowbar", in: game)
+        XCTAssertEqual(initial.identity, landed.identity)
+        XCTAssertLessThan(landed.transform.origin.z, eye.z - 18)
+        XCTAssertGreaterThan(landed.transform.origin.z, player.transform.origin.z - 4)
+        XCTAssertEqual(landed.motion.linearVelocity, .zero)
+        XCTAssertFalse(try game.clientOwnedWeaponSelectorCatalog().entries.contains { $0.weaponIdentity == initial.identity })
+        try step(game, pitch: 0)
+        XCTAssertEqual(try find("weapon_crowbar", in: game).transform, landed.transform)
     }
 
     func testMountedGravityGunCatchesCarriesAndPuntsAnAuthoredBody() throws {

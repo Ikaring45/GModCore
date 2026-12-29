@@ -1782,6 +1782,7 @@ final class GModMetalWorldVisibilityWorkspace {
         let aspectRatio: Float
         let nearPlane: Float
         let farPlane: Float
+        let auxiliaryClip: SIMD4<Float>?
     }
 
     private(set) var visibleDrawSpans: [GModMetalWorldVisibleIndexSpan] = []
@@ -1789,9 +1790,24 @@ final class GModMetalWorldVisibilityWorkspace {
     private(set) var rebuildCount = 0
     private var decodedPVSRow: [UInt8] = []
     private var cachedViewKey: ViewKey?
+    // Camera-only updates share the same immutable arrays. Retain one
+    // validated layout per workspace, so the fast path uses Swift's array
+    // storage identity check and no span validation passes during movement.
+    private struct Layout: Equatable {
+        let layer: GModMetalWorldRenderLayer
+        let ranges: [GModMetalWorldMaterialRange]
+        let indexCount: Int
+        let spans: [GModMetalWorldVisibilitySpan]
+        let clusters: [Int16]
+        let clusterCount: Int?
+    }
+    private var layout: Layout?
+    private var verifiedIndexCount = 0
     private var cachedSelectionIsUsable = false
 
     func reset() {
+        layout = nil
+        verifiedIndexCount = 0
         cachedViewKey = nil
         cachedSelectionIsUsable = false
         metrics = nil
@@ -1808,7 +1824,8 @@ final class GModMetalWorldVisibilityWorkspace {
         verticalFieldOfViewRadians: Float,
         aspectRatio: Float,
         nearPlane: Float,
-        farPlane: Float
+        farPlane: Float,
+        auxiliaryClip: SIMD4<Float>? = nil
     ) -> Bool {
         guard let visibility = scene.worldVisibility else {
             reset()
@@ -1825,7 +1842,8 @@ final class GModMetalWorldVisibilityWorkspace {
             verticalFieldOfViewRadians: verticalFieldOfViewRadians,
             aspectRatio: aspectRatio,
             nearPlane: nearPlane,
-            farPlane: farPlane
+            farPlane: farPlane,
+            auxiliaryClip: auxiliaryClip
         )
     }
 
@@ -1841,7 +1859,8 @@ final class GModMetalWorldVisibilityWorkspace {
         verticalFieldOfViewRadians: Float,
         aspectRatio: Float,
         nearPlane: Float,
-        farPlane: Float
+        farPlane: Float,
+        auxiliaryClip: SIMD4<Float>? = nil
     ) -> Bool {
         let viewKey = ViewKey(
             meshIdentifier: scene.meshIdentifier,
@@ -1853,9 +1872,15 @@ final class GModMetalWorldVisibilityWorkspace {
             verticalFieldOfViewRadians: verticalFieldOfViewRadians,
             aspectRatio: aspectRatio,
             nearPlane: nearPlane,
-            farPlane: farPlane
+            farPlane: farPlane,
+            auxiliaryClip: auxiliaryClip
         )
-        if cachedViewKey == viewKey {
+        let geometry = Layout(layer: renderLayer, ranges: scene.materialRanges,
+                              indexCount: scene.indices.count, spans: visibility.spans,
+                              clusters: visibility.spanClusters,
+                              clusterCount: visibility.potentialVisibility?.clusterCount)
+        let knownLayout = geometry == layout
+        if cachedViewKey == viewKey && (knownLayout || !cachedSelectionIsUsable) {
             return cachedSelectionIsUsable
         }
 
@@ -1865,15 +1890,16 @@ final class GModMetalWorldVisibilityWorkspace {
         metrics = nil
         visibleDrawSpans.removeAll(keepingCapacity: true)
 
-        guard let pvs = visibility.potentialVisibility,
-              let cameraCluster = visibility.cameraCluster(
-                at: sourceCameraEye
-              ), cameraCluster >= 0,
-              pvs.decodeRow(
-                from: Int(cameraCluster),
-                into: &decodedPVSRow
-              ),
-              let basis = Self.cameraBasis(
+        // A mirror's virtual eye can lie inside solid BSP. Never use the
+        // player's PVS to reject reflected or refracted geometry. Cull only
+        // against that pass's own frustum and the same clip plane as Metal.
+        let pvs = visibility.potentialVisibility
+        if auxiliaryClip == nil {
+            guard let pvs, let cluster = visibility.cameraCluster(at: sourceCameraEye),
+                  cluster >= 0, pvs.decodeRow(from: Int(cluster), into: &decodedPVSRow)
+            else { return failOpen(for: viewKey) }
+        }
+        guard let basis = Self.cameraBasis(
                 forward: metalCameraForward,
                 up: metalCameraUp
               ),
@@ -1891,89 +1917,103 @@ final class GModMetalWorldVisibilityWorkspace {
         let nativePlanes = SourceNativeFrustum(eye: vec(metalCameraEye), forward: vec(basis.forward),
             right: vec(basis.right), up: vec(basis.up), verticalRadians: verticalFieldOfViewRadians,
             aspect: aspectRatio, near: nearPlane, far: farPlane)
-        var sourceIndexCount = 0
-        var previousMaterialRangeIndex = -1
-        var previousSpanEnd = 0
-        for span in visibility.spans {
-            guard scene.materialRanges.indices.contains(
-                span.materialRangeIndex
-            ) else { return failOpen(for: viewKey) }
-            let materialRange = scene.materialRanges[span.materialRangeIndex]
-            let (spanEnd, spanOverflow) = span.firstIndex
-                .addingReportingOverflow(span.indexCount)
-            let (rangeEnd, rangeOverflow) = materialRange.firstIndex
-                .addingReportingOverflow(materialRange.indexCount)
-            let (clusterEnd, clusterOverflow) = span.clusterStartIndex
-                .addingReportingOverflow(span.clusterCount)
-            guard span.indexCount > 0,
-                  span.clusterCount >= 0,
-                  !spanOverflow,
-                  !rangeOverflow,
-                  !clusterOverflow,
-                  span.firstIndex >= materialRange.firstIndex,
-                  spanEnd <= rangeEnd,
-                  spanEnd <= scene.indices.count,
-                  span.clusterStartIndex >= 0,
-                  clusterEnd <= visibility.spanClusters.count,
-                  materialRange.renderLayer == renderLayer,
-                  materialRange.waterSurface == nil,
-                  materialRange.waterMaterial == nil,
-                  Self.validBounds(
-                    minimum: span.metalMinimum,
-                    maximum: span.metalMaximum
-                  ),
-                    span.materialRangeIndex >= previousMaterialRangeIndex,
-                  span.materialRangeIndex != previousMaterialRangeIndex ||
-                    span.firstIndex >= previousSpanEnd else {
-                return failOpen(for: viewKey)
-            }
-            for index in span.clusterStartIndex..<clusterEnd {
-                let cluster = Int(visibility.spanClusters[index])
-                guard cluster >= 0, cluster < pvs.clusterCount else {
+        if !knownLayout {
+            var sourceIndexCount = 0
+            var previousMaterialRangeIndex = -1
+            var previousSpanEnd = 0
+            for span in visibility.spans {
+                guard scene.materialRanges.indices.contains(
+                    span.materialRangeIndex
+                ) else { return failOpen(for: viewKey) }
+                let materialRange = scene.materialRanges[span.materialRangeIndex]
+                let (spanEnd, spanOverflow) = span.firstIndex
+                    .addingReportingOverflow(span.indexCount)
+                let (rangeEnd, rangeOverflow) = materialRange.firstIndex
+                    .addingReportingOverflow(materialRange.indexCount)
+                let (clusterEnd, clusterOverflow) = span.clusterStartIndex
+                    .addingReportingOverflow(span.clusterCount)
+                guard span.indexCount > 0,
+                      span.clusterCount >= 0,
+                      !spanOverflow,
+                      !rangeOverflow,
+                      !clusterOverflow,
+                      span.firstIndex >= materialRange.firstIndex,
+                      spanEnd <= rangeEnd,
+                      spanEnd <= scene.indices.count,
+                      span.clusterStartIndex >= 0,
+                      clusterEnd <= visibility.spanClusters.count,
+                      materialRange.renderLayer == renderLayer,
+                      materialRange.waterSurface == nil,
+                      materialRange.waterMaterial == nil,
+                      Self.validBounds(
+                        minimum: span.metalMinimum,
+                        maximum: span.metalMaximum
+                      ),
+                        span.materialRangeIndex >= previousMaterialRangeIndex,
+                      span.materialRangeIndex != previousMaterialRangeIndex ||
+                        span.firstIndex >= previousSpanEnd else {
                     return failOpen(for: viewKey)
                 }
+                for index in span.clusterStartIndex..<clusterEnd {
+                    let cluster = Int(visibility.spanClusters[index])
+                    guard cluster >= 0, cluster < (pvs?.clusterCount ?? Int.max) else {
+                        return failOpen(for: viewKey)
+                    }
+                }
+                let (nextIndexCount, countOverflow) = sourceIndexCount
+                    .addingReportingOverflow(span.indexCount)
+                guard !countOverflow else { return failOpen(for: viewKey) }
+                sourceIndexCount = nextIndexCount
+                previousMaterialRangeIndex = span.materialRangeIndex
+                previousSpanEnd = spanEnd
             }
-            let (nextIndexCount, countOverflow) = sourceIndexCount
-                .addingReportingOverflow(span.indexCount)
-            guard !countOverflow else { return failOpen(for: viewKey) }
-            sourceIndexCount = nextIndexCount
-            previousMaterialRangeIndex = span.materialRangeIndex
-            previousSpanEnd = spanEnd
-        }
-        guard !visibility.spans.isEmpty else {
-            return failOpen(for: viewKey)
-        }
-        var expectedIndexCount = 0
-        for range in scene.materialRanges where
-            range.renderLayer == renderLayer &&
-            range.waterSurface == nil &&
-            range.waterMaterial == nil {
-            let (nextExpectedCount, overflow) = expectedIndexCount
-                .addingReportingOverflow(range.indexCount)
-            guard !overflow else { return failOpen(for: viewKey) }
-            expectedIndexCount = nextExpectedCount
-        }
-        guard sourceIndexCount == expectedIndexCount else {
-            return failOpen(for: viewKey)
-        }
+            guard !visibility.spans.isEmpty else {
+                return failOpen(for: viewKey)
+            }
+            var expectedIndexCount = 0
+            for range in scene.materialRanges where
+                range.renderLayer == renderLayer &&
+                range.waterSurface == nil &&
+                range.waterMaterial == nil {
+                let (nextExpectedCount, overflow) = expectedIndexCount
+                    .addingReportingOverflow(range.indexCount)
+                guard !overflow else { return failOpen(for: viewKey) }
+                expectedIndexCount = nextExpectedCount
+            }
+            guard sourceIndexCount == expectedIndexCount else {
+                return failOpen(for: viewKey)
+            }
 
+            layout = geometry
+            verifiedIndexCount = sourceIndexCount
+        }
+        let sourceIndexCount = verifiedIndexCount
         visibleDrawSpans.reserveCapacity(visibility.spans.count)
         var visibleSpanCount = 0
         var visibleIndexCount = 0
         for span in visibility.spans {
             let clusterEnd = span.clusterStartIndex + span.clusterCount
             let pvsVisible: Bool
-            if span.clusterCount == 0 {
+            if let plane = auxiliaryClip {
+                let low = span.metalMinimum, high = span.metalMaximum
+                let x = plane.x >= 0 ? high.x : low.x
+                let y = plane.y >= 0 ? high.y : low.y
+                let z = plane.z >= 0 ? high.z : low.z
+                // The box is fully behind the clip plane only if even its
+                // farthest vertex is rejected. Preserve touching geometry.
+                if x * plane.x + y * plane.y + z * plane.z + plane.w < -0.01 { continue }
+                pvsVisible = true
+            } else if span.clusterCount == 0 {
                 // A face not referenced by a leaf is not evidence of hiding.
                 pvsVisible = true
-            } else {
+            } else if let pvs {
                 pvsVisible = (span.clusterStartIndex..<clusterEnd).contains {
                     pvs.contains(
                         Int(visibility.spanClusters[$0]),
                         inDecodedRow: decodedPVSRow
                     )
                 }
-            }
+            } else { return failOpen(for: viewKey) }
             guard pvsVisible,
                   nativePlanes?.intersects(minimum: vec(span.metalMinimum), maximum: vec(span.metalMaximum))
                   ?? Self.intersectsFrustum(

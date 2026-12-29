@@ -3,6 +3,30 @@ import GModEngine
 import XCTest
 
 final class GModMetalFirstPersonViewModelSceneTests: XCTestCase {
+    func testHandsAndWeaponSkylightFollowsLocalProbeAndLeafVisibility() {
+        typealias Contract = GModMetalFirstPersonViewModelRenderContract
+        let lighting = GModMetalWorldEnvironmentLighting(
+            sourceDirectionFromLight: .init(0, 0, -1),
+            directLinearRGB: .init(2, 1, 0.5), ambientLinearRGB: .init(repeating: 0.5)
+        )
+        let dark = Contract.localSkylight(upward: .zero, lighting: lighting, visibility: .sky3D)
+        XCTAssertEqual(dark.direct, .zero)
+        XCTAssertEqual(dark.reflectionOcclusion, 1)
+        let doorway = Contract.localSkylight(upward: .init(0.25, 0.25, 0.25),
+                                             lighting: lighting, visibility: .sky2D)
+        XCTAssertEqual(doorway.direct, lighting.directLinearRGB * 0.5)
+        XCTAssertEqual(doorway.reflectionOcclusion, 0.5)
+        let interior = Contract.localSkylight(upward: .init(1, 1, 1),
+                                              lighting: lighting, visibility: .notVisible)
+        XCTAssertEqual(interior.direct, .zero)
+        let open = Contract.localSkylight(upward: .init(1, 1, 1), lighting: lighting, visibility: .sky3D)
+        XCTAssertEqual(open.direct, lighting.directLinearRGB)
+        XCTAssertEqual(open.reflectionOcclusion, 0)
+        let missing = Contract.localSkylight(upward: nil, lighting: lighting, visibility: .notVisible)
+        XCTAssertEqual(missing.direct, lighting.directLinearRGB)
+        XCTAssertEqual(missing.reflectionOcclusion, 0)
+    }
+
     func testSeparateHandsRetainWeaponIdentityAfterResourceSorting() throws {
         let weapon = resourceInput()
         let hands = resourceInput(path: "models/weapons/c_arms_citizen.mdl")

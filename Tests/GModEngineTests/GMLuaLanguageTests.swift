@@ -67,6 +67,45 @@ final class GMLuaLanguageTests: XCTestCase {
         XCTAssertFalse(renderedTexts.contains(LuaString("#spawnmenu.category.weapons")))
     }
 
+    func testIconTextUsesLiveLanguageForMeasurementAndDrawingWithoutChangingIdentity() throws {
+        for realm in [GMLuaRealm.client, .menu] {
+            let runtime = GMLuaRuntime(realm: realm, logger: { _ in },
+                languageConfiguration: .init(phrases: [
+                    "weapon_pistol": "Pistol", "npc_citizen": "Citizen", "ordinary": "Unused"
+                ]))
+            let registry = try XCTUnwrap(runtime.vguiRegistry)
+            let surface = try XCTUnwrap(runtime.surfaceCommandState)
+            try runtime.execute("""
+                icon = vgui.Create("Panel")
+                icon:SetSize(300, 128)
+                icon.m_NiceName = "#weapon_pistol"
+                function icon:Paint()
+                    surface.SetFont("Default")
+                    assert(surface.GetTextSize(self.m_NiceName) == surface.GetTextSize(language.GetPhrase(self.m_NiceName)))
+                    for i, name in ipairs({ self.m_NiceName, "npc_citizen", "#unset_token", "ordinary" }) do
+                        surface.SetTextPos(0, i * 20)
+                        surface.DrawText(name)
+                    end
+                end
+                language.Add("custom", "Addon")
+                """)
+            func paint() throws -> [String] {
+                let frame = try registry.renderFrame(surface: surface, viewportWidth: 320, viewportHeight: 160)
+                return frame.commands.compactMap { command in
+                    guard case let .text(value, _, _, _, _) = command else { return nil }
+                    return value.utf8String
+                }
+            }
+            XCTAssertEqual(try paint(), ["Pistol", "Citizen", "#unset_token", "ordinary"])
+            runtime.languageRegistry?.replaceHostPhrases(.init(phrases: [
+                "weapon_pistol": "ピストル", "npc_citizen": "市民", "ordinary": "無関係"
+            ]))
+            registry.invalidateLocalizedLayout()
+            XCTAssertEqual(try paint(), ["ピストル", "市民", "#unset_token", "ordinary"])
+            try runtime.execute("assert(icon.m_NiceName == '#weapon_pistol' and language.GetPhrase('custom') == 'Addon')")
+        }
+    }
+
     func testRuntimeExposesLanguageOnlyToClientAndMenu() throws {
         for realm in [GMLuaRealm.client, .menu] {
             let runtime = GMLuaRuntime(realm: realm, logger: { _ in })

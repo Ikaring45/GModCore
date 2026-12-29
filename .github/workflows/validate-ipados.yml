@@ -537,6 +537,11 @@ jobs:
             -only-testing:GModAppTests/GModLoadingPageTests \
             -only-testing:GModAppTests/GModTouchInputTests \
             -only-testing:GModAppTests/GModOptionBindingsTests \
+            -only-testing:GModEngineTests/GMLuaRenderTests \
+            -only-testing:GModEngineTests/GMLuaLanguageTests \
+            -only-testing:GModEngineTests/SourcePaintDecalTests \
+            -only-testing:GModAppTests/GModMetalWorldSceneTests/testOffscreenViewsRespectTheirOwnFrustumAndClipInsteadOfPlayerPVS \
+            -only-testing:GModAppTests/GModMetalFirstPersonViewModelSceneTests/testHandsAndWeaponSkylightFollowsLocalProbeAndLeafVisibility \
             -only-testing:GModEngineTests/SourceOwnedWeaponSelectorCatalogTests \
             -only-testing:GModEngineTests/GModPlayableWeaponSelectorIntegrationTests/testLaneCatalogQueuesNextAndOrderedDrainUpdatesBothRealms \
             -only-testing:GModEngineTests/GMLuaSandboxButtonTests \

@@ -67,41 +67,18 @@ struct GModInGameOverlayLayout: Equatable, Sendable {
         topInset = Swift.max(0, safeTop) + edge
         bottomInset = Swift.max(0, safeBottom) + edge
 
-        joystickDiameter = Self.clamp(
-            shortSide * (isPortrait ? 0.125 : 0.105),
-            minimum: 96,
-            maximum: 116
-        )
-        joystickKnobDiameter = Self.clamp(
-            joystickDiameter * 0.31,
-            minimum: 32,
-            maximum: 37
-        )
-        lookPadWidth = Self.clamp(
-            resolvedWidth * (isPortrait ? 0.240 : 0.150),
-            minimum: 168,
-            maximum: 210
-        )
-        lookPadHeight = Self.clamp(
-            lookPadWidth * 0.54,
-            minimum: 98,
-            maximum: 118
-        )
-        jumpDiameter = Self.clamp(
-            shortSide * 0.064,
-            minimum: 60,
-            maximum: 68
-        )
-        heldActionDiameter = Self.clamp(
-            shortSide * 0.050,
-            minimum: 44,
-            maximum: 52
-        )
-        utilityButtonSize = Self.clamp(
-            shortSide * 0.047,
-            minimum: 46,
-            maximum: 50
-        )
+        // Preserve a separate thumb landing area for the look pad. In
+        // split view reserve space for the joystick beside the five-key row.
+        let usable = resolvedWidth - leadingInset - trailingInset
+        let compact = usable < 540 || resolvedHeight < 575
+        joystickDiameter = Self.clamp(shortSide * 0.16, minimum: compact ? 96 : 124, maximum: 148)
+        joystickKnobDiameter = joystickDiameter * 0.36
+        lookPadWidth = Self.clamp(resolvedWidth * (isPortrait ? 0.30 : 0.22),
+                                  minimum: compact ? 176 : 224, maximum: 300)
+        lookPadHeight = Self.clamp(lookPadWidth * 0.52, minimum: compact ? 96 : 124, maximum: 152)
+        heldActionDiameter = compact ? 46 : Self.clamp(shortSide * 0.075, minimum: 60, maximum: 68)
+        jumpDiameter = heldActionDiameter + (compact ? 6 : 12)
+        utilityButtonSize = compact ? 46 : 54
         utilitySpacing = Self.clamp(shortSide * 0.008, minimum: 8, maximum: 12)
         actionSpacing = Self.clamp(shortSide * 0.012, minimum: 10, maximum: 14)
     }
@@ -320,12 +297,6 @@ public struct GModMainView: View {
     }
 
     public var body: some View {
-        // Read the MainActor-isolated StateObject once while constructing the
-        // view. The Metal callback is Sendable and calls the model's explicitly
-        // nonisolated mailbox entry point without reaching back through the
-        // property wrapper from the render thread.
-        let frameTarget = game
-
         return ZStack {
             Color(red: 0.105, green: 0.11, blue: 0.115)
                 .ignoresSafeArea()
@@ -339,24 +310,10 @@ public struct GModMainView: View {
                 }
 
                 ZStack(alignment: .bottom) {
-                    GModMetalView(
-                        stats: $stats,
-                        worldScene: game.worldScene,
-                        dynamicEntityScene: game.dynamicEntityScene,
-                        dynamics: game.dynamics,
-                        firstPersonViewModelScene:
-                            game.firstPersonViewModelScene,
-                        surfaceScene: game.surfaceScene,
-                        cameraCapture: game.cameraCapture,
+                    GModPlayfield(
+                        game: game, frames: game.frames, stats: $stats,
                         waterFrameCopies: contentSettings.waterFrameCopies,
-                        preferredFramesPerSecond:
-                            inputVideoSettings.preferredFramesPerSecond,
-                        onFrame: { [frameTarget] request in
-                            frameTarget.submitFrame(request)
-                        },
-                        onWorldFrameEvent: { [frameTarget] event in
-                            frameTarget.submitWorldFrameEvent(event)
-                        }
+                        preferredFramesPerSecond: inputVideoSettings.preferredFramesPerSecond
                     )
                     .frame(maxWidth: .infinity)
                     .frame(maxHeight: .infinity)
@@ -412,7 +369,7 @@ public struct GModMainView: View {
 
                         ZStack {
                             if game.acceptsWorldInput {
-                                if inputVideoSettings.showTools, !presentation.showsHomeMenu, !game.isStarting, !game.isDisconnecting,
+                                if !game.isRiding, inputVideoSettings.showTools, !presentation.showsHomeMenu, !game.isStarting, !game.isDisconnecting,
                                    game.equippedWeaponClass != nil || game.holdingPhysgunProp {
                                     GModConstructionControls(
                                         game: game, layout: layout,
@@ -437,143 +394,149 @@ public struct GModMainView: View {
                                         Spacer(minLength: 44)
 
                                         VStack(spacing: CGFloat(layout.actionSpacing)) {
-                                            HStack(spacing: 8) {
-                                                GModTouchActionButton(
-                                                    label: localizedFireButton,
-                                                    diameter: layout.heldActionDiameter,
-                                                    accessibilityIdentifier:
-                                                        "garryspad.control.attack",
-                                                    onCancel: { game.cancelPendingPress(.attack) }
-                                                ) { pressed in
-                                                    game.setWorldActionButton(
-                                                        .attack,
-                                                        pressed: pressed
-                                                    )
+                                            if game.isRiding {
+                                                GModVehicleControls(game: game, layout: layout,
+                                                    japanese: localizationSelection.snapshot.code == "ja")
+                                            } else {
+                                                HStack(spacing: 8) {
+                                                    GModTouchActionButton(
+                                                        label: localizedFireButton,
+                                                        diameter: layout.jumpDiameter + 4,
+                                                        accessibilityIdentifier:
+                                                            "garryspad.control.attack",
+                                                        onCancel: { game.cancelPendingPress(.attack) }
+                                                    ) { pressed in
+                                                        game.setWorldActionButton(
+                                                            .attack,
+                                                            pressed: pressed
+                                                        )
+                                                    }
+                                                    GModTouchActionButton(
+                                                        label: localizedAlternateFireButton,
+                                                        diameter: layout.heldActionDiameter,
+                                                        accessibilityIdentifier:
+                                                            "garryspad.control.attack2",
+                                                        onCancel: { game.cancelPendingPress(.attack2) }
+                                                    ) { pressed in
+                                                        game.setWorldActionButton(
+                                                            .attack2,
+                                                            pressed: pressed
+                                                        )
+                                                    }
+                                                    GModTouchActionButton(
+                                                        label: localizedUseButton,
+                                                        diameter: layout.heldActionDiameter,
+                                                        accessibilityIdentifier:
+                                                            "garryspad.control.use",
+                                                        onCancel: { game.cancelPendingPress(.use) }
+                                                    ) { pressed in
+                                                        game.setWorldActionButton(
+                                                            .use,
+                                                            pressed: pressed
+                                                        )
+                                                    }
                                                 }
-                                                GModTouchActionButton(
-                                                    label: localizedAlternateFireButton,
-                                                    diameter: layout.heldActionDiameter,
-                                                    accessibilityIdentifier:
-                                                        "garryspad.control.attack2",
-                                                    onCancel: { game.cancelPendingPress(.attack2) }
-                                                ) { pressed in
-                                                    game.setWorldActionButton(
-                                                        .attack2,
-                                                        pressed: pressed
-                                                    )
-                                                }
-                                                GModTouchActionButton(
-                                                    label: localizedUseButton,
-                                                    diameter: layout.heldActionDiameter,
-                                                    accessibilityIdentifier:
-                                                        "garryspad.control.use",
-                                                    onCancel: { game.cancelPendingPress(.use) }
-                                                ) { pressed in
-                                                    game.setWorldActionButton(
-                                                        .use,
-                                                        pressed: pressed
-                                                    )
-                                                }
-                                            }
 
-                                            HStack(spacing: 8) {
-                                                GModTouchActionButton(
-                                                    label: localizedReloadButton,
-                                                    diameter: layout.heldActionDiameter,
-                                                    accessibilityIdentifier:
-                                                        "garryspad.control.reload",
-                                                    onCancel: { game.cancelPendingPress(.reload) }
-                                                ) { pressed in
-                                                    game.setWorldActionButton(
-                                                        .reload,
-                                                        pressed: pressed
-                                                    )
+                                                HStack(spacing: 8) {
+                                                    GModTouchActionButton(
+                                                        label: localizedReloadButton,
+                                                        diameter: layout.heldActionDiameter,
+                                                        accessibilityIdentifier:
+                                                            "garryspad.control.reload",
+                                                        onCancel: { game.cancelPendingPress(.reload) }
+                                                    ) { pressed in
+                                                        game.setWorldActionButton(
+                                                            .reload,
+                                                            pressed: pressed
+                                                        )
+                                                    }
+                                                    GModTouchActionButton(
+                                                        label: localizedDuckButton,
+                                                        diameter: layout.heldActionDiameter,
+                                                        accessibilityIdentifier:
+                                                            "garryspad.control.duck"
+                                                    ) { pressed in
+                                                        game.setWorldActionButton(
+                                                            .duck,
+                                                            pressed: pressed
+                                                        )
+                                                    }
+                                                    GModTouchActionButton(
+                                                        label: localizedSpeedButton,
+                                                        diameter: layout.heldActionDiameter,
+                                                        accessibilityIdentifier:
+                                                            "garryspad.control.speed"
+                                                    ) { pressed in
+                                                        game.setWorldActionButton(
+                                                            .speed,
+                                                            pressed: pressed
+                                                        )
+                                                    }
+                                                    GModTouchActionButton(
+                                                        label: localizedJumpButton,
+                                                        diameter: layout.jumpDiameter,
+                                                        accessibilityIdentifier:
+                                                            "garryspad.control.jump",
+                                                        onCancel: { game.cancelPendingPress(.jump) }
+                                                    ) { pressed in
+                                                        game.setJumpPressed(pressed)
+                                                    }
                                                 }
-                                                GModTouchActionButton(
-                                                    label: localizedDuckButton,
-                                                    diameter: layout.heldActionDiameter,
-                                                    accessibilityIdentifier:
-                                                        "garryspad.control.duck"
-                                                ) { pressed in
-                                                    game.setWorldActionButton(
-                                                        .duck,
-                                                        pressed: pressed
-                                                    )
-                                                }
-                                                GModTouchActionButton(
-                                                    label: localizedSpeedButton,
-                                                    diameter: layout.heldActionDiameter,
-                                                    accessibilityIdentifier:
-                                                        "garryspad.control.speed"
-                                                ) { pressed in
-                                                    game.setWorldActionButton(
-                                                        .speed,
-                                                        pressed: pressed
-                                                    )
-                                                }
-                                                GModTouchActionButton(
-                                                    label: localizedJumpButton,
-                                                    diameter: layout.jumpDiameter,
-                                                    accessibilityIdentifier:
-                                                        "garryspad.control.jump",
-                                                    onCancel: { game.cancelPendingPress(.jump) }
-                                                ) { pressed in
-                                                    game.setJumpPressed(pressed)
-                                                }
-                                            }
 
-                                            HStack(spacing: 8) {
-                                                GModTouchActionButton(
-                                                    label:
-                                                        localizedPreviousWeaponButton,
-                                                    diameter: layout.heldActionDiameter,
-                                                    accessibilityIdentifier:
-                                                        "garryspad.control.previous-weapon"
-                                                ) { pressed in
-                                                    if pressed {
-                                                        game.selectPreviousWeapon()
+                                                HStack(spacing: 8) {
+                                                    GModTouchActionButton(
+                                                        label:
+                                                            localizedPreviousWeaponButton,
+                                                        diameter: layout.heldActionDiameter,
+                                                        accessibilityIdentifier:
+                                                            "garryspad.control.previous-weapon"
+                                                    ) { pressed in
+                                                        if pressed {
+                                                            game.selectPreviousWeapon()
+                                                        }
+                                                    }
+                                                    GModTouchActionButton(
+                                                        label: localizedDropWeaponButton,
+                                                        diameter: layout.heldActionDiameter,
+                                                        accessibilityIdentifier:
+                                                            "garryspad.control.drop-weapon"
+                                                    ) { pressed in
+                                                        if pressed {
+                                                            game.dropActiveWeapon()
+                                                        }
+                                                    }
+                                                    GModTouchActionButton(
+                                                        label: localizedNextWeaponButton,
+                                                        diameter: layout.heldActionDiameter,
+                                                        accessibilityIdentifier:
+                                                            "garryspad.control.next-weapon"
+                                                    ) { pressed in
+                                                        if pressed {
+                                                            game.selectNextWeapon()
+                                                        }
+                                                    }
+                                                    GModTouchActionButton(
+                                                        label: localizedUndoButton,
+                                                        diameter: layout.heldActionDiameter,
+                                                        accessibilityIdentifier:
+                                                            "garryspad.control.undo"
+                                                    ) { pressed in
+                                                        if pressed {
+                                                            game.undoLastAction()
+                                                        }
+                                                    }
+                                                    GModTouchActionButton(
+                                                        label: localizedNoClipButton,
+                                                        diameter: layout.heldActionDiameter,
+                                                        accessibilityIdentifier:
+                                                            "garryspad.control.noclip"
+                                                    ) { pressed in
+                                                        if pressed {
+                                                            game.toggleNoClip()
+                                                        }
                                                     }
                                                 }
-                                                GModTouchActionButton(
-                                                    label: localizedDropWeaponButton,
-                                                    diameter: layout.heldActionDiameter,
-                                                    accessibilityIdentifier:
-                                                        "garryspad.control.drop-weapon"
-                                                ) { pressed in
-                                                    if pressed {
-                                                        game.dropActiveWeapon()
-                                                    }
-                                                }
-                                                GModTouchActionButton(
-                                                    label: localizedNextWeaponButton,
-                                                    diameter: layout.heldActionDiameter,
-                                                    accessibilityIdentifier:
-                                                        "garryspad.control.next-weapon"
-                                                ) { pressed in
-                                                    if pressed {
-                                                        game.selectNextWeapon()
-                                                    }
-                                                }
-                                                GModTouchActionButton(
-                                                    label: localizedUndoButton,
-                                                    diameter: layout.heldActionDiameter,
-                                                    accessibilityIdentifier:
-                                                        "garryspad.control.undo"
-                                                ) { pressed in
-                                                    if pressed {
-                                                        game.undoLastAction()
-                                                    }
-                                                }
-                                                GModTouchActionButton(
-                                                    label: localizedNoClipButton,
-                                                    diameter: layout.heldActionDiameter,
-                                                    accessibilityIdentifier:
-                                                        "garryspad.control.noclip"
-                                                ) { pressed in
-                                                    if pressed {
-                                                        game.toggleNoClip()
-                                                    }
-                                                }
+
                                             }
 
                                             GModTouchLookPad(
@@ -716,6 +679,9 @@ public struct GModMainView: View {
         }
         .onChange(of: inputVideoSettings.sandbox) { [old = inputVideoSettings.sandbox] _ in
             game.applyGameOptions(changedFrom: old)
+        }
+        .onChange(of: localizationSelection.snapshot.code) { _ in
+            game.applyClientLanguage(localizationSelection.snapshot)
         }
         .onReceive(game.guiHost.requests, perform: handleGUIRequest)
         .onReceive(dermaMenu.guiHost.requests, perform: handleGUIRequest)
@@ -2123,6 +2089,34 @@ public struct GModMainView: View {
     }
 }
 
+/// Only this view observes simulation and camera changes. Keep the
+/// Metal callbacks on their nonisolated mailbox entry points.
+@MainActor
+private struct GModPlayfield: View {
+    let game: GModGameSessionModel
+    @ObservedObject var frames: GModFramePresentation
+    @Binding var stats: String
+    let waterFrameCopies: Bool
+    let preferredFramesPerSecond: Int
+
+    var body: some View {
+        let target = game
+        return GModMetalView(
+            stats: $stats,
+            worldScene: frames.worldScene,
+            dynamicEntityScene: frames.dynamicEntityScene,
+            dynamics: frames.dynamics,
+            firstPersonViewModelScene: frames.firstPersonViewModelScene,
+            surfaceScene: frames.surfaceScene,
+            cameraCapture: target.cameraCapture,
+            waterFrameCopies: waterFrameCopies,
+            preferredFramesPerSecond: preferredFramesPerSecond,
+            onFrame: { [target] request in target.submitFrame(request) },
+            onWorldFrameEvent: { [target] event in target.submitWorldFrameEvent(event) }
+        )
+    }
+}
+
 /// The UIKit bridge forwards one identified touch, including the native
 /// touchesCancelled terminal phase, without synthesizing VGUI clicks. The
 /// Engine owns stock DButton enabled-state and mouse-capture callbacks.
@@ -2481,6 +2475,34 @@ private struct GModConstructionControls: View {
     }
 }
 
+@MainActor
+private struct GModVehicleControls: View {
+    let game: GModGameSessionModel
+    let layout: GModInGameOverlayLayout
+    let japanese: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            GModTouchActionButton(label: japanese ? "降りる" : "EXIT", diameter: layout.heldActionDiameter,
+                                  accessibilityIdentifier: "garryspad.control.use") {
+                game.setWorldActionButton(.use, pressed: $0)
+            }
+            GModTouchActionButton(label: japanese ? "加速" : "BOOST", diameter: layout.heldActionDiameter,
+                                  accessibilityIdentifier: "garryspad.control.speed") {
+                game.setWorldActionButton(.speed, pressed: $0)
+            }
+            GModTouchActionButton(label: japanese ? "サイド" : "PARK", diameter: layout.heldActionDiameter,
+                                  accessibilityIdentifier: "garryspad.control.duck") {
+                game.setWorldActionButton(.duck, pressed: $0)
+            }
+            GModTouchActionButton(label: japanese ? "ブレーキ" : "BRAKE", diameter: layout.jumpDiameter,
+                                  accessibilityIdentifier: "garryspad.control.jump") {
+                game.setJumpPressed($0)
+            }
+        }
+    }
+}
+
 private struct GModTouchLookPad: View {
     let width: Double
     let height: Double
@@ -2520,19 +2542,19 @@ private struct GModTouchActionButton: View {
     var body: some View {
         ZStack {
             Circle()
-                .fill(Color.black.opacity(isPressed ? 0.48 : 0.17))
+                .fill(Color.black.opacity(isPressed ? 0.72 : 0.38))
                 .overlay(
                     Circle().stroke(
-                        Color.white.opacity(isPressed ? 0.82 : 0.36),
+                        Color.white.opacity(isPressed ? 0.94 : 0.54),
                         lineWidth: 1.25
                     )
                 )
             Text(label)
-                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                .minimumScaleFactor(0.72)
+                .font(.system(size: diameter >= 60 ? 14 : 12, weight: .bold, design: .rounded))
+                .minimumScaleFactor(0.62)
                 .lineLimit(1)
-                .padding(.horizontal, 8)
-                .foregroundColor(.white.opacity(isPressed ? 1 : 0.82))
+                .padding(.horizontal, 3)
+                .foregroundColor(.white.opacity(isPressed ? 1 : 0.96))
             GModTouchInputBridge { sample in
                 switch sample.phase {
                 case .began:
@@ -2548,10 +2570,15 @@ private struct GModTouchActionButton: View {
                     break
                 }
             }
-            .contentShape(Circle())
+            .contentShape(Rectangle())
         }
         .frame(width: CGFloat(diameter), height: CGFloat(diameter))
-        .contentShape(Circle())
+        .contentShape(Rectangle())
+        .onDisappear {
+            guard isPressed else { return }
+            isPressed = false
+            onPressedChanged(false)
+        }
         .accessibilityLabel(Text(label))
         .accessibilityIdentifier(accessibilityIdentifier)
     }

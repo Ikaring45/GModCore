@@ -149,6 +149,28 @@ enum GModMetalFirstPersonViewModelRenderContract {
     static let rendersBeforeVGUI = true
     static let substitutesMissingSourceMaterials = false
 
+    /// The world skylight is map-wide. A leaf without visible sky receives
+    /// only its local irradiance, and the upward sample estimates partial
+    /// shelter in leaves spanning an opening. Keep the six directional RGB
+    /// samples unchanged so indoor color and bounce light reach both meshes.
+    static func localSkylight(
+        upward: SourceVector3?,
+        lighting: GModMetalWorldEnvironmentLighting?,
+        visibility: GModMetalSkyboxVisibility
+    ) -> (direct: SIMD3<Float>, reflectionOcclusion: Float) {
+        guard let lighting else { return (.zero, 0) }
+        guard let upward else { return (lighting.directLinearRGB, 0) }
+        func luminance(_ rgb: SIMD3<Float>) -> Float {
+            0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z
+        }
+        let sky = luminance(lighting.ambientLinearRGB)
+        let local = luminance(SIMD3<Float>(upward.x, upward.y, upward.z))
+        guard sky.isFinite, local.isFinite else { return (.zero, 1) }
+        let exposure: Float = sky > 0 ? min(1, max(0, local / sky)) : (local > 0 ? 1 : 0)
+        let direct = visibility == .notVisible ? SIMD3<Float>.zero : lighting.directLinearRGB * exposure
+        return (direct, 1 - exposure)
+    }
+
     static func verticalFieldOfViewRadians(
         for scene: GModMetalFirstPersonViewModelScene
     ) -> Float? {

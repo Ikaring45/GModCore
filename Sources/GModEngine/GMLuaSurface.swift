@@ -306,6 +306,13 @@ public final class GMLuaSurfaceCommandState: @unchecked Sendable {
     private var rejectedTextureRegistrationCount = 0
     private var rejectedFontRegistrationCount = 0
     private var selectedFontKey: LuaString?
+    weak var worldRenderer: GMLuaRenderCommandState?
+    fileprivate var currentDrawColor: GMLuaSurfaceColor {
+        lock.lock()
+        defer { lock.unlock() }
+        return drawColor
+    }
+
     private var drawColor = GMLuaSurfaceColor(red: 255, green: 255, blue: 255, alpha: 255)
     private var textColor = GMLuaSurfaceColor(red: 255, green: 255, blue: 255, alpha: 255)
     private var textPosition = GMLuaCursorPosition(x: 0, y: 0)
@@ -1340,6 +1347,7 @@ public enum GMLuaSurface {
     @discardableResult
     public static func install(
         into state: LuaState,
+        languageRegistry: GMLuaLanguageRegistry? = nil,
         textMeasurer: any GMLuaTextMeasurer = GMLuaLogicalTextMeasurer(),
         maximumDrawCommandCount: Int =
             GMLuaSurfaceCommandState.defaultMaximumDrawCommandCount,
@@ -1466,7 +1474,7 @@ public enum GMLuaSurface {
                 guard let first = arguments.first, case let .string(text) = first else {
                     throw LuaError.runtime("bad argument #1 to 'GetTextSize' (string expected)")
                 }
-                let measurement = try commandState.measureText(text)
+                let measurement = try commandState.measureText(languageRegistry?.displayText(text) ?? text)
                 return [
                     .number(Double(measurement.width)),
                     .number(Double(measurement.height))
@@ -1497,9 +1505,13 @@ public enum GMLuaSurface {
         let drawRect = LuaNativeFunctionBox(
             { [commandState] arguments in
                 let values = try finiteNumbers(arguments, count: 4, function: "DrawRect")
-                commandState.appendRectangle(
-                    x: values[0], y: values[1], width: values[2], height: values[3]
-                )
+                if let renderer = commandState.worldRenderer, renderer.inCamera2D {
+                    try renderer.drawCameraRectangle(values, color: commandState.currentDrawColor)
+                } else {
+                    commandState.appendRectangle(
+                        x: values[0], y: values[1], width: values[2], height: values[3]
+                    )
+                }
                 return []
             },
             debugName: "surface.DrawRect"
@@ -1550,7 +1562,7 @@ public enum GMLuaSurface {
                 guard let first = arguments.first, case let .string(value) = first else {
                     throw LuaError.runtime("bad argument #1 to 'DrawText' (string expected)")
                 }
-                try commandState.appendText(value)
+                try commandState.appendText(languageRegistry?.displayText(value) ?? value)
                 return []
             },
             debugName: "surface.DrawText"

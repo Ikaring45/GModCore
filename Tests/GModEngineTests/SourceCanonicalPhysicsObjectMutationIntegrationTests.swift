@@ -13,6 +13,40 @@ final class SourceCanonicalPhysicsObjectMutationIntegrationTests: XCTestCase {
     private let phyData = Data("exact mutation phy".utf8)
     private let studioChecksum: Int32 = 91_337
 
+    func testPrimaryBodyIndexSurvivesSparseRemovalAndSlotReuse() throws {
+        let setup = try makeSetup()
+        defer { setup.close() }
+        let adapter = setup.adapter
+        func spawn(_ slot: Int) throws -> SourceCanonicalEntityIdentity {
+            var initial = SourceCanonicalEntityState.defaults(for: .propPhysics)
+            initial.model = model
+            let id = try adapter.createCanonicalEntity(kind: .propPhysics, at: slot, state: initial).identity
+            _ = try adapter.spawnCanonicalEntity(id)
+            _ = try adapter.activateCanonicalEntity(id)
+            return id
+        }
+
+        let ids = try (50..<66).map(spawn)
+        XCTAssertTrue(adapter.sandboxRigSnapshots.isEmpty)
+        let initial = try adapter.prepareCanonicalPropPhysicsStep()
+        XCTAssertEqual(initial.map { $0.entity.identity }, ids)
+        for input in initial {
+            XCTAssertNotNil(input.bodyDefinition)
+            XCTAssertNotNil(adapter.primaryCanonicalPhysicsObject(for: input.entity.identity))
+        }
+        let removed = ids[5]
+        try adapter.markCanonicalEntityForRemoval(removed)
+        _ = try adapter.runServerFixedTick()
+        XCTAssertNil(adapter.primaryCanonicalPhysicsObject(for: removed))
+        let replacement = try spawn(removed.entryIndex)
+        XCTAssertNotEqual(replacement, removed)
+        XCTAssertNil(adapter.primaryCanonicalPhysicsObject(for: removed))
+        XCTAssertNotNil(adapter.primaryCanonicalPhysicsObject(for: replacement))
+        let after = try adapter.prepareCanonicalPropPhysicsStep()
+        XCTAssertEqual(after.map { $0.entity.identity }, ids.filter { $0 != removed } + [replacement])
+        XCTAssertTrue(after.allSatisfy { $0.bodyDefinition != nil })
+    }
+
     func testSetPosAndSetAnglesUseFullBodyFIFOAndPersistNextTick() throws {
         let setup = try makeSetup()
         defer { setup.close() }

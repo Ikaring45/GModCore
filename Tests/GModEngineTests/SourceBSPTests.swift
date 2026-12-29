@@ -262,6 +262,14 @@ final class SourceBSPTests: XCTestCase {
         XCTAssertEqual(color.z, 64.0 / 255.0, accuracy: 0.0001)
     }
 
+    func testLeafAmbientDecodesAbsoluteIrradianceSeparatelyFromLightmapTexels() {
+        let sample = SourceBSPRGBExponent(red: 128, green: 64, blue: 32, exponent: -8)
+        XCTAssertEqual(sample.studioIrradiance.x, 0.5, accuracy: 0.000001)
+        XCTAssertEqual(sample.studioIrradiance.y, 0.25, accuracy: 0.000001)
+        XCTAssertEqual(sample.studioIrradiance.z, 0.125, accuracy: 0.000001)
+        XCTAssertEqual(sample.linearColor.x, 0.5 / 255, accuracy: 0.000001)
+    }
+
     func testTexLightToLinearUsesValvePowerTableNormalizationWithoutHDRClamp() {
         let ordinary = SourceBSPRGBExponent(
             red: 255,

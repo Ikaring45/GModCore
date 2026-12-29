@@ -174,6 +174,7 @@ public struct GModMetalStudioSurface: Sendable, Equatable {
     /// Clamp reads the vector at that step, including prior proxy writes.
     enum ColorProxy: Sendable, Equatable {
         case player
+        case weaponGlow
         case clamp(min: Float, max: Float, phong: Bool)
 
         init?(_ proxy: SourceVMTProxy) {
@@ -184,6 +185,8 @@ public struct GModMetalStudioSurface: Sendable, Equatable {
             }
             guard let output = parameter("resultvar") else { return nil }
             switch proxy.name.lowercased() {
+            case "playerweaponcolor" where output == "$selfillumtint":
+                self = .weaponGlow
             case "playercolor" where output == "$color2":
                 self = .player
             case "clamp" where parameter("srcvar1") == "$color2":
@@ -328,10 +331,20 @@ public struct GModMetalStudioSurface: Sendable, Equatable {
         maps = bindings
     }
 
+    /// The Physgun writes PlayerWeaponColor to the self-illumination mask,
+    /// independently of the weapon's metal and the separate hands material.
+    func weaponGlowTint(_ weaponColor: SourceVector3?, time: Float) -> SourceVector3? {
+        guard let weaponColor, colorProxies.contains(.weaponGlow),
+              let rgb = GModMetalFirstPersonViewModelRenderContract.playerWeaponColorMultiplier(
+                weaponColor: weaponColor, sourceFixedTime: time) else { return nil }
+        return .init(rgb.x, rgb.y, rgb.z)
+    }
+
     func applyPlayerColor(_ player: SourceVector3, to color: inout SIMD3<Float>,
                           specular: inout SourceVector3) {
         for step in colorProxies {
             switch step {
+            case .weaponGlow: continue
             case .player: color = .init(player.x,player.y,player.z)
             case let .clamp(lo,hi,phong):
                 let x = min(hi,max(lo,color.x)), y = min(hi,max(lo,color.y)), z = min(hi,max(lo,color.z))

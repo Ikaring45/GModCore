@@ -14,7 +14,13 @@ extension GMLuaRuntime {
             guard case let .table(entries)? = try? state.rawTableValue(for:.string(LuaString(event)),in:table),
                   let pairs = try? state.rawTablePairs(in:entries), !pairs.isEmpty else { continue }
             let args: [LuaValue] = event.hasSuffix("Renderables") ? [.boolean(false),.boolean(false),.boolean(false)] : []
-            dispatchContainedHostHook(named: event, arguments: args)
+            if event == "PostDrawEffects", let renderCommandState {
+                renderCommandState.scopedPostEffects {
+                    dispatchContainedHostHook(named: event, arguments: args)
+                }
+            } else {
+                dispatchContainedHostHook(named: event, arguments: args)
+            }
         }
     }
 

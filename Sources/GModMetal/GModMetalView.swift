@@ -1207,11 +1207,13 @@ public struct GModMetalView:
         private var cachedWorldTextures:
             [String: CachedSurfaceTexture] = [:]
 
+        private var lastPrunedTextureCount = 0
         private var cachedWorldLightmap:
             CachedWorldLightmap?
 
         /// Serialized render-callback workspace for ordinary model-zero PVS
         /// and frustum selection. Its buffers survive camera-only scenes.
+        private let auxiliaryVisibilityWorkspace = GModMetalWorldVisibilityWorkspace()
         private let worldVisibilityWorkspace =
             GModMetalWorldVisibilityWorkspace()
 
@@ -2457,6 +2459,7 @@ public struct GModMetalView:
             case .clear:
                 activeWorldScene = nil
                 worldVisibilityWorkspace.reset()
+                auxiliaryVisibilityWorkspace.reset()
                 sky3DVisibilityWorkspace.reset()
                 cachedWorldTextures.removeAll(keepingCapacity: true)
                 cachedWorldLightmap = nil
@@ -2490,6 +2493,7 @@ public struct GModMetalView:
 
                     if !cacheMatches {
                         worldVisibilityWorkspace.reset()
+                        auxiliaryVisibilityWorkspace.reset()
                         sky3DVisibilityWorkspace.reset()
                         worldCubes.removeAll()
                         cachedWorldMesh = try Self.makeCachedWorldMesh(
@@ -4983,19 +4987,20 @@ public struct GModMetalView:
                     )
                 ]
                 : scene.materialRanges
-            let appliesWorldVisibility = usesWorldVisibility &&
-                scene.worldVisibility != nil &&
+            let worldVisibilityWorkspace = usesWorldVisibility
+                ? self.worldVisibilityWorkspace : auxiliaryVisibilityWorkspace
+            let appliesWorldVisibility = scene.worldVisibility != nil &&
                 worldVisibilityWorkspace.update(
                     scene: scene,
                     sourceCameraEye: scene.cameraEye,
                     metalCameraEye: metalCameraEye,
                     metalCameraForward: metalCameraForward,
                     metalCameraUp: metalCameraUp,
-                    verticalFieldOfViewRadians:
-                        scene.verticalFieldOfViewRadians,
+                    verticalFieldOfViewRadians: verticalOverride ?? scene.verticalFieldOfViewRadians,
                     aspectRatio: aspect,
-                    nearPlane: 1,
-                    farPlane: 65_536
+                    nearPlane: nearOverride,
+                    farPlane: farOverride,
+                    auxiliaryClip: usesWorldVisibility ? nil : clipPlane
                 )
             if recordsDiagnostics {
                 lastWorldVisibilityMetrics = appliesWorldVisibility
@@ -5346,7 +5351,7 @@ public struct GModMetalView:
                 encoder.setDepthStencilState(worldDepthState)
             }
 
-            if drawsDynamicEntities && activeDynamics.sandbox.lines.contains(where: { $0.kind == .beam }) {
+            if drawsDynamicEntities && activeDynamics.sandbox.lines.contains(where: { $0.kind == .beam || $0.kind == .tracer }) {
                 drawSandboxLines(encoder,eye:metalCameraEye,beam:true,
                                  pipeline:dynamicEntityPipelines.sandboxBeam,depth:waterDepthState)
                 encoder.setVertexBuffer(mesh.vertexBuffer,offset:0,index:0)
@@ -5814,6 +5819,11 @@ public struct GModMetalView:
                 far: 65_536
             )
             let lighting = activeWorldScene?.environmentLighting
+            let skylight = GModMetalFirstPersonViewModelRenderContract.localSkylight(
+                upward: activeDynamics.viewModelAmbient?.positiveZ,
+                lighting: lighting,
+                visibility: activeWorldScene?.skyboxVisibility ?? .notVisible
+            )
             // Geometry stays in camera space. Rotate only its normals into
             // world axes to sample the same sun and BSP ambient cube as props.
             var cameraToWorld = matrix_identity_float4x4
@@ -5825,7 +5835,7 @@ public struct GModMetalView:
             var uniforms = WorldUniforms(
                 viewProjection: projection,
                 lightDirection: SIMD4<Float>(lighting?.metalDirectionToLight ?? .zero, lighting == nil ? 0 : 1),
-                directLinearRGB: SIMD4<Float>(lighting?.directLinearRGB ?? .zero, 0),
+                directLinearRGB: SIMD4<Float>(skylight.direct, skylight.reflectionOcclusion),
                 ambientLinearRGB: SIMD4<Float>(lighting?.ambientLinearRGB ?? .zero, 0),
                 clipPlane: GModMetalWaterClipPlaneContract.disabled
             )
@@ -5888,7 +5898,8 @@ public struct GModMetalView:
                         range.studioSurface?.effects.modulationBlend, fallback: pipeline) ?? pipeline)
                     guard bindStudioSurface(range, fallback: baseTexture, firstPerson: true,
                                             eye: .zero, modulation: multiplier, alpha: 1,
-                                            playerColor: hands ? scene.playerColor : nil, device: device,
+                                            playerColor: hands ? scene.playerColor : nil,
+                                            weaponColor: hands ? nil : scene.weaponColor, device: device,
                                             encoder: encoder) != nil else { continue }
                     let sampler = samplerStateForWorldTexture(
                         for: GModMetalWorldSamplerConfiguration(
@@ -6565,6 +6576,7 @@ public struct GModMetalView:
             fallback: MTLTexture, firstPerson: Bool, objectProbe: SourceStudioCube? = nil,
             eye: SIMD3<Float>, modulation: SIMD3<Float>, alpha: Float,
             playerColor: SourceVector3? = nil, actor: SourceVortFade? = nil,
+            weaponColor: SourceVector3? = nil,
             device: MTLDevice, encoder: MTLRenderCommandEncoder
         ) -> UInt32? {
             let surface = range.studioSurface
@@ -6608,7 +6620,8 @@ public struct GModMetalView:
             }
             var params = StudioParameters(range: range, resident: resident, eye: eye,
                                           modulation: modulation, alpha: alpha,
-                                          time: activeWorldScene?.sourceFixedTime ?? 0, playerColor: playerColor, actor:actor)
+                                          time: activeWorldScene?.sourceFixedTime ?? 0, playerColor: playerColor,
+                                          actor: actor, weaponColor: weaponColor)
             encoder.setFragmentBytes(&params, length: MemoryLayout<StudioParameters>.stride, index: 3)
             return resident
         }
@@ -6856,7 +6869,7 @@ public struct GModMetalView:
             encoder.setCullMode(.none)
             encoder.setDepthStencilState(depth)
             encoder.setRenderPipelineState(pipeline)
-            for line in activeDynamics.sandbox.lines where (line.kind == .beam) == beam {
+            for line in activeDynamics.sandbox.lines where (line.kind == .beam || line.kind == .tracer) == beam {
                 // Textured ropes use the camera-facing strip pass.
                 if let rope = line.rope, activeDynamics.sandbox.effectTextures[rope.material] != nil {
                     continue
@@ -6872,12 +6885,12 @@ public struct GModMetalView:
                     if let tint = line.rope?.color {
                         color *= SIMD4<Float>(Float(tint.red),Float(tint.green),Float(tint.blue),Float(tint.alpha)) / 255
                     }
-                case .beam: color = .init(0.13,0.83,1,1)
+                case .beam: color = .init(0.10,0.64,1,1)
                 case .weld: color = .init(1,0.56,0.17,1)
                 case .axis: color = .init(0.38,0.95,0.66,1)
                 case .slider: color = .init(0.25,0.76,1,1)
                 case .socket: color = .init(0.81,0.46,1,1)
-                case .tracer: color = .init(1,0.85,0.45,1)
+                case .tracer: color = .init(1,0.84,0.61,0.52)
                 case .projectile: color = .init(0.94,0.67,0.22,1)
                 case .explosion: color = .init(1,0.37,0.04,1)
                 case .tripwire: color = .init(1,0.08,0.05,1)
@@ -6886,6 +6899,7 @@ public struct GModMetalView:
                 let radius: Float
                 switch line.kind {
                 case .beam: radius = 1.2
+                case .tracer: radius = 0.12
                 case .rope: radius = (line.rope?.width ?? 0.88) * 0.5
                 case .projectile: radius = 1.25
                 case .explosion: radius = 0.8
@@ -6922,6 +6936,9 @@ public struct GModMetalView:
                     }
                 }
                 span(start, b)
+                // Attachment spheres belong to physical constraints. In a
+                // first person shot the near pin would cover the muzzle.
+                if line.kind == .tracer || line.kind == .beam { continue }
                 bindSandbox(encoder,eye:eye,color:color)
                 // Keep coincident joint anchors visible even for a zero-length link.
                 let r: Float = beam ? 0.7 : 0.95
@@ -7726,6 +7743,16 @@ public struct GModMetalView:
         private func pruneCachedWorldTextures(
             for scene: GModMetalWorldScene
         ) {
+            // Camera-only snapshots share the same immutable arrays. Recheck
+            // membership on any new upload or resource change, including
+            // animated material frames and streamed sky layers.
+            if let prior = activeWorldScene,
+               cachedWorldTextures.count == lastPrunedTextureCount,
+               scene.materialRanges == prior.materialRanges,
+               scene.sunSprites == prior.sunSprites,
+               scene.skyPaint?.starTexture == prior.skyPaint?.starTexture {
+                return
+            }
             let staleKeys = GModMetalWorldTextureCacheContract.staleKeys(
                 cachedKeys: Set(cachedWorldTextures.keys),
                 for: scene
@@ -7733,6 +7760,7 @@ public struct GModMetalView:
             for key in staleKeys {
                 cachedWorldTextures.removeValue(forKey: key)
             }
+            lastPrunedTextureCount = cachedWorldTextures.count
         }
 
         private static func worldTextureKey(
@@ -10391,6 +10419,9 @@ public struct GModMetalView:
                 if (params.warps.w < 0.5f)
                     reflected = PADEnvMapAdjust(reflected,params.envControl.x,params.envControl.y);
                 #endif
+                // Only the foreground pass supplies reflection occlusion in w.
+                // Keep self-illumination, unlit overlays and projected lights independent.
+                if (params.surfaceFlags.z < 0.5f) reflected *= 1.0f - uniforms.directLinearRGB.w;
                 color += reflected;
             }
             #ifdef PAD_SOURCE_COMMON
@@ -10966,13 +10997,14 @@ public struct GModMetalView:
             int finish = int(v.surface.w + 0.5f);
             float3 p = v.modelPosition;
             if (finish == 6) {
-                // Camera-facing ribbon with a white core, soft shoulders and
-                // a bright contact point. The additive pass tests world depth.
+                // Camera-facing ribbon. Soft shoulders fade towards both
+                // ends and do not write a solid surface at either endpoint.
                 float x = abs(p.x);
                 float core = 1.0f - smoothstep(0.02f,0.23f,x);
                 float glow = (1.0f-x)*(1.0f-x);
                 float3 color = accent*1.45f + float3(core*0.94f);
-                return float4(color,glow*(1.0f-gmodWorldFogFactor(input,uniforms)));
+                float ends = smoothstep(0.0f,0.08f,min(p.y,1.0f-p.y));
+                return float4(color,appearance.displayRGBAndAlpha.a*ends*glow*(1.0f-gmodWorldFogFactor(input,uniforms)));
             }
 
             float3 n = normalize(v.normal);

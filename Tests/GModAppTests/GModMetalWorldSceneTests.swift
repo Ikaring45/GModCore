@@ -103,6 +103,26 @@ final class GModMetalWorldSceneTests: XCTestCase {
         )
     }
 
+    func testOffscreenViewsRespectTheirOwnFrustumAndClipInsteadOfPlayerPVS() {
+        let workspace = GModMetalWorldVisibilityWorkspace()
+        let scene = fixtureVisibilityScene(visibility: fixtureWorldVisibility(potentialVisibility: nil))
+        func capture(_ clip: SIMD4<Float>) -> Int? {
+            XCTAssertTrue(workspace.update(
+                scene: scene, sourceCameraEye: .zero,
+                metalCameraEye: SIMD3<Float>(0, 0, -1), metalCameraForward: SIMD3<Float>(0, 0, -1),
+                metalCameraUp: SIMD3<Float>(0, 1, 0),
+                verticalFieldOfViewRadians: GModMetalSourceFOVContract.defaultWorldVerticalRadians,
+                aspectRatio: 4.0 / 3.0, nearPlane: 1, farPlane: 65_536, auxiliaryClip: clip))
+            return workspace.metrics?.visibleIndexCount
+        }
+        XCTAssertEqual(capture(.zero), 9)
+        XCTAssertEqual(capture(.init(0, 0, 1, 9.5)), 3)
+        XCTAssertEqual(capture(.init(0, 0, -1, -11.5)), 3)
+        XCTAssertEqual(capture(.init(0, 0, -1, -11.5)), 3)
+        XCTAssertEqual(workspace.rebuildCount, 3)
+        XCTAssertEqual(workspace.visibleDrawSpans.first?.firstIndex, 6)
+    }
+
     func testWorldVisibilityWorkspaceFailsOpenWithoutUsablePVS() {
         let workspace = GModMetalWorldVisibilityWorkspace()
         let missingPVS = fixtureVisibilityScene(

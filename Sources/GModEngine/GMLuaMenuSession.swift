@@ -949,7 +949,7 @@ public final class GMLuaMenuSession: @unchecked Sendable {
             problems.LuaErrorList:Clear()
             problems.ErrorPanels = {}
             for id, err in ipairs(__garryspad_menu_lua_errors()) do
-                err.title = "Other"
+                err.title = language.GetPhrase("problem_grp.runtime")
                 err.addonid = ""
                 err.type = "runtime"
                 err.count = 1
@@ -1064,6 +1064,18 @@ public final class GMLuaMenuSession: @unchecked Sendable {
                     end
                 end
                 disableUnsupportedStrictMode(problems)
+                -- Deferred removal can leave a stock empty warning visible
+                -- after the runtime has already populated the diagnostics.
+                local stockLayout = problems.PerformLayout
+                problems.PerformLayout = function(self, ...)
+                    stockLayout(self, ...)
+                    if IsValid(self.NoProblemsLabel) then
+                        self.NoProblemsLabel:SetVisible(next(self.ProblemPanels) == nil)
+                    end
+                    if IsValid(self.NoErrorsLabel) then
+                        self.NoErrorsLabel:SetVisible(next(self.ErrorPanels) == nil)
+                    end
+                end
                 problems.OnRemove = function()
                     __garryspad_menu_action("close_utility")
                 end

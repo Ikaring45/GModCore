@@ -368,6 +368,14 @@ final class GModMountedActorTests: XCTestCase {
         try step(6)
         try step(1,.use)
         let id = try XCTUnwrap(try player().vehicle)
+        XCTAssertNil(try session.clientFirstPersonRenderFrame())
+        XCTAssertNil(try session.clientFirstPersonViewModelScene(ifChangedFrom: nil))
+        XCTAssertNil(try session.clientFirstPersonHandsScene(ifChangedFrom: nil))
+        let behind = try session.runFixedTick(movementInput: .init(viewAngles: .init(pitch: 24, yaw: 0)))
+        let side = try session.runFixedTick(movementInput: .init(viewAngles: .init(pitch: 24, yaw: 30)))
+        XCTAssertTrue(behind.isRiding && side.isRiding)
+        let yaw = try XCTUnwrap(behind.vehicleCamera).angles.yaw
+        XCTAssertEqual(try XCTUnwrap(side.vehicleCamera).angles.yaw - yaw, 30, accuracy: 3)
         let before = try XCTUnwrap(session.sourceAdapter.canonicalSnapshot(for:id)).transform.origin
         try step(50,.forward)
         let after = try XCTUnwrap(session.sourceAdapter.canonicalSnapshot(for:id)).transform.origin
@@ -375,6 +383,7 @@ final class GModMountedActorTests: XCTestCase {
         try step(1,.use)
         try step(4)
         XCTAssertNil(try player().vehicle)
+        XCTAssertNotNil(try session.clientFirstPersonRenderFrame())
         _ = try session.executeClientConsoleCommandLine("undo")
         try step(4)
         XCTAssertTrue(session.physicsEnvironment.dynamicsFrame.studio.isEmpty)

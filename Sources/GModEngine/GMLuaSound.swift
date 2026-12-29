@@ -122,6 +122,7 @@ public final class GMLuaSound: @unchecked Sendable {
     private let lock = NSLock()
     private var scripts: [LuaString: GMLuaSoundScript] = [:]
     private var registrationOrder: [LuaString] = []
+    private var playbackNames: [String: LuaString] = [:]
     private var playEvents: [GMLuaSoundPlayEvent] = []
     private var playSink: GMLuaSoundPlaySink?
 
@@ -146,6 +147,15 @@ public final class GMLuaSound: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return scripts[name]
+    }
+
+    /// Keep Lua's exact-key reflection API intact. Source resolves names
+    /// case-insensitively and the last registration wins for playback.
+    public func playbackScript(named name: String) -> GMLuaSoundScript? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let key = playbackNames[name.lowercased()] else { return nil }
+        return scripts[key]
     }
 
     public func drainCapturedPlayEvents() -> [GMLuaSoundPlayEvent] {
@@ -270,6 +280,9 @@ public final class GMLuaSound: @unchecked Sendable {
             registrationOrder.append(script.name)
         }
         scripts[script.name] = script
+        if let name = String(bytes: script.name.bytes, encoding: .utf8) {
+            playbackNames[name.lowercased()] = script.name
+        }
         lock.unlock()
     }
 
@@ -523,5 +536,20 @@ public final class GMLuaSound: @unchecked Sendable {
         actual: String
     ) -> LuaError {
         .runtime("bad argument #\(position) to '\(function)' (\(expected) expected, got \(actual))")
+    }
+}
+
+extension GMLuaSurfaceSoundRequestReport {
+    /// Resolve script references only at the playback boundary. Preserve
+    /// sequence, ordering and the original queue accounting for diagnostics.
+    public func resolvingPaths(_ resolve: (LuaString) -> LuaString?) -> Self {
+        guard !requests.isEmpty else { return self }
+        let resolved = requests.map { request in
+            guard let path = resolve(request.soundPath) else { return request }
+            return GMLuaSurfaceSoundRequest(
+                sequenceNumber: request.sequenceNumber, frameNumber: request.frameNumber,
+                eventIndex: request.eventIndex, soundPath: path, hasAudioBacking: request.hasAudioBacking)
+        }
+        return Self(requests: resolved, diagnostics: diagnostics)
     }
 }

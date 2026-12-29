@@ -55,6 +55,7 @@ public final class GMLuaRuntime {
     /// SERVER-owned `Entity:FireBullets` projection. The active user command
     /// is supplied only while the authoritative ItemPostFrame pass runs, so a
     /// timer cannot silently inherit an unrelated prediction seed.
+    public let weaponDrops = SourceWeaponDropSimulation()
     public internal(set) var fireBulletsBridge:
         SourceCanonicalFireBulletsGLuaBridge?
     /// SERVER-owned health/death/respawn state machine. CLIENT observes only
@@ -490,14 +491,16 @@ public final class GMLuaRuntime {
                 screenMetrics = installedScreenMetrics
                 let installedSurfaceCommandState = try GMLuaSurface.install(
                     into: state,
+                    languageRegistry: languageRegistry,
                     textMeasurer: textMeasurer ?? GMLuaLogicalTextMeasurer()
                 )
                 surfaceCommandState = installedSurfaceCommandState
                 if realm == .client {
                     renderCommandState = try GMLuaRenderCommandState.install(
                         into: state, typeSystem: installedTypeSystem, metrics: installedScreenMetrics,
-                        resources: resourceRegistry
+                        resources: resourceRegistry, entities: installedEntityRegistry
                     )
+                    installedSurfaceCommandState.worldRenderer = renderCommandState
                 }
                 let installedVGUIRegistry = try GMLuaVGUI.install(
                     into: state,

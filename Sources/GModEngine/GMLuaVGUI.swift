@@ -682,15 +682,21 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
     }
 
     /// Native Label keeps the supplied token as its logical value and only
-    /// resolves marked language phrases for layout and paint. This preserves
+    /// resolves localized names for layout and paint. This preserves
     /// `GetText()` identity while making `SizeToContents` and the renderer use
     /// the same localized glyph string.
     private func displayedLabelText(_ rawText: LuaString) -> LuaString {
-        guard rawText.bytes.first == Character("#").asciiValue,
-              let languageRegistry else {
-            return rawText
+        languageRegistry?.displayText(rawText) ?? rawText
+    }
+
+    /// A live language switch changes label widths as well as glyphs.
+    /// Invalidate once on the CLIENT lane, preserving focus and panel identity.
+    public func invalidateLocalizedLayout() {
+        lock.lock()
+        defer { lock.unlock() }
+        for value in panels.values {
+            panelDescriptor(from: value)?.isLayoutInvalidated = true
         }
-        return languageRegistry.phrase(for: rawText)
     }
 
     fileprivate func labelTextSize(

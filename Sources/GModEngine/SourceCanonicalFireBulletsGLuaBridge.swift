@@ -111,6 +111,7 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
     private var authoritativeCommand: SourceUserCommand?
     private var tracerCount: UInt64 = 0
     private var insidePostHook = false
+    private weak var impactRuntime: GMLuaRuntime?
     // Scoped by the native weapon call, on the serialized server Lua lane.
     var nativeTraceSink: (([GMLuaFiredBulletTrace]) -> Void)?
 
@@ -160,6 +161,7 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
         }
 
         let bridge = SourceCanonicalFireBulletsGLuaBridge()
+        bridge.impactRuntime = runtime
         let state = runtime.state
         let realm = runtime.realm
         let hostBox = SourceCanonicalFireBulletsWeakHost(host)
@@ -368,6 +370,12 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
                         pellets: pellets
                     )
                 ))
+                if let server = bridge.impactRuntime, let paint = server.utilities.paint {
+                    for event in paint.applyBulletImpacts(pellets, in: server) {
+                        // Cosmetic audio must never roll back a successful shot.
+                        try? endpoint.broadcastGameplayEvent(.entitySound(event))
+                    }
+                }
                 bridge.nativeTraceSink?(pellets)
                 return []
             },

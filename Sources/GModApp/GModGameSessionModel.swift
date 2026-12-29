@@ -425,8 +425,22 @@ private final class GModGamePointerMailbox: @unchecked Sendable {
     }
 }
 
+/// Metal snapshots change at render frequency. Only the playfield observes
+/// these publications, so a camera move cannot rebuild all the touch bridges,
+/// Q/C controls, Home and the optional peripheral connection.
+@MainActor
+final class GModFramePresentation: ObservableObject {
+    @Published var worldScene: GModMetalWorldScene?
+    @Published var dynamicEntityScene: GModMetalDynamicEntityScene?
+    @Published var firstPersonViewModelScene: GModMetalFirstPersonViewModelScene?
+    @Published var surfaceScene: GModMetalSurfaceScene?
+    @Published var dynamics: SourceDynamicsFrame = .empty
+}
+
 @MainActor
 final class GModGameSessionModel: ObservableObject {
+    let frames = GModFramePresentation()
+    private var lastSimulatedViewport: GMLuaViewportSize?
     @Published private(set) var status = "Choose a bundled map to start Sandbox"
     @Published private(set) var activeMap: GModBundledMap?
     @Published private(set) var loadingMap: GModBundledMap?
@@ -438,35 +452,55 @@ final class GModGameSessionModel: ObservableObject {
     @Published private(set) var isReady = false
     @Published private(set) var permissionSessionTransport:
         GMLuaPermissionSessionTransport?
-    @Published private(set) var fixedTickCount: UInt64 = 0
-    @Published private(set) var lastDeliveredMessages = 0
+    private(set) var fixedTickCount: UInt64 = 0
+    private(set) var lastDeliveredMessages = 0
     @Published private(set) var recentLogs: [String] = []
-    @Published private(set) var playerOrigin = SourceVector3.zero
+    private(set) var playerOrigin = SourceVector3.zero
     private var playerViewOffset = SourceVector3(0, 0, 64)
-    @Published private(set) var movementStatus = "Movement idle"
-    @Published private(set) var viewAngles = SourceQAngle.zero
+    private(set) var movementStatus = "Movement idle"
+    private(set) var viewAngles = SourceQAngle.zero
     private var acknowledgedLoadRevision: UInt64 = 0
-    @Published private(set) var worldHorizontalFieldOfViewDegrees =
+    private(set) var worldHorizontalFieldOfViewDegrees =
         GModPlayableWorldFieldOfView.defaultHorizontalDegrees
-    @Published private(set) var worldScene: GModMetalWorldScene?
+    private(set) var worldScene: GModMetalWorldScene? {
+        get { frames.worldScene }
+        set { frames.worldScene = newValue }
+    }
     @Published private(set) var lastRendererFailure:
         GModMetalWorldRendererFailure?
     @Published var studioError: String?
-    @Published private(set) var dynamics: SourceDynamicsFrame = .empty
+    private(set) var dynamics: SourceDynamicsFrame {
+        get { frames.dynamics }
+        set { frames.dynamics = newValue }
+    }
     @Published private(set) var equippedWeaponClass: String?
     @Published private(set) var holdingPhysgunProp = false
     private var physgunInput = GModPhysgunTouchInput()
     private var physgunBody: SourcePhysicsBodyID?
     private var simulationDynamics: SourceDynamicsFrame = .empty
     private static let localPlayerIndex = 1
-    @Published private(set) var vehicleCamera: SourceEntityTransform?
-    @Published private(set) var dynamicEntityScene:
-        GModMetalDynamicEntityScene?
-    @Published private(set) var firstPersonViewModelScene:
-        GModMetalFirstPersonViewModelScene?
-    @Published private(set) var surfaceScene: GModMetalSurfaceScene?
-    @Published private(set) var surfaceDiagnostics: GModMetalSurfaceDiagnostics?
-    @Published private(set) var surfaceStatus = "VGUI surface idle"
+    @Published private(set) var isRiding = false
+    private(set) var vehicleCamera: SourceEntityTransform? {
+        didSet {
+            if (oldValue == nil) != (vehicleCamera == nil), vehicleCamera != nil {
+                invalidateFirstPersonViewModelScene()
+            }
+        }
+    }
+    private(set) var dynamicEntityScene: GModMetalDynamicEntityScene? {
+        get { frames.dynamicEntityScene }
+        set { frames.dynamicEntityScene = newValue }
+    }
+    private(set) var firstPersonViewModelScene: GModMetalFirstPersonViewModelScene? {
+        get { frames.firstPersonViewModelScene }
+        set { frames.firstPersonViewModelScene = newValue }
+    }
+    private(set) var surfaceScene: GModMetalSurfaceScene? {
+        get { frames.surfaceScene }
+        set { frames.surfaceScene = newValue }
+    }
+    private(set) var surfaceDiagnostics: GModMetalSurfaceDiagnostics?
+    private(set) var surfaceStatus = "VGUI surface idle"
     @Published private(set) var activeClientMenu: GModGameClientMenu?
     let guiHost = GModGUIHost()
     @Published private(set) var screenClickerEnabled = false
@@ -978,6 +1012,22 @@ final class GModGameSessionModel: ObservableObject {
         for command in commands { executeActiveConsoleCommandLine(command) }
     }
 
+    func applyClientLanguage(_ language: GModMenuLanguageSnapshot) {
+        guard isReady, let generation = laneGeneration else { return }
+        Task { [weak self] in
+            guard let self, laneGeneration == generation else { return }
+            do {
+                try await lane.updateClientLanguage(code: language.code, phrases: language.phrases,
+                                                    expectedGeneration: generation)
+                guard laneGeneration == generation, isClientMenuOpen, acceptsMenuInput else { return }
+                scheduleClientSurfaceRefresh(applicationGeneration: sessionGeneration,
+                                             laneGeneration: generation, cause: .menuTransition)
+            } catch {
+                if laneGeneration == generation { appendLog("[CLIENT][Language] \(error)") }
+            }
+        }
+    }
+
     func setDeviceKey(_ code: Int, pressed: Bool, keyboard: Bool) {
         guard !pressed || acceptsWorldInput,
               deviceKeys.change(code, pressed: pressed, keyboard: keyboard) else { return }
@@ -1246,7 +1296,7 @@ final class GModGameSessionModel: ObservableObject {
         }
         let scale = cameraView?.sensitivity ?? 1
         guard touchLookFrameState.adjust(
-            deltaX: deltaX * scale,
+            deltaX: -deltaX * scale,
             deltaY: deltaY * scale,
             sensitivity: physicalMouse ? inputVideoSettings.mouseSensitivity : inputVideoSettings.touchLookSensitivity,
             invertY: physicalMouse ? inputVideoSettings.invertMouseY : inputVideoSettings.invertTouchLookY
@@ -1890,6 +1940,12 @@ final class GModGameSessionModel: ObservableObject {
               ) else {
             return
         }
+        // The camera has its own high-rate mailbox. Avoid a second full
+        // Lua/replication/Studio pass between simulation ticks in the world.
+        if batch.fixedTickCount == 0 && batch.viewport == lastSimulatedViewport && !isClientMenuOpen {
+            return
+        }
+        lastSimulatedViewport = batch.viewport
         let activeToken = batch.token
         do {
             // Sample only on a simulation tick. Host frames without a tick
@@ -1935,6 +1991,7 @@ final class GModGameSessionModel: ObservableObject {
                 report.worldHorizontalFieldOfViewDegrees
             if let tick = report.fixedTicks.last {
                 simulationDynamics = tick.dynamics
+                if isRiding != tick.isRiding { isRiding = tick.isRiding }
                 if tick.vehicleCamera != vehicleCamera { vehicleCamera = tick.vehicleCamera }
             }
             publishPhysgunDisplay(report.physgunClientDisplay)
@@ -2402,6 +2459,7 @@ final class GModGameSessionModel: ObservableObject {
         studioError = nil
         simulationDynamics = .empty
         equippedWeaponClass = nil
+        if isRiding { isRiding = false }
         holdingPhysgunProp = false
         physgunBody = nil
         physgunInput = GModPhysgunTouchInput()
@@ -2415,6 +2473,12 @@ final class GModGameSessionModel: ObservableObject {
         laneGeneration: UInt64
     ) async {
         do {
+            guard vehicleCamera == nil, !isRiding else {
+                if firstPersonViewModelScene != nil || lastFirstPersonViewModelSourceRevision != nil {
+                    invalidateFirstPersonViewModelScene()
+                }
+                return
+            }
             let renderInput = try await lane.clientFirstPersonViewModelRenderInput(
                 expectedGeneration: laneGeneration
             )
@@ -2423,7 +2487,12 @@ final class GModGameSessionModel: ObservableObject {
                   isReady else { return }
             let weaponClass = renderInput?.frame.definition?.className
             if equippedWeaponClass != weaponClass { equippedWeaponClass = weaponClass }
-            guard let renderInput, let snapshot = renderInput.frame.viewModel else { return }
+            guard let renderInput, let snapshot = renderInput.frame.viewModel else {
+                if firstPersonViewModelScene != nil || lastFirstPersonViewModelSourceRevision != nil {
+                    invalidateFirstPersonViewModelScene()
+                }
+                return
+            }
             guard snapshot.revision != lastFirstPersonViewModelSourceRevision ||
                   renderInput.frame.hands?.revision != lastFirstPersonHandsRevision ||
                   renderInput.frame.animation != lastFirstPersonViewModelAnimationState else { return }
@@ -2831,7 +2900,7 @@ final class GModGameSessionModel: ObservableObject {
 
         switch last.movement {
         case .advanced:
-            movementStatus = "Movement active"
+            if movementStatus != "Movement active" { movementStatus = "Movement active" }
             lastMovementRejectionReason = nil
         case let .rejected(rejection):
             movementStatus = GModGameMovementDiagnostic(

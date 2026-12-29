@@ -162,7 +162,8 @@ extension GModMetalStudioRig {
         /// resource is resident. Base color is never sampled as a normal map.
         init(range: GModMetalDynamicEntityDrawRange, resident: UInt32,
              eye: SIMD3<Float>, modulation: SIMD3<Float>, alpha: Float, time: Float = 0,
-             playerColor: SourceVector3? = nil, actor: SourceVortFade? = nil) {
+             playerColor: SourceVector3? = nil, actor: SourceVortFade? = nil,
+             weaponColor: SourceVector3? = nil) {
             let s = range.studioSurface
             let e = s?.effects
             coordinates = .init(e, time: time)
@@ -187,7 +188,7 @@ extension GModMetalStudioRig {
                         e?.fastPhongNoBump == true ? 1 : 0)
             surfaceFlags = .init(e?.alphaTest ?? -1, (e?.opacity ?? 1) * alpha, range.usesUnlitShader ? 1 : 0,
                                  e?.tintReplacement == nil ? 0 : 1)
-            let glowTint = e?.emissionTint ?? .zero
+            let glowTint = s?.weaponGlowTint(weaponColor, time: time) ?? e?.emissionTint ?? .zero
             let mode: Float
             if e?.emissionTint == nil { mode = 0 }
             else if e?.emissionFromEnvironmentAlpha == true && has(.environmentMask) { mode = 4 }

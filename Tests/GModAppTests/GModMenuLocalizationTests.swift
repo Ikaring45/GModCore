@@ -111,6 +111,7 @@ final class GModMenuLocalizationTests: XCTestCase {
 
         for code in ["en", "ja"] {
             let phrases = catalogs[code] ?? [:]
+            XCTAssertEqual(phrases["problem_grp.runtime"], code == "ja" ? "ゲームの診断" : "Game diagnostics")
             for identifier in identifiers {
                 XCTAssertFalse(
                     phrases["garryspad.loading.\(identifier)", default: ""].isEmpty,

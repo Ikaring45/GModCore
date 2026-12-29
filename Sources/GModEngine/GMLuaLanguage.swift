@@ -63,6 +63,24 @@ public final class GMLuaLanguageRegistry: @unchecked Sendable {
         return Self.capped(translated ?? input)
     }
 
+    /// Spawn icons go through draw.SimpleText, while ordinary labels use the
+    /// native panel path. Keep both paths in sync without changing Lua data,
+    /// text entry contents, or ordinary words that happen to be phrase keys.
+    func displayText(_ raw: LuaString) -> LuaString {
+        guard let first = raw.bytes.first else { return raw }
+        switch first {
+        case 35: break // #phrase
+        case 119 where raw.bytes.starts(with: "weapon_".utf8): break
+        case 110 where raw.bytes.starts(with: "npc_".utf8): break
+        case 103 where raw.bytes.starts(with: "gmod_".utf8): break
+        case 115 where raw.bytes.starts(with: "sent_".utf8): break
+        case 105 where raw.bytes.starts(with: "item_".utf8): break
+        case 112 where raw.bytes.starts(with: "prop_".utf8): break
+        default: return raw
+        }
+        return phrase(for: raw)
+    }
+
     /// Registers an addon phrase under the documented marker-free key.
     public func add(placeholder: LuaString, fullText: LuaString) {
         lock.lock()

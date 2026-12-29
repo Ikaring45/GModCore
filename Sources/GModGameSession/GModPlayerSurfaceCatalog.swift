@@ -1,5 +1,6 @@
 import Foundation
 import GModEngine
+import GModLua
 
 /// Lane-owned cache of authored VMT/surface/sound-script data. Surface names
 /// are not substituted for authenticated VPhysics numeric material indices.
@@ -14,10 +15,43 @@ final class GModPlayerSurfaceCatalog {
         let waves: [String]
         let level: Double
         let pitchRange: ClosedRange<Int>
+        let volumeRange: ClosedRange<Double>
         var pitch: Double { Double(Int.random(in: pitchRange)) }
+        var volume: Double { Double.random(in: volumeRange) }
+
+        static func level(_ raw: String) -> Double? {
+            var value = raw.trimmingCharacters(in: .whitespaces).uppercased()
+            if value.hasPrefix("SNDLVL_") { value.removeFirst(7) }
+            switch value {
+            case "NONE": return 0
+            case "IDLE", "TALKING": return 60
+            case "STATIC": return 66
+            case "NORM": return 75
+            case "GUNFIRE": return 140
+            default:
+                if value.hasSuffix("DB") { value.removeLast(2) }
+                guard let number = Double(value), (0...255).contains(number) else { return nil }
+                return number
+            }
+        }
+
+        static func volumes(_ raw: String) -> ClosedRange<Double>? {
+            if raw.uppercased() == "VOL_NORM" { return 1...1 }
+            let parts = raw.split(separator: ",", omittingEmptySubsequences: false)
+            guard (1...2).contains(parts.count),
+                  let low = Double(parts[0].trimmingCharacters(in: .whitespaces)),
+                  let high = Double(parts[parts.count - 1].trimmingCharacters(in: .whitespaces)),
+                  low >= 0, low <= high, high <= 1 else { return nil }
+            return low...high
+        }
 
         static func pitches(_ text: String) -> ClosedRange<Int>? {
-            if text.caseInsensitiveCompare("PITCH_NORM") == .orderedSame { return 100...100 }
+            switch text.uppercased() {
+            case "PITCH_NORM": return 100...100
+            case "PITCH_LOW": return 95...95
+            case "PITCH_HIGH": return 120...120
+            default: break
+            }
             let parts = text.split(separator: ",", omittingEmptySubsequences: false)
             guard (1...2).contains(parts.count),
                   let low = Int(parts[0].trimmingCharacters(in: .whitespaces)),
@@ -97,48 +131,113 @@ final class GModPlayerSurfaceCatalog {
         return surface(named: "default")
     }
 
+    /// Source sound control characters precede the filename. In particular,
+    /// the mounted HL2 weapon scripts use ")" for spatial stereo samples.
+    /// Only a relative audio file can cross from script data to the player.
+    static func wavePath(_ raw: String) -> String? {
+        guard raw.utf8.count <= 1024 else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = String(trimmed.drop(while: { ")*#@><^$?}".contains($0) }))
+            .replacingOccurrences(of: "\\", with: "/")
+        let lower = name.lowercased()
+        guard lower.hasSuffix(".wav") || lower.hasSuffix(".mp3"),
+              !name.hasPrefix("/"), !name.contains(":"), !name.contains("%"),
+              !name.contains("?"), !name.contains("#"),
+              !name.split(separator: "/").contains(".."),
+              name.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+        return try? SourceLogicalPath.normalize(name, allowEmpty: false)
+    }
+
+    /// This instance belongs to one mounted session. Read each entry once.
+    /// A malformed optional add-on script must not repeatedly stall a tick
+    /// or prevent unrelated weapon and footstep scripts from loading.
     func sound(named name: String) throws -> Sound? {
         if sounds == nil {
             var loaded: [String: Sound] = [:]
+            defer { sounds = loaded }
             if let manifest = try text("scripts/game_sounds_manifest.txt") {
                 var parser = SourceKeyValuesParser(source: manifest)
                 for root in try parser.parse() {
                     guard case let .object(entries) = root.value else { continue }
-                    for entry in entries where entry.key == "precache_file" || entry.key == "declare_file" {
-                        guard case let .string(path) = entry.value, let source = try text(path) else { continue }
+                    for entry in entries {
+                        guard ["precache_file", "declare_file"].contains(entry.key.lowercased()),
+                              case let .string(raw) = entry.value,
+                              let path = try? SourceLogicalPath.normalize(raw, allowEmpty: false),
+                              path.lowercased().hasPrefix("scripts/"),
+                              let source = try? text(path) else { continue }
                         var soundParser = SourceKeyValuesParser(source: source)
-                        for definition in try soundParser.parse() {
+                        guard let definitions = try? soundParser.parse() else { continue }
+                        for definition in definitions {
                             guard definition.conditional == nil, case let .object(fields) = definition.value else { continue }
                             func scalar(_ key: String) -> String? {
                                 guard let entry = fields.last(where: { $0.key.lowercased() == key }),
                                       entry.conditional == nil, case let .string(value) = entry.value else { return nil }
                                 return value
                             }
-                            var waves: [String] = scalar("wave").map { [$0] } ?? []
+                            var waves = scalar("wave").flatMap(Self.wavePath).map { [$0] } ?? []
                             if let random = fields.first(where: { $0.key.lowercased() == "rndwave" }),
-                               case let .object(choices) = random.value {
+                               random.conditional == nil, case let .object(choices) = random.value {
                                 waves = choices.compactMap {
                                     guard $0.key.lowercased() == "wave", $0.conditional == nil,
                                           case let .string(value) = $0.value else { return nil }
-                                    return value
+                                    return Self.wavePath(value)
                                 }
                             }
-                            let pitchText = scalar("pitch") ?? "100"
-                            let levelText = scalar("soundlevel") ?? "SNDLVL_75dB"
-                            let pitch = Sound.pitches(pitchText)
-                            let level = Double(levelText.replacingOccurrences(of: "SNDLVL_", with: "")
-                                .replacingOccurrences(of: "dB", with: ""))
-                            if !waves.isEmpty, let pitch, let level {
-                                loaded[definition.key.lowercased()] = Sound(waves: waves, level: level, pitchRange: pitch)
-                            }
+                            guard !waves.isEmpty,
+                                  let pitch = Sound.pitches(scalar("pitch") ?? "100"),
+                                  let level = Sound.level(scalar("soundlevel") ?? "SNDLVL_NORM"),
+                                  let volume = Sound.volumes(scalar("volume") ?? "VOL_NORM") else { continue }
+                            loaded[definition.key.lowercased()] = Sound(
+                                waves: waves, level: level, pitchRange: pitch, volumeRange: volume)
                         }
                     }
                 }
             }
-            sounds = loaded
         }
         return sounds?[name.lowercased()]
     }
+
+    struct Playback {
+        let path: LuaString
+        let level: Double
+        let pitch: Double
+        let volume: Double
+    }
+
+    func playback(_ name: LuaString, client: GMLuaSound?, server: GMLuaSound?) -> Playback? {
+        guard !name.bytes.isEmpty, name.bytes.count <= 1024,
+              let raw = String(bytes: name.bytes, encoding: .utf8) else { return nil }
+        let lower = raw.lowercased()
+        if lower.hasSuffix(".wav") || lower.hasSuffix(".mp3") {
+            // Already resolved files (including footsteps) keep their own mix.
+            guard let path = Self.wavePath(raw), path != raw else { return nil }
+            return Playback(path: LuaString(path), level: 75, pitch: 100, volume: 1)
+        }
+        guard !raw.contains("/"), !raw.contains("\\"), !raw.contains(":"), !raw.contains("..") else { return nil }
+        if let script = client?.playbackScript(named: raw) ?? server?.playbackScript(named: raw) {
+            let wave: LuaString?
+            switch script.sound {
+            case let .single(value): wave = value
+            case let .choices(values): wave = values.randomElement()
+            }
+            guard let wave, let file = String(bytes: wave.bytes, encoding: .utf8),
+                  let path = Self.wavePath(file) else { return nil }
+            func sample(_ value: GMLuaSoundScalarOrRange, in allowed: ClosedRange<Double>, default fallback: Double) -> Double {
+                switch value {
+                case let .scalar(x): return allowed.contains(x) ? x : fallback
+                case let .range(a, b):
+                    return allowed.contains(a) && allowed.contains(b) && a <= b
+                        ? Double.random(in: a...b) : fallback
+                }
+            }
+            return Playback(path: LuaString(path), level: script.level,
+                            pitch: sample(script.pitch, in: 1...255, default: 100),
+                            volume: sample(script.volume, in: 0...1, default: 1))
+        }
+        guard let script = try? sound(named: raw), let wave = script.waves.randomElement() else { return nil }
+        return Playback(path: LuaString(wave), level: script.level, pitch: script.pitch, volume: script.volume)
+    }
+
 }
 
 final class GModMaterialWorldWalkProvider: SourceWorldWalkCollisionProvider, @unchecked Sendable {

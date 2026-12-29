@@ -222,6 +222,7 @@ public final class GMLuaResourceRegistry: @unchecked Sendable {
     private var textureValues: [Int: LuaValue] = [:]
     private var materialTextureValues: [GMLuaMaterialKey: LuaValue] = [:]
     private var namedTextureValues: [LuaString: LuaValue] = [:]
+    private var materialStrings: [GMLuaMaterialKey: [LuaString: LuaString]] = [:]
     private var materialTextureBindings: [GMLuaMaterialKey: [LuaString: LuaValue]] = [:]
     private var materialPixelResolver: (any GMLuaMaterialPixelResolver)?
     private var requestedSounds: Set<LuaString> = []
@@ -475,6 +476,25 @@ public final class GMLuaResourceRegistry: @unchecked Sendable {
         lock.lock()
         materialTextureBindings[materialKey, default: [:]][parameterKey] = texture
         lock.unlock()
+    }
+
+    fileprivate func setScreenString(_ value: LuaString, for material: GMLuaMaterialDescriptor,
+                                     parameter: LuaString) throws {
+        let name = Self.canonicalResourceName(parameter)
+        guard name == "$color" || name == "$alpha", value.count <= 96 else {
+            throw LuaError.runtime("IMaterial:SetString expected a short $color or $alpha value")
+        }
+        let key = GMLuaMaterialKey(path: material.path, encodedParameters: material.encodedParameters)
+        lock.lock()
+        materialStrings[key, default: [:]][name] = value
+        lock.unlock()
+    }
+
+    func screenStrings(for material: GMLuaMaterialDescriptor) -> [LuaString: LuaString] {
+        let key = GMLuaMaterialKey(path: material.path, encodedParameters: material.encodedParameters)
+        lock.lock()
+        defer { lock.unlock() }
+        return materialStrings[key] ?? [:]
     }
 
     func boundTexture(
@@ -812,6 +832,9 @@ public enum GMLuaResources {
                 throw LuaError.runtime("bad self to 'IMaterial:GetString'")
             }
             let parameter = try requiredString(arguments, index: 1, functionName: "IMaterial:GetString")
+            if let active = registry.screenStrings(for: descriptor)[LuaString(parameter.utf8String.lowercased())] {
+                return [.string(active)]
+            }
             if descriptor.generatedShader != nil { return descriptor.generatedStrings[parameter.utf8String.lowercased()].map { [.string($0)] } ?? [] }
             // This registry currently retains only the authored base-texture
             // string, not arbitrary VMT scalar parameters. Do not invent them.
@@ -825,6 +848,18 @@ public enum GMLuaResources {
            gcReferences: { [weak registry] in registry?.references ?? [] })
         try state.setRawTableValue(.nativeFunction(materialGetString),
                                   for: .string("GetString"), in: materialMetatable)
+
+        let materialSetString = LuaNativeFunctionBox({ [registry] arguments in
+            guard let descriptor = GMLuaResourceRegistry.materialDescriptor(from: arguments.first) else {
+                throw LuaError.runtime("bad self to 'IMaterial:SetString'")
+            }
+            let key = try requiredString(arguments, index: 1, functionName: "IMaterial:SetString")
+            let value = try requiredString(arguments, index: 2, functionName: "IMaterial:SetString")
+            try registry.setScreenString(value, for: descriptor, parameter: key)
+            return []
+        }, debugName: "IMaterial:SetString")
+        try state.setRawTableValue(.nativeFunction(materialSetString),
+                                   for: .string("SetString"), in: materialMetatable)
 
         let materialSetTexture = LuaNativeFunctionBox(
             { [registry] arguments in

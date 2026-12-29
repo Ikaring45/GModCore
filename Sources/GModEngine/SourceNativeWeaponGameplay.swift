@@ -152,7 +152,26 @@ final class SourceNativeWeaponGameplay {
         guard let scoped, let player = host?.canonicalSnapshot(for: scoped.player) else { return false }
         return player.motion.isAlive && player.weaponInventory.activeWeapon == scoped.weapon
     }
-    var renderLines: [SourceSandboxLine] { effects.map(\.line) }
+    private static let tracerDuration: Float = 0.045
+    var renderLines: [SourceSandboxLine] {
+        effects.compactMap { Self.visibleSegment($0.line, remaining: $0.remaining) }
+    }
+
+    /// The authoritative damage trace is instantaneous. Only a short moving
+    /// streak of the visible ray is drawn, clamped to the actual impact.
+    static func visibleSegment(_ line: SourceSandboxLine, remaining: Float) -> SourceSandboxLine? {
+        guard line.kind == .tracer else { return line }
+        let axis = line.end - line.start
+        let length = axis.length
+        guard remaining.isFinite, remaining > 0, length.isFinite, length > 0.001 else { return nil }
+        let age = max(0, tracerDuration - remaining)
+        let travel = age * max(5000, length / tracerDuration)
+        guard travel < length else { return nil }
+        let direction = axis / length
+        let start = line.start + direction * travel
+        let end = line.start + direction * min(travel + 96, length)
+        return .init(start: start, end: end, kind: .tracer)
+    }
     var projectileCount: Int { shots.count }
     var heldIdentity: ID? { held?.bodyID.entityIdentity }
     private var now: Float { Float(runtime.timerScheduler?.currentTime ?? 0) }
@@ -438,7 +457,7 @@ final class SourceNativeWeaponGameplay {
             runtime.fireBulletsBridge?.nativeTraceSink = { [weak self] traces in
                 for shot in traces.prefix(32) where shot.emitsTracer {
                     let origin = eye + dir*12 + basis.right*4 + V(0,0,-4)
-                    self?.line(origin,shot.trace.endPosition,.tracer,0.045)
+                    self?.line(origin,shot.trace.endPosition,.tracer,Self.tracerDuration)
                 }
             }
             defer { runtime.fireBulletsBridge?.nativeTraceSink = nil }

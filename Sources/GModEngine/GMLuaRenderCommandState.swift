@@ -4,7 +4,12 @@ import GModLua
 /// Per-CLIENT state on the session lane. Only finishFrame's value types (and
 /// the capture mailbox) cross to the GPU. Never retain or execute Lua on Metal.
 public final class GMLuaRenderCommandState {
-    public var resolveModel: ((String, Int) throws -> GMLuaRenderModel?)?
+    public var resolveModel: ((String, Int) throws -> GMLuaRenderModel?)? {
+        didSet { selectedModel = nil }
+    }
+    // CLIENT halo redraws the same selection on every frame. Retain one
+    // immutable bind mesh, never the entity's pose or a temporary Lua handle.
+    private var selectedModel: (path: String, skin: Int, mesh: GMLuaRenderModel)?
     public var lighting: ((SourceVector3, SourceVector3?) -> SourceVector3?)?
     public var presentIntermediateFrame: ((GMLuaRenderFrame) throws -> Void)?
 
@@ -26,6 +31,9 @@ public final class GMLuaRenderCommandState {
     private var vertexCount = 0
     private var effects = 0
     private var models = 0
+    private var cameras: [(is2D: Bool, ignoreZ: Bool)] = []
+    private var cameraIgnoreZ = false
+    var inCamera2D: Bool { cameras.last?.is2D == true }
     private let captures = GMLuaRenderReadback()
     private let presentation = GMLuaRenderPresentation()
 
@@ -52,7 +60,8 @@ public final class GMLuaRenderCommandState {
         """
 
     public static func install(into state: LuaState, typeSystem: GMLuaTypeSystem,
-                               metrics: GMLuaScreenMetrics, resources: GMLuaResourceRegistry?) throws -> GMLuaRenderCommandState {
+                               metrics: GMLuaScreenMetrics, resources: GMLuaResourceRegistry?,
+                               entities: GMLuaEntityRegistry? = nil) throws -> GMLuaRenderCommandState {
         guard let resources, case let .table(table) = state.getGlobal("render") else {
             throw LuaError.runtime("render requires CLIENT resources")
         }
@@ -79,13 +88,83 @@ public final class GMLuaRenderCommandState {
                          "MATERIAL_FOG_NONE":0,"MATERIAL_FOG_LINEAR":1,"MATERIAL_FOG_LINEAR_BELOW_FOG_Z":2] {
             state.setGlobal(name,value:.number(Double(n)))
         }
+        let cam = LuaTable()
+        for name in ["Start3D", "Start2D", "End3D", "End2D", "IgnoreZ"] {
+            let function = LuaNativeFunctionBox({ [renderer] args in
+                try renderer.camera(name, args)
+                return []
+            }, debugName: "cam." + name)
+            try state.setRawTableValue(.nativeFunction(function), for: .string(LuaString(name)), in: cam)
+        }
+        state.setGlobal("cam", value: .table(cam))
+        if let entities, let meta = typeSystem.metatable(named: "Entity") {
+            let draw = LuaNativeFunctionBox({ [renderer, weak entities] args in
+                guard let entity = args.first, let snapshot = entities?.canonicalSnapshot(for: entity),
+                      let path = snapshot.model?.path, !path.isEmpty, renderer.models < 16 else { return [] }
+                renderer.models += 1
+                guard let mesh = try renderer.entityMesh(path: path, skin: snapshot.skin) else { return [] }
+                try renderer.drawModel(mesh, transform: snapshot.transform)
+                return []
+            }, debugName: "Entity:DrawModel")
+            try state.setRawTableValue(.nativeFunction(draw), for: .string("DrawModel"), in: meta)
+        }
         return renderer
+    }
+
+    func entityMesh(path: String, skin: Int) throws -> GMLuaRenderModel? {
+        if let selectedModel, selectedModel.path == path, selectedModel.skin == skin {
+            return selectedModel.mesh
+        }
+        guard let mesh = try resolveModel?(path, skin) else { return nil }
+        if mesh.vertices.count <= 65_536 && mesh.indices.count <= 262_144 && mesh.parts.count <= 512 {
+            selectedModel = (path, skin, mesh)
+        }
+        return mesh
+    }
+
+    /// Stock halo.Render nests a screen-space stencil fill inside the current
+    /// world camera. The mask must remain in the same command stream as the
+    /// Studio geometry, rather than being replayed as a foreground HUD panel.
+    private func camera(_ name: String, _ args: [LuaValue]) throws {
+        if name == "IgnoreZ" {
+            guard case .boolean(let enabled)? = args.first else { throw LuaError.runtime("cam.IgnoreZ expected a boolean") }
+            cameraIgnoreZ = enabled
+            return
+        }
+        let is2D = name.hasSuffix("2D")
+        if name.hasPrefix("Start") {
+            guard args.isEmpty, cameras.count < 16 else {
+                throw LuaError.runtime("cam requires a current-view camera and at most 16 scopes")
+            }
+            cameras.append((is2D, cameraIgnoreZ))
+        } else {
+            guard let top = cameras.last, top.is2D == is2D else { throw LuaError.runtime("unmatched camera end") }
+            cameraIgnoreZ = top.ignoreZ
+            cameras.removeLast()
+        }
+    }
+
+    func drawCameraRectangle(_ values: [Double], color: GMLuaSurfaceColor) throws {
+        let size = metrics.viewport
+        let w = Double(style.destination?.width ?? size.width)
+        let h = Double(style.destination?.height ?? size.height)
+        guard w > 0, h > 0, values[2] > 0, values[3] > 0 else { return }
+        let rect = SIMD4(Float(values[0] / w), Float(values[1] / h),
+                         Float(values[2] / w), Float(values[3] / h))
+        guard rect.x.isFinite, rect.y.isFinite, rect.z.isFinite, rect.w.isFinite else { return }
+        var s = style
+        s.ignoreZ = true
+        s.writeZ = false
+        s.modulation = SIMD4(Float(color.red), Float(color.green), Float(color.blue), Float(color.alpha)) / 255
+        try submit(.draw(.screen(rect)), style: s, vertices: 6)
     }
 
     public func beginFrame(ambient: SourceVector3 = SourceVector3(1,1,1)) {
         style = .init()
         targetValue = .nilValue
         stack.removeAll(keepingCapacity:true)
+        cameras.removeAll(keepingCapacity: true)
+        cameraIgnoreZ = false
         beam = nil
         material = nil
         override = nil
@@ -93,6 +172,19 @@ public final class GMLuaRenderCommandState {
         suppressLighting = false
         lights.removeAll(keepingCapacity:true)
         lightOrigin = nil
+    }
+
+    /// A failed post effect can otherwise leave the drawable cleared or a
+    /// camera on the stack, obscuring the world and the next panel pass.
+    func scopedPostEffects(_ invoke: () -> String?) {
+        let start = frame.commands.count
+        let counts = (vertexCount, effects, models)
+        let depth = cameras.count
+        let failure = invoke()
+        guard failure != nil || cameras.count != depth else { return }
+        frame.commands.removeSubrange(start...)
+        (vertexCount, effects, models) = counts
+        beginFrame(ambient: ambient)
     }
 
     public func finishFrame() -> GMLuaRenderFrame {
@@ -172,7 +264,8 @@ public final class GMLuaRenderCommandState {
         guard frame.commands.count < 2048, vertices <= 262_144 - vertexCount, cost <= 64 - effects else {
             throw LuaError.runtime("render frame command, geometry or effect budget exhausted")
         }
-        let s = custom ?? style
+        var s = custom ?? style
+        if cameraIgnoreZ { s.ignoreZ = true; s.writeZ = false }
         if let texture = s.texture, texture == s.destination {
             throw LuaError.runtime("render cannot sample its active render target")
         }
@@ -352,6 +445,23 @@ public final class GMLuaRenderCommandState {
             let direct = name.hasPrefix("DrawTexture")
             var s = try direct ? style : configured(material)
             if direct { s.texture = try texture(value(0),readable:true) }
+            if !direct, let material {
+                let path = try Self.path(material.path.utf8String)
+                if path == "pp/add" { s.screenBlend = .add }
+                if path == "pp/sub" { s.screenBlend = .multiply }
+                let parameters = resources.screenStrings(for: material)
+                if let alpha = parameters["$alpha"], let value = Float(alpha.utf8String), value.isFinite {
+                    s.modulation.w *= unit(value)
+                }
+                if let color = parameters["$color"] {
+                    let parts = color.utf8String.split(whereSeparator: { $0 == " " || $0 == "[" || $0 == "]" })
+                    if parts.count == 3 {
+                        for i in 0..<3 {
+                            if let component = Float(parts[i]), component.isFinite { s.modulation[i] *= component }
+                        }
+                    }
+                }
+            }
             s.ignoreZ = true
             let region = try name.hasSuffix("Ex") || name.hasSuffix("Rect")
                 ? rect(direct ? 1 : 0,style.destination) : SIMD4<Float>(0,0,1,1)
@@ -386,7 +496,11 @@ public final class GMLuaRenderCommandState {
         case "CopyRenderTargetToTexture": try copy(texture(value(0)))
         case "UpdateScreenEffectTexture","UpdateRefractTexture":
             let index = try name == "UpdateRefractTexture" ? 0 : int(0,0...3,0)
-            let target = GMLuaRenderTarget(name:"_rt_fullframefb" + (index == 0 ? "" : String(index)),
+            // Updating refraction must not overwrite GetScreenEffectTexture(0),
+            // which still contains the original world during the halo pass.
+            let targetName = name == "UpdateRefractTexture" ? "_rt_refracttexture" :
+                "_rt_fullframefb" + (index == 0 ? "" : String(index))
+            let target = GMLuaRenderTarget(name:targetName,
                                           width:metrics.viewport.width, height:metrics.viewport.height,
                                           fullSize:true,depthOnly:false)
             try copy(target)
@@ -515,7 +629,8 @@ public final class GMLuaRenderCommandState {
                 throw LuaError.runtime("render.Model invalid or excessive Studio geometry")
             }
             var s = base
-            s.writeZ = s.modulation.w >= 1 && !s.ignoreZ
+            if cameraIgnoreZ { s.ignoreZ = true }
+            s.writeZ = s.modulation.w >= 1 && !s.ignoreZ && !s.stencil.enabled
             if override == nil { s.materials = try part.candidates.prefix(8).map(Self.path) }
             var vertices = [GMLuaRenderVertex]()
             vertices.reserveCapacity(part.count)

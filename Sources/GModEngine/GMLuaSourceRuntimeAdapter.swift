@@ -215,6 +215,10 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
     private var canonicalPhysicsBodyDefinitions: [
         SourcePhysicsBodyID: SourceCanonicalPropPhysicsBodyDefinition
     ] = [:]
+    /// Lowest solid index per exact EHANDLE. The body map is populated at
+    /// successful Spawn and retired as a group on cleanup or rollback. Do not
+    /// scan every other prop to rediscover its primary solid on every tick.
+    private var primaryPhysicsBodyIDs: [SourceCanonicalEntityIdentity: SourcePhysicsBodyID] = [:]
     /// Once a solver is connected its latest snapshot takes precedence over
     /// the immutable post-Spawn pending view. No synthetic solver state is
     /// inserted by this adapter.
@@ -418,6 +422,26 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
         }
     }
 
+    /// Vehicle/ragdoll synchronization needs creation order but no Player,
+    /// weapon or unrelated prop payloads. Reject those before copying state.
+    public var sandboxRigSnapshots: [SourceCanonicalEntitySnapshot] {
+        netTransport.withExclusiveLifecycleBoundary {
+            mutationLock.lock()
+            defer { mutationLock.unlock() }
+            guard !isClosedStorage, !serverRuntime.isClosed else { return [] }
+            var live: [SourceCanonicalEntitySnapshot] = []
+            for rawHandle in canonicalEntityHandleOrder {
+                let identity = SourceCanonicalEntityIdentity(handle: .unsafeFromIndex(rawHandle))
+                guard let entity = canonicalEntities.entity(for: identity), entity.kind == .propPhysics,
+                      entity.lifecycle == .active || entity.lifecycle == .spawned,
+                      entity.className == "prop_ragdoll" || entity.className.hasPrefix("prop_vehicle_"),
+                      let snapshot = entity.snapshot, !snapshot.isNotSolid else { continue }
+                live.append(snapshot)
+            }
+            return live
+        }
+    }
+
     /// Number of authoritative operations not yet committed to the shared
     /// transport FIFO. Direct SERVER Lua between ticks only grows this value;
     /// it never mutates CLIENT state synchronously.
@@ -493,10 +517,7 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
                let id = try? SourcePhysicsBodyID(entityIdentity: entity, solidIndex: 0) {
                 return canonicalPhysicsObjectLocked(for: id)
             }
-            let bodyID = canonicalPhysicsBodyDefinitions.keys
-                .filter { $0.entityIdentity == entity }
-                .min { $0.solidIndex < $1.solidIndex }
-            guard let bodyID else { return nil }
+            guard let bodyID = primaryPhysicsBodyIDs[entity] else { return nil }
             return canonicalPhysicsObjectLocked(for: bodyID)
         }
     }
@@ -595,18 +616,16 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
                 let identity = SourceCanonicalEntityIdentity(
                     handle: SourceBaseHandle.unsafeFromIndex(rawHandle)
                 )
-                guard let entity = canonicalEntities.snapshot(for: identity),
-                      entity.kind == .propPhysics else { continue }
+                guard let record = canonicalEntities.entity(for: identity),
+                      record.kind == .propPhysics, let entity = record.snapshot else { continue }
                 // The rig already participates in the same solver with its
                 // decoded bodies. Do not also create the spawn-time proxy.
                 if studioPhysicsObjectCount(for: identity) > 0 { continue }
-                let definitionEntry = canonicalPhysicsBodyDefinitions
-                    .filter { $0.key.entityIdentity == identity }
-                    .min { $0.key.solidIndex < $1.key.solidIndex }
                 let definition: SourceCanonicalPropPhysicsBodyDefinition?
                 switch entity.lifecycle {
                 case .spawned, .active:
-                    guard let definitionEntry else {
+                    guard let primary = primaryPhysicsBodyIDs[identity],
+                          let body = canonicalPhysicsBodyDefinitions[primary] else {
                         throw GMLuaSourceRuntimeAdapterError
                             .canonicalPhysicsBodyMissing(try SourcePhysicsBodyID(
                                 entityIdentity: identity,
@@ -620,7 +639,7 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
                         definition = nil
                     } else {
                         definition = try effectiveCanonicalPhysicsDefinition(
-                            definitionEntry.value,
+                            body,
                             for: entity
                         )
                         liveBodyCount += 1
@@ -1698,6 +1717,11 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
             // journal publication.
             pendingScriptedSpheres.removeValue(forKey: identity)
             canonicalPhysicsBodyDefinitions[bodyID] = definition
+            if let current = primaryPhysicsBodyIDs[identity] {
+                if bodyID.solidIndex < current.solidIndex { primaryPhysicsBodyIDs[identity] = bodyID }
+            } else {
+                primaryPhysicsBodyIDs[identity] = bodyID
+            }
             return spawned
         }
     }
@@ -2051,7 +2075,7 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
                 let identity = SourceCanonicalEntityIdentity(
                     handle: SourceBaseHandle.unsafeFromIndex(rawHandle)
                 )
-                if canonicalEntities.snapshot(for: identity)?.lifecycle == .pendingRemoval {
+                if canonicalEntities.entity(for: identity)?.lifecycle == .pendingRemoval {
                     return identity
                 }
                 return nil
@@ -2559,6 +2583,7 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
         for identity: SourceCanonicalEntityIdentity
     ) {
         pendingScriptedSpheres.removeValue(forKey: identity)
+        primaryPhysicsBodyIDs.removeValue(forKey: identity)
         let bodyIDs = canonicalPhysicsBodyDefinitions.keys.filter {
             $0.entityIdentity == identity
         }
@@ -2896,6 +2921,7 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
         canonicalMutationJournal.removeAll(keepingCapacity: false)
         pendingScriptedSpheres.removeAll(keepingCapacity: false)
         canonicalPhysicsBodyDefinitions.removeAll(keepingCapacity: false)
+        primaryPhysicsBodyIDs.removeAll(keepingCapacity: false)
         canonicalPhysicsBodySnapshots.removeAll(keepingCapacity: false)
         canonicalPhysicsQueuedCreationBodyIDs.removeAll(keepingCapacity: false)
         canonicalPhysicsObjectLuaBridge = nil

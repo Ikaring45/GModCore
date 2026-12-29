@@ -2,6 +2,7 @@ import Foundation
 import XCTest
 @testable import GModEngine
 import GModLua
+import GModGameSession
 
 final class GMLuaRenderTests: XCTestCase {
     private func renderer(_ client: GMLuaRuntime) throws -> GMLuaRenderCommandState {
@@ -195,6 +196,111 @@ final class GMLuaRenderTests: XCTestCase {
         XCTAssertEqual(v[1].position.y,3,accuracy:0.001)
         XCTAssertEqual(v[1].color,SIMD4(2,1,0.5,1))
         try client.execute("assert(render.GetBlend()==1)")
+    }
+
+    func testSelectionReusesBindMeshUntilSkinOrMountChanges() throws {
+        let client = GMLuaRuntime(realm: .client, logger: { _ in })
+        let r = try renderer(client)
+        var lookups = 0
+        r.resolveModel = { _, _ in
+            lookups += 1
+            return .init(vertices: [], indices: [], parts: [])
+        }
+        for _ in 0..<3 {
+            XCTAssertNotNil(try r.entityMesh(path: "models/test.mdl", skin: 0))
+            _ = r.finishFrame()
+        }
+        XCTAssertEqual(lookups, 1)
+        XCTAssertNotNil(try r.entityMesh(path: "models/test.mdl", skin: 1))
+        XCTAssertEqual(lookups, 2)
+        r.resolveModel = nil
+        XCTAssertNil(try r.entityMesh(path: "models/test.mdl", skin: 1))
+    }
+
+    func testStockSandboxHaloAndLiveClientLanguage() throws {
+        let game = try GModPlayableSession(configuration: .init(map: .flatgrass,
+            languageCode: "en", languagePhrases: ["weapon_pistol": "Pistol"]), logger: { _, _ in })
+        defer { _ = try? game.close() }
+        _ = try game.runFixedTick()
+        let client = game.clientRuntime
+        let r = try renderer(client)
+        try client.execute("""
+            assert(language.GetPhrase("#weapon_pistol") == "Pistol")
+            language.Add("addon.phrase", "Addon")
+            assert(type(halo.Render) == "function")
+            """)
+        try game.updateClientLanguage(code: "ja", phrases: ["weapon_pistol": "ピストル"])
+        try client.execute("""
+            assert(GetConVar("gmod_language"):GetString() == "ja")
+            assert(language.GetPhrase("#weapon_pistol") == "ピストル")
+            assert(language.GetPhrase("addon.phrase") == "Addon")
+            local p = LocalPlayer()
+            assert(IsValid(p) and type(p.DrawModel) == "function")
+            halo.Render({ Ents = { p }, Color = Color(255, 30, 0, 255), IgnoreZ = true,
+                          Additive = true, BlurX = 2, BlurY = 2, DrawPasses = 1 })
+            """)
+        let frame = r.finishFrame()
+        XCTAssertFalse(r.inCamera2D)
+        XCTAssertTrue(frame.commands.contains { $0.style.screenBlend == .add && $0.style.stencil.enabled })
+        XCTAssertTrue(frame.commands.contains { $0.style.texture?.name == "_rt_fullframefb" })
+    }
+
+    func testNestedCameraStencilFillAndScreenTexturesStayOrdered() throws {
+        let client = GMLuaRuntime(realm: .client, logger: { _ in })
+        let r = try renderer(client)
+        try client.execute("""
+            local original, mask = render.GetScreenEffectTexture(0), render.GetScreenEffectTexture(1)
+            render.CopyRenderTargetToTexture(original)
+            render.Clear(0,0,0,255,false,true)
+            render.UpdateRefractTexture()
+            cam.Start3D()
+            cam.IgnoreZ(true)
+            render.SetStencilEnable(true)
+            render.SetStencilCompareFunction(STENCIL_EQUAL)
+            cam.Start2D()
+            surface.SetDrawColor(255,0,0,255)
+            surface.DrawRect(0,0,ScrW(),ScrH())
+            cam.End2D()
+            render.SetStencilEnable(false)
+            cam.End3D()
+            local copy = Material("pp/copy")
+            copy:SetTexture("$basetexture", original)
+            copy:SetString("$color","1 1 1")
+            copy:SetString("$alpha","1")
+            assert(copy:GetString("$alpha") == "1")
+            render.SetMaterial(copy)
+            render.DrawScreenQuad()
+            local add = Material("pp/add")
+            add:SetTexture("$basetexture", mask)
+            render.SetMaterial(add)
+            render.DrawScreenQuad()
+            assert(not pcall(cam.End3D))
+            """)
+        let frame = r.finishFrame()
+        guard frame.commands.count == 6, case let .copy(store) = frame.commands[0].action,
+              case let .copy(refraction) = frame.commands[2].action,
+              case let .draw(.screen(rect)) = frame.commands[3].action else {
+            return XCTFail("missing or unordered mask passes")
+        }
+        XCTAssertNotEqual(store, refraction)
+        XCTAssertEqual(rect, SIMD4<Float>(0,0,1,1))
+        XCTAssertEqual(frame.commands[3].style.modulation, SIMD4<Float>(1,0,0,1))
+        XCTAssertTrue(frame.commands[3].style.stencil.enabled)
+        XCTAssertEqual(frame.commands[4].style.texture, store)
+        XCTAssertEqual(frame.commands[5].style.screenBlend, .add)
+        XCTAssertFalse(r.inCamera2D)
+    }
+
+    func testFailedPostEffectCannotClearEarlierDrawsOrCaptureNextPanel() throws {
+        let client = GMLuaRuntime(realm: .client, logger: { _ in })
+        let r = try renderer(client)
+        try client.execute("render.DrawLine(Vector(),Vector(1,0,0))")
+        r.scopedPostEffects {
+            try? client.execute("render.Clear(0,0,0,255) cam.Start2D()")
+            return "interrupted"
+        }
+        XCTAssertFalse(r.inCamera2D)
+        XCTAssertEqual(r.finishFrame().commands.count, 1)
     }
 
     func testSpinPublishesOnePrefixPerDrawable() throws {

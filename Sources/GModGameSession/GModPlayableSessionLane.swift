@@ -489,6 +489,15 @@ public actor GModPlayableSessionLane {
         return try session.requestWeaponSelection(className: className)
     }
 
+    public func updateClientLanguage(
+        code: String, phrases: [String: String], expectedGeneration: UInt64? = nil
+    ) throws {
+        dedicatedExecutor.preconditionIsCurrentWorker()
+        guard let session else { throw GModPlayableSessionLaneError.notStarted }
+        try validate(expectedGeneration: expectedGeneration)
+        try session.updateClientLanguage(code: code, phrases: phrases)
+    }
+
     @discardableResult
     public func requestWeaponSlot(
         _ slot: Int,

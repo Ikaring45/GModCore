@@ -334,6 +334,7 @@ public struct GModPlayableFixedTickReport: Equatable, Sendable {
     public let propPhysics: SourceCanonicalPropPhysicsStepSnapshot
     public internal(set) var dynamics: SourceDynamicsFrame
     public let vehicleCamera: SourceEntityTransform?
+    public let isRiding: Bool
     public let client: GMLuaSourceRuntimeRunReport
     public let deliveredMessages: Int
     public let actionFailures: [GMLuaForwardedConsoleCommandFailure]
@@ -2018,7 +2019,7 @@ public final class GModPlayableSession {
         ifChangedFrom revision: UInt64?
     ) throws -> GModFirstPersonViewModelSceneSnapshot? {
         try ensureOpen()
-        guard let projector = firstPersonViewModelSceneProjector else {
+        guard !isRiding, let projector = firstPersonViewModelSceneProjector else {
             return nil
         }
         guard let registry = clientRuntime.entityRegistry else {
@@ -2051,7 +2052,7 @@ public final class GModPlayableSession {
         ifChangedFrom revision: UInt64?
     ) throws -> GModFirstPersonHandsSceneSnapshot? {
         try ensureOpen()
-        guard let projector = firstPersonHandsSceneProjector else {
+        guard !isRiding, let projector = firstPersonHandsSceneProjector else {
             return nil
         }
         guard let registry = clientRuntime.entityRegistry else {
@@ -2132,6 +2133,8 @@ public final class GModPlayableSession {
     private var studioReflections: SourceStudioReflectionLibrary?
     private var studioRigs: [SourceStudioRig.Kind: SourceStudioRig] = [:]
     private let construction: GModSandboxTools
+    var isRiding: Bool { occupiedVehicle != nil || piloting }
+    private var drivingFrom: SourceQAngle?
     private var piloting = false
     private var cockpit = false
 
@@ -2147,9 +2150,7 @@ public final class GModPlayableSession {
     /// Bind each Studio rig to a full entity handle. An undo or handle
     /// reuse must never remove another spawn of the same model.
     private func synchronizeSandboxRigs() throws {
-        let all = sourceAdapter.canonicalEntitySnapshots
-        let live = all.filter { $0.kind == .propPhysics && !$0.isNotSolid && ($0.lifecycle == .active || $0.lifecycle == .spawned) &&
-            ($0.className == "prop_ragdoll" || $0.className.hasPrefix("prop_vehicle_")) }
+        let live = sourceAdapter.sandboxRigSnapshots
         guard !live.isEmpty || !actorRigs.isEmpty || occupiedVehicle != nil || !examinedRigs.isEmpty || !vehicleControllers.isEmpty else { return }
         let ids = Set(live.map(\.identity))
         vehicleControllers = vehicleControllers.filter { ids.contains($0.key) }
@@ -2238,6 +2239,7 @@ public final class GModPlayableSession {
         cockpit = false
         let car = occupiedVehicle.flatMap { sourceAdapter.canonicalSnapshot(for:$0) }
         occupiedVehicle = nil
+        drivingFrom = nil
         _ = try sourceAdapter.updateCanonicalEntity(playerIdentity) { player in
             player.vehicle = nil
             guard let car else { return }
@@ -2285,6 +2287,7 @@ public final class GModPlayableSession {
         guard let id = closest?.1 else { return }
         _ = try sourceAdapter.updateCanonicalEntity(playerIdentity) { $0.vehicle = id }
         occupiedVehicle = id
+        drivingFrom = input.viewAngles ?? player.transform.angles
         piloting = actorRigs[id] == .vehicle
         cockpit = false
     }
@@ -2331,10 +2334,14 @@ public final class GModPlayableSession {
     }
 
     private func chaseCamera(_ frame: SourceDynamicsFrame) throws -> SourceEntityTransform? {
+        let delta: SourceQAngle
+        if let drivingFrom, let view = sourceAdapter.canonicalSnapshot(for: playerIdentity)?.transform.angles {
+            delta = .init(pitch: max(-46, min(50, view.pitch - drivingFrom.pitch)), yaw: view.yaw - drivingFrom.yaw)
+        } else { delta = .zero }
         if let occupiedVehicle, !piloting, let body = sourceAdapter.canonicalSnapshot(for:occupiedVehicle) {
             let yaw = body.transform.angles.yaw + (vehicleControllers[occupiedVehicle]?.forwardX == true ? 0 : 90)
             let seat = body.className == "prop_vehicle_prisoner_pod"
-            let angles = SourceQAngle(pitch:seat ? 0 : 16,yaw:yaw)
+            let angles = SourceQAngle(pitch:seat ? 0 : 16 + delta.pitch,yaw:yaw + delta.yaw)
             let focus = body.transform.origin + SourceVector3(0,0,seat ? 50 : 58)
             if seat { return .init(origin:focus,angles:sourceAdapter.canonicalSnapshot(for:playerIdentity)?.transform.angles ?? angles) }
             let ray = SourceRay(start:focus,end:focus-angles.sourceBasis.forward*250,mins:.init(-4,-4,-4),maxs:.init(4,4,4))
@@ -2344,12 +2351,12 @@ public final class GModPlayableSession {
         guard piloting, let car = frame.pieces.first(where: { $0.part == .chassis && $0.entity == occupiedVehicle }) else { return nil }
         let forward = car.transform.transformDirectionFromLocal(.init(0,1,0))
         let yaw = atan2(forward.y,forward.x) * (180 / Float.pi)
-        let angles = SourceQAngle(pitch: 16, yaw: yaw)
+        let angles = SourceQAngle(pitch: 16 + delta.pitch, yaw: yaw + delta.yaw)
         let authored = frame.studio.first { $0.model.kind == .vehicle && $0.entity == occupiedVehicle }
         if cockpit, let position = authored?.driverEye {
             let horizontal = (forward.x*forward.x + forward.y*forward.y).squareRoot()
             let pitch = atan2(-forward.z,horizontal) * (180 / Float.pi)
-            return .init(origin: position, angles: .init(pitch:pitch, yaw:yaw, roll:car.transform.angles.roll))
+            return .init(origin: position, angles: .init(pitch:pitch + delta.pitch, yaw:yaw + delta.yaw, roll:car.transform.angles.roll))
         }
         let focus = (authored?.origin ?? car.transform.origin) + SourceVector3(0,0,authored == nil ? 18 : 32)
         let desired = focus - angles.sourceBasis.forward * (authored == nil ? 208 : 348)
@@ -2436,7 +2443,11 @@ public final class GModPlayableSession {
         }
         try useSandboxVehicle(movementInput,player:playerSnapshot)
         let movementInput = try routedInput(movementInput, speed: playerMovement.maximumSpeed(for: movementInput.buttons))
-        let stateBeforeMovement = Self.playerWalkState(from: playerSnapshot)
+        // Exit can teleport the canonical player to a clear side of the chassis.
+        // Do not overwrite that position with the snapshot taken before Use.
+        let dismounted = playerSnapshot.vehicle != nil && occupiedVehicle == nil
+        let stateBeforeMovement = Self.playerWalkState(from: dismounted
+            ? (sourceAdapter.canonicalSnapshot(for: playerIdentity) ?? playerSnapshot) : playerSnapshot)
         let loadRevision = sourceAdapter.sandboxLoadRevision
         let restoringView = (acknowledgedLoadRevision ?? lastMovementLoadRevision) != loadRevision
         let maximumSpeed = playerMovement.maximumSpeed(for: movementInput.buttons)
@@ -2543,6 +2554,9 @@ public final class GModPlayableSession {
         let weaponGameplay = weaponGameplayController.runServerTick(
             playerIdentity: playerIdentity
         )
+        try serverRuntime.weaponDrops.advance(host: sourceAdapter,
+            world: physicsEnvironment.playerCollisionProvider(over: projectorWorld),
+            gravity: worldWalkSolver.configuration.movement.gravity)
         let weaponPickup = try weaponPickupController.runServerTick(
             playerIdentity: playerIdentity,
             contactCandidates: weaponPickupContactCandidates,
@@ -2661,6 +2675,7 @@ public final class GModPlayableSession {
             propPhysics: propPhysics,
             dynamics: frame,
             vehicleCamera: camera,
+            isRiding: isRiding,
             client: clientReport,
             deliveredMessages: delivery.successfulDeliveries,
             actionFailures: delivery.actionFailures
@@ -2736,7 +2751,9 @@ public final class GModPlayableSession {
                 "surface command state"
             )
         }
-        return surface.drainSoundRequestReport()
+        return surface.drainSoundRequestReport().resolvingPaths { name in
+            constraintSoundCatalog.playback(name, client: clientRuntime.sound, server: serverRuntime.sound)?.path
+        }
     }
 
     /// Captured CLIENT sound.Play and replicated Entity:EmitSound events have
@@ -2744,7 +2761,18 @@ public final class GModPlayableSession {
     /// the owner lane, including host frames that skip VGUI rendering.
     public func drainClientGameplaySoundEvents() throws -> [GMLuaSoundPlayEvent] {
         try ensureOpen()
-        return clientRuntime.sound?.drainCapturedPlayEvents() ?? []
+        guard let sound = clientRuntime.sound else { return [] }
+        return sound.drainCapturedPlayEvents().map { event in
+            guard let sample = constraintSoundCatalog.playback(
+                event.sound, client: sound, server: serverRuntime.sound
+            ) else { return event }
+            return GMLuaSoundPlayEvent(
+                realm: event.realm, sound: sample.path, x: event.x, y: event.y, z: event.z,
+                level: event.level == 75 ? sample.level : event.level,
+                pitch: min(255, max(1, event.pitch * sample.pitch / 100)),
+                volume: event.volume * sample.volume, dsp: event.dsp,
+                hasAudioBacking: event.hasAudioBacking)
+        }
     }
 
     private func updatePlayerFootsteps(state: SourceWorldWalkState, surface: SourceTraceSurface?) {
@@ -2881,6 +2909,18 @@ public final class GModPlayableSession {
     public func notifyPauseMenuWillShow() throws {
         try ensureOpen()
         try clientRuntime.dispatchHostHook(named: "OnPauseMenuShow")
+    }
+
+    /// The host sends the full mounted catalog with English fallback. Keep
+    /// language.Add registrations alive and reflow panels on the next paint.
+    public func updateClientLanguage(code: String, phrases: [String: String]) throws {
+        try ensureOpen()
+        guard Self.isValidLanguageCode(code) else {
+            throw GModPlayableSessionError.invalidLanguageCode(code)
+        }
+        clientRuntime.languageRegistry?.replaceHostPhrases(.init(phrases: phrases))
+        _ = clientRuntime.engineConVarCatalog?.setCurrentValue(code, for: "gmod_language")
+        clientRuntime.vguiRegistry?.invalidateLocalizedLayout()
     }
 
     @discardableResult

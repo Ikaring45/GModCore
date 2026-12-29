@@ -119,6 +119,7 @@ public enum SourceCanonicalWeaponGameplayBridge {
 
         let state = runtime.state
         let realm = runtime.realm
+        let drops = runtime.weaponDrops
         let hostBox = SourceCanonicalWeaponWeakHost(host)
         let registryBox = SourceCanonicalWeaponWeakRegistry(registry)
         let nullValue = state.getGlobal("NULL")
@@ -540,7 +541,10 @@ public enum SourceCanonicalWeaponGameplayBridge {
                       let weapon = host.canonicalSnapshot(for: weaponIdentity),
                       weapon.kind == .weapon else { return [] }
 
+                let eye = player.transform.origin + player.viewOffset
+                let aim = player.transform.angles.sourceBasis.forward
                 let target: SourceVector3
+                let explicit = arguments.indices.contains(2) && !isNil(arguments[2])
                 if arguments.indices.contains(2),
                    !isNil(arguments[2]) {
                     target = try sourceVector(
@@ -548,7 +552,7 @@ public enum SourceCanonicalWeaponGameplayBridge {
                         function: "Player:DropWeapon target"
                     )
                 } else {
-                    target = player.transform.origin + player.viewOffset
+                    target = eye + aim * 34 - SourceVector3(0, 0, 6)
                 }
                 let velocity: SourceVector3
                 if arguments.indices.contains(3),
@@ -558,7 +562,8 @@ public enum SourceCanonicalWeaponGameplayBridge {
                         function: "Player:DropWeapon velocity"
                     )
                 } else {
-                    velocity = player.motion.linearVelocity
+                    velocity = explicit ? player.motion.linearVelocity :
+                        player.motion.linearVelocity + aim * 135 + SourceVector3(0, 0, 24)
                 }
 
                 let bounds = weapon.collisionProperty ?? weapon.model.flatMap {
@@ -584,6 +589,7 @@ public enum SourceCanonicalWeaponGameplayBridge {
                     }
                 }
 
+                drops.begin(weapon.identity, launch: explicit ? nil : eye, target: target)
                 if let table = registry.luaTable(for: arguments[1]) {
                     let onDrop = try state.rawTableValue(
                         for: .string("OnDrop"),
@@ -1094,6 +1100,75 @@ private extension SourceCanonicalWeaponInvocation {
         case .primaryAttack: return "PrimaryAttack"
         case .secondaryAttack: return "SecondaryAttack"
         case .reload: return "Reload"
+        }
+    }
+}
+
+
+/// Owned by the SERVER realm. Only handles released by Player:DropWeapon
+/// participate. Map-authored weapons keep their placement and explicit Lua
+/// drop positions and velocities remain observable before the next tick.
+public final class SourceWeaponDropSimulation {
+    private struct Flight {
+        var launch: SourceVector3?
+        var target: SourceVector3
+    }
+    private var flights: [SourceCanonicalEntityIdentity: Flight] = [:]
+    fileprivate func begin(_ identity: SourceCanonicalEntityIdentity, launch: SourceVector3?, target: SourceVector3) {
+        flights[identity] = Flight(launch: launch, target: target)
+    }
+
+    public func advance(host: GMLuaSourceRuntimeAdapter, world: any SourceWorldWalkCollisionProvider,
+                        gravity: Float) throws {
+        guard !flights.isEmpty else { return }
+        let dt = SourceGlobalVars.intervalPerTick
+        let owned = Set(host.canonicalEntitySnapshots.lazy.filter { $0.kind == .player }
+            .flatMap { $0.weaponInventory.weapons.map(\.identity) })
+        for (id, flight) in flights {
+            guard !owned.contains(id), let item = host.canonicalSnapshot(for: id),
+                  item.kind == .weapon, !item.isNotSolid,
+                  item.lifecycle == .active || item.lifecycle == .spawned else {
+                flights[id] = nil
+                continue
+            }
+            let origin = item.transform.origin
+            // Respect an OnDrop callback that moved the entity. Sweep the
+            // initial throw from the eye so a close wall cannot be skipped.
+            let start = origin == flight.target ? flight.launch ?? origin : origin
+            let bounds = try item.collisionProperty?.worldAxisAlignedBounds(transform: item.transform)
+            var velocity = item.motion.linearVelocity
+            let acceleration = SourceVector3(0, 0, -gravity)
+            let end = origin + (velocity + acceleration * (dt * 0.5)) * dt
+            velocity = velocity + acceleration * dt
+            let ray = SourceRay(start: start, end: end,
+                                mins: (bounds?.mins ?? origin) - origin,
+                                maxs: (bounds?.maxs ?? origin) - origin)
+            var hit = try world.traceWorldWalk(ray, mask: SourceMasks.playerSolid)
+            if hit.startSolid || hit.allSolid {
+                // A long weapon can overlap a wall even when its origin is free.
+                hit = try world.traceWorldWalk(SourceRay(start: start, end: end), mask: SourceMasks.playerSolid)
+            }
+            var point = hit.endPosition
+            var done = false
+            if hit.startSolid || hit.allSolid {
+                done = true
+                point = start
+            } else if hit.fraction < 1 {
+                let n = hit.plane.normal
+                point = point + n * 0.03125
+                let speed = velocity.dot(n)
+                if speed < 0 { velocity = (velocity - n * (1.18 * speed)) * 0.64 }
+                if n.z >= 0.7 && abs(velocity.z) < 18 {
+                    velocity.z = 0
+                    done = velocity.length < 12
+                }
+            }
+            if done { velocity = .zero }
+            _ = try host.updateCanonicalEntity(id) { state in
+                state.transform.origin = point
+                state.motion.linearVelocity = velocity
+            }
+            if done { flights[id] = nil } else { flights[id]?.launch = nil }
         }
     }
 }

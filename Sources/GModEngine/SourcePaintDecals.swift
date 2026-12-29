@@ -29,6 +29,19 @@ private final class SourcePaintMaterials {
     private typealias Entry = SourceKeyValuesParser.Entry
     private var groups = [String: [(path: String, weight: Float)]]()
     private var loaded = false
+    private var impactGroups = [String: String]()
+    private var impactSurfaces = [SourceTraceSurfaceKey: ImpactSurface]()
+
+    private struct SourceTraceSurfaceKey: Hashable {
+        let texture: String
+        let index: Int16
+        let world: Bool
+    }
+
+    struct ImpactSurface {
+        let group: String?
+        let sound: String?
+    }
     private var choices = SourceCanonicalUniformRandomStream(seed: 1)
     private var materialCache = [String: SourcePaintMaterial]()
     private var textureSizes = [String: SIMD2<Float>]()
@@ -67,6 +80,17 @@ private final class SourcePaintMaterials {
         if let item = runtime.resourceRegistry?.decalRegistrations.first(where: {
             $0.name.utf8String.lowercased() == key
         }) { return path(item.material.utf8String) }
+        loadGroups(files)
+        guard let options = groups[key] else { return nil }
+        var weight = choices.randomFloat(minimum: 0, maximum: options.reduce(0) { $0 + $1.weight })
+        for item in options {
+            weight -= item.weight
+            if weight <= 0 { return item.path }
+        }
+        return options.last?.path
+    }
+
+    private func loadGroups(_ files: LuaVirtualFileSystem) {
         if !loaded {
             loaded = true
             let definitions = (try? files.listDirectory(at: "scripts/decals")) ?? []
@@ -75,8 +99,16 @@ private final class SourcePaintMaterials {
             let scripts = ["scripts/decals.txt", "scripts/decals_subrect.txt"] +
                 extra.map { "scripts/decals/" + $0 }
             for script in scripts {
-                for root in entries(files, script) where root.key != "translationdata" {
+                for root in entries(files, script) {
                     guard case let .object(children) = root.value, groups.count < 1024 else { continue }
+                    if root.key == "translationdata" {
+                        for pair in children.prefix(256) {
+                            guard pair.key.utf8.count == 1, case let .string(value) = pair.value,
+                                  value.utf8.count <= 256 else { continue }
+                            impactGroups[pair.key.uppercased()] = value
+                        }
+                        continue
+                    }
                     var candidates = [(String, Float)]()
                     for item in children.prefix(128) {
                         guard case let .string(raw) = item.value, let weight = Float(raw),
@@ -88,13 +120,53 @@ private final class SourcePaintMaterials {
                 }
             }
         }
-        guard let options = groups[key] else { return nil }
-        var weight = choices.randomFloat(minimum: 0, maximum: options.reduce(0) { $0 + $1.weight })
-        for item in options {
-            weight -= item.weight
-            if weight <= 0 { return item.path }
+    }
+
+    /// BSP traces identify the brush texture. Studio traces identify a bone
+    /// surface or supply the VPhysics material index of the impacted solid.
+    func impact(_ surface: SourceTraceSurface, world: Bool, runtime: GMLuaRuntime,
+                files: LuaVirtualFileSystem) -> ImpactSurface {
+        let key = SourceTraceSurfaceKey(texture: surface.name, index: surface.surfaceProperties, world: world)
+        if let cached = impactSurfaces[key] { return cached }
+        loadGroups(files)
+        let properties = runtime.utilities.surfaces
+        var materialName: String?
+        if world {
+            var next = path(surface.name)
+            for _ in 0..<8 {
+                guard let name = next, let (_, fields) = vmt(name, files: files) else { break }
+                if let value = fields["$surfaceprop"] { materialName = value; break }
+                next = fields["include"].flatMap { path($0) }
+            }
+        } else if properties?.material(named: surface.name) != nil {
+            materialName = surface.name
         }
-        return options.last?.path
+        let indexed = runtime.utilities.materials?.name(for: Int(surface.surfaceProperties))
+        var current: String? = materialName ?? indexed ?? "default"
+        var gameMaterial: String?, sound: String?
+        var seen = Set<String>()
+        while let name = current?.lowercased(), seen.insert(name).inserted, seen.count <= 64 {
+            let entry = properties?.material(named: name)
+            for pair in (entry?.explicitProperties ?? []).reversed() {
+                switch pair.key.lowercased() {
+                case "gamematerial" where gameMaterial == nil: gameMaterial = pair.value
+                case "bulletimpact" where sound == nil: sound = pair.value
+                default: break
+                }
+            }
+            if gameMaterial != nil && sound != nil { break }
+            current = entry?.baseName ?? (name == "default" ? nil : "default")
+        }
+        // Source game/shared/decals.cpp translates Impact.Concrete via
+        // TranslationData. An explicit "-" suppresses the mark entirely.
+        let value = (gameMaterial ?? "C").trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = UInt8(value).map { String(UnicodeScalar($0)) } ?? value.uppercased()
+        let group = code == "-" ? "" : (impactGroups[code] ?? "Impact.Concrete")
+        let resolved = ImpactSurface(group: group.isEmpty ? nil : group,
+                                     sound: sound.flatMap { !$0.isEmpty && $0.utf8.count <= 256 ? $0 : nil })
+        if impactSurfaces.count >= 1024 { impactSurfaces.removeAll(keepingCapacity: true) }
+        impactSurfaces[key] = resolved
+        return resolved
     }
 
     private func vmt(_ name: String, files: LuaVirtualFileSystem) -> (String, [String: String])? {
@@ -259,6 +331,31 @@ public final class SourcePaintDecalStore {
               on: target.kind == .world ? nil : target, files: files)
     }
 
+    /// Use the post-hook server trace directly. A second ray can strike a
+    /// different surface after an impulse or a shotgun pellet destroys a prop.
+    func applyBulletImpacts(_ pellets: [GMLuaFiredBulletTrace], in runtime: GMLuaRuntime) -> [GMLuaEntitySoundEvent] {
+        guard let files = runtime.state.virtualFileSystem, let registry = runtime.entityRegistry else { return [] }
+        var sounds = [GMLuaEntitySoundEvent]()
+        var heard = Set<String>()
+        // Presentation limits do not affect damage or server pellet counts.
+        for pellet in pellets.prefix(32) where pellet.emitsEffects {
+            let hit = pellet.trace
+            guard hit.didHit, !hit.allSolid, !hit.startSolid, hit.surface.flags & 0x86 == 0,
+                  hit.endPosition.lengthSquared.isFinite,
+                  let handle = hit.entityHandle, let target = registry.canonicalSnapshot(at: handle.entryIndex),
+                  target.identity.handle == handle else { continue }
+            let surface = materials.impact(hit.surface, world: target.kind == .world, runtime: runtime, files: files)
+            if let sound = surface.sound, sounds.count < 4, heard.insert(sound.lowercased()).inserted {
+                sounds.append(.init(entityIdentity: target.identity, sound: LuaString(sound), origin: hit.endPosition))
+            }
+            guard hit.surface.flags & 0x2000 == 0, target.kind == .world || target.kind == .propPhysics,
+                  let group = surface.group, let path = materials.select(LuaString(group), runtime: runtime) else { continue }
+            place(path, at: hit.endPosition, normal: hit.plane.normal,
+                  on: target.kind == .world ? nil : target, files: files)
+        }
+        return sounds
+    }
+
     /// Project the authored material using engine/decal_clip.cpp's
     /// R_DecalComputeBasis: local +X for floors and downwards T on walls.
     func place(_ path: String, at position: SourceVector3, normal: SourceVector3,
@@ -281,14 +378,16 @@ public final class SourcePaintDecalStore {
 
     /// Resolve full EHANDLE generations after simulation. An undo, cleanup
     /// or index reuse must never move a retired mark onto a replacement prop.
-    public func snapshots(entities: [SourceCanonicalEntitySnapshot]) -> [SourcePaintDecalSnapshot] {
+    public func snapshots(entities: @autoclosure () -> [SourceCanonicalEntitySnapshot]) -> [SourcePaintDecalSnapshot] {
         guard !marks.isEmpty else { return [] }
         var live = [SourceCanonicalEntityIdentity: SourceCanonicalEntitySnapshot]()
-        for entity in entities where entity.kind == .propPhysics &&
-            (entity.lifecycle == .active || entity.lifecycle == .spawned) {
-            live[entity.identity] = entity
+        if marks.contains(where: { $0.entity != nil }) {
+            for entity in entities() where entity.kind == .propPhysics &&
+                (entity.lifecycle == .active || entity.lifecycle == .spawned) {
+                live[entity.identity] = entity
+            }
+            marks.removeAll { mark in mark.entity.map { live[$0] == nil } ?? false }
         }
-        marks.removeAll { mark in mark.entity.map { live[$0] == nil } ?? false }
         return marks.compactMap { mark in
             let owner = mark.entity.flatMap { live[$0] }
             guard owner?.isNoDraw != true else { return nil }

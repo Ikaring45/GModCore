@@ -27,13 +27,66 @@ final class SourcePaintDecalTests: XCTestCase {
             return data
         }
         return try LuaMemoryFileSystem(initialFiles: [
-            "scripts/decals_subrect.txt": Data(#""Stamp" { "decals/tile" "1" }"#.utf8),
+            "scripts/decals_subrect.txt": Data(#"""
+                "Stamp" { "decals/tile" "1" }
+                "TranslationData" { "W" "Impact.Wood" }
+                "Impact.Wood" { "decals/tile" "1" }
+                """#.utf8),
+            "materials/boards.vmt": Data(#"LightmappedGeneric { "$surfaceprop" "crate" }"#.utf8),
             "materials/decals/tile.vmt": Data(#""Subrect" { "$material" "decals/grid" "$pos" "64 32" "$size" "64 32" "$decalscale" "0.25" "$modelmaterial" "decals/prop" }"#.utf8),
             "materials/decals/grid.vmt": Data(#""DecalModulate" { "$basetexture" "decals/grid" }"#.utf8),
             "materials/decals/grid.vtf": dimensions(256,128),
             "materials/decals/prop.vmt": Data(#""VertexLitGeneric" { "$basetexture" "decals/prop" }"#.utf8),
             "materials/decals/prop.vtf": dimensions(64,32)
         ])
+    }
+
+    func testPostHookImpactsUseSurfaceTranslationAndDeduplicateImpactSounds() throws {
+        let runtime = GMLuaRuntime(realm: .server, logger: { _ in }, virtualFileSystem: try files())
+        defer { _ = runtime.close() }
+        let map = SourceSearchPathFileSystem()
+        let source = try SourceMemoryFileProvider(files: [
+            "scripts/surfaceproperties_manifest.txt": Data(#"surfaceproperties_manifest { file "scripts/test.txt" }"#.utf8),
+            "scripts/test.txt": Data(#"""
+                default { density 2000 friction 0.8 elasticity 0.25 dampening 0.0 gamematerial C }
+                wood { base default gamematerial W bulletimpact "Wood.BulletImpact" }
+                crate { base wood }
+                """#.utf8)
+        ])
+        _ = try map.addSearchPath(provider: source, name: "bullet-impact", pathIDs: ["GAME"])
+        runtime.utilities.surfaces = try SourceSurfacePropertiesLoader.load(from: map)
+        let adapter = try GMLuaSourceRuntimeAdapter(serverRuntime: runtime)
+        let world = try adapter.createCanonicalEntity(kind: .world, at: 0)
+        _ = try adapter.spawnCanonicalEntity(world.identity)
+        _ = try adapter.activateCanonicalEntity(world.identity)
+        let store = SourcePaintDecalStore()
+        var trace = SourceGameTrace(ray: .init(start: .init(2,3,10), end: .init(2,3,-10)))
+        trace.entityHandle = world.identity.handle
+        trace.fraction = 0.5
+        trace.endPosition = .init(2,3,0)
+        trace.plane = .init(normal: .init(0,0,1), distance: 0)
+        trace.surface = .init(name: "boards")
+        func shot(_ visible: Bool = true) -> GMLuaFiredBulletTrace {
+            .init(pelletIndex: 0, predictionSeed: 0, direction: .init(0,0,-1),
+                  trace: trace, emitsTracer: false, emitsEffects: visible)
+        }
+        let events = store.applyBulletImpacts([shot(false), shot(), shot()], in: runtime)
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(events.first?.origin, trace.endPosition)
+        XCTAssertEqual(events.first?.sound.utf8String, "Wood.BulletImpact")
+        func unexpectedSnapshot() -> [SourceCanonicalEntitySnapshot] {
+            XCTFail("World marks do not need entity snapshots")
+            return []
+        }
+        let marks = store.snapshots(entities: unexpectedSnapshot())
+        XCTAssertEqual(marks.count, 2)
+        XCTAssertEqual(marks.first?.material, "decals/grid")
+        XCTAssertEqual(marks.first?.position, trace.endPosition)
+        trace.surface.flags = 0x2000
+        XCTAssertEqual(store.applyBulletImpacts([shot()], in: runtime).count, 1)
+        trace.surface.flags = 0x4
+        XCTAssertTrue(store.applyBulletImpacts([shot()], in: runtime).isEmpty)
+        XCTAssertEqual(store.snapshots(entities: []).count, 2)
     }
 
     func testStockLuaTracesMountedAtlasAndHonorsNoDecals() throws {

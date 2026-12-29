@@ -55,6 +55,28 @@ final class GModMetalStudioSurfaceTests: XCTestCase {
         ).attachingStudioSurfaces(from: reader, budget: &budget)
     }
 
+    func testPlayerWeaponColorDrivesOnlyThePhysgunEmissionMask() throws {
+        let data: [String: Data] = [
+            "materials/models/shell.vmt": Data(#"""
+                VertexLitGeneric {
+                    "$basetexture" "models/lens" "$selfillum" "1"
+                    Proxies { PlayerWeaponColor { resultVar "$selfillumtint" } }
+                }
+                """#.utf8),
+            "materials/models/lens.vtf": texture(64)
+        ]
+        let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount: 4096)
+        let range = try resource(reader, candidate: "materials/models/shell.vmt", budget: &budget).drawRanges[0]
+        XCTAssertFalse(range.usesPlayerWeaponColor)
+        let surface = try XCTUnwrap(range.studioSurface)
+        XCTAssertNil(surface.weaponGlowTint(nil, time: 0))
+        let tint = try XCTUnwrap(surface.weaponGlowTint(.init(0.3,1.8,2.1), time: 0))
+        XCTAssertEqual(tint.x, 0.45, accuracy: 0.001)
+        XCTAssertEqual(tint.y, 2.7, accuracy: 0.001)
+        XCTAssertEqual(tint.z, 3.15, accuracy: 0.001)
+    }
+
     func testEyesAndCorneaSamplersUseDifferentUVsAndKeepTheNonEyeABI() throws {
         let data: [String:Data] = [
             "materials/models/eye.vmt":Data(#"""

@@ -54,8 +54,8 @@ final class GModMetalLuaRenderer {
         self.library = library
     }
 
-    private func pipeline(additive: Bool, stencil: Bool) -> MTLRenderPipelineState? {
-        let key = (additive ? 1 : 0) | (stencil ? 2 : 0)
+    private func pipeline(additive: Bool, multiply: Bool, stencil: Bool) -> MTLRenderPipelineState? {
+        let key = (additive ? 1 : 0) | (stencil ? 2 : 0) | (multiply ? 4 : 0)
         if let found = pipelines[key] { return found }
         let d = MTLRenderPipelineDescriptor()
         d.vertexFunction = library.makeFunction(name:"padLuaVertex")
@@ -68,8 +68,8 @@ final class GModMetalLuaRenderer {
         guard let color = d.colorAttachments[0] else { return nil }
         color.pixelFormat = .rgba16Float
         color.isBlendingEnabled = true
-        color.sourceRGBBlendFactor = .sourceAlpha
-        color.destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
+        color.sourceRGBBlendFactor = multiply ? .zero : .sourceAlpha
+        color.destinationRGBBlendFactor = multiply ? .sourceColor : (additive ? .one : .oneMinusSourceAlpha)
         color.sourceAlphaBlendFactor = .one
         color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
         pipelines[key] = try? device.makeRenderPipelineState(descriptor:d)
@@ -381,7 +381,8 @@ final class GModMetalLuaRenderer {
                 }
             }
             guard !verts.isEmpty,
-                  let pipeline = pipeline(additive:additive,stencil:s.stencil.enabled),
+                  let pipeline = pipeline(additive: additive || s.screenBlend == .add,
+                                          multiply: s.screenBlend == .multiply, stencil: s.stencil.enabled),
                   let state = depthState(s), let encoder = buffer.makeRenderCommandEncoder(descriptor:pass) else { continue }
             defer { encoder.endEncoding() }
             encoder.label = "CLIENT render"

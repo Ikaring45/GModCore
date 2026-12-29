@@ -529,7 +529,9 @@ enum GModSourceWavePitch {
     static func adjusted(_ data: Data, pitch: Double) -> Data? {
         guard pitch.isFinite, pitch >= 1, pitch <= 255 else { return nil }
         if pitch == 100 { return data }
-        let bytes = [UInt8](data)
+        // Slice without copying the entire sample. A pitched PCM voice
+        // needs one private copy, and compressed samples need none.
+        let bytes = data.startIndex == 0 ? data : Data(data)
         guard bytes.count >= 36, bytes[0..<4].elementsEqual("RIFF".utf8),
               bytes[8..<12].elementsEqual("WAVE".utf8) else { return nil }
         func read32(_ i: Int) -> Int {
@@ -552,7 +554,7 @@ enum GModSourceWavePitch {
                     copy[body+4+offset] = UInt8(truncatingIfNeeded: rate >> (8*offset))
                     copy[body+8+offset] = UInt8(truncatingIfNeeded: (rate*alignment) >> (8*offset))
                 }
-                return Data(copy)
+                return copy
             }
             i = body + size + (size & 1)
         }

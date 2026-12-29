@@ -3,6 +3,15 @@ import Foundation
 import PADSourceRuntime
 #endif
 
+extension SourceBSPRGBExponent {
+    /// Mod_LeafAmbientColorAtPos uses ColorRGBExp32ToVector. Unlike lightmap
+    /// texels, leaf irradiance is stored in radiance units before encoding.
+    var studioIrradiance: SourceVector3 {
+        let texel = linearColor
+        return SourceVector3(texel.x, texel.y, texel.z) * 255
+    }
+}
+
 /// Source interpolates light in linear space, in the signed X/Y/Z axis order.
 public struct SourceAmbientCube: Equatable, Sendable {
     public let positiveX, negativeX, positiveY, negativeY, positiveZ, negativeZ: SourceVector3
@@ -66,8 +75,8 @@ public extension SourceBSP {
                     for side in 0..<6 {
                         let j = offset + 4 * side
                         let rgb = SourceBSPRGBExponent(red: buffer[j], green: buffer[j+1], blue: buffer[j+2],
-                                                       exponent: Int8(bitPattern: buffer[j+3])).linearColor
-                        colors[side] += SourceVector3(rgb.x, rgb.y, rgb.z) * weight
+                                                       exponent: Int8(bitPattern: buffer[j+3])).studioIrradiance
+                        colors[side] += rgb * weight
                     }
                 }
             }

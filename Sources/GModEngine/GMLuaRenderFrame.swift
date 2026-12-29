@@ -55,6 +55,8 @@ public struct GMLuaRenderStyle: Equatable, Sendable {
     public internal(set) var fogMode = 0
     public internal(set) var fogRange = SIMD2<Float>(0, 1000)
     public internal(set) var materials = [String]()
+    public enum ScreenBlend: Equatable, Sendable { case normal, add, multiply }
+    public internal(set) var screenBlend: ScreenBlend = .normal
     public internal(set) var texture: GMLuaRenderTarget?
     public internal(set) var destination: GMLuaRenderTarget?
     /// A normalized left/top/width/height rectangle, relative to the attachment.

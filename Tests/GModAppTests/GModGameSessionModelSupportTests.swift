@@ -197,13 +197,13 @@ final class GModGameSessionModelSupportTests: XCTestCase {
         XCTAssertEqual(layout.trailingInset, 20.48, accuracy: 0.001)
         XCTAssertEqual(layout.topInset, 44.48, accuracy: 0.001)
         XCTAssertEqual(layout.bottomInset, 40.48, accuracy: 0.001)
-        XCTAssertEqual(layout.joystickDiameter, 107.52, accuracy: 0.001)
-        XCTAssertEqual(layout.joystickKnobDiameter, 33.3312, accuracy: 0.001)
-        XCTAssertEqual(layout.lookPadWidth, 204.9, accuracy: 0.001)
-        XCTAssertEqual(layout.lookPadHeight, 110.646, accuracy: 0.001)
-        XCTAssertEqual(layout.jumpDiameter, 65.536, accuracy: 0.001)
-        XCTAssertEqual(layout.heldActionDiameter, 51.2, accuracy: 0.001)
-        XCTAssertEqual(layout.utilityButtonSize, 48.128, accuracy: 0.001)
+        XCTAssertEqual(layout.joystickDiameter, 148, accuracy: 0.001)
+        XCTAssertEqual(layout.joystickKnobDiameter, 53.28, accuracy: 0.001)
+        XCTAssertEqual(layout.lookPadWidth, 300, accuracy: 0.001)
+        XCTAssertEqual(layout.lookPadHeight, 152, accuracy: 0.001)
+        XCTAssertEqual(layout.jumpDiameter, 80, accuracy: 0.001)
+        XCTAssertEqual(layout.heldActionDiameter, 68, accuracy: 0.001)
+        XCTAssertEqual(layout.utilityButtonSize, 54, accuracy: 0.001)
         XCTAssertGreaterThanOrEqual(layout.utilityButtonSize, 44)
     }
 
@@ -222,22 +222,21 @@ final class GModGameSessionModelSupportTests: XCTestCase {
         XCTAssertEqual(layout.trailingInset, 25.2, accuracy: 0.001)
         XCTAssertEqual(layout.topInset, 40.2, accuracy: 0.001)
         XCTAssertEqual(layout.bottomInset, 36.2, accuracy: 0.001)
-        XCTAssertEqual(layout.joystickDiameter, 101.25, accuracy: 0.001)
-        XCTAssertEqual(layout.joystickKnobDiameter, 32, accuracy: 0.001)
-        XCTAssertEqual(layout.lookPadWidth, 194.4, accuracy: 0.001)
-        XCTAssertEqual(layout.lookPadHeight, 104.976, accuracy: 0.001)
-        XCTAssertEqual(layout.jumpDiameter, 60, accuracy: 0.001)
-        XCTAssertEqual(layout.heldActionDiameter, 44, accuracy: 0.001)
-        XCTAssertEqual(layout.utilityButtonSize, 46, accuracy: 0.001)
+        XCTAssertEqual(layout.joystickDiameter, 129.6, accuracy: 0.001)
+        XCTAssertEqual(layout.joystickKnobDiameter, 46.656, accuracy: 0.001)
+        XCTAssertEqual(layout.lookPadWidth, 243, accuracy: 0.001)
+        XCTAssertEqual(layout.lookPadHeight, 126.36, accuracy: 0.001)
+        XCTAssertEqual(layout.jumpDiameter, 72.75, accuracy: 0.001)
+        XCTAssertEqual(layout.heldActionDiameter, 60.75, accuracy: 0.001)
+        XCTAssertEqual(layout.utilityButtonSize, 54, accuracy: 0.001)
 
         // Every explicit action remains above Apple's minimum touch target,
-        // while the large drag surfaces remain well below a quarter-screen
-        // obstruction in either iPad orientation.
+        // with enough horizontal space for both thumbs.
         XCTAssertGreaterThanOrEqual(layout.utilityButtonSize, 44)
         XCTAssertGreaterThanOrEqual(layout.jumpDiameter, 44)
         XCTAssertGreaterThanOrEqual(layout.heldActionDiameter, 44)
-        XCTAssertLessThan(layout.lookPadWidth, 810 * 0.30)
-        XCTAssertLessThan(layout.joystickDiameter, 810 * 0.15)
+        XCTAssertLessThanOrEqual(layout.lookPadWidth, 810 * 0.30)
+        XCTAssertLessThan(layout.joystickDiameter + 5 * layout.heldActionDiameter + 76, 810 - layout.leadingInset - layout.trailingInset)
     }
 
     func testFirstWorldFrameGateRejectsStaleAndDuplicateCompletions() {
