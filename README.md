@@ -2,23 +2,24 @@
 
 Garry's PAD is an experimental Swift and Metal runtime for playing Sandbox on iPad with Lua scripts and assets from your own Garry's Mod installation. It runs local MENU, CLIENT, and SERVER scripts and reads Source content directly.
 
-## Install 0.2.0 on iPad
+## Install 0.2.1 on iPad
 
-Use **iPadOS 26 or later** and Swift Playgrounds. Choose one project.
+Use iPadOS 26 or later for the Swift Playgrounds projects. Both work without a separate Git checkout. Keep your previous project and saves in their own folder.
 
 | Download | What it contains |
 | --- | --- |
-| [Sources.swiftpm.zip](https://github.com/Ikaring45/GModCore/releases/download/0.2.0/GarrysPAD-0.2.0-Sources.swiftpm.zip) | Recommended for a first run. Includes the Swift targets locally and needs no Git checkout. |
-| [Playgrounds.swiftpm.zip](https://github.com/Ikaring45/GModCore/releases/download/0.2.0/GarrysPAD-0.2.0-Playgrounds.swiftpm.zip) | Smaller app document with the dependency pinned to 0.2.0. Allow network access for the first package resolution. |
+| [Ready.swiftpm.zip](https://github.com/Ikaring45/GModCore/releases/download/0.2.1/GarrysPAD-0.2.1-Ready.swiftpm.zip) | Try this first. The six runtime libraries are prebuilt for arm64. Only two Swift host files remain to compile. |
+| [Compact.swiftpm.zip](https://github.com/Ikaring45/GModCore/releases/download/0.2.1/GarrysPAD-0.2.1-Compact.swiftpm.zip) | Use this if Playgrounds rejects the local binary. It includes all the Swift sources and requests fewer concurrent compiler jobs. The first build can take longer. |
+| [Unsigned.ipa](https://github.com/Ikaring45/GModCore/releases/download/0.2.1/GarrysPAD-0.2.1-Unsigned.ipa) | Standalone arm64 app for iOS or iPadOS 16 and later. It requires signing and provisioning before you can install it. |
 
-1. Save the **app ZIP** in a new folder in Files. Tap it to extract the project. Keep your earlier project in a different folder.
-2. Open the extracted `Garry's PAD Local.swiftpm` or `Garry's PAD.swiftpm` in Swift Playgrounds. Tap Run.
-3. At the content picker, select your **game content ZIP**. Keep this second ZIP compressed. If you already have a working Playable or CompleteBase pack, use it here.
+1. In Safari, download either the **Ready** or **Compact** ZIP. Save it in a fresh folder in Files and tap it to extract the app.
+2. Open **Garry's PAD Ready.swiftpm** or **Garry's PAD Local.swiftpm** in Swift Playgrounds and tap **Run**.
+3. At the content picker, select your **game content ZIP**. Keep this second ZIP compressed. You can reuse a working Playable or CompleteBase pack.
 4. From Home, start a new game on `gm_flatgrass` or `gm_construct`. The latter has a pool for testing the Airboat.
 
-If dependency resolution fails or a copied project opens an older version, open the Sources document in a fresh folder. No C or C++ target needs to compile on the iPad.
+These projects have been checked with the iOS SDK. Physical iPad testing in Swift Playgrounds remains pending. The release uses the same runtime code as 0.2.0. The [packaging script](Tools/PlaygroundsRelease/prepare_021.py) checks the original validation artifacts and updates the version metadata to 0.2.1, build 201.
 
-[Release notes](RELEASE_NOTES_0.2.0.md) · [Checksums](https://github.com/Ikaring45/GModCore/releases/download/0.2.0/SHA256SUMS.txt) · [All releases](https://github.com/Ikaring45/GModCore/releases)
+[Release notes](RELEASE_NOTES_0.2.1.md) · [Checksums](https://github.com/Ikaring45/GModCore/releases/download/0.2.1/SHA256SUMS.txt) · [All releases](https://github.com/Ikaring45/GModCore/releases)
 
 <p align="center">
   <a href="Docs/Screenshots/loading.jpg"><img src="Docs/Screenshots/loading.jpg" width="32%" alt="Loading gm_construct in Sandbox"></a>

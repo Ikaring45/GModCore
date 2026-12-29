@@ -1,0 +1,45 @@
+name: Verify 0.2.1 iPad release packages
+
+on:
+  push:
+    branches: ["codex/ipad-validation-0.2.1"]
+    paths:
+      - "Tools/PlaygroundsRelease/prepare_021.py"
+      - ".github/workflows/package-ipad-021.yml"
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch the validated device and Swift builds from this repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for run in 52428073464 52428073406; do
+            test "$(gh run view "$run" --json headSha,conclusion --jq '.headSha + " " + .conclusion')" = "2bc89716c30b2867e83f09c77235e83db51cd064 success"
+          done
+          gh run download 52428073464 -n Ready-Playgrounds -D "$RUNNER_TEMP/inputs"
+          gh run download 52428073464 -n Unsigned-device-app -D "$RUNNER_TEMP/inputs"
+          gh run download 52428073406 -n Swift-source-documents -D "$RUNNER_TEMP/inputs"
+      - name: Verify every payload and permission against the tested build
+        run: |
+          python3 Tools/PlaygroundsRelease/prepare_021.py "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/dist"
+          cd "$RUNNER_TEMP/dist"
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iPad-0.2.1
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
