@@ -136,7 +136,7 @@ def main(sdk):
         host = project.parent
         args[args.index("-project") + 1] = str(project)
         print("Simulator build uses the resolved sources with the arm64 simulator library", flush=True)
-    options = ["ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "IPHONEOS_DEPLOYMENT_TARGET=16.0",
+    options = ["LD_GENERATE_MAP_FILE=YES", "ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "IPHONEOS_DEPLOYMENT_TARGET=16.0",
                "-disableAutomaticPackageResolution"]
     if sdk == "iphoneos":
         config = "Release"
@@ -156,9 +156,25 @@ def main(sdk):
     app = derived / "Build" / "Products" / f"{config}-{sdk}" / "GarrysPAD.app"
     assert run("xcrun", "lipo", "-archs", app / "GarrysPAD") == "arm64"
     check_resources(app)
-    assert (app / "GarrysPAD").stat().st_size > 10_000_000
-    assert not any(path.name == "GModLua.swiftmodule" for path in app.parent.iterdir())
-    print("Linked Quick executable bytes:", (app / "GarrysPAD").stat().st_size)
+    # Debug builds can place the actual app in GarrysPAD.debug.dylib.
+    # Check live linker symbols in the host map, independent of stripping.
+    linked = False
+    for path in (derived / "Build/Intermediates.noindex").rglob("*LinkMap*.txt"):
+        live = path.read_text(errors="replace").split("# Dead Stripped Symbols:", 1)[0]
+        if "GarrysPAD.app/GarrysPAD" not in live or "_GarrysPADQuickRoot" not in live:
+            continue
+        assert f"/{sdk}/Quick.o" in live, path
+        print("Quick entry point and archive verified in", path.name)
+        linked = True
+    assert not (app.parent / "GModLua.swiftmodule").exists()
+    for name in ("GarrysPAD", "GarrysPAD.debug.dylib"):
+        if (app / name).exists():
+            print(name, (app / name).stat().st_size, "bytes")
+            # Some Xcode versions produce a map for the debug stub only.
+            if not linked and "_GarrysPADQuickRoot" in run("xcrun", "nm", "-U", app / name):
+                print("Quick entry point verified in", name)
+                linked = True
+    assert linked, "Missing live Quick entry in both host link map and app symbols"
     # Compile the actual default Playgrounds view as a separate client, with
     # no -package-name argument or custom Swift settings from the Xcode host.
     if sdk == "iphoneos":
