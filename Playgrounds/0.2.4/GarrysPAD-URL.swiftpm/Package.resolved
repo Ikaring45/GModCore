@@ -5,7 +5,7 @@
       "kind": "remoteSourceControl",
       "location": "https://github.com/Ikaring45/GModCore",
       "state": {
-        "revision": "e0296c38899655a805859fe4904ef78e007682f9",
+        "revision": "e025486b4c89ae24d00980fd3127a07839a8c685",
         "version": "0.2.4"
       }
     }
