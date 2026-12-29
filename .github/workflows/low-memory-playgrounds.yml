@@ -1,0 +1,42 @@
+name: Verify reduced-memory iPad source builds
+on:
+  workflow_dispatch:
+  push:
+    branches: ["codex/ipad-validation-0.2.0-prebuilt"]
+    paths:
+      - ".github/workflows/low-memory-playgrounds.yml"
+      - "Tools/LowMemoryPlaygrounds/**"
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Repackage the published 0.2.0 project
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o original.zip https://github.com/Ikaring45/GModCore/releases/download/0.2.0/GarrysPAD-0.2.0-Sources.swiftpm.zip
+          python3 "$GITHUB_WORKSPACE/Tools/LowMemoryPlaygrounds/prepare.py" original.zip test
+      - name: Build the Swift libraries with the iOS SDK
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/test"
+          for profile in Compact Balanced; do
+            echo "Building $profile"
+            cd "$RUNNER_TEMP/test/$profile"
+            swiftc -frontend -parse -target arm64-apple-ios26.0 "$RUNNER_TEMP/test/$profile/apple-manifest.swift"
+            /usr/bin/time -l swift build --package-path app --scratch-path "$RUNNER_TEMP/build-$profile" \
+              --triple arm64-apple-ios16.0 --sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
+              --target GModApp -c debug --jobs 8
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Swift-source-documents
+          path: ${{ runner.temp }}/test/*.zip
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
