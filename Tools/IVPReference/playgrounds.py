@@ -21,7 +21,7 @@ if args.compact and not args.ipad_host:
     parser.error("--compact needs --ipad-host")
 p = args.output.resolve()
 p.mkdir(exist_ok=True, parents=True)
-name = "Garry's PAD Local.swiftpm" if args.ipad_host else "GarrysPAD-0.2.4-Sources.swiftpm"
+name = "GarrysPAD-Compact.swiftpm" if args.ipad_host else "GarrysPAD-0.2.5-Sources.swiftpm"
 dest = p/name
 if dest.exists() or (p/(name+".zip")).exists():
     raise SystemExit("Pick a new destination for this build")
@@ -34,8 +34,8 @@ let app: Product = .iOSApplication(
     name: "GarrysPAD",
     targets: ["AppModule"],
     bundleIdentifier: "org.example.GarrysPAD.SwiftIVP",
-    displayVersion: "0.2.4",
-    bundleVersion: "204",
+    displayVersion: "0.2.5",
+    bundleVersion: "205",
     appIcon: .asset("AppIcon"),
     accentColor: .presetColor(.blue),
     supportedDeviceFamilies: [.pad],
@@ -56,6 +56,8 @@ def target_block(name):
     end = f"    // END {name} libraries"
     assert man.count(start) == man.count(end) == 1
     body = man.split(start,1)[1].split(end,1)[0]
+    body = body.replace(".copy(clientResource)", '.copy("Resources/ClientContent.zip")')
+    body = body.replace(', unusedClientResource]', ']')
     return indent(body.replace("dependencies: engineDependencies,", 'dependencies: ["GModLua"],'), "    ")
 
 libraries = "\n" + target_block("shared") + target_block("Apple")
@@ -114,16 +116,16 @@ import PackageDescription
 import AppleProductTypes
 
 let package = Package(
-    name: "Garry’s PAD Local",
+    name: "Garry’s PAD Compact",
     platforms: [
         .iOS("26.0")
     ],
     products: [
         .iOSApplication(
-            name: "Garry’s PAD Local",
+            name: "Garry’s PAD Compact",
             targets: ["AppModule"],
-            displayVersion: "0.2.4",
-            bundleVersion: "204",
+            displayVersion: "0.2.5",
+            bundleVersion: "205",
             appIcon: .asset("AppIcon"),
             accentColor: .presetColor(.blue),
             supportedDeviceFamilies: [
@@ -174,7 +176,8 @@ if args.compact:
     manifest = settings(manifest, "Compact")
     # The packed meshes are the only navigation resources in this app.
     manifest = "\n".join(line for line in manifest.split("\n")
-                         if 'exclude: ["Resources/Maps/gm_construct.nav"' not in line)
+                         if 'exclude: ["Resources/Maps/gm_construct.nav"' not in line
+                         and not line.strip().endswith('.bsp"),'))
     assert "ReadyNavigation.zip" in manifest and "binaryTarget" not in manifest
     assert "PADRuntime" not in manifest and "gm_construct.nav" not in manifest
 assert manifest.count('.target(')==6 and '.binaryTarget(' not in manifest and 'PADIVP' not in manifest
@@ -191,7 +194,9 @@ if untracked:
     raise SystemExit(f"Swift files missing from the package index: {sorted(untracked)}")
 assert "Sources/GModEngine/SourceSwiftIVPArticulation.swift" in paths
 for rel in paths:
-    if args.compact and rel.endswith(".nav"):
+    if rel.startswith("Sources/GModGameAssets/Resources/ClientContent/"):
+        continue
+    if args.compact and rel.endswith((".nav", ".bsp")):
         continue
     f=v/rel
     assert f.is_file(),rel
@@ -259,7 +264,7 @@ if args.compact and from_template:
     assert json.loads(restored["manifestData"]) == model
     assert not (dest/"Package.resolved").exists()
 
-z=p/("GarrysPAD-0.2.4-Compact.swiftpm.zip" if args.compact else name+".zip")
+z=p/("GarrysPAD-0.2.5-Compact.swiftpm.zip" if args.compact else name+".zip")
 with zipfile.ZipFile(z,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=5) as output:
     if args.ipad_host:
         folders = ["", "Resources/", "Sources/", "Notices/", "Assets.xcassets/"]
