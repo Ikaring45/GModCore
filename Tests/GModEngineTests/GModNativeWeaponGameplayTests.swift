@@ -376,6 +376,43 @@ final class GModNativeWeaponGameplayTests: XCTestCase {
         XCTAssertEqual(try find("weapon_crowbar", in: game).transform, landed.transform)
     }
 
+    func testMountedWeaponSwitchPhysgunFireHoldAndFreezeUseActualClips() throws {
+        let game = try session()
+        defer { _ = try? game.close() }
+        func animation() throws -> SourceCanonicalWeaponRuntimeState {
+            try XCTUnwrap(game.clientFirstPersonRenderFrame()?.animation)
+        }
+        try step(game, pitch: 25)
+        try equip("weapon_pistol", in: game, pitch: 25)
+        try step(game, pitch: 25)
+        XCTAssertTrue(try animation().animationSequenceName.hasPrefix("draw"))
+        try equip("weapon_physgun", in: game, pitch: 25)
+        try step(game, pitch: 25)
+        XCTAssertEqual(try animation().animationSequenceName, "draw")
+        try game.clientRuntime.execute("""
+            RunConsoleCommand("gm_spawn","models/props_junk/wood_crate001a.mdl","0","")
+            """, sourceName: "=(physgun animation target)")
+        for _ in 0..<4 { try step(game, pitch: 25) }
+        try step(game, .attack, pitch: 25)
+        XCTAssertNotNil(game.currentPlayerPhysgunHold)
+        let fired = try animation()
+        XCTAssertEqual(fired.animationSequenceName, "fire")
+        XCTAssertEqual(fired.animationSequenceDuration, 0.6, accuracy: 0.001)
+        try step(game, .attack, pitch: 25)
+        XCTAssertGreaterThan(try animation().animationCycle, fired.animationCycle)
+        for _ in 0..<42 { try step(game, .attack, pitch: 25) }
+        XCTAssertEqual(try animation().animationSequenceName, "hold_idle")
+        try step(game, [.attack, .attack2], pitch: 25)
+        XCTAssertEqual(try animation().animationSequenceName, "altfire")
+        XCTAssertNil(game.currentPlayerPhysgunHold)
+        for _ in 0..<30 { try step(game, pitch: 25) }
+        XCTAssertEqual(try animation().animationSequenceName, "idle")
+        try equip("weapon_pistol", in: game, pitch: 25)
+        try step(game, pitch: 25)
+        XCTAssertTrue(try animation().animationSequenceName.hasPrefix("draw"))
+        XCTAssertLessThan(try animation().animationCycle, 0.1)
+    }
+
     func testMountedGravityGunCatchesCarriesAndPuntsAnAuthoredBody() throws {
         let game = try session()
         defer { _ = try? game.close() }

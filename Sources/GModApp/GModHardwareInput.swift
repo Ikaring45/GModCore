@@ -89,6 +89,7 @@ private final class GModPeripheralConnection: ObservableObject {
         onEscape = nil
         keyboard?.keyChangedHandler = nil
         mouse?.mouseMovedHandler = nil
+        mouse?.scroll.valueChangedHandler = nil
         mouse?.leftButton.pressedChangedHandler = nil
         mouse?.rightButton?.pressedChangedHandler = nil
         keyboard = nil
@@ -121,6 +122,13 @@ private final class GModPeripheralConnection: ObservableObject {
                 // GCMouse uses a positive Y for upward motion. Match the
                 // game's positive-down touch deltas before applying invert.
                 game.adjustLook(deltaX: dx, deltaY: -dy, physicalMouse: true)
+            }
+        }
+        mouse?.scroll.valueChangedHandler = { [weak self] _, _, y in
+            guard y.isFinite, y != 0 else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.epoch == token else { return }
+                self.game?.adjustPhysgun(distance: min(4, max(-4, y)) * 24)
             }
         }
         mouse?.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in

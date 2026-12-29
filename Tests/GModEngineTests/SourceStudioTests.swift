@@ -3,6 +3,29 @@ import XCTest
 @testable import GModEngine
 
 final class SourceStudioTests: XCTestCase {
+    func testMuzzleAttachmentFollowsAnimatedBoneAndRejectsInvalidIndex() throws {
+        var bytes = Array(makeStudioModel())
+        let base = bytes.count
+        bytes.append(contentsOf: [UInt8](repeating: 0, count: 92))
+        let label = appendCString("Muzzle", to: &bytes)
+        putInt32(Int32(bytes.count), at: 76, into: &bytes)
+        putInt32(1, at: 240, into: &bytes)
+        putInt32(Int32(base), at: 244, into: &bytes)
+        putInt32(Int32(label - base), at: base, into: &bytes)
+        putInt32(1, at: base + 8, into: &bytes)
+        putFloat(1, at: base + 24, into: &bytes)
+        putFloat(2, at: base + 40, into: &bytes)
+        putFloat(3, at: base + 56, into: &bytes)
+        let model = try SourceStudioModel(data: Data(bytes))
+        var pose = [SourceStudioMatrix3x4.identity, .identity]
+        XCTAssertEqual(model.muzzlePosition(in: pose), SourceVector3(1,2,3))
+        pose[1].m03 = 14
+        XCTAssertEqual(model.muzzlePosition(in: pose), SourceVector3(15,2,3))
+        XCTAssertNil(model.muzzlePosition(in: [.identity]))
+        putInt32(2, at: base + 8, into: &bytes)
+        XCTAssertNil(try SourceStudioModel(data: Data(bytes)).muzzlePosition(in: pose))
+    }
+
     func testV44MetadataIgnoresReservedSequenceTail() throws {
         var data = makeStudioModel()
         data[4] = 44

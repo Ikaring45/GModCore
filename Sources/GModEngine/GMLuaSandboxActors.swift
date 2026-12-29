@@ -853,17 +853,22 @@ return function(create,sequence,navigate)
 
     -- PointInSpread also protects allies that are close to the line but
     -- missed by the center ray, or not yet in the physics snapshot.
-    local function friendlyPositions(e,ply,side,origin,distance)
+    local function friendlyPositions(e,ply,side,origin,distance,allies)
         local friends={}
+        local limit=(distance+320)*(distance+320)
         local function add(other)
-            if other==e or not IsValid(other) or other:Health()<=0 or relationship(e,other,side)~=D_LI then return end
             local p=other:GetPos()
-            if (p-origin):Length()>distance+320 then return end
+            if p:DistToSqr(origin)>limit then return end
             local small=string.find(other:GetClass(),"headcrab")
             friends[#friends+1]={pos=p+Vector(0,0,small and 9 or 36),width=small and 18 or 32}
         end
-        add(ply)
-        for other in pairs(actor) do add(other) end
+        -- An ignored player can still be a friendly in the firing lane.
+        if IsValid(ply) and ply:Health()>0 and relationship(e,ply,side)==D_LI then add(ply) end
+        if allies then
+            for _,other in ipairs(allies) do
+                if IsValid(other) and other:Health()>0 then add(other) end
+            end
+        end
         return friends
     end
     local function inSpread(start,finish,friends)
@@ -1192,20 +1197,28 @@ return function(create,sequence,navigate)
         local weapon=(soldier or c=="npc_metropolice") and loadout(e,c,now)
         local eye=pos+Vector(0,0,crab and 10 or 28)
         local ignorePlayers=enabled("ai_ignoreplayers")
-        local function hostile(other)
-            if not IsValid(other) or other==e or other:Health()<=0 then return false end
+        local reach=range[c] or (e.Equipment and e.Equipment~="none" and 800) or 62
+        -- Classify friendly actors while scanning for an enemy. This list
+        -- lasts only for this decision, never across relationship changes.
+        local allies
+        local function hostile(other,rememberAllies)
+            if other==e or not IsValid(other) or other:Health()<=0 then return false end
             if other:IsPlayer() then
                 if ignorePlayers or not other:Alive() then return false end
             elseif not actor[other] and not other:IsNPC() then return false end
             local kind,priority=relationship(e,other,side)
+            if kind==D_LI and rememberAllies and reach>100 then
+                allies=allies or {}
+                allies[#allies+1]=other
+            end
             return kind==D_HT,priority,kind==D_FR
         end
         local target,dist,impact,bestPriority,flee
         local function consider(other)
-            local enemy,priority,feared=hostile(other)
+            local enemy,priority,feared=hostile(other,other~=ply)
             if (not enemy and not feared) or (target and priority<bestPriority) then return end
             local dest=other:GetPos()
-            local d=(dest-pos):Length()
+            local d=dest:Distance(pos)
             if d>=1600 or (feared and d>=512) then return end
             if target and priority==bestPriority and
                 (d>dist or (d==dist and other:EntIndex()>=target:EntIndex())) then return end
@@ -1259,7 +1272,6 @@ return function(create,sequence,navigate)
             stop(e)
             return
         end
-        local reach=range[c] or (e.Equipment and e.Equipment~="none" and 800) or 62
         local action
         if zombie then action="slash" reach=55
         elseif weapon=="weapon_stunstick" or weapon=="weapon_crowbar" then action="baton" reach=75
@@ -1284,7 +1296,7 @@ return function(create,sequence,navigate)
             end
         elseif reach>100 and not e.SandboxFlying and not stationary[c] then
             local threat=dest+Vector(0,0,24)
-            local friends=friendlyPositions(e,ply,side,pos,(dest-pos):Length())
+            local friends=friendlyPositions(e,ply,side,pos,dest:Distance(pos),allies)
             local blocked=inSpread(eye,threat,friends)
             local reload=e.SandboxReload
             if e.SandboxClip==0 and not reload then
@@ -1330,7 +1342,7 @@ return function(create,sequence,navigate)
             release(e)
             -- Turrets and aircraft have no walking cover schedule. They
             -- must still withhold fire when a friend crosses the muzzle.
-            if attack and reach>100 and inSpread(eye,impact,friendlyPositions(e,ply,side,pos,dist)) then
+            if attack and reach>100 and inSpread(eye,impact,friendlyPositions(e,ply,side,pos,dist,allies)) then
                 stop(e)
                 return
             end
@@ -1389,7 +1401,9 @@ return function(create,sequence,navigate)
         elseif string.sub(e:GetClass(),1,5)=="item_" then pickup(e,ply) end
         if IsValid(e) and e.Think and (e.SandboxNextThink or 0)<=now then
             e.SandboxNextThink=now+0.1
-            e:Think()
+            -- An addon Think failure must not suppress this actor's native
+            -- movement, fuse, pickup or attack processing on the next tick.
+            return pcall(e.Think,e)
         end
     end
     local function think()
@@ -1398,11 +1412,28 @@ return function(create,sequence,navigate)
         local ply=player.GetAll()[1]
         for e in pairs(instance) do
             if not IsValid(e) then instance[e]=nil actor[e]=nil
-            elseif not e.SandboxError then
-                local ok,why=pcall(tickInstance,e,ply,current)
-                if not ok and IsValid(e) then
-                    e.SandboxError=tostring(why)
-                    ErrorNoHalt("Sandbox actor "..e:GetClass()..": "..tostring(why).."\n")
+            elseif (e.SandboxRetryAt or 0)<=current then
+                local ok,thinkOK,why=pcall(tickInstance,e,ply,current)
+                if not ok or thinkOK==false then
+                    if IsValid(e) then
+                        if not ok then
+                            -- A failure inside the simulation itself may happen
+                            -- every fixed tick. Back off without disabling it.
+                            e.SandboxRetryAt=current+0.25
+                            why=thinkOK
+                        else
+                            e.SandboxRetryAt=nil
+                            e.SandboxNextThink=current+0.1
+                        end
+                        local first=e.SandboxError==nil
+                        e.SandboxError=tostring(why)
+                        if first then
+                            ErrorNoHalt("Sandbox actor "..e:GetClass()..": "..e.SandboxError.."\n")
+                        end
+                    end
+                elseif IsValid(e) and (thinkOK or e.SandboxRetryAt) and e.SandboxError then
+                    e.SandboxRetryAt=nil
+                    e.SandboxError=nil
                 end
             end
         end

@@ -62,6 +62,17 @@ private final class PhysgunDynamicProvider:
 }
 
 final class SourceCanonicalPhysgunGameplayTests: XCTestCase {
+    private func verifyNearLimit(_ session: GModPlayableSession) throws {
+        let beforeNear = try XCTUnwrap(session.currentPlayerPhysgunHold)
+        let tooClose = try session.runFixedTick(movementInput: .init(
+            viewAngles: SourceQAngle(pitch: 0, yaw: 20, roll: 0),
+            buttons: [.attack], physgunManipulation: .init(distanceDeltaSourceUnits: -80_000)))
+        XCTAssertTrue(tooClose.physgunGameplay.failures.isEmpty)
+        let afterNear = try XCTUnwrap(session.currentPlayerPhysgunHold)
+        XCTAssertGreaterThanOrEqual(afterNear.grabDistance, min(24, beforeNear.grabDistance))
+        XCTAssertLessThanOrEqual(afterNear.grabDistance, beforeNear.grabDistance)
+    }
+
     func testNativeDefinitionPickupShadowMoveDropRejectAndStaleRemoval()
         throws
     {
@@ -179,6 +190,15 @@ final class SourceCanonicalPhysgunGameplayTests: XCTestCase {
         XCTAssertEqual(weapon.className, "weapon_physgun")
         XCTAssertEqual(weapon.weaponHoldType, "physgun")
 
+        // A sustained trigger can sweep across empty space onto a moving body.
+        let miss = try session.runFixedTick(
+            movementInput: .init(viewAngles: .zero, buttons: [.attack]))
+        XCTAssertEqual(miss.physgunGameplay.failures, [])
+        XCTAssertTrue(miss.physgunGameplay.events.isEmpty)
+        let freeEnd = try XCTUnwrap(miss.physgunGameplay.freeBeamEnd)
+        XCTAssertEqual(freeEnd.x, player.transform.origin.x +
+            SourceCanonicalPhysgunGameplayController.maximumTraceLength, accuracy: 0.1)
+        XCTAssertNil(session.currentPlayerPhysgunHold)
         let first = try createTarget(
             in: session,
             model: model,
@@ -189,6 +209,7 @@ final class SourceCanonicalPhysgunGameplayTests: XCTestCase {
         let pickup = try session.runFixedTick(
             movementInput: .init(buttons: [.attack])
         )
+        XCTAssertNil(pickup.physgunGameplay.freeBeamEnd)
         XCTAssertEqual(pickup.weaponGameplay.failures, [])
         XCTAssertEqual(pickup.physgunGameplay.failures, [])
         XCTAssertEqual(pickup.physgunGameplay.events.map(\.kind), [.pickup])
@@ -328,6 +349,8 @@ final class SourceCanonicalPhysgunGameplayTests: XCTestCase {
             accuracy: 0.001,
             "A distant target must remain speed limited rather than teleporting"
         )
+
+        try verifyNearLimit(session)
 
         try session.serverRuntime.execute(
             """

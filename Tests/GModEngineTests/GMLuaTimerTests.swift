@@ -4,6 +4,73 @@ import XCTest
 import GModLua
 
 final class GMLuaTimerTests: XCTestCase {
+    func testSimultaneousTimersRespectCallbackEditsAndStableOrder() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        let scheduler = try GMLuaTimer.install(into: state, minimumTickInterval: 0.25)
+        try state.execute("""
+            events = {}
+            local function record(name) events[#events+1] = name end
+            local function stale() error("stale timer fired") end
+            timer.Create("d", 1, 1, stale)
+            timer.Create("c", 1, 1, stale)
+            timer.Create("b", 1, 1, function() record("b") end)
+            timer.Create("a", 1, 1, function()
+                record("a")
+                timer.Pause("b")
+                timer.Remove("c")
+                assert(timer.Exists("c"))
+                timer.Adjust("d", 0, 1, function() record("d2") end)
+                timer.Create("a", 0, 1, function() record("a2") end)
+            end)
+            timer.Create("e", 1, 1, function()
+                record("e")
+                timer.UnPause("b")
+                timer.Create("c", 0, 1, function() record("c2") end)
+            end)
+            timer.Create("z", 0.5, 1, function() record("first") end)
+            """)
+        XCTAssertEqual(try scheduler.advance(by: 1), [])
+        try state.execute("assert(table.concat(events, ',') == 'first,a,e,b')")
+        XCTAssertEqual(scheduler.timerCount, 3)
+        XCTAssertEqual(try scheduler.advance(by: 0.25), [])
+        try state.execute("assert(table.concat(events, ',') == 'first,a,e,b,a2,c2,d2')")
+        XCTAssertEqual(scheduler.timerCount, 0)
+    }
+
+    func testLargeTimerBatchHonorsDeadlinesReplacementsAndRemovals() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        let scheduler = try GMLuaTimer.install(into: state, minimumTickInterval: 0.25)
+        try state.execute("""
+            total = 0
+            local previous = ""
+            for i=512,1,-1 do
+                local id = string.format("batch%04d", i)
+                timer.Create(id, 1, 1, function()
+                    assert(id > previous)
+                    previous = id
+                    total = total + 1
+                end)
+                if i%2==0 then
+                    timer.Remove(id)
+                elseif i%3==0 then
+                    timer.Pause(id)
+                    timer.UnPause(id)
+                else
+                    timer.Adjust(id, 2)
+                    timer.Adjust(id, 1)
+                end
+            end
+            """)
+        XCTAssertEqual(scheduler.timerCount, 512)
+        XCTAssertEqual(try scheduler.advance(by: 0.75), [])
+        XCTAssertEqual(scheduler.timerCount, 256)
+        XCTAssertEqual(try scheduler.advance(to: 1), [])
+        XCTAssertEqual(scheduler.timerCount, 0)
+        try state.execute("assert(total == 256)")
+    }
+
     func testHostDrivenSchedulingErrorsPauseStopAndGCRoots() throws {
         let fixtureURL = try XCTUnwrap(
             Bundle.module.url(

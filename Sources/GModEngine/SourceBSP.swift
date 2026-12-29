@@ -40,6 +40,7 @@ public enum SourceBSPError: Error, Sendable, Equatable, CustomStringConvertible 
     case unsupportedVersion(Int32)
     case invalidLumpBounds(index: Int, offset: Int64, length: Int64, fileByteCount: Int)
     case lumpOverlapsHeader(index: Int, offset: Int64, length: Int64)
+    case compressedLumpLimitExceeded(index: Int, declaredSize: UInt32, remainingBudget: Int)
     case unsupportedCompressedLump(
         index: Int,
         declaredUncompressedSize: UInt32,
@@ -74,9 +75,11 @@ public enum SourceBSPError: Error, Sendable, Equatable, CustomStringConvertible 
             return "BSP lump \(index) range \(offset)..<\(offset + length) is outside \(fileByteCount) bytes"
         case let .lumpOverlapsHeader(index, offset, length):
             return "BSP lump \(index) range \(offset)..<\(offset + length) overlaps the BSP header"
+        case let .compressedLumpLimitExceeded(index, size, remaining):
+            return "BSP lump \(index) declares \(size) expanded bytes, budget \(remaining)"
         case let .unsupportedCompressedLump(index, size, signature):
             let evidence = signature ? "LZMA signature" : "header compression metadata"
-            return "BSP lump \(index) is compressed (\(evidence), declared size \(size)); LZMA is unsupported"
+            return "BSP lump \(index) is compressed (\(evidence), declared size \(size)), invalid or unsupported payload"
         case let .unsupportedLumpVersion(index, actual, supported):
             return "BSP lump \(index) version \(actual) is unsupported; supported versions: \(supported)"
         case let .invalidRecordByteCount(index, byteCount, recordByteCount):
@@ -219,7 +222,10 @@ public struct SourceBSPEdge: Sendable, Equatable {
 
 public struct SourceBSPNode: Sendable, Equatable {
     public let planeIndex: Int32
-    public let children: [Int32]
+    /// Packed front/back indices in Source order. Keep the array view for
+    /// existing readers, and avoid allocating it inside tree traversal.
+    public let childIndices: SIMD2<Int32>
+    public var children: [Int32] { [childIndices.x, childIndices.y] }
     public let mins: SourceBSPShortVector3
     public let maxs: SourceBSPShortVector3
     public let firstFace: UInt16
@@ -323,11 +329,20 @@ public struct SourceBSPFace: Sendable, Equatable {
     public let textureInfoIndex: Int16
     public let displacementInfoIndex: Int16
     public let surfaceFogVolumeID: Int16
-    public let lightStyles: [UInt8]
+    public let lightStyleSlots: SIMD4<UInt8>
+    public var lightStyles: [UInt8] {
+        [lightStyleSlots.x, lightStyleSlots.y, lightStyleSlots.z, lightStyleSlots.w]
+    }
+    fileprivate var activeStyleCount: Int {
+        for index in 0..<4 where lightStyleSlots[index] == 255 { return index }
+        return 4
+    }
     public let lightOffset: Int32
     public let area: Float
-    public let lightmapTextureMinsInLuxels: [Int32]
-    public let lightmapTextureSizeInLuxels: [Int32]
+    public let lightmapMins: SIMD2<Int32>
+    public let lightmapSize: SIMD2<Int32>
+    public var lightmapTextureMinsInLuxels: [Int32] { [lightmapMins.x, lightmapMins.y] }
+    public var lightmapTextureSizeInLuxels: [Int32] { [lightmapSize.x, lightmapSize.y] }
     public let originalFace: Int32
     public let primitiveCountAndShadowFlag: UInt16
     public let firstPrimitiveID: UInt16
@@ -528,7 +543,7 @@ public struct SourceBSPFaceLightmap: Sendable, Equatable {
     public let encodedByteOffset: Int
 
     private let lightmapVectors: [SourceBSPTextureVector]
-    private let minsInLuxels: [Int32]
+    private let minsInLuxels: SIMD2<Int32>
     private let lighting: SourceBSPLighting
 
     fileprivate init(
@@ -540,7 +555,7 @@ public struct SourceBSPFaceLightmap: Sendable, Equatable {
         bumpSampleCount: Int,
         encodedByteOffset: Int,
         lightmapVectors: [SourceBSPTextureVector],
-        minsInLuxels: [Int32],
+        minsInLuxels: SIMD2<Int32>,
         lighting: SourceBSPLighting
     ) {
         self.faceIndex = faceIndex
@@ -792,9 +807,14 @@ public struct SourceBSP: Sendable, Equatable {
     public static let headerByteCount = 4 + 4 + 64 * 16 + 4
 
     public let header: SourceBSPHeader
-    /// All 64 raw on-disk lumps. Unknown compressed lumps remain available as
-    /// opaque bytes; typed access rejects compression until LZMA is implemented.
+    /// All 64 raw on-disk lumps, including original compressed bytes and offsets.
     public let lumps: [SourceBSPLump]
+
+    // Bound both each expansion and their cumulative cost. Auxiliary tables
+    // such as ambient probes are read every frame, so decode those only once.
+    static let maximumExpandedLumpBytes = 64 * 1024 * 1024
+    static let maximumExpandedMapBytes = 128 * 1024 * 1024
+    private let auxiliaryLumps: [Int: SourceBSPLump]
     public let entities: SourceBSPEntityText
     public let planes: [SourceBSPPlane]
     public let textureData: [SourceBSPTextureData]
@@ -920,6 +940,22 @@ public struct SourceBSP: Sendable, Equatable {
         header = parsedHeader
         lumps = parsedLumps
 
+        var budget = Self.maximumExpandedMapBytes
+        for kind in SourceBSPLumpKind.allCases where kind != .pakFile {
+            let index = kind.rawValue
+            if parsedLumps[index].descriptor.isCompressed {
+                parsedLumps[index] = try Self.expand(parsedLumps[index], budget: &budget)
+            }
+        }
+        // PVS, world lights, cubemaps and ambient probes are optional. Keep
+        // their existing fallbacks on bad metadata instead of losing the map.
+        // The pak is handled separately under the caller's archive limits.
+        var auxiliary: [Int: SourceBSPLump] = [:]
+        for index in [4, 15, 42, 51, 52, 54, 55, 56] where parsedLumps[index].descriptor.isCompressed {
+            auxiliary[index] = try? Self.expand(parsedLumps[index], budget: &budget)
+        }
+        auxiliaryLumps = auxiliary
+
         let entityLump = parsedLumps[SourceBSPLumpKind.entities.rawValue]
         try Self.requireVersion(entityLump, supported: [0])
         entities = SourceBSPEntityText(rawBytes: entityLump.data)
@@ -966,10 +1002,10 @@ public struct SourceBSP: Sendable, Equatable {
         ) { cursor in
             let node = SourceBSPNode(
                 planeIndex: try cursor.readInt32(context: "node plane index"),
-                children: [
+                childIndices: SIMD2(
                     try cursor.readInt32(context: "node first child"),
                     try cursor.readInt32(context: "node second child")
-                ],
+                ),
                 mins: try Self.readShortVector3(&cursor, context: "node mins"),
                 maxs: try Self.readShortVector3(&cursor, context: "node maxs"),
                 firstFace: try cursor.readUInt16(context: "node first face"),
@@ -1420,14 +1456,12 @@ public struct SourceBSP: Sendable, Equatable {
               !selectedLighting.isEmpty else { return nil }
         let face = selectedFaces[faceIndex]
         guard face.lightOffset >= 0,
-              face.textureInfoIndex >= 0,
-              face.lightmapTextureSizeInLuxels.count == 2,
-              face.lightmapTextureMinsInLuxels.count == 2 else { return nil }
+              face.textureInfoIndex >= 0 else { return nil }
         let info = textureInfo[Int(face.textureInfoIndex)]
-        let styleCount = face.lightStyles.prefix { $0 != 255 }.count
+        let styleCount = face.activeStyleCount
         guard styleCount > 0 else { return nil }
-        let width = Int(face.lightmapTextureSizeInLuxels[0]) + 1
-        let height = Int(face.lightmapTextureSizeInLuxels[1]) + 1
+        let width = Int(face.lightmapSize.x) + 1
+        let height = Int(face.lightmapSize.y) + 1
         guard width > 0, height > 0 else { return nil }
         let bumpSampleCount = UInt32(bitPattern: info.flags) & 0x0800 == 0 ? 1 : 4
         return SourceBSPFaceLightmap(
@@ -1439,9 +1473,40 @@ public struct SourceBSP: Sendable, Equatable {
             bumpSampleCount: bumpSampleCount,
             encodedByteOffset: Int(face.lightOffset),
             lightmapVectors: info.lightmapVectors,
-            minsInLuxels: face.lightmapTextureMinsInLuxels,
+            minsInLuxels: face.lightmapMins,
             lighting: selectedLighting
         )
+    }
+
+    /// A logical renderer view of auxiliary data. The raw lump API remains
+    /// byte-exact. Unsupported compressed records keep their compression flag.
+    public func auxiliaryLump(at index: Int) throws -> SourceBSPLump {
+        if let decoded = auxiliaryLumps[index] { return decoded }
+        return try lump(at: index)
+    }
+
+    static func expand(_ lump: SourceBSPLump, budget: inout Int) throws -> SourceBSPLump {
+        let descriptor = lump.descriptor
+        guard descriptor.isCompressed else { return lump }
+        let limit = min(maximumExpandedLumpBytes, budget)
+        guard Int(descriptor.uncompressedSize) <= limit else {
+            throw SourceBSPError.compressedLumpLimitExceeded(
+                index: descriptor.index, declaredSize: descriptor.uncompressedSize, remainingBudget: limit)
+        }
+        // Charge attempted output even for corrupt optional lumps.
+        budget -= Int(descriptor.uncompressedSize)
+        let value: Data
+        do {
+            value = try SourceWorkshopLZMA.decodeValveLump(
+                lump.data, declaredSize: descriptor.uncompressedSize, limit: limit)
+        } catch {
+            throw SourceBSPError.unsupportedCompressedLump(
+                index: descriptor.index, declaredUncompressedSize: descriptor.uncompressedSize,
+                hasLZMASignature: lump.data.prefix(4).elementsEqual([0x4C, 0x5A, 0x4D, 0x41]))
+        }
+        let logical = SourceBSPLumpDescriptor(index: descriptor.index, fileOffset: 0,
+            fileLength: value.count, version: descriptor.version, uncompressedSize: 0)
+        return SourceBSPLump(descriptor: logical, storage: SourceBSPStorage(data: value))
     }
 
     public func lump(at index: Int) throws -> SourceBSPLump {
@@ -1486,7 +1551,7 @@ public struct SourceBSP: Sendable, Equatable {
             let node = nodes[nodeIndex]
             let plane = planes[Int(node.planeIndex)]
             let distance = Self.vector(plane.normal).dot(point) - plane.distance
-            child = node.children[distance >= 0 ? 0 : 1]
+            child = node.childIndices[distance >= 0 ? 0 : 1]
         }
 
         let leafIndex64 = -1 - Int64(child)
@@ -1632,15 +1697,15 @@ public struct SourceBSP: Sendable, Equatable {
                 abs(normal.z) * ray.extents.z
 
             if startDistance > extentOffset, endDistance > extentOffset {
-                workspace.appendPendingChild(node.children[0])
+                workspace.appendPendingChild(node.childIndices[0])
             } else if startDistance < -extentOffset, endDistance < -extentOffset {
-                workspace.appendPendingChild(node.children[1])
+                workspace.appendPendingChild(node.childIndices[1])
             } else {
                 // Stack the far child first so the near child is processed
                 // first, preserving Source's start-to-end brush check order.
                 let nearSide = startDistance >= 0 ? 0 : 1
-                workspace.appendPendingChild(node.children[1 - nearSide])
-                workspace.appendPendingChild(node.children[nearSide])
+                workspace.appendPendingChild(node.childIndices[1 - nearSide])
+                workspace.appendPendingChild(node.childIndices[nearSide])
             }
         }
     }
@@ -1701,15 +1766,15 @@ public struct SourceBSP: Sendable, Equatable {
                 abs(normal.z) * ray.extents.z
 
             if startDistance > extentOffset, endDistance > extentOffset {
-                pending.append(node.children[0])
+                pending.append(node.childIndices[0])
             } else if startDistance < -extentOffset, endDistance < -extentOffset {
-                pending.append(node.children[1])
+                pending.append(node.childIndices[1])
             } else {
                 // Stack the far child first so the near child is processed
                 // first, preserving Source's start-to-end brush check order.
                 let nearSide = startDistance >= 0 ? 0 : 1
-                pending.append(node.children[1 - nearSide])
-                pending.append(node.children[nearSide])
+                pending.append(node.childIndices[1 - nearSide])
+                pending.append(node.childIndices[nearSide])
             }
         }
         return result
@@ -1935,8 +2000,8 @@ public struct SourceBSP: Sendable, Equatable {
                 availableCount: faces.count,
                 context: "node \(index) faces"
             )
-            for (side, child) in node.children.enumerated() {
-                try requireChild(child, context: "node \(index) child \(side)")
+            for side in 0..<2 {
+                try requireChild(node.childIndices[side], context: "node \(index) child \(side)")
             }
         }
 
@@ -2135,7 +2200,7 @@ public struct SourceBSP: Sendable, Equatable {
                 }
 
                 stack.append((frame.node, frame.nextChild + 1))
-                let child = nodes[frame.node].children[frame.nextChild]
+                let child = nodes[frame.node].childIndices[frame.nextChild]
                 guard child >= 0 else { continue }
                 let childIndex = Int(child)
                 if state[childIndex] == 1 {
@@ -2173,8 +2238,7 @@ public struct SourceBSP: Sendable, Equatable {
             recordByteCount: 56,
             supportedVersions: [1]
         ) { cursor in
-            var styles: [UInt8] = []
-            styles.reserveCapacity(4)
+            var styles = SIMD4<UInt8>.zero
             let planeIndex = try cursor.readUInt16(
                 context: "\(contextPrefix) plane index"
             )
@@ -2198,10 +2262,8 @@ public struct SourceBSP: Sendable, Equatable {
                 context: "\(contextPrefix) fog volume ID"
             )
             for styleIndex in 0..<4 {
-                styles.append(
-                    try cursor.readUInt8(
-                        context: "\(contextPrefix) light style \(styleIndex)"
-                    )
+                styles[styleIndex] = try cursor.readUInt8(
+                    context: "\(contextPrefix) light style \(styleIndex)"
                 )
             }
             return SourceBSPFace(
@@ -2213,27 +2275,27 @@ public struct SourceBSP: Sendable, Equatable {
                 textureInfoIndex: textureInfoIndex,
                 displacementInfoIndex: displacementInfoIndex,
                 surfaceFogVolumeID: surfaceFogVolumeID,
-                lightStyles: styles,
+                lightStyleSlots: styles,
                 lightOffset: try cursor.readInt32(
                     context: "\(contextPrefix) light offset"
                 ),
                 area: try cursor.readFloat32(context: "\(contextPrefix) area"),
-                lightmapTextureMinsInLuxels: [
+                lightmapMins: SIMD2(
                     try cursor.readInt32(
                         context: "\(contextPrefix) lightmap minimum S"
                     ),
                     try cursor.readInt32(
                         context: "\(contextPrefix) lightmap minimum T"
                     )
-                ],
-                lightmapTextureSizeInLuxels: [
+                ),
+                lightmapSize: SIMD2(
                     try cursor.readInt32(
                         context: "\(contextPrefix) lightmap size S"
                     ),
                     try cursor.readInt32(
                         context: "\(contextPrefix) lightmap size T"
                     )
-                ],
+                ),
                 originalFace: try cursor.readInt32(
                     context: "\(contextPrefix) original face"
                 ),
@@ -2328,23 +2390,22 @@ public struct SourceBSP: Sendable, Equatable {
                     availableCount: textureInfo.count
                 )
             }
-            guard face.lightmapTextureSizeInLuxels.count == 2,
-                  face.lightmapTextureSizeInLuxels[0] >= 0,
-                  face.lightmapTextureSizeInLuxels[1] >= 0 else {
+            guard face.lightmapSize.x >= 0,
+                  face.lightmapSize.y >= 0 else {
                 throw SourceBSPError.invalidValue(
                     context: "\(contextPrefix) \(index) lightmap size",
-                    value: Int64(face.lightmapTextureSizeInLuxels.first ?? -1)
+                    value: Int64(min(face.lightmapSize.x, face.lightmapSize.y))
                 )
             }
-            let styleCount = Int64(face.lightStyles.prefix { $0 != 255 }.count)
+            let styleCount = Int64(face.activeStyleCount)
             guard styleCount > 0 else {
                 throw SourceBSPError.invalidValue(
                     context: "\(contextPrefix) \(index) light style count",
                     value: styleCount
                 )
             }
-            let width = Int64(face.lightmapTextureSizeInLuxels[0]) + 1
-            let height = Int64(face.lightmapTextureSizeInLuxels[1]) + 1
+            let width = Int64(face.lightmapSize.x) + 1
+            let height = Int64(face.lightmapSize.y) + 1
             let info = textureInfo[Int(face.textureInfoIndex)]
             let bumpCount: Int64 = UInt32(bitPattern: info.flags) & 0x0800 == 0 ? 1 : 4
             let samples = width.multipliedReportingOverflow(by: height)
@@ -2555,7 +2616,9 @@ private struct SourceBSPByteReader {
     }
 
     mutating func readFloat32(context: String) throws -> Float {
-        Float(bitPattern: try readUInt32(context: context))
+        let value = Float(bitPattern: try readUInt32(context: context))
+        guard value.isFinite else { throw SourceBSPError.nonFiniteValue(context: context) }
+        return value
     }
 
     mutating func skip(_ byteCount: Int, context: String) throws {

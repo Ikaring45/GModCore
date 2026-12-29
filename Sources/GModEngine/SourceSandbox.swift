@@ -126,8 +126,12 @@ public struct SourceSandboxLine: Equatable, Sendable {
     public let start, end: SourceVector3
     public let kind: Kind
     public let rope: Rope?
+    /// The local first-person attachment is independent of other energy beams.
+    public let isPhysgunBeam: Bool
 
-    public init(start: SourceVector3, end: SourceVector3, kind: Kind, rope: Rope? = nil) {
+    public init(start: SourceVector3, end: SourceVector3, kind: Kind, rope: Rope? = nil,
+                isPhysgunBeam: Bool = false) {
+        self.isPhysgunBeam = kind == .beam && isPhysgunBeam
         self.start = start
         self.end = end
         self.kind = kind

@@ -5,6 +5,26 @@ import GModLua
 import GModGameSession
 
 final class GMLuaRenderTests: XCTestCase {
+    func testLiveHookProbeTracksSparseTablesAndRemovalsWithoutMetamethods() throws {
+        let client = GMLuaRuntime(realm: .client, logger: { _ in })
+        defer { _ = client.close() }
+        try client.execute("""
+            local events = { HUDPaint = setmetatable({}, {
+                __index = function() error("index") end, __pairs = function() error("pairs") end
+            }), DrawOverlay = {} }
+            hook = { GetTable = function() return events end }
+            """)
+        XCTAssertFalse(client.hasRegisteredSurfaceHooks)
+        try client.execute("hook.GetTable().HUDPaint['live'] = function() end")
+        XCTAssertTrue(client.hasRegisteredSurfaceHooks)
+        try client.execute("hook.GetTable().DrawOverlay[5000] = function() end")
+        XCTAssertEqual(client.registeredSurfaceHooks(), ["HUDPaint", "DrawOverlay"])
+        try client.execute("hook.GetTable().HUDPaint.live = nil")
+        XCTAssertEqual(client.registeredSurfaceHooks(), ["DrawOverlay"])
+        try client.execute("hook.GetTable().DrawOverlay[5000] = nil")
+        XCTAssertFalse(client.hasRegisteredSurfaceHooks)
+    }
+
     private func renderer(_ client: GMLuaRuntime) throws -> GMLuaRenderCommandState {
         try client.execute("assert(type(render.DrawSprite)=='function' and render.GetDXLevel() >= 90)")
         return try XCTUnwrap(client.renderCommandState)

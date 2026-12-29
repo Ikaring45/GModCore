@@ -477,6 +477,8 @@ final class GModGameSessionModel: ObservableObject {
     @Published private(set) var holdingPhysgunProp = false
     private var physgunInput = GModPhysgunTouchInput()
     private var physgunBody: SourcePhysicsBodyID?
+    private var freeBeamEnd: SourceVector3?
+    private var reachButton: Float = 0
     private var simulationDynamics: SourceDynamicsFrame = .empty
     private static let localPlayerIndex = 1
     @Published private(set) var isRiding = false
@@ -720,6 +722,7 @@ final class GModGameSessionModel: ObservableObject {
         studioDirectory: URL? = nil,
         loadAddons: Bool = false,
         addonDirectory: URL? = nil,
+        workshopSelection: GModWorkshopSelection? = nil,
         attestedPropPhysicsManifestURL: URL? = nil,
         languageCode: String = "en",
         languagePhrases: [String: String] = [:]
@@ -786,6 +789,7 @@ final class GModGameSessionModel: ObservableObject {
                         studioDirectory: studioDirectory,
                         loadAddons: loadAddons,
                         addonDirectory: addonDirectory,
+                        workshopSelection: workshopSelection,
                         attestedPropPhysicsManifestURL: attestedPropPhysicsManifestURL,
                         languageCode: languageCode,
                         languagePhrases: languagePhrases,
@@ -1181,6 +1185,17 @@ final class GModGameSessionModel: ObservableObject {
         requestWeapon(.physgun)
     }
 
+    func setPhysgunReach(_ direction: Float, pressed: Bool) {
+        if !pressed {
+            if reachButton == direction { reachButton = 0 }
+            return
+        }
+        guard acceptsWorldInput, holdingPhysgunProp, allActionButtons.contains(.attack) else { return }
+        reachButton = direction
+        // Preserve a short tap even if both touch edges arrive between ticks.
+        adjustPhysgun(distance: direction * 12)
+    }
+
     func adjustPhysgun(distance: Float = 0, pitch: Float = 0, yaw: Float = 0, roll: Float = 0) {
         guard acceptsWorldInput, holdingPhysgunProp, allActionButtons.contains(.attack) else { return }
         physgunInput.adjust(distance: distance, pitch: pitch, yaw: yaw, roll: roll)
@@ -1289,6 +1304,12 @@ final class GModGameSessionModel: ObservableObject {
             return
         }
         guard deltaX.isFinite, deltaY.isFinite else { return }
+        if holdingPhysgunProp, allActionButtons.contains(.attack),
+           hardwareInput.rotating || allActionButtons.contains(.use) {
+            let scale: Float = physicalMouse ? 0.24 : 0.6
+            adjustPhysgun(pitch: deltaY * scale, yaw: -deltaX * scale)
+            return
+        }
         if cameraView != nil && allActionButtons.contains(.attack2) {
             let sum = cameraMouseDelta + SIMD2(deltaX, deltaY)
             if sum.x.isFinite && sum.y.isFinite { cameraMouseDelta = sum }
@@ -1902,12 +1923,14 @@ final class GModGameSessionModel: ObservableObject {
     /// already captured by the input mailbox. Paused/menu time never accrues.
     private func keyboardMovement(_ batch: GModGameFrameBatch) -> GModPlayableMovementInput {
         let input = batch.movementInput
-        guard batch.fixedTickCount > 0, !hardwareInput.keys.isEmpty, acceptsWorldInput else { return input }
+        guard batch.fixedTickCount > 0, acceptsWorldInput,
+              !hardwareInput.keys.isEmpty || reachButton != 0 else { return input }
         let seconds = Float(batch.fixedTickCount) * SourceGlobalVars.intervalPerTick
         let delta = hardwareInput.lookDelta(seconds: seconds)
         if holdingPhysgunProp && allActionButtons.contains(.attack) {
-            let distance = hardwareInput.reach * 240 * seconds
-            if hardwareInput.rotating {
+            let reach = min(1, max(-1, hardwareInput.reach + reachButton))
+            let distance = reach * 240 * seconds
+            if hardwareInput.rotating || allActionButtons.contains(.use) {
                 adjustPhysgun(distance: distance, pitch: delta.y, yaw: delta.x)
                 return input
             }
@@ -1991,6 +2014,7 @@ final class GModGameSessionModel: ObservableObject {
                 report.worldHorizontalFieldOfViewDegrees
             if let tick = report.fixedTicks.last {
                 simulationDynamics = tick.dynamics
+                freeBeamEnd = tick.physgunGameplay.freeBeamEnd
                 if isRiding != tick.isRiding { isRiding = tick.isRiding }
                 if tick.vehicleCamera != vehicleCamera { vehicleCamera = tick.vehicleCamera }
             }
@@ -2420,15 +2444,18 @@ final class GModGameSessionModel: ObservableObject {
         if held?.bodyID != physgunBody {
             physgunBody = held?.bodyID
             holdingPhysgunProp = held != nil
+            reachButton = 0
             physgunInput = GModPhysgunTouchInput()
         }
         // Always start with the simulation's unmodified lines. A render-only
         // frame may change DrawPhysgunBeam without advancing a physics tick.
         var frame = simulationDynamics
-        if let held, vehicleCamera == nil,
+        audioController.setPhysgunBeam(acceptsWorldInput && vehicleCamera == nil &&
+            (held != nil || freeBeamEnd != nil) && allActionButtons.contains(.attack))
+        if vehicleCamera == nil, let hit = held?.worldHitPosition ?? freeBeamEnd,
            let beam = GModPhysgunTouchInput.beam(
                eye: playerOrigin + playerViewOffset, angles: touchLookFrameState.inputAngles,
-               hit: held.worldHitPosition, drawsDefaultEffects: held.drawsDefaultEffects
+               hit: hit, drawsDefaultEffects: held?.drawsDefaultEffects ?? true
            ) {
             frame.sandbox.lines.append(beam)
         }
@@ -2462,6 +2489,8 @@ final class GModGameSessionModel: ObservableObject {
         if isRiding { isRiding = false }
         holdingPhysgunProp = false
         physgunBody = nil
+        audioController.setPhysgunBeam(false, playRelease: false)
+        freeBeamEnd = nil
         physgunInput = GModPhysgunTouchInput()
         dynamics = .empty
         vehicleCamera = nil
@@ -3025,6 +3054,13 @@ final class GModGameSessionModel: ObservableObject {
     /// already drained this report exactly once; this method never retries a
     /// rejected or failed playback event.
     private func playClientGameplaySounds(_ events: [GMLuaSoundPlayEvent]) {
+        guard !events.isEmpty else { return }
+        let eye = vehicleCamera?.origin ?? (playerOrigin + playerViewOffset)
+        var angles = vehicleCamera?.angles ?? viewAngles
+        if vehicleCamera == nil { angles.roll += cameraView?.rollDegrees ?? 0 }
+        let right = angles.sourceBasis.right
+        let listener = SIMD3<Double>(Double(eye.x), Double(eye.y), Double(eye.z))
+        let axis = SIMD3<Double>(Double(right.x), Double(right.y), Double(right.z))
         for event in events {
             // Preserve the dry sample if an authored DSP has no local processor.
             if event.dsp != 0 {
@@ -3034,7 +3070,10 @@ final class GModGameSessionModel: ObservableObject {
                 appendLog("[CLIENT][AUDIO] gameplay sound path is not UTF-8")
                 continue
             }
-            audioController.play(path, origin: .lua, bus: .gameplay, gain: event.volume, pitch: event.pitch)
+            let mix = GModGameplaySoundMix.spatial(source: SIMD3(event.x, event.y, event.z),
+                                                   eye: listener, right: axis, level: event.level)
+            audioController.play(path, origin: .lua, bus: .gameplay, gain: event.volume,
+                                 pitch: event.pitch, mix: mix)
         }
     }
 
@@ -3200,6 +3239,7 @@ final class GModGameSessionModel: ObservableObject {
     }
 
     private func clearHeldWorldInput() {
+        audioController.setPhysgunBeam(false, playRelease: false)
         for code in deviceKeys.pressed {
             executeActiveConsoleCommandLine("pad_key \(code) 0")
         }
@@ -3209,6 +3249,7 @@ final class GModGameSessionModel: ObservableObject {
         jumpPressed = false
         heldActionButtons = []
         hardwareInput = GModHeldHardwareInput()
+        reachButton = 0
         physgunInput = GModPhysgunTouchInput()
         cameraMouseDelta = .zero
     }
@@ -3221,7 +3262,8 @@ final class GModGameSessionModel: ObservableObject {
                 forwardAxis: max(-1, min(1, forwardAxis + hardwareInput.forward)),
                 sideAxis: max(-1, min(1, sideAxis + hardwareInput.side)),
                 jumpPressed: jumpPressed || hardwareInput.jump,
-                heldActionButtons: allActionButtons
+                heldActionButtons: holdingPhysgunProp && allActionButtons.contains(.attack)
+                    ? allActionButtons.subtracting(.use) : allActionButtons
             )
         )
     }

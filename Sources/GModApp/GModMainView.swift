@@ -2,6 +2,7 @@ import SwiftUI
 import Foundation
 import GModEngine
 import GModGameAssets
+import GModGameSession
 import GModMetal
 import UniformTypeIdentifiers
 
@@ -128,6 +129,7 @@ public struct GModMainView: View {
     @State private var isChoosingContentPack = false
     @State private var loadLocalAddons = false
     @State private var selectedAddonURL: URL?
+    @State private var workshopSelection: GModWorkshopSelection?
     @State private var showsAddonSettings = false
     @State private var showsContentLibrary = false
     @State private var chooseInLibrary = false
@@ -1231,6 +1233,7 @@ public struct GModMainView: View {
                         .accessibilityIdentifier("garryspad.addons.selected")
                         Button(ja ? "選択を解除" : "Clear selection", role: .destructive) {
                             self.selectedAddonURL = nil
+                            self.workshopSelection = nil
                             loadLocalAddons = false
                             addonSelectionError = nil
                         }
@@ -1264,8 +1267,9 @@ public struct GModMainView: View {
                             : "Choose an unpacked folder, a .gma, a *_legacy.bin, the Steam 4000 folder or an item ID folder inside it. If an ID has several archives, choose one file directly. A new selection turns the switch off."
                     )
                 }
-                GModWorkshopSection(japanese: ja) { url in
-                    selectedAddonURL = url
+                GModWorkshopSection(japanese: ja) { download in
+                    workshopSelection = download
+                    selectedAddonURL = download.url
                     loadLocalAddons = false
                     addonSelectionError = nil
                 }
@@ -1294,6 +1298,7 @@ public struct GModMainView: View {
                         return
                     }
                     selectedAddonURL = url
+                    workshopSelection = nil
                     loadLocalAddons = false
                     addonSelectionError = nil
                 case let .failure(error):
@@ -1618,6 +1623,7 @@ public struct GModMainView: View {
                     contentPackURL: packURL,
                     loadAddons: loadLocalAddons,
                     addonDirectory: loadLocalAddons ? selectedAddonURL : nil,
+                    workshopSelection: loadLocalAddons ? workshopSelection : nil,
                     attestedPropPhysicsManifestURL: activePropManifestURL,
                     languageCode: localizationSelection.snapshot.code,
                     languagePhrases: localizationSelection.snapshot.phrases
@@ -2442,8 +2448,14 @@ private struct GModConstructionControls: View {
 
     private var manipulation: some View {
         HStack(spacing: 2) {
-            adjust(japanese ? "近く" : "Near", id: "near") { game.adjustPhysgun(distance: -24) }
-            adjust(japanese ? "遠く" : "Far", id: "far") { game.adjustPhysgun(distance: 24) }
+            GModTouchActionButton(label: japanese ? "近く" : "Near", diameter: 56,
+                accessibilityIdentifier: "garryspad.control.physgun.near") {
+                game.setPhysgunReach(-1, pressed: $0)
+            }
+            GModTouchActionButton(label: japanese ? "遠く" : "Far", diameter: 56,
+                accessibilityIdentifier: "garryspad.control.physgun.far") {
+                game.setPhysgunReach(1, pressed: $0)
+            }
             ZStack {
                 RoundedRectangle(cornerRadius: 10).fill(Color.cyan.opacity(0.18))
                 VStack(spacing: 2) {

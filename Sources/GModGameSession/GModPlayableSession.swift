@@ -182,6 +182,7 @@ public struct GModPlayableSessionConfiguration: Sendable, Equatable {
     public let loadAddons: Bool
     /// A .gma or folder explicitly selected by the user. Ignored unless loadAddons is enabled.
     public let addonDirectory: URL?
+    private let workshopSelection: GModWorkshopSelection?
     /// Independently trusted physics evidence for exact MDL/PHY bytes in the
     /// content pack. This deliberately remains outside the pack so game
     /// content cannot self-attest its collision geometry or mass properties.
@@ -215,6 +216,7 @@ public struct GModPlayableSessionConfiguration: Sendable, Equatable {
         studioDirectory: URL? = nil,
         loadAddons: Bool = false,
         addonDirectory: URL? = nil,
+        workshopSelection: GModWorkshopSelection? = nil,
         attestedPropPhysicsManifestURL: URL? = nil,
         surfaceMaterialResponseAttestationURL: URL? = nil,
         languageCode: String = "en",
@@ -235,6 +237,8 @@ public struct GModPlayableSessionConfiguration: Sendable, Equatable {
         self.studioDirectory = studioDirectory
         self.loadAddons = loadAddons
         self.addonDirectory = addonDirectory
+        self.workshopSelection = loadAddons && workshopSelection?.url == addonDirectory
+            ? workshopSelection : nil
         self.attestedPropPhysicsManifestURL =
             attestedPropPhysicsManifestURL
         self.surfaceMaterialResponseAttestationURL =
@@ -531,6 +535,7 @@ public final class GModPlayableSession {
     private let trailRegistry: SourceSpriteTrailRegistry
     private var toolTextures = [String:SourceToolTexture]()
     private var missingToolTextures = Set<String>()
+    private var deferredToolBytes: [String: Int] = [:]
 
     let serverFileSystem: GMLuaMountedFileSystem
     let clientFileSystem: GMLuaMountedFileSystem
@@ -541,6 +546,7 @@ public final class GModPlayableSession {
     public private(set) var lastMoveHookFailures: [String] = []
     private let playerSurfaceCatalog: GModPlayerSurfaceCatalog?
     private let constraintSoundCatalog: GModPlayerSurfaceCatalog
+    private var impactPlayback: GModImpactPlayback
     private var playerFootsteps = SourcePlayerFootsteps()
     private var footstepDiagnostics = Set<String>()
     private let playerIdentity: SourceCanonicalEntityIdentity
@@ -560,6 +566,7 @@ public final class GModPlayableSession {
     public var nativeProjectileCount: Int { weaponGameplayController.nativeProjectileCount }
     public var gravityGunHeldEntity: SourceCanonicalEntityIdentity? { weaponGameplayController.gravityGunHeldEntity }
     private let weaponPickupController: SourceCanonicalWeaponPickupController
+    var weaponAnimationInput = GModWeaponAnimationInput()
     private let physgunGameplayController:
         SourceCanonicalPhysgunGameplayController
     private let serverRopeConstraintCommandQueue:
@@ -1886,6 +1893,10 @@ public final class GModPlayableSession {
             playerSurfaceCatalog = loadedPlayerSurfaceCatalog
             constraintSoundCatalog = loadedPlayerSurfaceCatalog ??
                 GModPlayerSurfaceCatalog(files: loadedSourceGameFileSystem, properties: nil)
+            loadedPhysicsEnvironment.capturesImpactSounds = loadedPlayerSurfaceCatalog != nil && surfaceNames != nil
+            impactPlayback = GModImpactPlayback(materials: surfaceNames,
+                world: loadedPhysicsEnvironment.staticCollisionScene?.bodyID,
+                worldSurfaces: SourceDeterministicPhysicsEnvironment.bundledPhysicsInfo(bspSHA256)?.names ?? [])
             var materialProvider: any SourceWorldWalkCollisionProvider = loadedWorldWalkCollisionProvider
             if let loadedPlayerSurfaceCatalog {
                 materialProvider = GModMaterialWorldWalkProvider(base: loadedWorldWalkCollisionProvider,
@@ -2155,7 +2166,7 @@ public final class GModPlayableSession {
         let ids = Set(live.map(\.identity))
         vehicleControllers = vehicleControllers.filter { ids.contains($0.key) }
         examinedRigs.formIntersection(ids)
-        if let id = occupiedVehicle, !ids.contains(id) { try exitSandboxVehicle() }
+        if let id = occupiedVehicle, !ids.contains(id) { try exitSandboxVehicle(forced:true) }
         for (id,kind) in actorRigs where !ids.contains(id) {
             physicsEnvironment.removeStudioDynamics(kind, entity: id)
             actorRigs.removeValue(forKey:id)
@@ -2233,29 +2244,50 @@ public final class GModPlayableSession {
         }
     }
 
-    private func exitSandboxVehicle() throws {
+    /// The complete standing hull must be able to leave the seat, reach
+    /// walkable ground and stand at the destination. Never cross a wall.
+    static func vehicleExit(origin: SourceVector3, yaw: Float,
+                            trace: (SourceRay) throws -> SourceGameTrace,
+                            blocked: (SourceRay) throws -> Bool) throws -> SourceVector3? {
+        let start = origin + SourceVector3(0,0,48)
+        let axis = SourceQAngle(yaw:yaw).sourceBasis.forward
+        let side = SourceVector3(-axis.y,axis.x,0)
+        func hull(_ a: SourceVector3, _ b: SourceVector3) -> SourceRay {
+            SourceRay(start:a, end:b, mins:.init(-16,-16,0), maxs:.init(16,16,72))
+        }
+        for distance: Float in [94,145] {
+            for direction in [axis,-axis,side,-side] {
+                let end = start + direction * distance
+                let across = hull(start, end)
+                guard try !trace(across).didHit, try !blocked(across) else { continue }
+                let down = hull(end, end - SourceVector3(0,0,170))
+                let floor = try trace(down)
+                guard !floor.startSolid, !floor.allSolid, floor.fraction > 0, floor.fraction < 1,
+                      floor.plane.normal.z >= 0.7 else { continue }
+                let feet = floor.endPosition + SourceVector3(0,0,1)
+                guard try !blocked(hull(end, feet)), try !trace(hull(feet, feet)).didHit else { continue }
+                return feet
+            }
+        }
+        return nil
+    }
+
+    private func exitSandboxVehicle(forced: Bool = false) throws {
+        var destination: SourceVector3?
+        if let id = occupiedVehicle, let car = sourceAdapter.canonicalSnapshot(for:id) {
+            destination = try Self.vehicleExit(origin:car.transform.origin, yaw:car.transform.angles.yaw,
+                trace:{ try projectorWorld.traceWorldWalk($0, mask:SourceMasks.playerSolidBrushOnly) },
+                blocked:{ try physicsEnvironment.clipDynamicBodies($0, excluding:id).didHit })
+            if destination == nil && !forced { return }
+        }
         if piloting { try? physicsEnvironment.driveSourceVehicle(throttle:0,steering:0,brake:1,handbrake:true,entity:occupiedVehicle) }
         piloting = false
         cockpit = false
-        let car = occupiedVehicle.flatMap { sourceAdapter.canonicalSnapshot(for:$0) }
         occupiedVehicle = nil
         drivingFrom = nil
         _ = try sourceAdapter.updateCanonicalEntity(playerIdentity) { player in
             player.vehicle = nil
-            guard let car else { return }
-            // Reject blocked exits and retain the last walkable position.
-            let start = car.transform.origin + SourceVector3(0,0,48)
-            let right = SourceQAngle(yaw:car.transform.angles.yaw).sourceBasis.forward
-            for offset:Float in [94,-94,145,-145] {
-                let end = start + right * offset
-                let ray = SourceRay(start:end,end:end-SourceVector3(0,0,170),
-                                    mins:.init(-16,-16,0),maxs:.init(16,16,72))
-                if let hit = try? projectorWorld.traceWorldWalk(ray,mask:SourceMasks.playerSolidBrushOnly),
-                   hit.fraction > 0 && hit.fraction < 1 {
-                    player.transform.origin = hit.endPosition + SourceVector3(0,0,1)
-                    break
-                }
-            }
+            if let destination { player.transform.origin = destination }
         }
     }
 
@@ -2263,7 +2295,7 @@ public final class GModPlayableSession {
         let use = input.buttons.contains(.use)
         defer { vehicleUseHeld = use }
         if let id = occupiedVehicle, sourceAdapter.canonicalSnapshot(for:id) == nil || player.combat.health <= 0 {
-            try exitSandboxVehicle()
+            try exitSandboxVehicle(forced:true)
             return
         }
         guard use && !vehicleUseHeld && player.combat.health > 0 else { return }
@@ -2571,7 +2603,8 @@ public final class GModPlayableSession {
         )
         let serverReport = try sourceAdapter.runServerFixedTick()
         try serverRuntime.advanceSandboxActors()
-        try advanceCanonicalWeaponAnimations()
+        try advanceCanonicalWeaponAnimations(player: playerIdentity, buttons: command.buttons,
+            physgun: physgunGameplay, holding: currentPlayerPhysgunHold != nil)
         if configuration.enableSandboxTools {
             construction.update(self, walk: movement.state, world: projectorWorld, piloting: piloting)
         }
@@ -2585,6 +2618,10 @@ public final class GModPlayableSession {
             simulationTick: UInt64(sourceAdapter.serverGlobals.tickCount)
         )
         try sourceAdapter.commitCanonicalPropPhysicsStep(propPhysics)
+        if !physicsEnvironment.latestImpacts.isEmpty {
+            impactPlayback.play(physicsEnvironment.latestImpacts, tick: propPhysics.simulationTick,
+                catalog: constraintSoundCatalog, client: clientRuntime.sound, server: serverRuntime.sound)
+        }
         try publishRigTransforms()
         let breaks = try sourceAdapter.retireBrokenConstraints(
             propPhysics.brokenConstraintIDs,
@@ -2957,6 +2994,7 @@ public final class GModPlayableSession {
         paint.clear()
         toolTextures.removeAll()
         missingToolTextures.removeAll()
+        deferredToolBytes.removeAll()
         try sourceAdapter.close()
         let clientReport = clientRuntime.close()
         let serverReport = serverRuntime.close()
@@ -3419,19 +3457,32 @@ extension GModPlayableSession {
         let paths = frame.decals.map(\.material) + frame.trails.map(\.material) +
             frame.lines.compactMap { $0.rope?.material } + frame.luaRender.materialPaths
         let wanted = Set(paths)
-        toolTextures = toolTextures.filter { wanted.contains($0.key) }
+        if !toolTextures.keys.allSatisfy(wanted.contains) {
+            toolTextures = toolTextures.filter { wanted.contains($0.key) }
+        }
         missingToolTextures.formIntersection(wanted)
+        if !deferredToolBytes.isEmpty {
+            deferredToolBytes = deferredToolBytes.filter { wanted.contains($0.key) }
+        }
         var remaining = 32 * 1024 * 1024
         for texture in toolTextures.values { remaining -= texture.image.rgbaBytes.count }
         var newMaterials = 0
         for path in paths where toolTextures[path] == nil && !missingToolTextures.contains(path) {
             guard toolTextures.count < 64, newMaterials < 4 else { break }
+            if let required = deferredToolBytes[path], required > remaining { continue }
             newMaterials += 1
             guard let result = try? clientMaterialResolver.resolve(named: path),
-                  let image = result.mipImages.first, image.rgbaBytes.count <= remaining else {
+                  let image = result.mipImages.first else {
                 missingToolTextures.insert(path)
                 continue
             }
+            // Capacity changes when an effect expires. Do not mark this
+            // material missing or decode it again while it cannot fit.
+            guard image.rgbaBytes.count <= remaining else {
+                deferredToolBytes[path] = image.rgbaBytes.count
+                continue
+            }
+            deferredToolBytes[path] = nil
             var additive = false
             if let data = try? clientFileSystem.readFile(at: "materials/" + path + ".vmt", maximumBytes: 256 * 1024),
                data.count <= 256 * 1024, let text = String(data: data, encoding: .utf8) {

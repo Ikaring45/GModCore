@@ -506,14 +506,14 @@ enum GModMenuVoicePoolPolicy {
            slots.count < maximumVoiceCount {
             return .create
         }
+        if samePath.count >= maximumVoicesPerSound,
+           let oldestSame = samePath.min(by: { $0.lastUse < $1.lastUse }) {
+            return .steal(oldestSame.id)
+        }
         if let idle = slots
             .filter({ !$0.isPlaying })
             .min(by: { $0.lastUse < $1.lastUse }) {
             return .reuse(idle.id)
-        }
-        if samePath.count >= maximumVoicesPerSound,
-           let oldestSame = samePath.min(by: { $0.lastUse < $1.lastUse }) {
-            return .steal(oldestSame.id)
         }
         if slots.count >= maximumVoiceCount,
            let oldest = slots.min(by: { $0.lastUse < $1.lastUse }) {
@@ -562,9 +562,84 @@ enum GModSourceWavePitch {
     }
 }
 
+/// Per-event stereo for world sounds. UI, loops attached to the listener
+/// and level-zero sounds bypass distance and panning.
+struct GModGameplaySoundMix: Equatable, Sendable {
+    let gain: Double
+    let pan: Float
+
+    static let centered = Self(gain: 1, pan: 0)
+
+    static func spatial(source: SIMD3<Double>, eye: SIMD3<Double>, right: SIMD3<Double>,
+                        level: Double) -> Self {
+        let delta = source - eye
+        let distance = (delta.x * delta.x + delta.y * delta.y + delta.z * delta.z).squareRoot()
+        guard level.isFinite, level > 0, distance.isFinite, distance > 0 else { return .centered }
+        // sound_shared.cpp defaults for snd_refdist, snd_refdb, foliage,
+        // compression above 0.5 and the fade below 0.01.
+        let db = min(level, 140)
+        let loss = (60 - db) + 4 * (distance / 1200)
+        let relative = distance / 36 * pow(10.0, loss / 20)
+        let raw = 1 / max(0.1, relative)
+        let gain: Double
+        if raw > 0.5 {
+            let power = 2.5 - 1.7 * max(0, db - 90) / 50
+            gain = 1 - 0.5 * pow(0.5 / raw, power)
+        } else if raw < 0.01 {
+            let fade = 0.01 * (2 - relative * 0.01)
+            gain = fade <= 0 ? 0.001 : fade
+        } else {
+            gain = raw
+        }
+        // Soften panning near the listener, where tiny changes of position
+        // would otherwise flip a close weapon or footstep between speakers.
+        let lateral = delta.x * right.x + delta.y * right.y + delta.z * right.z
+        let pan = lateral.isFinite ? lateral / max(36, distance) : 0
+        return Self(gain: gain, pan: Float(max(-1, min(1, pan))))
+    }
+}
+
+/// Capacity bounds the backlog while a ZIP / VPK read is pending. A ticket
+/// prevents a stale read from satisfying a later play of the same path.
+struct GModPendingAudio {
+    struct Request: Sendable {
+        let id: UInt64
+        let path: String
+        let bus: GModAudioBus
+        let gain: Double
+        let pitch: Double
+        let pan: Float
+        let looping: Bool
+    }
+
+    private var nextID: UInt64 = 0
+    private var requests: [Request] = []
+    var first: Request? { requests.first }
+    static let capacity = 24
+
+    mutating func enqueue(path: String, bus: GModAudioBus, gain: Double, pitch: Double,
+                          pan: Float, looping: Bool) -> Bool {
+        guard requests.count < Self.capacity else { return false }
+        nextID &+= 1
+        requests.append(Request(id: nextID, path: path, bus: bus, gain: gain,
+                                pitch: pitch, pan: pan, looping: looping))
+        return true
+    }
+
+    mutating func consume(_ id: UInt64) -> Bool {
+        guard first?.id == id else { return false }
+        requests.removeFirst()
+        return true
+    }
+
+    mutating func cancel(where matches: (Request) -> Bool) {
+        requests.removeAll(where: matches)
+    }
+}
+
 @MainActor
 final class GModMenuAudioController: NSObject, AVAudioPlayerDelegate {
-    typealias Resolver = (_ logicalPath: String, _ maximumByteCount: UInt64) throws -> Data?
+    typealias Resolver = @Sendable (_ logicalPath: String, _ maximumByteCount: UInt64) throws -> Data?
     typealias Diagnostic = (_ diagnostic: GModAudioDiagnostic) -> Void
 
     private struct Voice {
@@ -587,6 +662,8 @@ final class GModMenuAudioController: NSObject, AVAudioPlayerDelegate {
         maximumByteCount: 12 * 1_024 * 1_024,
         maximumEntryCount: 24
     )
+    private var pending = GModPendingAudio()
+    private var readInFlight = false
     private var voices: [Int: Voice] = [:]
     private var nextVoiceID = 1
     private var useCounter: UInt64 = 0
@@ -659,7 +736,8 @@ final class GModMenuAudioController: NSObject, AVAudioPlayerDelegate {
         documentURL: URL? = nil,
         bus: GModAudioBus = .menu,
         gain: Double = 1,
-        pitch: Double = 100
+        pitch: Double = 100,
+        mix: GModGameplaySoundMix = .centered
     ) {
         let effectiveDocumentURL = documentURL ?? (origin == .html
             ? URL(string: "asset://garrysmod/html/menu.html")
@@ -678,19 +756,48 @@ final class GModMenuAudioController: NSObject, AVAudioPlayerDelegate {
             return
         }
         let normalizedPitch = pitch.isFinite && pitch > 0 ? min(255, max(1, pitch)) : 100
-        play(logicalPath: path, bus: bus, gain: gain, pitch: normalizedPitch)
+        play(logicalPath: path, bus: bus, gain: (gain.isFinite ? gain : 1) * mix.gain,
+             pitch: normalizedPitch, pan: mix.pan)
+    }
+
+    private var beamActive = false
+
+    /// Keep the beam on the gameplay bus, including volume changes and pause.
+    /// World drawing can refresh multiple times before the next physics tick.
+    func setPhysgunBeam(_ active: Bool, playRelease: Bool = true) {
+        guard active != beamActive else { return }
+        beamActive = active
+        let loop = "sound/weapons/physcannon/superphys_hold_loop.wav"
+        if active {
+            play(logicalPath: loop, bus: .gameplay, gain: 0.44, pitch: 100, looping: true)
+        } else {
+            pending.cancel { $0.bus == .gameplay && $0.path == loop && $0.looping }
+            let ids = voices.values.filter {
+                $0.bus == .gameplay && $0.path == loop && $0.player.numberOfLoops < 0
+            }.map(\.id)
+            for id in ids { voices.removeValue(forKey: id)?.player.stop() }
+            if playRelease {
+                play("weapons/physgun_off.wav", origin: .lua, bus: .gameplay, gain: 0.7)
+            }
+        }
     }
 
     func stopAll() {
+        beamActive = false
+        pending.cancel { _ in true }
         for voice in voices.values { voice.player.stop() }
         voices.removeAll(keepingCapacity: false)
     }
 
     func stop(bus: GModAudioBus, preservingMenuEffects: Bool = false) {
+        if bus == .gameplay { beamActive = false }
         let clicks: Set<String> = [
             "sound/garrysmod/ui_click.wav", "sound/garrysmod/ui_hover.wav",
             "sound/garrysmod/ui_return.wav"
         ]
+        pending.cancel { request in
+            request.bus == bus && !(preservingMenuEffects && bus == .menu && clicks.contains(request.path))
+        }
         let identifiers = voices.values
             .filter { voice in
                 guard voice.bus == bus else { return false }
@@ -740,26 +847,92 @@ final class GModMenuAudioController: NSObject, AVAudioPlayerDelegate {
         logicalPath: String,
         bus: GModAudioBus,
         gain: Double,
-        pitch: Double
+        pitch: Double,
+        pan: Float = 0,
+        looping: Bool = false
     ) {
+        guard pending.enqueue(path: logicalPath, bus: bus, gain: gain, pitch: pitch,
+                              pan: pan, looping: looping) else {
+            if looping { beamActive = false }
+            emit(code: .requestQueueOverflow, severity: .warning, bus: bus,
+                 message: "audio read queue is full", logicalPath: logicalPath)
+            return
+        }
+        drainAudioRequests()
+    }
+
+    /// One cold read at a time. Keep ordered requests, the bounded sample cache
+    /// and all AVAudioPlayer state on the owner actor. Only immutable path and
+    /// resolver inputs cross to the worker.
+    private func drainAudioRequests() {
+        guard !readInFlight else { return }
+        while let request = pending.first {
+            if let cached = dataCache.data(for: request.path) {
+                guard pending.consume(request.id) else { return }
+                playLoaded(request, data: cached)
+                continue
+            }
+            readInFlight = true
+            let resolve = resolver
+            let limit = maximumAssetByteCount
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let result = Result { try resolve(request.path, limit) }
+                await self?.finishAudioRead(request, result: result)
+            }
+            return
+        }
+    }
+
+    private func finishAudioRead(_ request: GModPendingAudio.Request, result: Result<Data?, Error>) {
+        defer {
+            readInFlight = false
+            drainAudioRequests()
+        }
+        // stop(), release of a beam, or a changed mount invalidates this ticket.
+        guard pending.consume(request.id) else { return }
+        switch result {
+        case let .success(.some(data)):
+            if !dataCache.insert(data, for: request.path) {
+                emit(code: .cacheBypassed, severity: .warning, bus: request.bus,
+                     message: "sound exceeds the bounded data cache and remains voice-local",
+                     logicalPath: request.path)
+            }
+            playLoaded(request, data: data)
+        case .success(.none):
+            emit(code: .assetNotFound, severity: .error, bus: request.bus,
+                 message: "sound asset was not found in ZIP, VPK, or bundle", logicalPath: request.path)
+        case let .failure(error):
+            emit(code: .assetResolutionFailed, severity: .error, bus: request.bus,
+                 message: "sound resolution failed: \(error)", logicalPath: request.path)
+        }
+    }
+
+    private func playLoaded(_ request: GModPendingAudio.Request, data: Data) {
+        let logicalPath = request.path
+        let bus = request.bus
+        let gain = request.gain
+        let pitch = request.pitch
+        let looping = request.looping
         let normalizedGain = Float(
             gain.isFinite ? min(1, max(0, gain)) : 1
         )
         useCounter &+= 1
-        let slots = voices.values.map {
-            GModMenuVoiceSlot(
-                id: $0.id,
-                path: $0.path,
-                bus: $0.bus,
-                isPlaying: $0.player.isPlaying,
-                lastUse: $0.lastUse
+        // One sustained gameplay loop must survive a burst of short sounds.
+        let slots = voices.values.compactMap { voice -> GModMenuVoiceSlot? in
+            guard voice.player.numberOfLoops >= 0 else { return nil }
+            return GModMenuVoiceSlot(
+                id: voice.id,
+                path: voice.path,
+                bus: voice.bus,
+                isPlaying: voice.player.isPlaying,
+                lastUse: voice.lastUse
             )
         }
         guard let decision = GModMenuVoicePoolPolicy.decision(
             for: logicalPath,
             bus: bus,
             slots: slots,
-            maximumVoiceCount: maximumVoiceCount,
+            maximumVoiceCount: maximumVoiceCount - (voices.count - slots.count),
             maximumVoicesPerSound: maximumVoicesPerSound
         ) else {
             emit(
@@ -785,6 +958,8 @@ final class GModMenuAudioController: NSObject, AVAudioPlayerDelegate {
            voice.path == logicalPath,
            voice.pitch == pitch,
            voice.bus == bus {
+            voice.player.pan = request.pan
+            voice.player.numberOfLoops = looping ? -1 : 0
             voice.player.currentTime = 0
             voice.eventGain = normalizedGain
             voice.player.volume = effectiveVolume(
@@ -814,43 +989,6 @@ final class GModMenuAudioController: NSObject, AVAudioPlayerDelegate {
             return
         }
 
-        let data: Data
-        if let cached = dataCache.data(for: logicalPath) {
-            data = cached
-        } else {
-            do {
-                guard let loaded = try resolver(logicalPath, maximumAssetByteCount) else {
-                    emit(
-                        code: .assetNotFound,
-                        severity: .error,
-                        bus: bus,
-                        message: "sound asset was not found in ZIP, VPK, or bundle",
-                        logicalPath: logicalPath
-                    )
-                    return
-                }
-                data = loaded
-                if !dataCache.insert(loaded, for: logicalPath) {
-                    emit(
-                        code: .cacheBypassed,
-                        severity: .warning,
-                        bus: bus,
-                        message: "sound exceeds the bounded data cache and remains voice-local",
-                        logicalPath: logicalPath
-                    )
-                }
-            } catch {
-                emit(
-                    code: .assetResolutionFailed,
-                    severity: .error,
-                    bus: bus,
-                    message: "sound resolution failed: \(error)",
-                    logicalPath: logicalPath
-                )
-                return
-            }
-        }
-
         let player: AVAudioPlayer
         do {
             if let pitched = GModSourceWavePitch.adjusted(data, pitch: pitch) {
@@ -872,6 +1010,8 @@ final class GModMenuAudioController: NSObject, AVAudioPlayerDelegate {
             return
         }
         player.delegate = self
+        player.pan = request.pan
+        player.numberOfLoops = looping ? -1 : 0
         player.volume = effectiveVolume(
             bus: bus,
             eventGain: normalizedGain

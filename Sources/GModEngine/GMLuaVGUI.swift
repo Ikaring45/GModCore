@@ -339,67 +339,134 @@ public struct GMLuaPointerDispatchResult: Sendable, Equatable {
     public let doubleClicked: Bool
 }
 
+// One immutable observation, shared by paint and hit testing. This holds
+// no panel references or Lua values and is accessed under the registry lock.
+private final class GMLuaPanelTreeCache {
+    struct Entry {
+        enum Visit {
+            case paint(Int)
+            case paintOver(Int)
+        }
+
+        let width: Int
+        let height: Int
+        let scope: GMLuaVGUIRenderScope
+        let input: [GMLuaPanelRenderSnapshot]
+        let paint: [GMLuaPanelRenderSnapshot]
+        let visits: [Visit]
+        private let inputIndices: [Int: Int]
+
+        init(width: Int, height: Int, scope: GMLuaVGUIRenderScope,
+             input: [GMLuaPanelRenderSnapshot], paint: [GMLuaPanelRenderSnapshot]) {
+            self.width = width
+            self.height = height
+            self.scope = scope
+            self.input = input
+            self.paint = paint
+            var indices: [Int: Int] = [:]
+            indices.reserveCapacity(input.count)
+            for index in input.indices { indices[input[index].identifier] = index }
+            inputIndices = indices
+
+            // Each paint layer is already in preorder. Close ancestors when
+            // leaving their subtree. A popup or independently raised child
+            // starts a new root, even if its owner was the preceding panel.
+            var visits: [Visit] = []
+            visits.reserveCapacity(paint.count * 2)
+            var ancestors: [Int] = []
+            for (index, panel) in paint.enumerated() {
+                while let parent = ancestors.last {
+                    if !panel.isPopup, panel.parentIdentifier == paint[parent].identifier,
+                       panel.drawOnTopOrder == paint[parent].drawOnTopOrder { break }
+                    visits.append(.paintOver(ancestors.removeLast()))
+                }
+                visits.append(.paint(index))
+                ancestors.append(index)
+            }
+            for parent in ancestors.reversed() { visits.append(.paintOver(parent)) }
+            self.visits = visits
+        }
+
+        subscript(identifier: Int) -> GMLuaPanelRenderSnapshot? {
+            guard let index = inputIndices[identifier] else { return nil }
+            return input[index]
+        }
+    }
+
+    var entry: Entry?
+    var builds: UInt64 = 0
+    func invalidate() { entry = nil }
+
+    func lookup(width: Int, height: Int, scope: GMLuaVGUIRenderScope) -> Entry? {
+        guard let entry, entry.width == width, entry.height == height, entry.scope == scope else { return nil }
+        return entry
+    }
+}
+
 private final class GMLuaPanelValue: @unchecked Sendable {
     let identifier: Int
     let engineClassName: String
     let instanceTable = LuaTable()
-    var requestedClassName: String
+    // Watch the fields consumed by docking, clipping, ordering and snapshots.
+    // Paint, Think and animation callbacks still run on every requested frame.
+    var treeCache: GMLuaPanelTreeCache?
+    var requestedClassName: String { didSet { if oldValue != requestedClassName { treeCache?.invalidate() } } }
     var name: String
-    var parentIdentifier: Int?
-    var isParentedToHUD = false
-    var x = 0.0
-    var y = 0.0
+    var parentIdentifier: Int? { didSet { if oldValue != parentIdentifier { treeCache?.invalidate() } } }
+    var isParentedToHUD = false { didSet { if oldValue != isParentedToHUD { treeCache?.invalidate() } } }
+    var x = 0.0 { didSet { if oldValue != x { treeCache?.invalidate() } } }
+    var y = 0.0 { didSet { if oldValue != y { treeCache?.invalidate() } } }
     // Valve Panel::Init constructs the native control at 64x24 before any
     // scripted Init callback runs. Stock containers use this baseline while
     // their first deferred layout pass is still converging.
-    var width = 64.0
-    var height = 24.0
-    var alpha = 255.0
-    var isVisible = true
-    var isEnabled = true
-    var mouseInputEnabled = true
-    var keyboardInputEnabled = true
-    var isPopup = false
-    var popupStackOrder: UInt64 = 0
-    var isWorldClicker = false
+    var width = 64.0 { didSet { if oldValue != width { treeCache?.invalidate() } } }
+    var height = 24.0 { didSet { if oldValue != height { treeCache?.invalidate() } } }
+    var alpha = 255.0 { didSet { if oldValue != alpha { treeCache?.invalidate() } } }
+    var isVisible = true { didSet { if oldValue != isVisible { treeCache?.invalidate() } } }
+    var isEnabled = true { didSet { if oldValue != isEnabled { treeCache?.invalidate() } } }
+    var mouseInputEnabled = true { didSet { if oldValue != mouseInputEnabled { treeCache?.invalidate() } } }
+    var keyboardInputEnabled = true { didSet { if oldValue != keyboardInputEnabled { treeCache?.invalidate() } } }
+    var isPopup = false { didSet { if oldValue != isPopup { treeCache?.invalidate() } } }
+    var popupStackOrder: UInt64 = 0 { didSet { if oldValue != popupStackOrder { treeCache?.invalidate() } } }
+    var isWorldClicker = false { didSet { if oldValue != isWorldClicker { treeCache?.invalidate() } } }
     var isFocusTopLevel = false
     // Panel:Remove invalidates the typed object immediately, but native VGUI
     // retains the panel until the following frame. This flag represents that
     // observable interval without pretending the panel is still valid.
-    var isMarkedForDeletion = false
-    var cursorName = "none"
-    var drawOnTopOrder: UInt64?
+    var isMarkedForDeletion = false { didSet { if oldValue != isMarkedForDeletion { treeCache?.invalidate() } } }
+    var cursorName = "none" { didSet { if oldValue != cursorName { treeCache?.invalidate() } } }
+    var drawOnTopOrder: UInt64? { didSet { if oldValue != drawOnTopOrder { treeCache?.invalidate() } } }
     var paintBackgroundEnabled = true
     var paintBorderEnabled = true
-    var zPosition = 0.0
-    var siblingOrder: Int
+    var zPosition = 0.0 { didSet { if oldValue != zPosition { treeCache?.invalidate() } } }
+    var siblingOrder: Int { didSet { if oldValue != siblingOrder { treeCache?.invalidate() } } }
     var isLayoutInvalidated = false
     var isPerformingLayout = false
     var receivedLayoutResize = false
-    var text = LuaString(bytes: [])
-    var fontName = LuaString("Default")
-    var textInsetX = 0
-    var textInsetY = 0
-    var wrapsText = false
+    var text = LuaString(bytes: []) { didSet { if oldValue != text { treeCache?.invalidate() } } }
+    var fontName = LuaString("Default") { didSet { if oldValue != fontName { treeCache?.invalidate() } } }
+    var textInsetX = 0 { didSet { if oldValue != textInsetX { treeCache?.invalidate() } } }
+    var textInsetY = 0 { didSet { if oldValue != textInsetY { treeCache?.invalidate() } } }
+    var wrapsText = false { didSet { if oldValue != wrapsText { treeCache?.invalidate() } } }
     var textImageWidth = 0
     var textImageHeight = 0
     var sizeChangeDispatchDepth = 0
     var parentChangeDispatchDepth = 0
-    var foregroundColor: GMLuaPanelColorSnapshot?
-    var contentAlignment = 5
+    var foregroundColor: GMLuaPanelColorSnapshot? { didSet { if oldValue != foregroundColor { treeCache?.invalidate() } } }
+    var contentAlignment = 5 { didSet { if oldValue != contentAlignment { treeCache?.invalidate() } } }
     var allowsNonASCIICharacters = false
     var allowsNumericInputOnly = false
     var maximumCharacterCount = -1
     var caretPosition = 0
-    var expensiveShadow: GMLuaTextShadowSnapshot?
-    var dock = GMLuaPanelDock.none
-    var dockMargin = (left: 0.0, top: 0.0, right: 0.0, bottom: 0.0)
-    var dockPadding = (left: 0.0, top: 0.0, right: 0.0, bottom: 0.0)
+    var expensiveShadow: GMLuaTextShadowSnapshot? { didSet { if oldValue != expensiveShadow { treeCache?.invalidate() } } }
+    var dock = GMLuaPanelDock.none { didSet { if oldValue != dock { treeCache?.invalidate() } } }
+    var dockMargin = (left: 0.0, top: 0.0, right: 0.0, bottom: 0.0) { didSet { if oldValue != dockMargin { treeCache?.invalidate() } } }
+    var dockPadding = (left: 0.0, top: 0.0, right: 0.0, bottom: 0.0) { didSet { if oldValue != dockPadding { treeCache?.invalidate() } } }
     var sizesToChildrenWidth = false
     var sizesToChildrenHeight = false
-    var clipsChildren = true
-    var disablesPaintClipping = false
-    var imageName: LuaString?
+    var clipsChildren = true { didSet { if oldValue != clipsChildren { treeCache?.invalidate() } } }
+    var disablesPaintClipping = false { didSet { if oldValue != disablesPaintClipping { treeCache?.invalidate() } } }
+    var imageName: LuaString? { didSet { if oldValue != imageName { treeCache?.invalidate() } } }
     var modelImagePath: LuaString?
     var modelImageSkin = 0
     var modelImageBodyGroups: LuaString?
@@ -509,12 +576,28 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
     fileprivate let screenMetrics: GMLuaScreenMetrics?
     private let surfaceCommandState: GMLuaSurfaceCommandState?
     private let languageRegistry: GMLuaLanguageRegistry?
-    private let lock = NSLock()
+    // Native accessors can call other locked registry helpers. The game
+    // session lane owns Lua execution. Never keep the descriptor lock while
+    // invoking a script, which may resume a coroutine on another thread.
+    private let lock = NSRecursiveLock()
+    private let treeCache = GMLuaPanelTreeCache()
+
+    fileprivate func withPanelState<T>(_ body: () throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
+    }
+
+    var renderTreeBuildCount: UInt64 { withPanelState { treeCache.builds } }
+
     private var controls: [String: LuaTable] = [:]
     private var panels: [Int: LuaValue] = [:]
     // Native ID order matches GetChildren's previous globally sorted scan.
     // Cache IDs, not Lua values: this must not introduce additional GC roots.
     private var directChildrenIndex: [Int?: [Int]]?
+    // Indexed GetChild(i) observes only live, non-HUD siblings. Share the
+    // filtered bucket until that parent changes, even across many lookups.
+    private var indexedLiveChildren: [Int: [Int]] = [:]
     private var directChildrenIndexRebuilds: UInt64 = 0
     private var directChildrenCandidatesVisited: UInt64 = 0
     private var directChildrenIndexUpdates: UInt64 = 0
@@ -545,15 +628,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
     public var rootPanelCount: Int {
         lock.lock()
         defer { lock.unlock() }
-        return panels.values.reduce(into: 0) { count, value in
-            guard let panel = panelDescriptor(from: value),
-                  panel.parentIdentifier == nil,
-                  !panel.isParentedToHUD,
-                  GMLuaTypeSystem.typedObject(from: value)?.isValid == true else {
-                return
-            }
-            count += 1
-        }
+        return liveChildIdentifiersLocked(of: Self.worldPanelIdentifier).count
     }
     private var completedLayoutPasses: UInt64 = 0
     private var renderBridgeAttached = false
@@ -649,6 +724,8 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         self.screenMetrics = screenMetrics
         self.surfaceCommandState = surfaceCommandState
         self.languageRegistry = languageRegistry
+        overlayPanelDescriptor.treeCache = treeCache
+        worldPanelDescriptor.treeCache = treeCache
         try state.setRawTableValue(
             .number(0),
             for: .string("x"),
@@ -1257,8 +1334,8 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         front: Bool
     ) {
         if target.isPopup {
-            let popups = panels.values.compactMap { value -> GMLuaPanelValue? in
-                guard let panel = panelDescriptor(from: value), panel.isPopup,
+            let popups = popupIdentifiers.compactMap { id -> GMLuaPanelValue? in
+                guard let value = panels[id], let panel = panelDescriptor(from: value), panel.isPopup,
                       GMLuaTypeSystem.typedObject(from: value)?.isValid == true else { return nil }
                 return panel
             }.sorted { $0.popupStackOrder < $1.popupStackOrder }
@@ -1267,8 +1344,9 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             for (index, popup) in reordered.enumerated() { popup.popupStackOrder = UInt64(index + 1) }
             nextPopupStackOrder = UInt64(reordered.count)
         }
-        let peers = panels.values.compactMap { value -> GMLuaPanelValue? in
-            guard let panel = panelDescriptor(from: value),
+        let siblings = directChildIdentifiersLocked(parent: target.parentIdentifier)
+        let peers = siblings.compactMap { id -> GMLuaPanelValue? in
+            guard let value = panels[id], let panel = panelDescriptor(from: value),
                   panel.parentIdentifier == target.parentIdentifier,
                   panel.isPopup == target.isPopup,
                   GMLuaTypeSystem.typedObject(from: value)?.isValid == true else {
@@ -1360,6 +1438,9 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
+        // A snapshot is published only after resolving docking. Pending Lua
+        // size changes and layout callbacks are still dispatched by the caller.
+        if treeCache.lookup(width: viewportWidth, height: viewportHeight, scope: scope) != nil { return }
         applyNativeDockingLocked(
             descriptors: livePanelDescriptorsLocked(scope: scope),
             viewport: GMLuaPanelRect(
@@ -1562,24 +1643,23 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         viewportHeight: Int,
         scope: GMLuaVGUIRenderScope = .all
     ) -> [GMLuaPanelRenderSnapshot] {
-        renderTree(
-            viewportWidth: viewportWidth,
-            viewportHeight: viewportHeight,
-            scope: scope,
-            placeDrawOnTopLast: true
-        )
+        renderObservation(viewportWidth: viewportWidth, viewportHeight: viewportHeight, scope: scope).paint
     }
 
-    private func renderTree(
+    private func renderObservation(
         viewportWidth: Int,
         viewportHeight: Int,
-        scope: GMLuaVGUIRenderScope,
-        placeDrawOnTopLast: Bool
-    ) -> [GMLuaPanelRenderSnapshot] {
-        guard viewportWidth > 0, viewportHeight > 0 else { return [] }
+        scope: GMLuaVGUIRenderScope
+    ) -> GMLuaPanelTreeCache.Entry {
+        guard viewportWidth > 0, viewportHeight > 0 else {
+            return .init(width: viewportWidth, height: viewportHeight, scope: scope, input: [], paint: [])
+        }
         lock.lock()
         defer { lock.unlock() }
 
+        if let cached = treeCache.lookup(width: viewportWidth, height: viewportHeight, scope: scope) {
+            return cached
+        }
         let descriptors = livePanelDescriptorsLocked(scope: scope)
 
         let viewport = GMLuaPanelRect(
@@ -1706,7 +1786,15 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             append(popup, originX: 0, originY: 0, ancestorClip: viewport,
                 ancestorAlpha: 255, inheritedDrawOnTopOrder: nil)
         }
-        guard placeDrawOnTopLast, result.contains(where: \.drawOnTop) else { return result }
+        let entry = GMLuaPanelTreeCache.Entry(width: viewportWidth, height: viewportHeight, scope: scope,
+                                             input: result, paint: paintOrder(result))
+        treeCache.entry = entry
+        treeCache.builds &+= 1
+        return entry
+    }
+
+    private func paintOrder(_ result: [GMLuaPanelRenderSnapshot]) -> [GMLuaPanelRenderSnapshot] {
+        guard result.contains(where: \.drawOnTop) else { return result }
         let normal = result.filter { !$0.drawOnTop }
         let onTop = result.enumerated()
             .filter { $0.element.drawOnTop }
@@ -1751,24 +1839,21 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             return frameMove
         }
 
+        // Source Panel::IsWithinTraverse consults mouse input and visibility.
+        // SetEnabled is a control policy: DLabel handles disabled clicks and
+        // native TextEntry gates text input. Do not click through either.
         // SetDrawOnTop changes paint order only. Native VGUI keeps ordinary
         // input stacking, so a visually raised panel can still be covered for
         // hit-testing by a panel that would otherwise be in front of it.
-        let tree = renderTree(
-            viewportWidth: viewportWidth,
-            viewportHeight: viewportHeight,
-            scope: .all,
-            placeDrawOnTopLast: false
+        let treeByIdentifier = renderObservation(
+            viewportWidth: viewportWidth, viewportHeight: viewportHeight, scope: .all
         )
         let modal = activeModalPanel()
-        let hit = tree.reversed().first {
+        let hit = treeByIdentifier.input.reversed().first {
             $0.mouseInputEnabled && $0.clipRect.contains(x: x, y: y) &&
                 (modal == nil || $0.identifier == modal ||
                     hasParent(identifier: $0.identifier, ancestorIdentifier: modal!))
         }
-        let treeByIdentifier = Dictionary(
-            uniqueKeysWithValues: tree.map { ($0.identifier, $0) }
-        )
         let ordinaryHitIdentifier = hit?.identifier
         let touchResizeIdentifier: Int?
         if phase == .began && button == .primary {
@@ -1833,9 +1918,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             let captured = mouseCapturePanelIdentifier
             lock.unlock()
             let targetIdentifier = captured ?? hitIdentifier
-            let targetFrame = targetIdentifier.flatMap { identifier in
-                tree.first(where: { $0.identifier == identifier })?.frame
-            }
+            let targetFrame = targetIdentifier.flatMap { treeByIdentifier[$0]?.frame }
             if let targetIdentifier,
                try callPanelMethod(identifier: targetIdentifier, name: "OnCursorMoved", arguments: [
                     .number(x - (targetFrame?.x ?? 0)),
@@ -2031,7 +2114,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         from hitIdentifier: Int?,
         x: Double,
         y: Double,
-        treeByIdentifier: [Int: GMLuaPanelRenderSnapshot]
+        treeByIdentifier: GMLuaPanelTreeCache.Entry
     ) throws -> Int? {
         var candidate = hitIdentifier
         var visited: Set<Int> = []
@@ -2263,10 +2346,8 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             onCallbackFailure: onCallbackFailure
         )
         let treeStart = layoutStart.map { _ in DispatchTime.now().uptimeNanoseconds }
-        let tree = renderTree(
-            viewportWidth: viewportWidth,
-            viewportHeight: viewportHeight,
-            scope: scope
+        let tree = renderObservation(
+            viewportWidth: viewportWidth, viewportHeight: viewportHeight, scope: scope
         )
         let paintStart = layoutStart.map { _ in DispatchTime.now().uptimeNanoseconds }
         surface.beginFrame(viewportWidth: viewportWidth, viewportHeight: viewportHeight)
@@ -2284,7 +2365,6 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             }
         }
         try dispatch(GMLuaRuntime.beforePanelEvents)
-        let byParent = Dictionary(grouping: tree.filter { !$0.isPopup }, by: \.parentIdentifier)
 
         func withinPanelContext<T>(
             _ panel: GMLuaPanelRenderSnapshot,
@@ -2298,12 +2378,6 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
 
         var remainingSpawnIconLookups = 128
         func paint(_ panel: GMLuaPanelRenderSnapshot) throws {
-            // Skip PaintTraverse outside the scissor. Still visit children
-            // that explicitly disable clipping. Think continues offscreen.
-            if panel.paintClipRect.width <= 0 || panel.paintClipRect.height <= 0 {
-                for child in byParent[panel.identifier] ?? [] { try paint(child) }
-                return
-            }
             let paintResult = try withinPanelContext(panel, clip: panel.paintClipRect) {
                 do {
                     return try callPanelMethodReturningValues(
@@ -2339,7 +2413,9 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
                     }
                 }
             }
-            for child in byParent[panel.identifier] ?? [] { try paint(child) }
+        }
+
+        func paintOver(_ panel: GMLuaPanelRenderSnapshot) throws {
             _ = try withinPanelContext(panel, clip: panel.paintClipRect) {
                 do {
                     return try callPanelMethod(
@@ -2354,14 +2430,18 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
                 }
             }
         }
-        switch scope {
-        case .all:
-            for root in byParent[nil] ?? [] { try paint(root) }
-            for root in byParent[Self.overlayPanelIdentifier] ?? [] { try paint(root) }
-        case .overlay:
-            for root in byParent[Self.overlayPanelIdentifier] ?? [] { try paint(root) }
+        // Keep this frame's immutable plan even if Lua changes the hierarchy
+        // while painting. Clipped parents can have independently visible children.
+        for visit in tree.visits {
+            switch visit {
+            case .paint(let index):
+                let panel = tree.paint[index]
+                if panel.paintClipRect.width > 0 && panel.paintClipRect.height > 0 { try paint(panel) }
+            case .paintOver(let index):
+                let panel = tree.paint[index]
+                if panel.paintClipRect.width > 0 && panel.paintClipRect.height > 0 { try paintOver(panel) }
+            }
         }
-        for popup in tree where popup.isPopup { try paint(popup) }
         try dispatch(GMLuaRuntime.afterPanelEvents)
         let snapshot = surface.frameSnapshot
         if let onFrameProfile, let layoutStart, let callbackStart, let treeStart, let paintStart {
@@ -2444,7 +2524,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         descriptor = value.flatMap { panelDescriptor(from: $0) }
         if let descriptor,
            descriptor.engineClassName == "TextEntry",
-           descriptor.keyboardInputEnabled,
+           descriptor.isEnabled, descriptor.keyboardInputEnabled,
            isVisibleInHierarchyLocked(descriptor) {
             acceptsInput = true
             let supplied = Array(text.utf8)
@@ -2507,7 +2587,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             .flatMap { panelDescriptor(from: $0) }
         if let descriptor,
            descriptor.engineClassName == "TextEntry",
-           descriptor.keyboardInputEnabled,
+           descriptor.isEnabled, descriptor.keyboardInputEnabled,
            isVisibleInHierarchyLocked(descriptor) {
             acceptsInput = true
             let boundaries = utf8CharacterBoundaries(in: descriptor.text.bytes)
@@ -2552,14 +2632,15 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             .flatMap { panelDescriptor(from: $0) }
         acceptsInput = descriptor.map {
             $0.engineClassName == "TextEntry" &&
-                $0.keyboardInputEnabled &&
+                $0.isEnabled && $0.keyboardInputEnabled &&
                 isVisibleInHierarchyLocked($0)
         } ?? false
+        let submittedText = descriptor?.text
         lock.unlock()
-        guard let identifier, acceptsInput else { return nil }
+        guard let identifier, acceptsInput, let submittedText else { return nil }
         _ = try callPanelMethod(
             identifier: identifier, name: "OnEnter",
-            arguments: [.string(descriptor?.text ?? LuaString(""))]
+            arguments: [.string(submittedText)]
         )
         return identifier
     }
@@ -2653,11 +2734,13 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         guard panel.engineClassName == "HTML" else {
             throw unsupportedPanelMethod(panel, url == nil ? "SetHTML" : "OpenURL")
         }
+        lock.lock()
         panel.htmlDocumentRequestIdentifier &+= 1
         panel.htmlDocumentLoadState = .loading
         panel.htmlDocumentURL = url
         panel.htmlDocumentSource = html
         panel.htmlDocumentFailureMessage = nil
+        lock.unlock()
 
         // Native HTML events are delivered after its load state changes. The
         // renderer-neutral host mirrors that observable ordering and leaves
@@ -2681,9 +2764,11 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
     ) throws {
         let newWidth = floor(width)
         let newHeight = floor(height)
-        guard panel.width != newWidth || panel.height != newHeight else { return }
-
         lock.lock()
+        guard panel.width != newWidth || panel.height != newHeight else {
+            lock.unlock()
+            return
+        }
         let oldBounds = (x: panel.x, y: panel.y, width: panel.width, height: panel.height)
         pendingDockSizeChanges.removeValue(forKey: panel.identifier)
         panel.width = newWidth
@@ -2702,8 +2787,11 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         x: Double,
         y: Double
     ) {
-        guard panel.x != x || panel.y != y else { return }
         lock.lock()
+        guard panel.x != x || panel.y != y else {
+            lock.unlock()
+            return
+        }
         let oldBounds = (x: panel.x, y: panel.y, width: panel.width, height: panel.height)
         panel.x = x
         panel.y = y
@@ -2939,6 +3027,8 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         )
         let value = try typeSystem.makeObject(metaName: "Panel", payload: descriptor)
         lock.lock()
+        descriptor.treeCache = treeCache
+        treeCache.invalidate()
         panels[identifier] = value
         insertIndexedChildLocked(identifier, parent: descriptor.parentIdentifier)
         lock.unlock()
@@ -2980,6 +3070,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             return
         }
         descriptor.isMarkedForDeletion = true
+        indexedLiveChildren.removeValue(forKey: descriptor.parentIdentifier ?? Self.worldPanelIdentifier)
         pendingPanelRemovalIdentifiers.insert(identifier)
         value = storedValue
 
@@ -3011,9 +3102,8 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
            affectedIdentifiers.contains(focusedPanelIdentifier) {
             self.focusedPanelIdentifier = nil
         }
-        lock.unlock()
-
         GMLuaTypeSystem.typedObject(from: value)?.isValid = false
+        lock.unlock()
     }
 
     /// Completes deletion after the deferred frame interval. This remains a
@@ -3036,6 +3126,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             }
         }
         for removedIdentifier in removedIdentifiers {
+            indexedLiveChildren.removeValue(forKey: removedIdentifier)
             popupIdentifiers.remove(removedIdentifier)
             pendingPanelRemovalIdentifiers.remove(removedIdentifier)
             pendingDockSizeChanges.removeValue(forKey: removedIdentifier)
@@ -3064,11 +3155,13 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
            removedIdentifiers.contains(focusedPanelIdentifier) {
             self.focusedPanelIdentifier = nil
         }
-        lock.unlock()
+        treeCache.invalidate()
         for value in removed {
+            panelDescriptor(from: value)?.treeCache = nil
             panelDescriptor(from: value)?.isMarkedForDeletion = false
             GMLuaTypeSystem.typedObject(from: value)?.isValid = false
         }
+        lock.unlock()
     }
 
     private func finalizeMarkedPanelRemovals() throws {
@@ -3266,6 +3359,9 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             )
         }
         descriptor.parentIdentifier = parentIdentifier
+        if descriptor.isParentedToHUD {
+            indexedLiveChildren.removeValue(forKey: Self.worldPanelIdentifier)
+        }
         descriptor.isParentedToHUD = false
         if previousParentIdentifier != parentIdentifier {
             removeIndexedChildLocked(identifier, parent: previousParentIdentifier)
@@ -3314,9 +3410,35 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         let previousParentIdentifier = descriptor.parentIdentifier
         descriptor.parentIdentifier = nil
         descriptor.isParentedToHUD = true
+        indexedLiveChildren.removeValue(forKey: Self.worldPanelIdentifier)
         if previousParentIdentifier != nil {
             removeIndexedChildLocked(identifier, parent: previousParentIdentifier)
             insertIndexedChildLocked(identifier, parent: nil)
+        }
+    }
+
+    private func liveChildIdentifiersLocked(of identifier: Int) -> [Int] {
+        if let ids = indexedLiveChildren[identifier] { return ids }
+        let parent = identifier == Self.worldPanelIdentifier ? nil : identifier
+        let ids = directChildIdentifiersLocked(parent: parent).filter { id in
+            guard let value = panels[id], let child = panelDescriptor(from: value) else { return false }
+            return child.parentIdentifier == parent &&
+                (parent != nil || !child.isParentedToHUD) &&
+                GMLuaTypeSystem.typedObject(from: value)?.isValid == true
+        }
+        indexedLiveChildren[identifier] = ids
+        return ids
+    }
+
+    fileprivate func childCount(of identifier: Int) -> Int {
+        withPanelState { liveChildIdentifiersLocked(of: identifier).count }
+    }
+
+    fileprivate func child(of identifier: Int, at index: Int) -> LuaValue? {
+        withPanelState {
+            let ids = liveChildIdentifiersLocked(of: identifier)
+            guard ids.indices.contains(index) else { return nil }
+            return panels[ids[index]]
         }
     }
 
@@ -3374,6 +3496,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
     }
 
     private func insertIndexedChildLocked(_ identifier: Int, parent: Int?) {
+        indexedLiveChildren.removeValue(forKey: parent ?? Self.worldPanelIdentifier)
         guard directChildrenIndex != nil else { return }
         // New IDs are monotonic. Keep bulk panel construction on the append
         // path without retaining a second copy of the parent's COW array.
@@ -3399,6 +3522,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
     }
 
     private func removeIndexedChildLocked(_ identifier: Int, parent: Int?) {
+        indexedLiveChildren.removeValue(forKey: parent ?? Self.worldPanelIdentifier)
         guard directChildrenIndex != nil else { return }
         directChildrenIndex?[parent]?.removeAll { $0 == identifier }
         if directChildrenIndex?[parent]?.isEmpty == true {
@@ -3825,7 +3949,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             in: descriptor.instanceTable
         )
         if case let .string(className) = classValue {
-            descriptor.requestedClassName = className.utf8String
+            withPanelState { descriptor.requestedClassName = className.utf8String }
         }
 
         let table = try registeredControl(named: descriptor.requestedClassName)
@@ -3980,8 +4104,8 @@ public enum GMLuaVGUI {
             }
             if case let .string(key) = arguments[1], key.count == 1 {
                 switch key[0] {
-                case UInt8(ascii: "x"): return [.number(descriptor.x)]
-                case UInt8(ascii: "y"): return [.number(descriptor.y)]
+                case UInt8(ascii: "x"): return [.number(registry.withPanelState { descriptor.x })]
+                case UInt8(ascii: "y"): return [.number(registry.withPanelState { descriptor.y })]
                 default: break
                 }
             }
@@ -4015,9 +4139,9 @@ public enum GMLuaVGUI {
                     )
                 }
                 if key.utf8String == "x" {
-                    descriptor.x = coordinate
+                    registry.withPanelState { descriptor.x = coordinate }
                 } else {
-                    descriptor.y = coordinate
+                    registry.withPanelState { descriptor.y = coordinate }
                 }
             }
             try state.setRawTableValue(
@@ -4291,18 +4415,16 @@ public enum GMLuaVGUI {
             }),
             ("ChildCount", { arguments in
                 let panel = try requiredPanel(arguments, "ChildCount")
-                return [.number(Double(registry.children(of: panel.identifier).count))]
+                return [.number(Double(registry.childCount(of: panel.identifier)))]
             }),
             ("HasChildren", { arguments in
                 let panel = try requiredPanel(arguments, "HasChildren")
-                return [.boolean(!registry.children(of: panel.identifier).isEmpty)]
+                return [.boolean(registry.childCount(of: panel.identifier) > 0)]
             }),
             ("GetChild", { arguments in
                 let panel = try requiredPanel(arguments, "GetChild")
                 let index = try requiredInteger(arguments, 1, "GetChild")
-                let children = registry.children(of: panel.identifier)
-                guard index >= 0, index < children.count else { return [.nilValue] }
-                return [children[index]]
+                return [registry.child(of: panel.identifier, at: index) ?? .nilValue]
             }),
             ("HasParent", { arguments in
                 let panel = try requiredPanel(arguments, "HasParent")
@@ -4363,7 +4485,7 @@ public enum GMLuaVGUI {
                 try registry.setPanelSize(
                     panel,
                     width: try requiredNumber(arguments, 1, "SetWide"),
-                    height: panel.height
+                    height: registry.withPanelState { panel.height }
                 )
                 return []
             }),
@@ -4371,7 +4493,7 @@ public enum GMLuaVGUI {
                 let panel = try requiredPanel(arguments, "SetTall")
                 try registry.setPanelSize(
                     panel,
-                    width: panel.width,
+                    width: registry.withPanelState { panel.width },
                     height: try requiredNumber(arguments, 1, "SetTall")
                 )
                 return []
@@ -4409,8 +4531,8 @@ public enum GMLuaVGUI {
                 let childSize = registry.childrenSize(of: panel.identifier)
                 try registry.setPanelSize(
                     panel,
-                    width: sizeWidth ? childSize.width : panel.width,
-                    height: sizeHeight ? childSize.height : panel.height
+                    width: sizeWidth ? childSize.width : registry.withPanelState { panel.width },
+                    height: sizeHeight ? childSize.height : registry.withPanelState { panel.height }
                 )
                 return []
             }),
@@ -4733,7 +4855,7 @@ public enum GMLuaVGUI {
             ("SizeToContents", { arguments in
                 let panel = try requiredPanel(arguments, "SizeToContents")
                 if panel.engineClassName == "Label" {
-                    let measurement = try registry.labelContentSize(panel)
+                    let measurement = try registry.withPanelState { try registry.labelContentSize(panel) }
                     try registry.setPanelSize(
                         panel,
                         width: Double(measurement.width),
@@ -5066,9 +5188,22 @@ public enum GMLuaVGUI {
                 return []
             })
         ]
+        // Operations that can run Lua use their own short critical sections.
+        // All other native panel accessors share the snapshot lock, including
+        // composite setters for text, geometry and model-image state.
+        let dispatching: Set<String> = [
+            "OpenURL", "SetHTML", "SetParent", "SetSize", "SetWide", "SetTall",
+            "SizeToChildren", "SizeToContents", "InvalidateLayout", "Prepare"
+        ]
         for (name, body) in methods {
+            let operation: LuaNativeFunction
+            if dispatching.contains(name) {
+                operation = body
+            } else {
+                operation = { arguments in try registry.withPanelState { try body(arguments) } }
+            }
             try set(
-                nativeFunction(name: "Panel:\(name)", registry: registry, body),
+                nativeFunction(name: "Panel:\(name)", registry: registry, operation),
                 name,
                 panelMetatable,
                 state

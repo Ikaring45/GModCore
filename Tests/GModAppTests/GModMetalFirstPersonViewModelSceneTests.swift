@@ -3,6 +3,41 @@ import GModEngine
 import XCTest
 
 final class GModMetalFirstPersonViewModelSceneTests: XCTestCase {
+    func testPhysgunMuzzleMatchesForegroundProjectionAtDifferentWorldFOV() throws {
+        let source = SourceVector3(16, -3, -4)
+        let viewFOV: Float = .pi / 3
+        let worldFOV: Float = .pi / 2
+        let p = try XCTUnwrap(GModMetalPhysgunBeam.muzzleOffset(source, viewModelFOV: viewFOV, worldFOV: worldFOV))
+        XCTAssertEqual(p.z, -16)
+        XCTAssertEqual(p.x / tan(worldFOV / 2), 3 / tan(viewFOV / 2), accuracy: 0.00001)
+        XCTAssertEqual(p.y / tan(worldFOV / 2), -4 / tan(viewFOV / 2), accuracy: 0.00001)
+        XCTAssertNil(GModMetalPhysgunBeam.muzzleOffset(.zero, viewModelFOV: viewFOV, worldFOV: worldFOV))
+    }
+
+    func testPhysgunBeamKeepsGrabPointAndUsesSeparateGlowWithoutAffectingToolShots() throws {
+        let start = SourceVector3(14, -5, -4)
+        let hit = SourceVector3(240, -8, -15)
+        let muzzle = SIMD3<Float>(4, -3, -18)
+        let beam = SourceSandboxLine(start: start, end: hit, kind: .beam, isPhysgunBeam: true)
+        let ray = try XCTUnwrap(GModMetalPhysgunBeam(beam, eye: .zero, muzzle: muzzle, weaponColor: .zero))
+        XCTAssertEqual(ray.start, muzzle)
+        XCTAssertEqual(ray.end, .init(8,-15,-240))
+        XCTAssertGreaterThan(ray.tint.z, ray.tint.x)
+        XCTAssertGreaterThan(ray.endRadius, ray.startRadius)
+        XCTAssertGreaterThan(ray.glowRadius, ray.endRadius)
+        XCTAssertGreaterThan(ray.glowCenter.z, ray.end.z)
+        XCTAssertEqual(ray.glowCenter.x / ray.glowCenter.z, ray.end.x / ray.end.z, accuracy: 0.00001)
+        XCTAssertEqual(ray.glowCenter.y / ray.glowCenter.z, ray.end.y / ray.end.z, accuracy: 0.00001)
+        let fallback = try XCTUnwrap(GModMetalPhysgunBeam(beam, eye: .zero, muzzle: nil,
+                                                         weaponColor: .init(0.3,1.8,2.1)))
+        XCTAssertEqual(fallback.start, .init(5, -4, -14))
+        XCTAssertEqual(fallback.tint.z, 1)
+        for kind: SourceSandboxLine.Kind in [.tracer, .beam, .rope] {
+            let other = SourceSandboxLine(start: start, end: hit, kind: kind)
+            XCTAssertNil(GModMetalPhysgunBeam(other, eye: .zero, muzzle: muzzle, weaponColor: nil))
+        }
+    }
+
     func testHandsAndWeaponSkylightFollowsLocalProbeAndLeafVisibility() {
         typealias Contract = GModMetalFirstPersonViewModelRenderContract
         let lighting = GModMetalWorldEnvironmentLighting(

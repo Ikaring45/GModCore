@@ -6,7 +6,7 @@ import GModEngine
 @MainActor
 struct GModWorkshopSection: View {
     let japanese: Bool
-    let choose: (URL) -> Void
+    let choose: (GModWorkshopSelection) -> Void
     @State private var input = ""
     @State private var catalog: SourceWorkshopCatalog?
     @State private var selected = Set<UInt64>()
@@ -147,7 +147,7 @@ struct GModWorkshopSection: View {
             do {
                 if download {
                     let authors = Set(selection.filter { !$0.direct }.map(\.id))
-                    let file = try await GModWorkshopImport.fetch(selection,authorIDs:authors) { index,count in
+                    let file = try await GModWorkshopImport.fetchSelection(selection,authorIDs:authors) { index,count in
                         await MainActor.run {
                             if generation == ticket { progress = "\(index) / \(count)" }
                         }

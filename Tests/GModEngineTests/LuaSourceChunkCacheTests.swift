@@ -2,6 +2,18 @@ import XCTest
 import GModLua
 
 final class LuaSourceChunkCacheTests: XCTestCase {
+    func testIdenticalSourceDoesNotReuseAnotherDialectsEscapes() throws {
+        let standard = LuaState(output: { _ in })
+        let glua = LuaState(output: { _ in }, hexadecimalStringEscapes: true)
+        defer { _ = standard.close(); _ = glua.close() }
+        let source = #"return "\x41""#
+        let second = #"return "\x42""#
+        XCTAssertEqual(try standard.executeReturningValues(source).first?.printable, "x41")
+        XCTAssertEqual(try glua.executeReturningValues(source).first?.printable, "A")
+        XCTAssertEqual(try glua.executeReturningValues(second).first?.printable, "B")
+        XCTAssertEqual(try standard.executeReturningValues(second).first?.printable, "x42")
+    }
+
     func testParsedSyntaxIsSharedButRealmStateAndClosuresRemainIsolated() throws {
         let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         let source = """

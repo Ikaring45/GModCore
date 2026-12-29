@@ -422,6 +422,24 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
         }
     }
 
+    /// Falling weapons stop simulating as soon as another player picks them
+    /// up. Avoid copying every prop's full snapshot to find the inventories.
+    func ownedWeaponIdentities() -> Set<SourceCanonicalEntityIdentity> {
+        netTransport.withExclusiveLifecycleBoundary {
+            mutationLock.lock()
+            defer { mutationLock.unlock() }
+            guard !isClosedStorage, !serverRuntime.isClosed else { return [] }
+            var owned: Set<SourceCanonicalEntityIdentity> = []
+            for rawHandle in canonicalEntityHandleOrder {
+                let id = SourceCanonicalEntityIdentity(handle: .unsafeFromIndex(rawHandle))
+                guard let entity = canonicalEntities.entity(for: id), entity.kind == .player,
+                      entity.lifecycle != .pendingRemoval, entity.lifecycle != .removed else { continue }
+                for weapon in entity.state.weaponInventory.weapons { owned.insert(weapon.identity) }
+            }
+            return owned
+        }
+    }
+
     /// Vehicle/ragdoll synchronization needs creation order but no Player,
     /// weapon or unrelated prop payloads. Reject those before copying state.
     public var sandboxRigSnapshots: [SourceCanonicalEntitySnapshot] {

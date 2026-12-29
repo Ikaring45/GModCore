@@ -20,6 +20,10 @@ final class GModPlayableFirstPersonHandsIntegrationTests: XCTestCase {
             _ = try session.runFixedTick()
             let input = try XCTUnwrap(session.clientFirstPersonViewModelRenderInput())
             let weapon = try XCTUnwrap(input.resolveAnimation(), name)
+            if name == "weapon_physgun" && weapon.id.normalizedModelPath == "models/weapons/c_superphyscannon.mdl" {
+                let muzzle = try XCTUnwrap(weapon.model.muzzlePosition)
+                XCTAssertTrue(muzzle.lengthSquared.isFinite)
+            }
             let hands = try XCTUnwrap(input.resolveHands(following: weapon), name)
             XCTAssertEqual(hands.merged.id.followed, weapon.id)
             XCTAssertEqual(hands.merged.id.owner.normalizedModelPath, "models/weapons/c_arms_citizen.mdl")

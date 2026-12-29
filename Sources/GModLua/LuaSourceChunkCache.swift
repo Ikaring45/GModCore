@@ -8,7 +8,10 @@ import Foundation
 /// states which read the same immutable stock Lua while preserving completely
 /// separate realm execution.
 final class LuaSourceChunkCache: @unchecked Sendable {
+    // The same bytes can have different tokens and syntax errors in each
+    // dialect. Keep caches separate without concatenating the source on hits.
     static let shared = LuaSourceChunkCache()
+    static let glua = LuaSourceChunkCache()
 
     private final class Entry: NSObject {
         let chunk: LuaChunk

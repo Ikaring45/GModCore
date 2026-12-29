@@ -18,6 +18,8 @@ public struct GModMetalFirstPersonViewModelScene: Sendable, Equatable {
     /// Canonical Source Player weapon-colour vector. It is evaluated only for
     /// draw ranges carrying the exact supported material-proxy binding.
     public let weaponColor: SourceVector3
+    /// Animated MDL attachment in the same camera space as the viewmodel.
+    public let muzzlePosition: SourceVector3?
     public let playerColor: SourceVector3
     public let resource: GModMetalDynamicEntityResource
     public let hands: GModMetalDynamicEntityResource?
@@ -34,6 +36,7 @@ public struct GModMetalFirstPersonViewModelScene: Sendable, Equatable {
         normalizedViewModelPath: String,
         sourceFieldOfViewDegrees: Float,
         weaponColor: SourceVector3,
+        muzzlePosition: SourceVector3? = nil,
         playerColor: SourceVector3 = .init(1,1,1),
         resource sourceResource: GModMetalDynamicEntityResourceInput,
         hands: GModMetalDynamicEntityResourceInput? = nil,
@@ -98,6 +101,7 @@ public struct GModMetalFirstPersonViewModelScene: Sendable, Equatable {
         self.normalizedViewModelPath = normalizedViewModelPath
         self.sourceFieldOfViewDegrees = sourceFieldOfViewDegrees
         self.weaponColor = weaponColor
+        self.muzzlePosition = muzzlePosition
         self.playerColor = playerColor
         self.resource = resource
         self.hands = validated.resources.first { $0.id != sourceResource.id }
@@ -137,6 +141,51 @@ public enum GModMetalFirstPersonViewModelSceneError:
             return "first-person viewmodel resource '\(received)' does not match '\(expected)'"
         case .validatedResourceUnavailable:
             return "validated first-person viewmodel resource is unavailable"
+        }
+    }
+}
+
+/// Only a live Physgun ray gets a contact flare. Other sandbox beams may
+/// represent charging sparks, tools or projectiles in the very same frame.
+struct GModMetalPhysgunBeam {
+    typealias V = SIMD3<Float>
+    let start, end, glowCenter: V
+    let startRadius, endRadius, glowRadius: Float
+    let tint: SIMD4<Float>
+
+    /// Match the viewmodel projection while drawing in the depth-tested world.
+    /// Both passes use the same aspect, so only transverse offsets change.
+    static func muzzleOffset(_ point: SourceVector3, viewModelFOV: Float, worldFOV: Float) -> V? {
+        guard point.x > 1, point.lengthSquared.isFinite,
+              viewModelFOV > 0, viewModelFOV < .pi, worldFOV > 0, worldFOV < .pi else { return nil }
+        let ratio = tan(worldFOV * 0.5) / tan(viewModelFOV * 0.5)
+        let offset = V(-point.y * ratio, point.z * ratio, -point.x)
+        guard offset.x.isFinite, offset.y.isFinite else { return nil }
+        return offset
+    }
+
+    init?(_ line: SourceSandboxLine, eye: V, muzzle: V?, weaponColor: SourceVector3?) {
+        guard line.isPhysgunBeam else { return nil }
+        func metal(_ p: SourceVector3) -> V { V(-p.y,p.z,-p.x) }
+        func distance(_ d: V) -> Float { (d.x*d.x + d.y*d.y + d.z*d.z).squareRoot() }
+        let a = muzzle ?? metal(line.start), b = metal(line.end)
+        let near = distance(a - eye), far = distance(b - eye)
+        guard near.isFinite, far.isFinite, far > 1, distance(b - a) > 0.001 else { return nil }
+        start = a
+        end = b
+        startRadius = min(1.1, max(0.28, near * 0.021))
+        endRadius = min(12, max(1.15, far * 0.007))
+        glowRadius = min(14, max(0.7, far * 0.028))
+        // Bias toward the eye along the same ray. The flare remains centered
+        // on the grabbed point in screen space and still tests world depth.
+        let bias = min(1.5, max(0.12, far * 0.0004))
+        glowCenter = b + (eye - b) * (bias / far)
+        if let c = weaponColor, c.lengthSquared.isFinite,
+           max(c.x,c.y,c.z) > 0.001, c.x != c.y || c.y != c.z {
+            let rgb = V(max(0,c.x),max(0,c.y),max(0,c.z)) / max(c.x,c.y,c.z)
+            tint = SIMD4<Float>(rgb, 1)
+        } else {
+            tint = .init(0.10,0.64,1,1)
         }
     }
 }

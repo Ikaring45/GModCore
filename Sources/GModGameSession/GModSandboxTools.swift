@@ -331,7 +331,7 @@ final class GModSandboxTools {
                 d.z > -bounds.maxs.z-64 && d.z < bounds.maxs.z+10
             let ray = SourceRay(start:p,end:p,mins:bounds.mins,maxs:bounds.maxs)
             guard !overlap, try !session.physicsEnvironment.clipDynamicBodies(ray).didHit,
-                  try !world.traceWorldWalk(SourceRay(start:p,end:p),mask:SourceMasks.solid).startSolid
+                  try !world.traceWorldWalk(ray,mask:SourceMasks.solid).didHit
             else { return notify(.blocked) }
         }
         var ids = [ID]()

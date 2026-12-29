@@ -110,6 +110,32 @@ public final class GModStudioModelRepository: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private final class LiveRig {
+        weak var model: SourceStudioRig?
+        init(_ model: SourceStudioRig) { self.model = model }
+    }
+    private var liveRigs: [String: LiveRig] = [:]
+    private var rigEpoch: UInt64 = 0
+
+    /// Rig geometry and immutable decoded materials belong to this mount.
+    /// Poses, physics bodies, damage, wheels and control inputs remain per actor.
+    func sharedRig(_ kind: SourceStudioRig.Kind, path: String,
+                   compile: () throws -> SourceStudioRig) rethrows -> SourceStudioRig {
+        let key = (kind == .vehicle ? "vehicle/" : "ragdoll/") + path
+        lock.lock()
+        let epoch = rigEpoch
+        let existing = liveRigs[key]?.model
+        lock.unlock()
+        if let existing { return existing }
+        let new = try compile()
+        lock.lock()
+        defer { lock.unlock() }
+        guard epoch == rigEpoch else { return new }
+        if let existing = liveRigs[key]?.model { return existing }
+        liveRigs = liveRigs.filter { $0.value.model != nil }
+        liveRigs[key] = LiveRig(new)
+        return new
+    }
     private let variant: GModStudioModelVTXVariant
     private let cachePolicy: GModStudioModelRepositoryCachePolicy
     private let loadAsset: @Sendable (
@@ -434,6 +460,8 @@ public final class GModStudioModelRepository: @unchecked Sendable {
 
     public func removeAllCachedAssets() {
         lock.lock()
+        rigEpoch &+= 1
+        liveRigs.removeAll()
         cache.removeAll(keepingCapacity: false)
         leastToMostRecent.removeAll(keepingCapacity: false)
         retainedRawByteCount = 0

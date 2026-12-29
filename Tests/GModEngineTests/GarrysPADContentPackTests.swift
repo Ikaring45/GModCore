@@ -279,6 +279,39 @@ final class GarrysPADContentPackTests: XCTestCase {
         )
     }
 
+    func testZIPCommentsCanContainEndMarkersAndEmptyRecords() throws {
+        let marker = Data([0x50, 0x4b, 0x05, 0x06])
+        let emptyRecord = marker + Data(repeating: 0, count: 18)
+        let comments = [
+            marker,
+            marker + Data(repeating: 0x41, count: 35),
+            emptyRecord,
+            Data(repeating: 0x42, count: Int(UInt16.max) - emptyRecord.count) + emptyRecord,
+        ]
+        let bytes = Data("sample".utf8)
+        for comment in comments {
+            let fixture = try makeTemporaryZIP(entries: [("test.txt", bytes, 0)], comment: comment)
+            defer { try? FileManager.default.removeItem(at: fixture) }
+            let pack = try GarrysPADContentPack(url: fixture, requirePlayableContent: false)
+            XCTAssertEqual(try pack.data(for: "test.txt"), bytes)
+        }
+    }
+
+    func testZIPRejectsTruncatedComment() throws {
+        let fixture = try makeTemporaryZIP(
+            entries: [("test.txt", Data([1]), 0)], comment: Data("sample".utf8)
+        )
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        var data = try Data(contentsOf: fixture)
+        data.removeLast()
+        try data.write(to: fixture)
+        XCTAssertThrowsError(try GarrysPADContentPack(url: fixture, requirePlayableContent: false)) {
+            guard case GarrysPADContentPackError.invalidArchive = $0 else {
+                return XCTFail("Expected an invalid archive, got \($0)")
+            }
+        }
+    }
+
     func testCandidateRejectsOversizeMapBeforeReadingEntryData() throws {
         let fixture = try makeTemporaryZIP(entries: [
             ("garrysmod/maps/gm_construct.bsp", Data("construct".utf8), 0),
@@ -641,7 +674,8 @@ final class GarrysPADContentPackTests: XCTestCase {
     }
 
     private func makeTemporaryZIP(
-        entries: [(path: String, data: Data, method: UInt16)]
+        entries: [(path: String, data: Data, method: UInt16)],
+        comment: Data = Data()
     ) throws -> URL {
         var archive = Data()
         var records: [(String, Data, UInt16, UInt32)] = []
@@ -679,7 +713,8 @@ final class GarrysPADContentPackTests: XCTestCase {
         archive.appendLE(UInt16(0)); archive.appendLE(UInt16(0))
         archive.appendLE(UInt16(records.count)); archive.appendLE(UInt16(records.count))
         archive.appendLE(centralSize); archive.appendLE(centralOffset)
-        archive.appendLE(UInt16(0))
+        archive.appendLE(UInt16(comment.count))
+        archive.append(comment)
 
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("GarrysPAD_Content_Test_\(UUID().uuidString).zip")

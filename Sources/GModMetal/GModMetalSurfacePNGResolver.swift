@@ -1,5 +1,8 @@
 import Foundation
 import GModEngine
+#if canImport(ImageIO)
+import ImageIO
+#endif
 
 public enum GModMetalSurfacePNGResolverError: Error, Sendable, Equatable,
     CustomStringConvertible
@@ -259,7 +262,7 @@ public final class GModMetalSurfacePNGResolver:
         let decodedByteCount: Int
     }
 
-    private func validatedHeader(for encoded: Data) throws -> ValidatedHeader {
+    private func validatedHeader(for encoded: Data, resourceIdentifier: String) throws -> ValidatedHeader {
         guard encoded.count <= maximumEncodedPNGByteCount else {
             throw GModMetalSurfacePNGResolverError.encodedByteCountExceeded(
                 actual: encoded.count,
@@ -275,6 +278,26 @@ public final class GModMetalSurfacePNGResolver:
         let header = Array(encoded.prefix(33))
         let signature: [UInt8] = [137, 80, 78, 71, 13, 10, 26, 10]
         guard Array(header[0..<8]) == signature else {
+            // Four legacy game badges have PNG logical names and JPEG or GIF
+            // bytes. Admit only these badges, under the usual memory budgets.
+            #if canImport(ImageIO)
+            let isBadge: Bool
+            switch resourceIdentifier.lowercased() {
+            case "materials/games/16/ageofchivalry.png", "materials/games/16/left4dead2.png":
+                isBadge = header.starts(with: [0xff, 0xd8, 0xff])
+            case "materials/games/16/dystopia.png", "materials/games/16/insmod.png":
+                isBadge = header.starts(with: "GIF87a".utf8) || header.starts(with: "GIF89a".utf8)
+            default:
+                isBadge = false
+            }
+            if isBadge,
+               let source = CGImageSourceCreateWithData(encoded as CFData, nil),
+               let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+               (info[kCGImagePropertyPixelWidth as String] as? NSNumber)?.intValue == 16,
+               (info[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue == 16 {
+                return try validateDimensions(16, 16)
+            }
+            #endif
             throw GModMetalSurfacePNGResolverError.invalidPNGSignature
         }
         guard Self.readBigEndianUInt32(header, at: 8) == 13,
@@ -285,6 +308,10 @@ public final class GModMetalSurfacePNGResolver:
 
         let rawWidth = Self.readBigEndianUInt32(header, at: 16)
         let rawHeight = Self.readBigEndianUInt32(header, at: 20)
+        return try validateDimensions(rawWidth, rawHeight)
+    }
+
+    private func validateDimensions(_ rawWidth: UInt32, _ rawHeight: UInt32) throws -> ValidatedHeader {
         guard rawWidth > 0, rawHeight > 0 else {
             throw GModMetalSurfacePNGResolverError.invalidIHDRDimensions(
                 width: rawWidth,
@@ -349,7 +376,7 @@ public final class GModMetalSurfacePNGResolver:
         _ encoded: Data,
         resourceIdentifier: String
     ) throws -> GModMetalSurfaceBitmap {
-        let header = try validatedHeader(for: encoded)
+        let header = try validatedHeader(for: encoded, resourceIdentifier: resourceIdentifier)
         let decoded = try GMLuaPlatformImageDecoder.decode(encoded)
         guard decoded.width == header.width, decoded.height == header.height else {
             throw GModMetalSurfacePNGResolverError.decodedDimensionsMismatch(

@@ -87,7 +87,7 @@ struct GModPhysgunTouchInput: Sendable {
         let axes = angles.sourceBasis
         let start = eye + axes.forward * 14 + axes.right * 5 - axes.up * 4
         guard start.x.isFinite, start.y.isFinite, start.z.isFinite else { return nil }
-        return .init(start: start, end: hit, kind: .beam)
+        return .init(start: start, end: hit, kind: .beam, isPhysgunBeam: true)
     }
 }
 
@@ -182,11 +182,9 @@ struct GModGameSurfaceRefreshPendingQueue: Sendable, Equatable {
 
 /// Coalesces fixed ticks while the serialized gameplay lane is busy without
 /// allowing a transient UI stall to become a permanent catch-up spiral.
-/// GMEngine has already accumulated elapsed time and capped one host frame at
-/// eight ticks before it submits this count, so requests received while the
-/// lane is busy must not be summed a second time. Keeping the largest single
-/// bounded budget preserves a legitimate slow host frame while letting normal
-/// one-tick cadence recover immediately after a Hint expires.
+/// Each GMEngine.frame call *consumes* its own elapsed time. Losing earlier
+/// calls slows movement and gravity whenever simulation spans multiple draws.
+/// Retain at most 120 ms and discard any excess instead of building a queue.
 struct GModGameFixedTickCatchUpAccumulator: Sendable, Equatable {
     static let defaultMaximumPendingTickCount = 8
 
@@ -205,10 +203,8 @@ struct GModGameFixedTickCatchUpAccumulator: Sendable, Equatable {
     }
 
     mutating func submit(_ incomingTickCount: Int) {
-        pendingTickCount = min(
-            maximumPendingTickCount,
-            max(pendingTickCount, max(0, incomingTickCount))
-        )
+        let available = maximumPendingTickCount - pendingTickCount
+        pendingTickCount += min(available, max(0, incomingTickCount))
     }
 
     mutating func takePendingTicks() -> Int {

@@ -311,6 +311,45 @@ final class SourceWorldWalkTests: XCTestCase {
         XCTAssertTrue(first.isOnGround)
     }
 
+    func testMovingSolidFlagDoesNotTurnAStandingJumpIntoSwimming() throws {
+        struct DryProvider: SourceWorldWalkCollisionProvider {
+            let world: SourceCollisionWorld
+
+            func traceWorldWalk(_ ray: SourceRay, mask: SourceContents) throws -> SourceGameTrace {
+                world.trace(ray, mask: mask)
+            }
+
+            func worldWalkPointContents(at point: SourceVector3, mask: SourceContents) throws -> SourceContents {
+                XCTAssertFalse(mask.contains(.solid))
+                // BSP leaves may include unrelated contents bits.
+                return [.moveable, .detail]
+            }
+        }
+        let solver = SourceWorldWalkSolver(collisionProvider: DryProvider(world: floorWorld()))
+        var state = SourceWorldWalkState(
+            origin: SourceVector3(0, 0, SourceCollisionConstants.distanceEpsilon),
+            isOnGround: true
+        )
+        let ground = state.origin.z
+        for index in Int32(1)...35 {
+            state = try solver.simulate(
+                state: state, command: SourceUserCommand(commandNumber: index, tickCount: index,
+                    buttons: index == 1 ? [.jump] : []),
+                maximumSpeed: 200, crouchedWalkSpeed: 0.3, jumpPower: 200
+            ).state
+            XCTAssertEqual(state.waterLevel, .notInWater)
+            if index == 1 {
+                XCTAssertEqual(state.velocity.z, 182, accuracy: 0.001)
+                XCTAssertEqual(state.origin.z - ground, 2.82, accuracy: 0.001)
+            }
+            if index == 2 { XCTAssertEqual(state.velocity.z, 170, accuracy: 0.001) }
+        }
+        XCTAssertTrue(state.isOnGround)
+        XCTAssertEqual(state.velocity.z, 0)
+        XCTAssertGreaterThanOrEqual(state.origin.z, 0)
+        XCTAssertLessThanOrEqual(state.origin.z, ground + SourceWorldWalkSolver.groundProbeDistance)
+    }
+
     func testHorizontalBasisPreservesForwardYawAndPositiveSideSigns() throws {
         let solver = makeSolver(world: floorWorld(), maximumSpeed: 200)
         let origin = SourceVector3(0, 0, SourceCollisionConstants.distanceEpsilon)
@@ -603,7 +642,8 @@ final class SourceWorldWalkTests: XCTestCase {
         XCTAssertEqual(canonical.motion.linearVelocity.y, -100 * basisScale, accuracy: 0.000_01)
         XCTAssertEqual(canonical.motion.linearVelocity.z, -500 * basisScale + 50, accuracy: 0.000_01)
         XCTAssertEqual(provider.pointQueries.count, 1)
-        XCTAssertEqual(provider.pointQueries[0].1, SourceMasks.all)
+        XCTAssertEqual(provider.pointQueries[0].1,
+                       SourceContents([.water, .slime]).union(SourceMasks.current))
         XCTAssertEqual(provider.traceRays.count, 1)
         XCTAssertEqual(
             provider.traceRays[0].delta,

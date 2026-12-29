@@ -95,12 +95,12 @@ struct GModJoystickTouchState: Sendable, Equatable {
     private var lifecycle = GModSingleTouchLifecycle()
     private(set) var output = GModJoystickTouchOutput.zero
 
-    /// CInput::ScaleAxisValue followed by the default joy_response_move 1.
-    /// The touch origin is top-left, so callers invert the forward axis.
+    /// Thumb travel is radial. Applying the response to X and Y separately
+    /// makes even a fully extended diagonal stick command a slow walk.
     static func movementAxis(_ raw: Double) -> Float {
         guard raw.isFinite else { return 0 }
-        let magnitude = max(0, min(1, abs(raw)) - 0.15) / 0.85
-        return Float(magnitude * magnitude * (raw < 0 ? -1 : 1))
+        let magnitude = min(1, max(0, (abs(raw) - 0.10) / 0.80))
+        return Float(magnitude * (raw < 0 ? -1 : 1))
     }
 
     var isTracking: Bool { lifecycle.isActive }
@@ -120,6 +120,9 @@ struct GModJoystickTouchState: Sendable, Equatable {
             var dx = sample.x - sample.viewWidth * 0.5
             var dy = sample.y - sample.viewHeight * 0.5
             let length = (dx * dx + dy * dy).squareRoot()
+            guard length.isFinite else { return nil }
+            let magnitude = Self.movementAxis(length / radius)
+            let divisor = min(radius, length)
             if length > radius {
                 let scale = radius / length
                 dx *= scale
@@ -128,8 +131,8 @@ struct GModJoystickTouchState: Sendable, Equatable {
             output = GModJoystickTouchOutput(
                 offsetX: dx,
                 offsetY: dy,
-                forward: Self.movementAxis(-dy / radius),
-                side: Self.movementAxis(dx / radius)
+                forward: divisor > 0 ? Float(-dy / divisor) * magnitude : 0,
+                side: divisor > 0 ? Float(dx / divisor) * magnitude : 0
             )
             return output
         case .ended, .cancelled:

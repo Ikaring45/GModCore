@@ -1347,7 +1347,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             if let faceLightmap {
                 lightmappedFaces += 1
                 if faceLightmap.styleCount > 1 &&
-                    face.lightStyles.prefix(faceLightmap.styleCount).contains(where: { $0 >= 64 }) {
+                    (0..<faceLightmap.styleCount).contains(where: { face.lightStyleSlots[$0] >= 64 }) {
                     ignoredAdditionalLightStyleFaces += 1
                 }
                 if faceLightmap.bumpSampleCount > 1 {
@@ -2153,7 +2153,7 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             !bsp.facesHDR.isEmpty && !bsp.lightingHDR.isEmpty
                 ? .highDynamicRange
                 : .standardDynamicRange
-        let lump = bsp.lumps[source.lumpIndex]
+        let lump = (try? bsp.auxiliaryLump(at: source.lumpIndex)) ?? bsp.lumps[source.lumpIndex]
         let descriptor = lump.descriptor
         guard !descriptor.isCompressed else {
             return EnvironmentLightingResult(
@@ -2736,13 +2736,15 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             }
             for entry in layout.entries {
                 let placement = entry.placement
-                let styles = bsp.faces[entry.faceIndex].lightStyles.prefix(entry.lightmap.styleCount)
-                let weights: [Float] = styles.enumerated().map { i, id in
-                    Int(id) < styleWeights.count ? styleWeights[Int(id)] : (i == 0 ? 1 : 0)
+                let slots = bsp.faces[entry.faceIndex].lightStyleSlots
+                let styles = 0..<entry.lightmap.styleCount
+                let weights: [Float] = styles.map { i in
+                    let id = slots[i]
+                    return Int(id) < styleWeights.count ? styleWeights[Int(id)] : (i == 0 ? 1 : 0)
                 }
                 let stride = placement.width + 2
-                if styles.contains(where:{ (32..<64).contains($0) }) {
-                    tiles.append(.init(map:entry.lightmap,styles:styles.map(Int.init),initial:weights,
+                if styles.contains(where:{ (32..<64).contains(slots[$0]) }) {
+                    tiles.append(.init(map:entry.lightmap,styles:styles.map { Int(slots[$0]) },initial:weights,
                                        x:placement.contentX-1,y:placement.contentY-1,planes:placement.planes))
                 }
                 // Alpha is unused by world lighting. Store the horizontal UV
@@ -2815,12 +2817,12 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
         in bsp: SourceBSP
     ) -> GModWorldPotentialVisibility? {
         let visibilityLumpIndex = 4
-        guard bsp.lumps.indices.contains(visibilityLumpIndex),
-              !bsp.lumps[visibilityLumpIndex].descriptor.isCompressed else {
+        guard let visibility = try? bsp.auxiliaryLump(at: visibilityLumpIndex),
+              !visibility.descriptor.isCompressed else {
             return nil
         }
         return GModWorldPotentialVisibility(
-            data: bsp.lumps[visibilityLumpIndex].data
+            data: visibility.data
         )
     }
 
@@ -2964,8 +2966,8 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             let normal = SourceVector3(plane.normal.x, plane.normal.y, plane.normal.z)
             let distance = normal.dot(center) - plane.distance
             let radius = abs(normal.x) * extent.x + abs(normal.y) * extent.y + abs(normal.z) * extent.z
-            if distance + radius >= 0 { stack.append(node.children[0]) }
-            if distance - radius <= 0 { stack.append(node.children[1]) }
+            if distance + radius >= 0 { stack.append(node.childIndices[0]) }
+            if distance - radius <= 0 { stack.append(node.childIndices[1]) }
         }
         return leaves.sorted()
     }
@@ -3105,8 +3107,8 @@ public struct GModWorldRenderMesh: Sendable, Equatable {
             nodes: bsp.nodes.map {
                 GModWorldSkyVisibilityNode(
                     planeIndex: Int($0.planeIndex),
-                    frontChild: $0.children[0],
-                    backChild: $0.children[1]
+                    frontChild: $0.childIndices[0],
+                    backChild: $0.childIndices[1]
                 )
             },
             leafFlags: bsp.leaves.map(\.flags),

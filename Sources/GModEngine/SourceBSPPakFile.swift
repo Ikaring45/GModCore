@@ -77,7 +77,7 @@ public enum SourceBSPPakFileError:
     public var description: String {
         switch self {
         case let .compressedLump(size):
-            return "BSP LUMP_PAKFILE is LZMA-compressed (declared size \(size))"
+            return "BSP LUMP_PAKFILE has invalid or oversized LZMA data (declared size \(size))"
         case let .unsupportedLumpVersion(version):
             return "BSP LUMP_PAKFILE version \(version) is unsupported"
         case let .archiveTooLarge(actual, maximum):
@@ -167,17 +167,18 @@ public final class SourceBSPPakFileSystem:
         limits: SourceBSPPakFileLimits = SourceBSPPakFileLimits()
     ) throws {
         let lump = bsp.lump(.pakFile)
-        guard !lump.descriptor.isCompressed else {
-            throw SourceBSPPakFileError.compressedLump(
-                declaredUncompressedSize: lump.descriptor.uncompressedSize
-            )
-        }
         guard lump.descriptor.version == 0 else {
             throw SourceBSPPakFileError.unsupportedLumpVersion(
                 lump.descriptor.version
             )
         }
-        try self.init(archiveData: lump.data, limits: limits)
+        var budget = Int(clamping: limits.maximumArchiveByteCount)
+        guard let archive = try? SourceBSP.expand(lump, budget: &budget) else {
+            throw SourceBSPPakFileError.compressedLump(
+                declaredUncompressedSize: lump.descriptor.uncompressedSize
+            )
+        }
+        try self.init(archiveData: archive.data, limits: limits)
     }
 
     public init(

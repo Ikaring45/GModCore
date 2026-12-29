@@ -41,6 +41,28 @@ final class SourceBSPTests: XCTestCase {
         XCTAssertTrue(verticalTrace.fraction.isFinite)
     }
 
+    func testRejectsNonFinitePlaneAndVertexComponentsBeforeBuildingCollision() throws {
+        let fields: [(SourceBSPLumpKind, Int, String)] = [
+            (.planes, 0, "plane normal X"), (.planes, 8, "plane normal Z"),
+            (.planes, 12, "plane distance"), (.vertices, 4, "vertex Y"),
+            (.textureData, 0, "texdata reflectivity X"), (.faces, 24, "face area")
+        ]
+        let original = makeCompleteBSP(version: 20)
+        let header = try SourceBSP(data: original).header
+        for (kind, fieldOffset, field) in fields {
+            for invalid in [Float.nan, Float.infinity, -Float.infinity] {
+                var bytes = original
+                let offset = header.lumps[kind.rawValue].fileOffset + fieldOffset
+                var replacement = Data()
+                replacement.appendFloat32(invalid)
+                bytes.replaceSubrange(offset..<(offset + 4), with: replacement)
+                XCTAssertThrowsError(try SourceBSP(data: bytes)) {
+                    XCTAssertEqual($0 as? SourceBSPError, .nonFiniteValue(context: field))
+                }
+            }
+        }
+    }
+
     func testSyntheticVersion20ParsesSupportedCoreLumpsAndPreservesUnknownBytes() throws {
         let bsp = try SourceBSP(data: makeCompleteBSP(version: 20))
 
@@ -72,6 +94,7 @@ final class SourceBSPTests: XCTestCase {
 
         XCTAssertEqual(bsp.nodes.count, 1)
         XCTAssertEqual(bsp.nodes[0].children, [-1, -2])
+        XCTAssertEqual(bsp.nodes[0].childIndices, SIMD2(-1, -2))
         XCTAssertEqual(bsp.nodes[0].mins, SourceBSPShortVector3(x: -16, y: -8, z: -4))
         XCTAssertEqual(bsp.nodes[0].maxs, SourceBSPShortVector3(x: 16, y: 8, z: 4))
         XCTAssertEqual(bsp.nodes[0].area, -1)
@@ -409,7 +432,70 @@ final class SourceBSPTests: XCTestCase {
         }
     }
 
-    func testUnknownCompressedLumpIsOpaqueButTypedCompressedLumpIsUnsupported() throws {
+    func testCompressedGeometryUsesBoundedValvePayloadAndRetainsOriginalBytes() throws {
+        // LZMA1 test vectors encode one axial plane and one vertex. The raw
+        // range stream follows Valve's signature, size pair and five properties.
+        let plane = try XCTUnwrap(Data(base64Encoded: "TFpNQRQAAAAUAAAAXQAAgAAAAGH+9f7dtvzq8XWwD///TPwAAA=="))
+        let vertex = try XCTUnwrap(Data(base64Encoded: "TFpNQQwAAAATAAAAXQAAgAAAAGH+9f7WJnTsYJBeKv/+6BAA"))
+        let bsp = try SourceBSP(data: makeBSP(lumps: [
+            1: .init(data: plane, version: 0, uncompressedSize: 20),
+            3: .init(data: vertex, version: 0, uncompressedSize: 12),
+            4: .init(data: vertex, version: 0, uncompressedSize: 12)
+        ]))
+        XCTAssertEqual(bsp.planes.first?.normal, SourceBSPVector3(x: 1, y: 0, z: 0))
+        XCTAssertEqual(bsp.planes.first?.distance, 64)
+        XCTAssertEqual(bsp.vertices.first?.point, SourceBSPVector3(x: 1, y: 2, z: 3))
+        XCTAssertEqual(bsp.lump(.planes).data, plane)
+        XCTAssertEqual(try bsp.lump(at: 4).data, vertex)
+        let decoded = try bsp.auxiliaryLump(at: 4)
+        XCTAssertFalse(decoded.descriptor.isCompressed)
+        XCTAssertEqual(decoded.data.count, 12)
+        XCTAssertTrue(try decoded._sharesBackingStorage(with: bsp.auxiliaryLump(at: 4)))
+        var budget = 20
+        _ = try SourceBSP.expand(bsp.lump(.planes), budget: &budget)
+        XCTAssertEqual(budget, 0)
+        XCTAssertThrowsError(try SourceBSP.expand(bsp.lump(.vertices), budget: &budget))
+    }
+
+    func testRejectsInvalidLZMAEnvelopesAndNonFiniteExpandedGeometry() throws {
+        let data = try XCTUnwrap(Data(base64Encoded: "TFpNQQwAAAATAAAAXQAAgAAAAGH+9f7WJnTsYJBeKv/+6BAA"))
+        func read(_ bytes: Data, size: UInt32 = 12) throws -> SourceBSP {
+            try SourceBSP(data: makeBSP(lumps: [
+                3: .init(data: bytes, version: 0, uncompressedSize: size)
+            ]))
+        }
+        for index in [0, 4, 8, 12, 17] {
+            var changed = data
+            changed[index] = 255
+            XCTAssertThrowsError(try read(changed))
+        }
+        XCTAssertThrowsError(try read(Data(data.dropLast())))
+        XCTAssertThrowsError(try read(data, size: 24))
+        XCTAssertThrowsError(try read(data, size: UInt32.max)) {
+            XCTAssertEqual($0 as? SourceBSPError, .compressedLumpLimitExceeded(
+                index: 3, declaredSize: .max, remainingBudget: SourceBSP.maximumExpandedLumpBytes))
+        }
+        var footer = data
+        footer[8] += 8
+        footer.appendUInt32(12)
+        footer.appendUInt32(0xbeef_cace)
+        XCTAssertThrowsError(try read(footer))
+        let nonFinite = try XCTUnwrap(Data(base64Encoded: "TFpNQQwAAAAVAAAAXQAAgAAAAGH+9v5wAk5xBjT2uZnf/3xgAAA="))
+        XCTAssertThrowsError(try read(nonFinite)) {
+            XCTAssertEqual($0 as? SourceBSPError, .nonFiniteValue(context: "vertex Y"))
+        }
+    }
+
+    func testCompressedPakUsesCallerArchiveBudget() throws {
+        let emptyArchive = try XCTUnwrap(Data(base64Encoded: "TFpNQRYAAAAQAAAAXQAAgAAAKBK8oDfYBQMh///+3+AA"))
+        let bsp = try SourceBSP(data: makeBSP(lumps: [
+            40: .init(data: emptyArchive, version: 0, uncompressedSize: 22)
+        ]))
+        XCTAssertEqual(try SourceBSPPakFileSystem(bsp: bsp).entries.count, 0)
+        XCTAssertThrowsError(try SourceBSPPakFileSystem(bsp: bsp, limits: .init(maximumArchiveByteCount: 21)))
+    }
+
+    func testUnknownCompressedLumpIsOpaqueButMalformedTypedCompressionIsRejected() throws {
         let declaredCompressed = makeBSP(lumps: [
             40: SyntheticLump(
                 data: Data("LZMApayload".utf8),

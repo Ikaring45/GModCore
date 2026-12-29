@@ -102,7 +102,7 @@ Windows で手元の PADIVP をビルドし、同じ初期条件を Swift 側に
 - 衝撃で速度が変わった物体の組だけを再計算する。接触中の辺にも次の衝撃を予約できる。分離軸がほぼ平行な場合は、すき間の微小な差も比較する。7 場面で等質量の物体の合計速度を検査した。板への横からの衝突では最大位置差が約 0.842 インチから 0.000093 インチ未満に縮小した。
 - 四方向の衝突では 5 物体の最大位置差が 94.20 インチから 2.231 インチ未満に縮小した。位置差の減少率は約 97.6%。1、2、3 ステップ目の最大位置差は順に約 0.00344、0.03792、0.07572 インチ。接触点数は両者とも 20、18、3、0、0 と推移した。前版は 16、11、3、1、1。最大速度差は 2.521 インチ毎秒未満、最大姿勢差は約 21.24 度。
 - 頂点が面から離れる際は平面までの距離に加え、投影位置が凸形状の範囲に残っているかを調べる。古い接触が消えた後の新しい接触には本来の生成距離を使う。この修正で 3 ステップ目の余分な 2 点が消えた。両方とも圧力はゼロで、修正前後の位置、速度、角速度、姿勢は同じだった。今回の同時多点接触 7 条件の全 420 ステップで接触点数が一致した。ほかの試験区分には不一致が残る。
-- [比較画面](results/trajectories.html) は四方向衝突で最も位置差の大きかった物体の 1 ステップ目から開く。「同じ場面の全物体の軌跡を表示」を開くと、各物体の中心位置が表示される。拡大を解除すると全 60 ステップが見られる。紫の点線は前版 `92f7f45` の記録。[変更前後の最大位置差](results/before-after.csv) にほかの試験の値も収録した。
+- 0.1.78 当時の配布物では、比較画面 `results/trajectories.html` は四方向衝突で最も位置差の大きかった物体の 1 ステップ目から開く。「同じ場面の全物体の軌跡を表示」を開くと、各物体の中心位置が表示される。拡大を解除すると全 60 ステップが見られる。紫の点線は前版 `92f7f45` の記録。ほかの試験の最大位置差は当時の集計表 `results/before-after.csv` に収録した。このリポジトリに当時の生成物は含まれない。現在のコードで比較画面を生成するには [Windows での再現](#windows-での再現) を参照。
 
 ### 滑車・スライダー・AdvBallsocket
 
@@ -155,7 +155,7 @@ joint:SetKeyValue("breaksound", "myaddon/rope_snap.wav")
 ```
 
 - 指定した WAV、MP3、音声スクリプトに対応。空文字を設定すると消音。コアでは未指定も無音。アプリ側で `useDefaultConstraintSounds` を有効にし、未指定時に限りマウント済み音源を優先して不足分を Swift で合成する。
-- [ロープの破断音](results/sound/constraint_rope_snap.wav) は 0.25 秒、[金属の破断音](results/sound/constraint_weld_break.wav) は 0.5 秒。両方とも 44.1 kHz、16 bit、モノラルのオリジナル効果音。イベントの順序、発音位置、チャンネル、明示的な消音、重複防止、GLua の OnBreak 通知を検査した。端末のスピーカーでの再生は未確認。
+- ロープの破断音 `constraint_rope_snap.wav` は 0.25 秒、金属の破断音 `constraint_weld_break.wav` は 0.5 秒。[Windows での再現](#windows-での再現) の手順で `IVP_SOUND_DIR` に指定したフォルダーへ書き出せる。両方とも 44.1 kHz、16 bit、モノラルのオリジナル効果音。イベントの順序、発音位置、チャンネル、明示的な消音、重複防止、GLua の OnBreak 通知を検査した。端末のスピーカーでの再生は未確認。
 
 ### ロープと固定拘束の破断
 
@@ -233,7 +233,7 @@ swift-test --filter SourceStudioDynamicsTests
 ```powershell
 python Tools/IVPReference/run.py D:/path/to/native-checkout D:/temp/IVP-Comparison-01 --jobs 5
 python Tools/IVPReference/compare.py D:/temp/IVP-Comparison-01
-python Tools/IVPReference/report.py D:/temp/IVP-Comparison-01 --sounds D:/temp/IVP-Comparison-01/sound
+python Tools/IVPReference/report.py D:/temp/IVP-Comparison-01 --sounds D:/temp/IVP-Comparison-01/sound --focus-four-way
 ```
 
 比較用プログラムは参照側の物理ライブラリと 8 個の入力プログラムをビルドして CSV を作り、同条件の Swift 試験を実行する。`compare.py` は重複・非有限値・欠落と破断時刻の不一致を検出し、条件別の最大誤差を表示する。検証版の配布フォルダーには `results` 以下に CSV とログ、集計した `comparison.txt`、グラフを収録した `trajectories.html` を置いた。比較画面はブラウザでオフラインのまま開ける。`conditions.csv` は同時多点接触・関節・機構の 40 場面を集計し、接触点数の不一致はステップ単位、静止の不一致は物体ごとのサンプル単位で数える。最初に四方向の同時衝突を表示する。前版を重ねるには report.py に `--baseline-impacts <前版の coupled-swift.csv>` と `--baseline-edges <前版の limits-swift.csv>` を追加する。

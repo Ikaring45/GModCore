@@ -2,6 +2,86 @@ import XCTest
 import GModLua
 
 final class LuaAutomaticGarbageCollectionTests: XCTestCase {
+    func testUnstartedCoroutineRetainsDebugHookUpvalues() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        try state.execute("""
+            local co = coroutine.create(function() local n=9 return n end)
+            local ran = false
+            do
+                local guard = { n = 42 }
+                debug.sethook(co, function() assert(guard.n == 42) ran = true end, "l")
+            end
+            collectgarbage("collect")
+            local ok, message = coroutine.resume(co)
+            assert(ok, tostring(message))
+            assert(ran)
+            """)
+    }
+
+    func testMutatingScannedTablesAndWeakModeBetweenCollectorSlices() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        try state.execute("""
+            collectgarbage("stop")
+            local mode = { __mode = "v" }
+            local t = setmetatable({}, mode)
+            root = {t=t, keep={}}
+            for i=1,400 do root[i] = { value = i } end
+            t.foo = { z = 42 }
+            for i=1,25 do assert(not collectgarbage("step",1)) end
+            root.keep.inserted = { token = "after" }
+            mode.__mode = ""
+            local done = false
+            for i=1,2000 do
+                if collectgarbage("step",1) then done = true break end
+            end
+            assert(done and t.foo.z == 42 and root.keep.inserted.token == "after")
+            assert(root[400].value == 400)
+            """)
+        let metrics = state.garbageCollectionMetrics
+        XCTAssertGreaterThan(metrics.completedSlices, 25)
+        XCTAssertEqual(metrics.completedCycles, 1)
+        XCTAssertGreaterThan(metrics.lastEstimatedHeapBytes, 0)
+        XCTAssertGreaterThanOrEqual(metrics.peakPauseNanoseconds, metrics.lastPauseNanoseconds)
+        XCTAssertGreaterThanOrEqual(metrics.totalPauseNanoseconds, metrics.peakPauseNanoseconds)
+    }
+
+    func testHostAdoptionOfVeryDeepMetatableChainAndReclamation() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        var head = LuaTable()
+        for _ in 0..<20_000 {
+            let next = LuaTable()
+            next.metatable = head
+            head = next
+        }
+        state.setGlobal("root", value: .table(head))
+        try state.execute("collectgarbage('collect')")
+        XCTAssertNotNil(head.metatable)
+        let bytes = state.garbageCollectionMetrics.lastEstimatedHeapBytes
+        try state.execute("root=nil; collectgarbage('collect')")
+        let metrics = state.garbageCollectionMetrics
+        XCTAssertGreaterThanOrEqual(metrics.lastReclaimedObjects, 20_001)
+        XCTAssertLessThan(metrics.lastEstimatedHeapBytes, bytes)
+        XCTAssertNil(head.metatable)
+    }
+
+    func testHeapEstimateIncludesTableKeysAndStringsButNotDeadStringDebt() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        try state.execute("""
+            t = {}
+            collectgarbage("collect")
+            local before = collectgarbage("count")
+            t.value = string.rep("Z", 32768)
+            local after = collectgarbage("count")
+            assert(after >= before + 32)
+            t.value = nil
+            assert(collectgarbage("count") < after - 30)
+            """)
+    }
+
     func testHookVarargsRemainLiveDuringCollectionAndExpireOnReturn() throws {
         let state = LuaState(output: { _ in })
         try state.execute("""

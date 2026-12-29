@@ -32,17 +32,38 @@ enum GModMetalStudioRig {
         }
     }
 
-    static func bindPalette(_ pose: SourceStudioRigPose, encoder: MTLRenderCommandEncoder) -> Bool {
-        rows(pose).withUnsafeBytes { bytes in
-            guard let base = bytes.baseAddress, !bytes.isEmpty else { return false }
-            if bytes.count < 4096 {
-                encoder.setVertexBytes(base, length: bytes.count, index: 2)
+    struct Palette {
+        let matrices: [SourceStudioMatrix3x4]
+        let rows: [SIMD4<Float>]
+        let buffer: MTLBuffer?
+
+        init?(_ pose: SourceStudioRigPose, device: MTLDevice) {
+            let values = GModMetalStudioRig.rows(pose)
+            guard !values.isEmpty else { return nil }
+            matrices = pose.palette
+            if values.count * MemoryLayout<SIMD4<Float>>.stride < 4096 {
+                rows = values
+                buffer = nil
             } else {
-                guard let buffer = encoder.device.makeBuffer(bytes: base, length: bytes.count, options: .storageModeShared)
-                else { return false }
-                encoder.setVertexBuffer(buffer, offset: 0, index: 2)
+                rows = []
+                buffer = values.withUnsafeBytes { bytes in
+                    guard let base = bytes.baseAddress else { return nil }
+                    return device.makeBuffer(bytes:base, length:bytes.count, options:.storageModeShared)
+                }
+                if buffer == nil { return nil }
             }
-            return true
+        }
+
+        func bind(_ encoder: MTLRenderCommandEncoder) {
+            if let buffer {
+                encoder.setVertexBuffer(buffer, offset:0, index:2)
+            } else {
+                rows.withUnsafeBytes { bytes in
+                    if let base = bytes.baseAddress {
+                        encoder.setVertexBytes(base, length:bytes.count, index:2)
+                    }
+                }
+            }
         }
     }
 

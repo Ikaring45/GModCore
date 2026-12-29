@@ -3,6 +3,55 @@ import XCTest
 @testable import GModApp
 
 final class GModMenuAudioTests: XCTestCase {
+    func testPerSoundLimitTakesPrecedenceOverOtherIdleVoices() {
+        let active = (1...4).map { id in
+            GModMenuVoiceSlot(id: id, path: "a", bus: .gameplay, isPlaying: true, lastUse: UInt64(id))
+        }
+        let idle = GModMenuVoiceSlot(id: 5, path: "b", bus: .gameplay, isPlaying: false, lastUse: 0)
+        XCTAssertEqual(GModMenuVoicePoolPolicy.decision(for: "a", bus: .gameplay,
+            slots: active + [idle], maximumVoiceCount: 16, maximumVoicesPerSound: 4), .steal(1))
+    }
+
+    func testWorldSoundUsesListenerAxesLevelAndSourceDistanceCurve() {
+        let eye = SIMD3<Double>(100, -50, 20)
+        let right = SIMD3<Double>(0, -1, 0)
+        func mix(_ displacement: SIMD3<Double>, level: Double = 60) -> GModGameplaySoundMix {
+            GModGameplaySoundMix.spatial(source: eye + displacement, eye: eye, right: right, level: level)
+        }
+        XCTAssertEqual(mix(.zero), .centered)
+        XCTAssertEqual(mix(right * 100, level: 0), .centered)
+        XCTAssertEqual(mix(right * 100).pan, 1)
+        XCTAssertEqual(mix(right * -100).pan, -1)
+        XCTAssertEqual(mix(.init(250, 0, 0)).pan, 0)
+        XCTAssertEqual(mix(right * 18).pan, 0.5)
+        XCTAssertEqual(mix(right * 1200).gain, 0.03 / pow(10.0, 0.2), accuracy: 1e-8)
+        XCTAssertLessThan(mix(right * 1200).gain, mix(right * 1200, level: 75).gain)
+        XCTAssertLessThan(mix(right * 1200).gain, mix(right * 36).gain)
+        XCTAssertEqual(mix(.init(.infinity, 0, 0)), .centered)
+        XCTAssertEqual(mix(right, level: .nan), .centered)
+    }
+
+    func testPendingAudioIgnoresLateReadAfterStopAndSamePathRestart() throws {
+        var queue = GModPendingAudio()
+        XCTAssertTrue(queue.enqueue(path: "loop", bus: .gameplay, gain: 1, pitch: 100, pan: 0, looping: true))
+        let stale = try XCTUnwrap(queue.first)
+        queue.cancel { $0.looping }
+        XCTAssertTrue(queue.enqueue(path: "loop", bus: .gameplay, gain: 1, pitch: 100, pan: 0, looping: true))
+        let fresh = try XCTUnwrap(queue.first)
+        XCTAssertFalse(queue.consume(stale.id))
+        XCTAssertTrue(queue.consume(fresh.id))
+        XCTAssertNil(queue.first)
+        for i in 0..<GModPendingAudio.capacity {
+            XCTAssertTrue(queue.enqueue(path: String(i), bus: i == 0 ? .menu : .gameplay,
+                                        gain: 1, pitch: 100, pan: 0, looping: false))
+        }
+        XCTAssertFalse(queue.enqueue(path: "overflow", bus: .gameplay, gain: 1, pitch: 100, pan: 0, looping: false))
+        queue.cancel { $0.bus == .gameplay }
+        XCTAssertEqual(queue.first?.path, "0")
+        queue.cancel { _ in true }
+        XCTAssertNil(queue.first)
+    }
+
     func testWavePitchPreservesCacheAndHandlesOddChunks() throws {
         var wave = Data("RIFF".utf8)
         wave.append(contentsOf: [48, 0, 0, 0])

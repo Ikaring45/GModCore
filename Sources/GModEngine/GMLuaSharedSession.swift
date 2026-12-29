@@ -496,10 +496,7 @@ public final class GMLuaSharedSession: @unchecked Sendable {
             try clientEndpoint.connectEntityReplicationHandler {
                 [clientRuntimeReference, clientRegistry] packet in
                 try replicationLease.withActive {
-                    let identitiesBefore = Set(
-                        clientRegistry.canonicalEntitySnapshots.map(\.identity)
-                    )
-                    let result = try clientRegistry.applyEntityReplicationPacket(
+                    let (result, created) = try clientRegistry.applyEntityReplicationPacket(
                         packet,
                         beforeRemoving: { entities in
                             guard let client = clientRuntimeReference.value else { return }
@@ -520,15 +517,9 @@ public final class GMLuaSharedSession: @unchecked Sendable {
                     }
                     if case .applied = result,
                        let client = clientRuntimeReference.value {
-                        let newlyNetworked = clientRegistry
-                            .canonicalEntitySnapshots
-                            .filter {
-                                !identitiesBefore.contains($0.identity)
-                            }
-                        for snapshot in newlyNetworked {
-                            let entity = clientRegistry.entity(
-                                at: snapshot.identity.entryIndex
-                            )
+                        for identity in created {
+                            guard clientRegistry.canonicalIdentity(at: identity.entryIndex) == identity else { continue }
+                            let entity = clientRegistry.entity(at: identity.entryIndex)
                             _ = client.dispatchContainedHostHook(
                                 named: "NetworkEntityCreated",
                                 arguments: [entity]

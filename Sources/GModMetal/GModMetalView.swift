@@ -1398,12 +1398,7 @@ public struct GModMetalView:
 
             do {
 
-                let library =
-                    try device.makeLibrary(
-                        source:
-                            Self.shaderSource,
-                        options: nil
-                    )
+                let library = try Self.shaderCache.library(for: device, source: Self.shaderSource)
 
                 postProcess = GModMetalPostProcess(device: device, library: library)
                 luaRenderer = GModMetalLuaRenderer(device: device, library: library)
@@ -3439,6 +3434,7 @@ public struct GModMetalView:
                 }
                 return
             }
+            framePalettes.removeAll(keepingCapacity: true)
             let pendingScenes = takePendingScenes()
             applyPendingWorldScene(pendingScenes.world, device: device)
             // A button may fire with a stationary camera. Avoid writing to a
@@ -4590,15 +4586,10 @@ public struct GModMetalView:
                 scene.skyboxVisibility
             ) else { return }
 
-            let sky3DRanges = scene.materialRanges.enumerated().filter {
-                $0.element.renderLayer == .sky3D &&
-                    $0.element.waterSurface == nil
-            }
             let sky3DWaterRanges = scene.materialRanges.filter {
                 $0.renderLayer == .sky3D && $0.waterSurface != nil
             }
-            guard !sky3DRanges.isEmpty || !sky3DWaterRanges.isEmpty,
-                  let sky3D = scene.sky3D else { return }
+            guard let sky3D = scene.sky3D else { return }
             let clipPlanes = GModMetalSky3DProjectionContract.bakedClipPlanes(
                 scale: sky3D.scale
             )
@@ -4653,28 +4644,22 @@ public struct GModMetalView:
                 lightmapTexture == nil ? nil : lightmapSampler,
                 index: 1
             )
-            var visibleDrawSpanCursor = 0
-            for (materialRangeIndex, range) in sky3DRanges {
-                var firstVisibleDrawSpan = visibleDrawSpanCursor
-                if appliesSky3DVisibility {
-                    while visibleDrawSpanCursor <
-                            sky3DVisibilityWorkspace.visibleDrawSpans.count,
-                          sky3DVisibilityWorkspace.visibleDrawSpans[
-                            visibleDrawSpanCursor
-                          ].materialRangeIndex < materialRangeIndex {
-                        visibleDrawSpanCursor += 1
-                    }
-                    firstVisibleDrawSpan = visibleDrawSpanCursor
-                    while visibleDrawSpanCursor <
-                            sky3DVisibilityWorkspace.visibleDrawSpans.count,
-                          sky3DVisibilityWorkspace.visibleDrawSpans[
-                            visibleDrawSpanCursor
-                          ].materialRangeIndex == materialRangeIndex {
-                        visibleDrawSpanCursor += 1
-                    }
-                    guard firstVisibleDrawSpan < visibleDrawSpanCursor else {
-                        continue
-                    }
+            let batches = GModMetalSky3DDrawBatch.ordered(
+                ranges: scene.materialRanges,
+                visibleSpans: appliesSky3DVisibility ? sky3DVisibilityWorkspace.visibleDrawSpans : nil
+            ) { first, count in
+                var center = SIMD3<Float>.zero
+                for i in first..<(first + count) {
+                    center += scene.metalPositions[Int(scene.indices[i])]
+                }
+                return ((center / Float(count) - metalCameraEye) * metalCameraForward).sum()
+            }
+            var blending = false
+            for batch in batches {
+                let range = scene.materialRanges[batch.materialRangeIndex]
+                if batch.blend != .opaque && !blending {
+                    encoder.setDepthStencilState(waterDepthState)
+                    blending = true
                 }
                 if let bitmap = range.bitmap,
                    let texture = worldTexture(
@@ -4682,11 +4667,16 @@ public struct GModMetalView:
                        device: device,
                        uploadBudget: &uploadBudget
                    ) {
-                    encoder.setRenderPipelineState(
-                        lightmapTexture == nil || range.isSkyStaticProp
-                            ? texturedPipeline
-                            : texturedLightmappedPipeline
-                    )
+                    let baked = lightmapTexture != nil && !range.isSkyStaticProp &&
+                        range.terrainMaterial?.lighting?.unlit != true
+                    let pipeline: MTLRenderPipelineState?
+                    switch batch.blend {
+                    case .opaque: pipeline = baked ? texturedLightmappedPipeline : texturedPipeline
+                    case .alpha: pipeline = baked ? alphaWorldLightmappedPipeline : alphaWorldPipeline
+                    case .additive: pipeline = baked ? additiveWorldLightmappedPipeline : additiveWorldPipeline
+                    }
+                    guard let pipeline else { continue }
+                    encoder.setRenderPipelineState(pipeline)
                     encoder.setFragmentTexture(texture, index: 0)
                     // Never inherit a previous range's clamp or wrap mode.
                     encoder.setFragmentSamplerState(worldSampler, index: 0)
@@ -4705,9 +4695,9 @@ public struct GModMetalView:
                         defaultSampler: worldSampler,
                         encoder: encoder
                     )
-                } else if range.isSkyStaticProp {
-                    // An alpha-tested tree card without its VTF would be an
-                    // opaque rectangle hiding the rest of the skyline.
+                } else if range.isSkyStaticProp || batch.blend != .opaque {
+                    // A pending tree or skyline texture must not turn into
+                    // an opaque rectangle that obscures the sky.
                     continue
                 } else if range.bitmap != nil {
                     encoder.setRenderPipelineState(
@@ -4727,8 +4717,8 @@ public struct GModMetalView:
                     )
                     encoder.setFragmentTexture(nil, index: 0)
                 }
-                if appliesSky3DVisibility {
-                    for index in firstVisibleDrawSpan..<visibleDrawSpanCursor {
+                if let spans = batch.visibleSpans {
+                    for index in spans {
                         let span = sky3DVisibilityWorkspace.visibleDrawSpans[index]
                         skyTriangles += span.indexCount / 3
                         if range.isSkyStaticProp { propTriangles += span.indexCount / 3 }
@@ -6036,7 +6026,28 @@ public struct GModMetalView:
         private var shadowAtlas: MTLTexture?
         private var shadowProjections: [GModMetalSourceShadow] = []
         private var shadowModulation = SIMD4<Float>.zero
-        private var studioLayers: [ObjectIdentifier:Int32] = [:]
+        private struct StudioInstance: Hashable {
+            let model: ObjectIdentifier
+            let entity: SourceCanonicalEntityIdentity?
+            init(_ pose: SourceStudioRigPose) {
+                model = ObjectIdentifier(pose.model)
+                entity = pose.entity
+            }
+        }
+        private var studioLayers: [StudioInstance:Int32] = [:]
+        private var framePalettes: [StudioInstance:GModMetalStudioRig.Palette] = [:]
+
+        private func bindRig(_ pose: SourceStudioRigPose, encoder: MTLRenderCommandEncoder) -> Bool {
+            let instance = StudioInstance(pose)
+            if let palette = framePalettes[instance], pose.palette == palette.matrices {
+                palette.bind(encoder)
+                return true
+            }
+            guard let palette = GModMetalStudioRig.Palette(pose, device:encoder.device) else { return false }
+            framePalettes[instance] = palette
+            palette.bind(encoder)
+            return true
+        }
         private var propLayers: [UInt32:Int32] = [:]
 
         // Bind the same projection set used for the BSP. A receiver ignores
@@ -6293,10 +6304,10 @@ public struct GModMetalView:
                 encoder.setRenderPipelineState(pipelines.prop)
                 geometry.draw(sandboxTransform(prop),encoder:encoder)
             case let .studio(pose,resource):
-                if let layer { studioLayers[ObjectIdentifier(pose.model)] = layer }
+                if let layer { studioLayers[StudioInstance(pose)] = layer }
                 encoder.setRenderPipelineState(pipelines.studio)
                 encoder.setVertexBuffer(resource.vertices,offset:0,index:0)
-                guard GModMetalStudioRig.bindPalette(pose, encoder: encoder) else { return }
+                guard bindRig(pose, encoder: encoder) else { return }
                 for (i,m) in pose.model.materials.enumerated() where !m.effects.noShadow && !m.translucent {
                     bindStudioWarp(pose,m,encoder)
                     var uv = GModMetalStudioRig.Coordinates(m.effects, time: activeWorldScene?.sourceFixedTime ?? 0)
@@ -6733,7 +6744,8 @@ public struct GModMetalView:
                     } else {
                         mesh = SourceToolGeometry.decal(center:center,normal:normal,tangent:tangent,
                             size:mark.size,uvMin:mark.uvMin,uvMax:mark.uvMax,depth:1.5,
-                            indices:world.indices,vertexCount:world.metalPositions.count,
+                            indices:world.decalIndex.candidates(center:center, size:mark.size, depth:1.5),
+                            vertexCount:world.metalPositions.count,
                             point:{ world.metalPositions[$0] })
                     }
                     let uploaded = buffer(mesh)
@@ -6804,10 +6816,13 @@ public struct GModMetalView:
             }
             let frame = activeDynamics.sandbox
             for prop in frame.props { prepare(.prop(prop.kind)) }
-            if !frame.lines.isEmpty {
+            guard !frame.lines.isEmpty else { return }
+            if frame.lines.contains(where: { $0.kind == .beam || $0.kind == .tracer }) {
+                prepare(.ribbon)
+            }
+            if frame.lines.contains(where: { $0.kind != .beam && $0.kind != .tracer }) {
                 prepare(.pin)
                 prepare(.cable)
-                prepare(.ribbon)
             }
         }
 
@@ -6866,10 +6881,55 @@ public struct GModMetalView:
             func transform(_ p: V, _ x: V, _ y: V, _ z: V) -> DynamicEntityTransformUniforms {
                 .init(metalXAxis:.init(x,0),metalYAxis:.init(y,0),metalZAxis:.init(z,0),metalTranslation:.init(p,1))
             }
+            func physgunMuzzle() -> V? {
+                guard let world = activeWorldScene, let scene = activeFirstPersonViewModelScene,
+                      scene.weaponClassName == "weapon_physgun", let point = scene.muzzlePosition,
+                      let fov = GModMetalFirstPersonViewModelRenderContract.verticalFieldOfViewRadians(for: scene),
+                      let offset = GModMetalPhysgunBeam.muzzleOffset(point, viewModelFOV: fov,
+                                                                    worldFOV: world.verticalFieldOfViewRadians)
+                else { return nil }
+                let basis = Self.makeViewMatrix(eye: .zero, forward: world.metalCameraForward,
+                                                 up: world.metalCameraUp).transpose
+                let delta = basis * SIMD4<Float>(offset, 0)
+                return world.metalCameraEye + V(delta.x, delta.y, delta.z)
+            }
+            func drawPhysgun(_ ray: GModMetalPhysgunBeam) {
+                guard let ribbon = sandboxMeshes[.ribbon] else { return }
+                let delta = ray.end - ray.start
+                let distance = simd_length(delta)
+                guard distance.isFinite, distance > 0.001 else { return }
+                let dir = delta / distance
+                let facing = simd_normalize(eye - ray.end)
+                let reference = abs(facing.y) > 0.95 ? V(0,0,1) : V(0,1,0)
+                let across = simd_normalize(simd_cross(facing, reference))
+                let up = simd_cross(across, facing)
+                var side = simd_cross(dir, facing)
+                if simd_length_squared(side) < 1e-8 { side = across }
+                else { side = simd_normalize(side) }
+                let time = activeWorldScene?.sourceFixedTime ?? 0
+                bindSandbox(encoder, eye: eye, color: ray.tint, bounds: .init(1,time,distance,0))
+                var strip = transform(ray.start, side * ray.startRadius, delta, simd_cross(side, dir))
+                // Width changes in the vertex shader, keeping the strip thin
+                // next to the weapon and readable at long pickup distances.
+                strip.metalXAxis.w = ray.endRadius / ray.startRadius
+                ribbon.draw(strip, encoder: encoder)
+
+                bindSandbox(encoder, eye: eye, color: ray.tint, bounds: .init(2,time,0,0))
+                let extent = up * ray.glowRadius
+                ribbon.draw(transform(ray.glowCenter - extent, across * ray.glowRadius,
+                                      extent * 2, facing), encoder: encoder)
+            }
             encoder.setCullMode(.none)
             encoder.setDepthStencilState(depth)
             encoder.setRenderPipelineState(pipeline)
             for line in activeDynamics.sandbox.lines where (line.kind == .beam || line.kind == .tracer) == beam {
+                if line.isPhysgunBeam {
+                    if let ray = GModMetalPhysgunBeam(line, eye: eye, muzzle: physgunMuzzle(),
+                                                      weaponColor: activeFirstPersonViewModelScene?.weaponColor) {
+                        drawPhysgun(ray)
+                    }
+                    continue
+                }
                 // Textured ropes use the camera-facing strip pass.
                 if let rope = line.rope, activeDynamics.sandbox.effectTextures[rope.material] != nil {
                     continue
@@ -7001,7 +7061,7 @@ public struct GModMetalView:
                     if (excludeCopies || refractionSource?.excludesFrameCopies == true) &&
                         resource.textures.contains(where: { $0.projection?.effect.requestsFrameCopy == true }) { continue }
                     encoder.setVertexBuffer(resource.vertices, offset: 0, index: 0)
-                    guard GModMetalStudioRig.bindPalette(pose, encoder: encoder) else { continue }
+                    guard bindRig(pose, encoder: encoder) else { continue }
                     for (i,m) in model.materials.enumerated() where visible(m) {
                         bindStudioWarp(pose,m,encoder)
                         let sample = m.effects.environmentProbe ?? pose.reflection
@@ -7053,7 +7113,7 @@ public struct GModMetalView:
                                 indices:resource.indices,first:m.firstIndex,count:m.count)
                         }
                     }
-                    if refractionSource == nil, !blended, let shadowPipelines, bindShadows(encoder, excluding:studioLayers[key]) {
+                    if refractionSource == nil, !blended, let shadowPipelines, bindShadows(encoder, excluding:studioLayers[StudioInstance(pose)]) {
                         encoder.setRenderPipelineState(shadowPipelines.studioReceiver)
                         for m in model.materials where visible(m) {
                             bindStudioWarp(pose,m,encoder)
@@ -8589,6 +8649,22 @@ public struct GModMetalView:
 
         // MARK: - Metal shader
 
+        // Keep immutable shader code across menu and world view recreation.
+        // Encoders, frame resources and pipelines remain bound to their own views.
+        private final class ShaderCache: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cached: MTLLibrary?
+
+            func library(for device: MTLDevice, source: String) throws -> MTLLibrary {
+                lock.lock()
+                defer { lock.unlock() }
+                if let cached, cached.device === device { return cached }
+                let library = try device.makeLibrary(source: source, options: nil)
+                cached = library
+                return library
+            }
+        }
+        private static let shaderCache = ShaderCache()
         private static let shaderSource =
         """
         #include <metal_stdlib>
@@ -10967,8 +11043,9 @@ public struct GModMetalView:
             PADSandboxVertex v = src[index];
             PADSandboxVarying o;
             o.modelPosition = v.position.xyz;
+            float width = model.metalXAxis.w > 0.0f ? mix(1.0f, model.metalXAxis.w, v.position.y) : 1.0f;
             o.worldPosition = model.metalTranslation.xyz
-                + model.metalXAxis.xyz * v.position.x
+                + model.metalXAxis.xyz * (v.position.x * width)
                 + model.metalYAxis.xyz * v.position.y
                 + model.metalZAxis.xyz * v.position.z;
             o.position = uniforms.viewProjection * float4(o.worldPosition,1.0f);
@@ -10976,6 +11053,12 @@ public struct GModMetalView:
                                + model.metalYAxis.xyz * v.normal.y
                                + model.metalZAxis.xyz * v.normal.z);
             o.surface = v.surface;
+            if (model.metalXAxis.w > 0.0f) {
+                // Interpolate the signed offset and width independently, so
+                // the core stays on the axis across the trapezoid diagonal.
+                o.modelPosition.x *= width;
+                o.surface.x = width;
+            }
             return o;
         }
 
@@ -10997,6 +11080,29 @@ public struct GModMetalView:
             int finish = int(v.surface.w + 0.5f);
             float3 p = v.modelPosition;
             if (finish == 6) {
+                float4 fx = style.halfSizeAndShape;
+                if (fx.x > 0.5f) {
+                    float fade = 1.0f - gmodWorldFogFactor(input, uniforms);
+                    float pulse = 0.93f + 0.07f * sin(fx.y * 16.0f);
+                    if (fx.x > 1.5f) {
+                        // Soft radial contact sprite on a camera-facing quad.
+                        float2 q = float2(p.x, p.y * 2.0f - 1.0f);
+                        float r2 = dot(q, q);
+                        float glow = exp2(-5.0f * r2) * (1.0f - smoothstep(0.6f, 1.0f, r2));
+                        float hot = exp2(-48.0f * r2);
+                        return float4(accent * (1.18f * glow) + float3(hot * 1.25f), fade * pulse);
+                    }
+                    // A narrow core inside a broader blue falloff. Modulate
+                    // brightness along the ray without moving its endpoints.
+                    p.x /= max(v.surface.x, 0.0001f);
+                    float travel = p.y * fx.z * 0.12f - fx.y * 14.0f;
+                    float flow = 0.9f + 0.1f * cos(travel) * (1.0f - smoothstep(1.0f,3.0f,fwidth(travel)));
+                    float w = clamp(fwidth(p.x), 0.01f, 1.0f);
+                    float core = 1.0f - smoothstep(0.05f, 0.19f + w * 0.5f, abs(p.x));
+                    float glow = exp2(-5.2f * p.x * p.x) * (1.0f - smoothstep(0.72f, 1.0f, abs(p.x)));
+                    float3 light = accent * (glow * flow + core * 0.65f) + float3(0.75f * core);
+                    return float4(light, fade * pulse);
+                }
                 // Camera-facing ribbon. Soft shoulders fade towards both
                 // ends and do not write a solid surface at either endpoint.
                 float x = abs(p.x);

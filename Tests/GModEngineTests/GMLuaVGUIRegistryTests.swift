@@ -5,6 +5,167 @@ import GModGameAssets
 import GModLua
 
 final class GMLuaVGUIRegistryTests: XCTestCase {
+    func testConcurrentNativeSnapshotSeesAtomicPanelSize() throws {
+        let state = LuaState(output: { _ in })
+        let types = try GMLuaTypeSystem.install(into: state, utilityLayer: .bundledFallback)
+        let registry = try GMLuaVGUI.install(into: state, typeSystem: types)
+        try state.execute("RESIZE = vgui.Create('Panel'); RESIZE:SetSize(10, 10)")
+        // Only the Lua owner calls script. Host snapshot reads may overlap it.
+        let reader = expectation(description: "snapshot reader returned")
+        DispatchQueue.global().async {
+            defer { reader.fulfill() }
+            for _ in 0..<512 {
+                let panel = registry.renderTree(viewportWidth: 320, viewportHeight: 200).first
+                XCTAssertNotNil(panel)
+                XCTAssertEqual(panel?.frame.width, panel?.frame.height)
+            }
+        }
+        try state.execute("for i = 1, 512 do RESIZE:SetSize(i, i) end")
+        wait(for: [reader], timeout: 10)
+        XCTAssertEqual(registry.renderTree(viewportWidth: 320, viewportHeight: 200).first?.frame.width, 512)
+    }
+
+    func testDrawOnTopSeparatesRaisedDescendantsFromRecursivePaint() throws {
+        let state = LuaState(output: { _ in })
+        let types = try GMLuaTypeSystem.install(into: state, utilityLayer: .bundledFallback)
+        let registry = try GMLuaVGUI.install(into: state, typeSystem: types)
+        let surface = try GMLuaSurface.install(into: state)
+        try state.execute("""
+            LOG = ''
+            local function panel(parent, before, after)
+                local p = vgui.Create('Panel', parent)
+                function p:Paint() LOG = LOG .. before end
+                function p:PaintOver() LOG = LOG .. after end
+                return p
+            end
+            local root = panel(nil, 'R', 'r')
+            RAISED = panel(root, 'T', 't')
+            panel(RAISED, 'C', 'c')
+            local nested = panel(RAISED, 'N', 'n')
+            panel(root, 'S', 's')
+            local popup = panel(nil, 'P', 'p')
+            popup:MakePopup()
+            RAISED:SetDrawOnTop(true)
+            nested:SetDrawOnTop(true)
+            """)
+        _ = try registry.renderFrame(surface: surface, viewportWidth: 200, viewportHeight: 120)
+        try state.execute("assert(LOG == 'RSsrPpTCctNn', LOG); LOG = ''; RAISED:SetDrawOnTop(false)")
+        _ = try registry.renderFrame(surface: surface, viewportWidth: 200, viewportHeight: 120)
+        try state.execute("assert(LOG == 'RTCctSsrPpNn', LOG)")
+    }
+
+    func testCachedPaintOrderSurvivesReparentDuringPaintUntilNextFrame() throws {
+        let state = LuaState(output: { _ in })
+        let types = try GMLuaTypeSystem.install(into: state, utilityLayer: .bundledFallback)
+        let registry = try GMLuaVGUI.install(into: state, typeSystem: types)
+        let surface = try GMLuaSurface.install(into: state)
+        try state.execute("""
+            LOG = ''
+            local a, b = vgui.Create('Panel'), vgui.Create('Panel')
+            local child = vgui.Create('Panel', a)
+            function a:Paint()
+                LOG = LOG .. 'A'
+                if child:GetParent() == a then child:SetParent(b) end
+            end
+            function a:PaintOver() LOG = LOG .. 'a' end
+            function b:Paint() LOG = LOG .. 'B' end
+            function b:PaintOver() LOG = LOG .. 'b' end
+            function child:Paint() LOG = LOG .. 'C' end
+            function child:PaintOver() LOG = LOG .. 'c' end
+            """)
+        func paint() throws {
+            _ = try registry.renderFrame(surface: surface, viewportWidth: 320, viewportHeight: 240)
+        }
+        try paint()
+        try state.execute("assert(LOG == 'ACcaBb', LOG); LOG = ''")
+        try paint()
+        let rebuilt = registry.renderTreeBuildCount
+        try paint()
+        XCTAssertEqual(registry.renderTreeBuildCount, rebuilt)
+        try state.execute("assert(LOG == 'AaBCcbAaBCcb', LOG)")
+    }
+
+    func testIndexedChildIterationTracksReparentAndDeferredRemoval() throws {
+        let state = LuaState(output: { _ in })
+        let types = try GMLuaTypeSystem.install(into: state, utilityLayer: .bundledFallback)
+        let registry = try GMLuaVGUI.install(into: state, typeSystem: types)
+        try state.execute("""
+            ROOT, OTHER, ITEMS = vgui.Create('Panel'), vgui.Create('Panel'), {}
+            for i = 1, 128 do ITEMS[i] = vgui.Create('Panel', ROOT) end
+            """)
+        let before = registry.hierarchyLookupStatistics
+        try state.execute("""
+            assert(ROOT:ChildCount() == 128 and ROOT:HasChildren())
+            for i = 0, 127 do assert(ROOT:GetChild(i) == ITEMS[i+1]) end
+            assert(ROOT:GetChild(-1) == nil and ROOT:GetChild(128) == nil)
+            """)
+        XCTAssertLessThanOrEqual(registry.hierarchyLookupStatistics.candidates - before.candidates, 128)
+        try state.execute("""
+            ITEMS[1]:Remove()
+            assert(ROOT:ChildCount() == 127 and ROOT:GetChild(0) == ITEMS[2])
+            ITEMS[2]:SetParent(OTHER)
+            assert(ROOT:ChildCount() == 126 and OTHER:GetChild(0) == ITEMS[2])
+            ITEMS[3]:ParentToHUD()
+            assert(ROOT:ChildCount() == 125 and ROOT:GetChild(0) == ITEMS[4])
+            """)
+    }
+
+    func testDisabledTextEntryOccludesPointerAndRejectsHostInput() throws {
+        let state = LuaState(output: { _ in })
+        let types = try GMLuaTypeSystem.install(into: state, utilityLayer: .bundledFallback)
+        let registry = try GMLuaVGUI.install(into: state, typeSystem: types)
+        try state.execute("""
+            local behind = vgui.Create('Panel')
+            function behind:OnMousePressed() error('unexpected click-through') end
+            ENTRY = vgui.Create('TextEntry')
+            function ENTRY:OnMousePressed() HIT = true end
+            function ENTRY:OnEnter() error('unexpected submit') end
+            ENTRY:SetText('A')
+            ENTRY:SetCaretPos(1)
+            ENTRY:RequestFocus()
+            ENTRY:SetEnabled(false)
+            """)
+        _ = try registry.dispatchPointerEvent(x: 5, y: 5, phase: .began, timestamp: 1,
+            viewportWidth: 200, viewportHeight: 120)
+        try state.execute("assert(HIT and not ENTRY:IsEnabled())")
+        XCTAssertNil(try registry.insertText(""))
+        XCTAssertNil(try registry.insertText("x"))
+        XCTAssertNil(try registry.deleteTextBackward())
+        XCTAssertNil(try registry.submitFocusedTextEntry())
+        try state.execute("assert(ENTRY:GetText() == 'A'); ENTRY:SetEnabled(true); ENTRY:RequestFocus()")
+        XCTAssertNotNil(try registry.insertText("x"))
+        try state.execute("assert(ENTRY:GetText() == 'Ax')")
+    }
+
+    func testSnapshotReuseKeepsLivePaintAndInvalidatesOnPanelChanges() throws {
+        let state = LuaState(output: { _ in })
+        let types = try GMLuaTypeSystem.install(into: state, utilityLayer: .bundledFallback)
+        let registry = try GMLuaVGUI.install(into: state, typeSystem: types)
+        let surface = try GMLuaSurface.install(into: state)
+        try state.execute("""
+            PAINTS = 0
+            BOX = vgui.Create('Label')
+            function BOX:Paint() PAINTS = PAINTS + 1 end
+            """)
+        _ = try registry.renderFrame(surface: surface, viewportWidth: 200, viewportHeight: 120)
+        let before = registry.renderTreeBuildCount
+        _ = try registry.renderFrame(surface: surface, viewportWidth: 200, viewportHeight: 120)
+        _ = try registry.dispatchPointerEvent(x: 5, y: 5, phase: .moved, timestamp: 1,
+            viewportWidth: 200, viewportHeight: 120)
+        XCTAssertEqual(registry.renderTreeBuildCount, before)
+        try state.execute("assert(PAINTS == 2); BOX.x = 10; BOX:SetAlpha(128); BOX:SetText('changed')")
+        let panel = try XCTUnwrap(registry.renderTree(viewportWidth: 200, viewportHeight: 120).first)
+        XCTAssertEqual(registry.renderTreeBuildCount, before + 1)
+        XCTAssertEqual(panel.frame.x, 10)
+        XCTAssertEqual(panel.alpha, 128)
+        XCTAssertEqual(panel.text, "changed")
+        XCTAssertTrue(registry.renderTree(viewportWidth: 8, viewportHeight: 120).isEmpty)
+        XCTAssertTrue(registry.renderTree(viewportWidth: 200, viewportHeight: 120, scope: .overlay).isEmpty)
+        XCTAssertEqual(registry.renderTree(viewportWidth: 200, viewportHeight: 120).count, 1)
+        try state.execute("BOX:Remove()")
+        XCTAssertTrue(registry.renderTree(viewportWidth: 200, viewportHeight: 120).isEmpty)
+    }
+
     func testOptionalPanelReadsAvoidDebugCallsAndPreserveWrappedDiagnosticHistory() throws {
         let state = LuaState(output: { _ in })
         let types = try GMLuaTypeSystem.install(into: state, utilityLayer: .bundledFallback)

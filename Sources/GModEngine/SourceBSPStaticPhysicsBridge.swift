@@ -468,8 +468,8 @@ public enum SourceBSPStaticPhysicsBridge {
             guard visitedNodes.insert(nodeIndex).inserted else { continue }
             let node = bsp.nodes[nodeIndex]
             // LIFO: push back first so front/child zero is visited first.
-            pending.append(node.children[1])
-            pending.append(node.children[0])
+            pending.append(node.childIndices[1])
+            pending.append(node.childIndices[0])
         }
         return result
     }

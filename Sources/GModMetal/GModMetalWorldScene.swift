@@ -1758,6 +1758,60 @@ struct GModMetalWorldVisibleIndexSpan: Sendable, Equatable {
     let indexCount: Int
 }
 
+/// Opaque sky geometry establishes depth. Distant city silhouettes are
+/// translucent BSP surfaces, so blend their visible spans over that depth
+/// without letting transparent texels occlude the sky or terrain.
+struct GModMetalSky3DDrawBatch {
+    enum Blend: Equatable { case opaque, alpha, additive }
+    let materialRangeIndex: Int
+    /// Indices in the visibility list. Nil means culling failed open.
+    let visibleSpans: Range<Int>?
+    let blend: Blend
+
+    static func ordered(
+        ranges: [GModMetalWorldMaterialRange],
+        visibleSpans: [GModMetalWorldVisibleIndexSpan]?,
+        depth: (_ first: Int, _ count: Int) -> Float
+    ) -> [Self] {
+        var opaque = [Self]()
+        var transparent: [(batch: Self, depth: Float)] = []
+        var cursor = 0
+        for (index, range) in ranges.enumerated() where
+            range.renderLayer == .sky3D && range.waterSurface == nil {
+            var visible: Range<Int>?
+            if let visibleSpans {
+                while cursor < visibleSpans.count && visibleSpans[cursor].materialRangeIndex < index {
+                    cursor += 1
+                }
+                let first = cursor
+                while cursor < visibleSpans.count && visibleSpans[cursor].materialRangeIndex == index {
+                    cursor += 1
+                }
+                guard first < cursor else { continue }
+                visible = first..<cursor
+            }
+            guard let lighting = range.terrainMaterial?.lighting, lighting.translucent else {
+                opaque.append(Self(materialRangeIndex: index, visibleSpans: visible, blend: .opaque))
+                continue
+            }
+            let blend: Blend = lighting.additive ? .additive : .alpha
+            if let visible, let visibleSpans {
+                for i in visible {
+                    let span = visibleSpans[i]
+                    let batch = Self(materialRangeIndex: index, visibleSpans: i..<(i + 1), blend: blend)
+                    transparent.append((batch, depth(span.firstIndex, span.indexCount)))
+                }
+            } else {
+                let batch = Self(materialRangeIndex: index, visibleSpans: nil, blend: blend)
+                transparent.append((batch, depth(range.firstIndex, range.indexCount)))
+            }
+        }
+        transparent.sort { $0.depth > $1.depth }
+        opaque.append(contentsOf: transparent.lazy.map { $0.batch })
+        return opaque
+    }
+}
+
 public struct GModMetalWorldVisibilityMetrics: Sendable, Equatable {
     public let sourceSpanCount: Int
     public let sourceIndexCount: Int
@@ -2426,6 +2480,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
     public let indices: [UInt32]
     public let materialRanges: [GModMetalWorldMaterialRange]
     private let waterBounds: [Int: WaterBounds]
+    let decalIndex: SourceDecalIndex
     public let materialDiagnostics: GModMetalWorldMaterialDiagnostics
     public let lightmapAtlas: GModMetalWorldLightmapAtlas?
     public let lightmapDiagnostics: GModMetalWorldLightmapDiagnostics
@@ -2520,6 +2575,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
             where range.renderLayer == .world && range.waterSurface != nil && range.movingModel == nil {
             bounds[index] = WaterBounds(range, positions: sourcePositions, indices: indices)
         }
+        self.decalIndex = SourceDecalIndex(positions: metalPositions, indices: indices)
         self.waterBounds = bounds
         self.indices = indices
         self.materialRanges = materialRanges
@@ -2567,6 +2623,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
             sourceDisplacementAlphas: sourceDisplacementAlphas,
             metalPositions: metalPositions,
             metalNormals: metalNormals,
+            decalIndex: decalIndex,
             waterBounds: waterBounds,
             indices: indices,
             materialRanges: materialRanges,
@@ -2609,6 +2666,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         sourceDisplacementAlphas: [Float],
         metalPositions: [SIMD3<Float>],
         metalNormals: [SIMD3<Float>],
+        decalIndex: SourceDecalIndex,
         waterBounds: [Int: WaterBounds],
         indices: [UInt32],
         materialRanges: [GModMetalWorldMaterialRange],
@@ -2639,6 +2697,7 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         self.sourceDisplacementAlphas = sourceDisplacementAlphas
         self.metalPositions = metalPositions
         self.metalNormals = metalNormals
+        self.decalIndex = decalIndex
         self.waterBounds = waterBounds
         self.indices = indices
         self.materialRanges = materialRanges

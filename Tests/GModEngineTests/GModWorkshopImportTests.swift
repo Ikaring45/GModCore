@@ -5,6 +5,86 @@ import XCTest
 import GModLua
 
 final class GModWorkshopImportTests: XCTestCase {
+    private func cacheFixture(in root: URL, count: Int) throws -> URL {
+        let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("github_123.gma")
+        try Data(repeating: 42, count: count).write(to: file)
+        return file
+    }
+
+    func testCacheRetainsSelectedAndMountedDownloadsUntilReleased() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? manager.removeItem(at: root) }
+        let cache = GModWorkshopCache(root: root, budget: 4)
+        let file = try cacheFixture(in: root, count: 5)
+        var selected: GModWorkshopSelection? = try cache.commit(
+            folder: file.deletingLastPathComponent(), files: [file]
+        )
+        cache.trim()
+        XCTAssertTrue(manager.fileExists(atPath: file.path))
+        var mounted = selected
+        selected = nil
+        cache.trim()
+        XCTAssertEqual(mounted?.url, file)
+        XCTAssertTrue(manager.fileExists(atPath: file.path))
+        mounted = nil
+        cache.trim()
+        XCTAssertFalse(manager.fileExists(atPath: file.path))
+    }
+
+    func testCacheTrimsOnlyExactReceiptsAndBoundsHistory() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? manager.removeItem(at: root) }
+        let cache = GModWorkshopCache(root: root, budget: 10, historyLimit: 1)
+        let unmarked = try cacheFixture(in: root, count: 3)
+        let changed = try cacheFixture(in: root, count: 2)
+        let first = try cacheFixture(in: root, count: 3)
+        let second = try cacheFixture(in: root, count: 3)
+        let extra = changed.deletingLastPathComponent().appendingPathComponent("local.txt")
+        do {
+            let selection = try cache.commit(folder: changed.deletingLastPathComponent(), files: [changed])
+            try Data([1]).write(to: extra)
+            withExtendedLifetime(selection) {}
+        }
+        for file in [first, second] {
+            _ = try cache.commit(folder: file.deletingLastPathComponent(), files: [file])
+        }
+        cache.trim()
+        XCTAssertEqual([first, second].filter { manager.fileExists(atPath: $0.path) }.count, 1)
+        for file in [unmarked, changed, extra] {
+            XCTAssertTrue(manager.fileExists(atPath: file.path))
+        }
+        XCTAssertThrowsError(try cache.commit(folder: root, files: [unmarked]))
+    }
+
+    func testMapConfigurationPinsAWholeWorkshopCollection() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? manager.removeItem(at: root) }
+        let cache = GModWorkshopCache(root: root, budget: 0)
+        let file = try cacheFixture(in: root, count: 2)
+        let folder = file.deletingLastPathComponent()
+        let second = folder.appendingPathComponent("github_456.gma")
+        try Data([1]).write(to: second)
+        var selection: GModWorkshopSelection? = try cache.commit(folder: folder, files: [file, second])
+        XCTAssertEqual(selection?.url, folder)
+        var configuration: GModPlayableSessionConfiguration? = .init(
+            loadAddons: true, addonDirectory: folder, workshopSelection: selection
+        )
+        selection = nil
+        withExtendedLifetime(configuration) {
+            cache.trim()
+            XCTAssertTrue(manager.fileExists(atPath: file.path))
+            XCTAssertTrue(manager.fileExists(atPath: second.path))
+        }
+        configuration = nil
+        cache.trim()
+        XCTAssertFalse(manager.fileExists(atPath: folder.path))
+    }
+
     private func fixture() throws -> SourceWorkshopItem {
         let response = Data(#"{"response":{"publishedfiledetails":[{"publishedfileid":"104691717","result":1,"title":"PAC3","consumer_app_id":4000,"file_url":"","visibility":0,"file_size":"100"}]}}"#.utf8)
         return try SourceWorkshop.decodeDetails(response,id:104691717)

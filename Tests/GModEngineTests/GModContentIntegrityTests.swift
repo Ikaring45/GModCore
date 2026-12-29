@@ -192,6 +192,9 @@ final class GModContentIntegrityTests: XCTestCase {
             chunkByteCount: 17
         ) { chunk, completed in
             XCTAssertLessThanOrEqual(chunk.count, 17)
+            let reread = try pack.data(for: "garrysmod/data.bin",
+                offset: completed - UInt64(chunk.count), count: chunk.count)
+            XCTAssertEqual(reread, chunk)
             hasher.update(chunk)
             completions.append(completed)
         }

@@ -63,8 +63,13 @@ public final class LuaTable: @unchecked Sendable {
     private var keyOrder: [LuaTableKey] = []
     private var keyPositions: [LuaTableKey: Int] = [:]
 
+    // A lower bound on the dense numeric prefix. Only deletion can shorten
+    // it on a strong table. Weak values may disappear between two VM reads.
+    private var densePrefix = 0
+    private var hasWeakValues = false
+
     public var metatable: LuaTable? {
-        didSet { reconfigureWeakStorage() }
+        didSet { gcRevision &+= 1; reconfigureWeakStorage() }
     }
 
     public init() {}
@@ -129,18 +134,19 @@ public final class LuaTable: @unchecked Sendable {
     /// Any valid Lua table boundary is legal for tables with holes. Returning the
     /// contiguous sequence boundary is deterministic and matches the common case.
     func rawLength() -> Int {
-        var index = 1
-        while true {
-            if case .nilValue = rawValue(forNumber: Double(index)) {
-                return index - 1
-            }
-            index += 1
+        // table.insert(t, x) and t[#t + 1] = x should not rescan the whole
+        // list for every append. Extend through any old hole just filled.
+        var length = hasWeakValues ? 0 : densePrefix
+        while !isNil(rawValue(forNumber: Double(length + 1))) {
+            length += 1
         }
+        densePrefix = length
+        return length
     }
 
     func nextPair(after key: LuaValue?) throws -> (LuaValue, LuaValue)? {
-        cleanupDeadWeakEntriesIfNeeded()
-
+        // Visit only this step of the traversal. A weak table used as a
+        // panel registry must not be fully swept on *every* call to next.
         let startIndex: Int
         if let key, !isNil(key) {
             let tableKey = try makeKey(from: key)
@@ -151,15 +157,17 @@ public final class LuaTable: @unchecked Sendable {
         } else {
             startIndex = 0
         }
+        guard !storage.isEmpty else { return nil }
 
         var index = startIndex
         while index < keyOrder.count {
             let tableKey = keyOrder[index]
-            if let original = originalKeys[tableKey]?.value,
-               let value = storage[tableKey]?.value {
+            index += 1
+            guard let stored = storage[tableKey] else { continue }
+            if let original = originalKeys[tableKey]?.value, let value = stored.value {
                 return (original, value)
             }
-            index += 1
+            removeEntry(for: tableKey)
         }
         return nil
     }
@@ -173,23 +181,29 @@ public final class LuaTable: @unchecked Sendable {
     }
 
     func clear() {
+        gcRevision &+= 1
         storage.removeAll(keepingCapacity: false)
         originalKeys.removeAll(keepingCapacity: false)
         keyOrder.removeAll(keepingCapacity: false)
         keyPositions.removeAll(keepingCapacity: false)
+        densePrefix = 0
+        hasWeakValues = false
     }
+
+    private static let modeKey = LuaString("__mode")
 
     var weakMode: String {
         guard let metatable else { return "" }
-        guard case let .string(mode) = metatable.rawValue(forString: "__mode") else { return "" }
+        guard case let .string(mode) = metatable.rawValue(forString: Self.modeKey) else { return "" }
         return mode.utf8String
     }
 
     private func set(_ value: LuaValue, for key: LuaTableKey, originalKey: LuaValue) {
+        gcRevision &+= 1
         if isNil(value) {
-            storage.removeValue(forKey: key)
-            // Keep the key as a tombstone. Lua permits deleting the current
-            // key during traversal and passing that dead key back to next().
+            // The traversal position alone is sufficient to resume next().
+            // Holding the original object here would keep dead panel keys alive.
+            removeEntry(for: key)
             return
         }
 
@@ -198,13 +212,24 @@ public final class LuaTable: @unchecked Sendable {
             // the table's traversal history; appending the same key twice can
             // make next()/pairs() yield duplicate entries after reinsertion.
             if keyPositions[key] == nil {
+                // Compact only when introducing a new key. Deletion alone
+                // must preserve all resume positions during pairs()/next().
+                if keyOrder.count >= 64, keyOrder.count / 2 > storage.count {
+                    keyOrder = keyOrder.filter { storage[$0] != nil }
+                    keyPositions.removeAll(keepingCapacity: true)
+                    for (position, liveKey) in keyOrder.enumerated() {
+                        keyPositions[liveKey] = position
+                    }
+                }
                 keyPositions[key] = keyOrder.count
                 keyOrder.append(key)
             }
         }
         let mode = weakMode
+        let weakValues = mode.contains("v")
+        if weakValues { hasWeakValues = true }
         originalKeys[key] = LuaStoredValue(originalKey, weak: mode.contains("k"))
-        storage[key] = LuaStoredValue(value, weak: mode.contains("v"))
+        storage[key] = LuaStoredValue(value, weak: weakValues)
     }
 
     private func makeKey(from value: LuaValue) throws -> LuaTableKey {
@@ -241,6 +266,11 @@ public final class LuaTable: @unchecked Sendable {
     }
 
     private func removeEntry(for key: LuaTableKey) {
+        gcRevision &+= 1
+        if case let .number(n) = key, n >= 1, n <= Double(densePrefix),
+           let index = Int(exactly: n) {
+            densePrefix = index - 1
+        }
         storage.removeValue(forKey: key)
         originalKeys.removeValue(forKey: key)
         // keyPositions/keyOrder intentionally keep a tombstone. Lua permits
@@ -249,6 +279,8 @@ public final class LuaTable: @unchecked Sendable {
 
     private func reconfigureWeakStorage() {
         let mode = weakMode
+        densePrefix = 0
+        hasWeakValues = mode.contains("v")
         for key in keyOrder {
             guard let original = originalKeys[key]?.value,
                   let value = storage[key]?.value else {
@@ -257,6 +289,42 @@ public final class LuaTable: @unchecked Sendable {
             }
             originalKeys[key] = LuaStoredValue(original, weak: mode.contains("k"))
             storage[key] = LuaStoredValue(value, weak: mode.contains("v"))
+        }
+    }
+
+    // Mutations, including a change in a metatable's __mode, invalidate
+    // previously scanned edges before incremental marking commits.
+    private(set) var gcRevision: UInt64 = 0
+    var gcSlotCount: Int { keyOrder.count }
+
+    /// Approximate container storage, excluding pointed-to objects. A string
+    /// occurring in more than one slot can share bytes, so this is an estimate.
+    private var sizeRevision: UInt64?
+    private var sizeEstimate = 0
+    var gcContainerBytes: Int {
+        if sizeRevision == gcRevision { return sizeEstimate }
+        let pair = MemoryLayout<LuaTableKey>.stride + MemoryLayout<LuaStoredValue>.stride
+        let positions = MemoryLayout<LuaTableKey>.stride + MemoryLayout<Int>.stride
+        var bytes = (storage.capacity + originalKeys.capacity) * pair +
+            keyPositions.capacity * positions + keyOrder.capacity * MemoryLayout<LuaTableKey>.stride
+        gcVisitPairs { key, value in
+            if case let .string(text) = key { bytes += text.estimatedHeapByteCount }
+            if case let .string(text) = value { bytes += text.estimatedHeapByteCount }
+        }
+        sizeRevision = gcRevision
+        sizeEstimate = bytes
+        return bytes
+    }
+
+    func gcVisitPairs(from start: Int = 0, until end: Int = .max,
+                      _ visit: (LuaValue, LuaValue) -> Void) {
+        let limit = min(end, keyOrder.count)
+        guard start < limit else { return }
+        for i in start..<limit {
+            let key = keyOrder[i]
+            if let original = originalKeys[key]?.value, let value = storage[key]?.value {
+                visit(original, value)
+            }
         }
     }
 

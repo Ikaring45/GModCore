@@ -139,6 +139,8 @@ final class GModMountedActorTests: XCTestCase {
         XCTAssertEqual(physics.dynamicsFrame.pieces.filter { $0.part == .wheel }.count, 8)
         XCTAssertEqual(physics.dynamicsFrame.pieces.filter { $0.part == .pelvis }.count, 2)
         XCTAssertEqual(physics.studioActorTransforms.count, 4)
+        XCTAssertEqual(Set(poses.map { ObjectIdentifier($0.model) }).count, 2,
+                       "Only immutable vehicle and ragdoll meshes should be shared")
         let initial = Dictionary(uniqueKeysWithValues: physics.studioActorTransforms)
         try physics.driveSourceVehicle(throttle: 1, steering: 0, brake: 0, entity: cars[1])
         try step(270, ticks: 16)
@@ -280,6 +282,44 @@ final class GModMountedActorTests: XCTestCase {
         XCTAssertEqual(physics.studioActorTransforms.count,2)
     }
 
+    func testActorRetriesTransientThinkWithoutDisablingOtherActors() throws {
+        let game = try open()
+        defer { _ = try? game.close() }
+        func ticks(_ count: Int) throws {
+            for _ in 0..<count {
+                _ = try game.runFixedTick(movementInput: .init(viewAngles: .init(pitch: 24, yaw: 0)))
+            }
+        }
+        try ticks(1)
+        try game.serverRuntime.execute("""
+            local function make(x)
+                local v = ents.Create("npc_vortigaunt")
+                assert(IsValid(v))
+                v:SetPos(Vector(x,0,32))
+                v:Spawn()
+                v.count=0
+                return v
+            end
+            RetryActor=make(128)
+            HealthyActor=make(256)
+            function RetryActor:Think()
+                self.count=self.count+1
+                if self.count==1 then error("transient actor failure") end
+            end
+            function HealthyActor:Think() self.count=self.count+1 end
+            """, sourceName: "=(actor retry setup)")
+        try ticks(1)
+        try game.serverRuntime.execute("""
+            assert(RetryActor.count==1 and HealthyActor.count==1)
+            assert(string.find(RetryActor.SandboxError, "transient actor failure", 1, true))
+            """, sourceName: "=(actor failure reported)")
+        try ticks(14)
+        try game.serverRuntime.execute("""
+            assert(RetryActor.count>=2 and not RetryActor.SandboxError)
+            assert(HealthyActor.count>=2 and not HealthyActor.SandboxError)
+            """, sourceName: "=(actor recovered)")
+    }
+
     func testTurnBlueReplicatesOnlyWhenNPCChangesState() throws {
         let session = try open()
         defer { _ = try? session.close() }
@@ -349,6 +389,27 @@ final class GModMountedActorTests: XCTestCase {
         let next = try XCTUnwrap(session.sourceAdapter.canonicalSnapshot(for:bot.identity))
         let delta = next.transform.origin - bot.transform.origin
         XCTAssertGreaterThan(delta.x*delta.x + delta.y*delta.y, 16)
+    }
+
+    func testExitRejectsWallDynamicObstructionAndUnavailableGround() throws {
+        func trace(_ ray: SourceRay) -> SourceGameTrace {
+            XCTAssertEqual(ray.extents, .init(16,16,36))
+            var hit = SourceGameTrace(ray:ray)
+            if ray.delta.x > 0 {
+                hit.fraction = 0.5 // A thin wall between the seat and valid ground.
+            } else if ray.delta.z < 0 {
+                hit.endPosition = ray.actualStart - SourceVector3(0,0,48)
+                hit.fraction = 48 / 170
+                hit.plane = SourcePlane(normal:.init(0,0,1))
+            }
+            return hit
+        }
+        let exit = try XCTUnwrap(GModPlayableSession.vehicleExit(origin:.zero, yaw:0,
+            trace:trace, blocked:{ $0.actualEnd.x < -1 && $0.delta.z < 0 }))
+        XCTAssertEqual(exit, .init(0,94,1))
+        XCTAssertNil(try GModPlayableSession.vehicleExit(origin:.zero, yaw:0, trace:trace, blocked:{ _ in true }))
+        XCTAssertNil(try GModPlayableSession.vehicleExit(origin:.zero, yaw:0,
+            trace:{ SourceGameTrace(ray:$0) }, blocked:{ _ in false }))
     }
 
     func testVehicleUseDriveExitAndNPCPursuitDamageDeath() throws {

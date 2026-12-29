@@ -2019,7 +2019,7 @@ extension LuaState {
             return LuaString(bytes: out)
         case let .table(table):
             let key = captures.first ?? .string(whole)
-            let value = try getTableValue(table: table, receiver: .table(table), key: key, depth: 0)
+            let value = try getIndexedValue(receiver: .table(table), key: key)
             if isNil(value) || (value == false) { return nil }
             return try luaStringBytes(value)
         case .luaFunction, .nativeFunction:
@@ -2130,12 +2130,7 @@ extension LuaState {
     }
 
     func luaOSDateField(_ table: LuaTable, named name: String) throws -> LuaValue {
-        try getTableValue(
-            table: table,
-            receiver: .table(table),
-            key: .string(LuaString(name)),
-            depth: 0
-        )
+        try getIndexedValue(receiver: .table(table), key: .string(LuaString(name)))
     }
 
     func luaOSDateComponent(

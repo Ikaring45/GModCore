@@ -674,6 +674,9 @@ public final class SourceDeterministicPhysicsEnvironment:
     }()
 
     public private(set) var latestContacts: [ContactSnapshot] = []
+    /// Optional audio observations are committed with physics, never during a trial batch.
+    public var capturesImpactSounds = false
+    public private(set) var latestImpacts: [SourcePhysicsImpact] = []
 
     private(set) var latestStaticBroadphaseDiagnostics:
         StaticBroadphaseDiagnostics
@@ -928,6 +931,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         var candidateTick = simulationTick
         var candidateHasSimulated = hasSimulated
         var candidateContacts = latestContacts
+        var candidateImpacts = latestImpacts
         var candidateBreaks = [SourcePhysicsConstraintID]()
         var queryResults: [SourcePhysicsQueryResultSnapshot] = []
 
@@ -1210,7 +1214,9 @@ public final class SourceDeterministicPhysicsEnvironment:
                     )
                 }
                 let firstBreak = candidateBreaks.count
+                candidateImpacts = []
                 candidateContacts = try simulateOneFixedStep(
+                    impacts: &candidateImpacts,
                     bodies: &candidateBodies,
                     fixedConstraints: &candidateFixedConstraints,
                     lengthConstraints: &candidateLengthConstraints,
@@ -1255,6 +1261,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         simulationTick = candidateTick
         hasSimulated = candidateHasSimulated
         latestContacts = candidateContacts
+        latestImpacts = candidateImpacts
         latestBrokenConstraintIDs = candidateBreaks
         lastProcessedCommandSequence = finalSequence
         committed = true
@@ -1595,6 +1602,7 @@ public final class SourceDeterministicPhysicsEnvironment:
     }
 
     private func simulateOneFixedStep(
+        impacts: inout [SourcePhysicsImpact],
         bodies: inout [SourcePhysicsBodyID: BodyState],
         fixedConstraints: inout [
             SourcePhysicsConstraintID: FixedConstraintState
@@ -1616,10 +1624,19 @@ public final class SourceDeterministicPhysicsEnvironment:
         #endif
         var contacts = [ContactSnapshot]()
         for part in 0..<count {
-            contacts = try simulateSubstep(bodies: &bodies, fixedConstraints: &fixedConstraints,
+            // Preserve earlier impacts even if a later substep separates.
+            var incoming: [SourcePhysicsBodyID: BodyState] = [:]
+            contacts = try simulateSubstep(incoming: &incoming, bodies: &bodies, fixedConstraints: &fixedConstraints,
                 lengthConstraints: &lengthConstraints, jointConstraints: &jointConstraints,
                 noCollideConstraints: &noCollideConstraints,
                 broken: &broken, simulationTick: simulationTick, part: part, count: count)
+            if !incoming.isEmpty {
+                for contact in contacts {
+                    if let impact = SourcePhysicsImpact(contact, incoming: incoming) {
+                        impacts.append(impact)
+                    }
+                }
+            }
         }
         return contacts
     }
@@ -1639,7 +1656,15 @@ public final class SourceDeterministicPhysicsEnvironment:
         return pairs
     }
 
+    private func impactSources(_ bodies: [SourcePhysicsBodyID: BodyState]) -> [SourcePhysicsBodyID: BodyState] {
+        guard capturesImpactSounds, bodies.values.contains(where: {
+            $0.isMovable && !$0.isSleeping && $0.isCollisionEnabled
+        }) else { return [:] }
+        return bodies
+    }
+
     private func simulateSubstep(
+        incoming: inout [SourcePhysicsBodyID: BodyState],
         bodies: inout [SourcePhysicsBodyID: BodyState],
         fixedConstraints: inout [
             SourcePhysicsConstraintID: FixedConstraintState
@@ -1678,6 +1703,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                 }
                 bodies[id] = body
             }
+            incoming = impactSources(bodies)
             let contacts = try ivp.step(ids: orderedIDs, bodies: &bodies, fixed: fixedConstraints,
                                         length: lengthConstraints, excluded: noCollideConstraints,
                                         tick: simulationTick)
@@ -1806,6 +1832,9 @@ public final class SourceDeterministicPhysicsEnvironment:
         let before = ivp != nil && bodies.count > 1 ? bodies : [:]
         var resolvedFaces = [SourcePhysicsBodyID: [Contact]]()
         #endif
+        // Share the exact same copy-on-write storage as the sweep's "before"
+        // snapshot above, after pending controller impulses and before collision.
+        incoming = impactSources(bodies)
         // A broken link may have restored collisions during this PSI.
         let excludedPairs = collisionExclusions(noCollideConstraints, jointConstraints, fixedConstraints)
         var continuousContacts: [Contact] = []
@@ -4192,6 +4221,26 @@ public final class SourceDeterministicPhysicsEnvironment:
         let motion = centeredEnd - centeredStart
         let overlapEpsilon: Float = 1e-6
         let parallelEpsilon: Float = 1e-12
+
+        // A displacement part can cover a whole hill. Reject individual
+        // triangles outside the swept player box before normalizing their
+        // normals. Use the same projected intervals as testAxis (including
+        // inclusive edge contact) so SAT still decides all ties in order.
+        @inline(__always)
+        func reaches(_ a: Float, _ b: Float, _ c: Float, _ start: Float,
+                     _ travel: Float, _ radius: Float) -> Bool {
+            let low = min(a, min(b, c)) - radius
+            let high = max(a, max(b, c)) + radius
+            if start < low { return travel > parallelEpsilon && (low - start) / travel <= 1 }
+            if start > high { return travel < -parallelEpsilon && (high - start) / travel <= 1 }
+            return true
+        }
+        guard reaches(triangle.first.x, triangle.second.x, triangle.third.x,
+                      centeredStart.x, motion.x, extents.x),
+              reaches(triangle.first.y, triangle.second.y, triangle.third.y,
+                      centeredStart.y, motion.y, extents.y),
+              reaches(triangle.first.z, triangle.second.z, triangle.third.z,
+                      centeredStart.z, motion.z, extents.z) else { return nil }
 
         var enterFraction: Float = 0
         var leaveFraction: Float = 1

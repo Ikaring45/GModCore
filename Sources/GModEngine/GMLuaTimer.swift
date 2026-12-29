@@ -29,6 +29,11 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
     private let minimumDelay: Double
     private let lock = NSLock()
     private var entries: [LuaString: GMLuaTimerEntry] = [:]
+    // A timer occupies at most one heap slot. Keep the reverse index so
+    // callbacks may remove, pause or reschedule another due timer immediately.
+    private var deadlines: [(id: LuaString, time: Double)] = []
+    private var positions: [LuaString: Int] = [:]
+    private var deferredRemoval: Set<LuaString> = []
     private var currentTimeStorage: Double = 0
     private var nextGeneration: UInt64 = 1
     private var nextSimpleIdentifier: UInt64 = 1
@@ -66,7 +71,7 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
             throw LuaError.runtime("timer advance target must be finite")
         }
         currentTimeStorage = targetTime
-        entries = entries.filter { !$0.value.removeOnNextTick }
+        finishDeferredRemovalsLocked()
         lock.unlock()
 
         return dispatchDueTimers()
@@ -88,7 +93,7 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
             throw LuaError.runtime("timer absolute time cannot move backwards")
         }
         currentTimeStorage = targetTime
-        entries = entries.filter { !$0.value.removeOnNextTick }
+        finishDeferredRemovalsLocked()
         lock.unlock()
 
         return dispatchDueTimers()
@@ -101,29 +106,15 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
             let due: (identifier: LuaString, generation: UInt64, callback: LuaValue)?
             lock.lock()
             let now = currentTimeStorage
-            let candidate = entries
-                .filter { _, entry in
-                    !entry.isStopped
-                        && entry.pausedTimeLeft == nil
-                        && !entry.removeOnNextTick
-                        && entry.nextFireTime <= now
-                }
-                .min { lhs, rhs in
-                    if lhs.value.nextFireTime != rhs.value.nextFireTime {
-                        return lhs.value.nextFireTime < rhs.value.nextFireTime
-                    }
-                    return lhs.key < rhs.key
-                }
-
-            if let candidate {
-                var entry = candidate.value
+            if let candidate = deadlines.first, candidate.time <= now,
+               var entry = entries[candidate.id] {
                 if entry.repetitionsLeft > 0 {
                     entry.repetitionsLeft -= 1
                     entry.removeAfterCallback = entry.repetitionsLeft == 0
                 }
                 entry.nextFireTime = now + effectiveDelay(entry.delay)
-                entries[candidate.key] = entry
-                due = (candidate.key, entry.generation, entry.callback)
+                storeLocked(candidate.id, entry)
+                due = (candidate.id, entry.generation, entry.callback)
             } else {
                 due = nil
             }
@@ -146,6 +137,7 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
             if let current = entries[due.identifier],
                current.generation == due.generation,
                current.removeAfterCallback {
+                removeDeadlineLocked(due.identifier)
                 entries.removeValue(forKey: due.identifier)
             }
             lock.unlock()
@@ -177,7 +169,7 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
         lock.lock()
         let generation = allocateGenerationLocked()
         let normalizedRepetitions = repetitions <= 0 ? 0 : repetitions
-        entries[identifier] = GMLuaTimerEntry(
+        storeLocked(identifier, GMLuaTimerEntry(
             delay: max(0, delay),
             configuredRepetitions: normalizedRepetitions,
             repetitionsLeft: normalizedRepetitions,
@@ -188,7 +180,7 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
             generation: generation,
             removeAfterCallback: false,
             removeOnNextTick: false
-        )
+        ))
         lock.unlock()
     }
 
@@ -197,7 +189,7 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
         let identifier = LuaString("__gmod_simple_\(nextSimpleIdentifier)")
         nextSimpleIdentifier &+= 1
         let generation = allocateGenerationLocked()
-        entries[identifier] = GMLuaTimerEntry(
+        storeLocked(identifier, GMLuaTimerEntry(
             delay: max(0, delay),
             configuredRepetitions: 1,
             repetitionsLeft: 1,
@@ -208,7 +200,7 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
             generation: generation,
             removeAfterCallback: false,
             removeOnNextTick: false
-        )
+        ))
         lock.unlock()
     }
 
@@ -220,7 +212,7 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
             // preventing another callback from being selected meanwhile.
             entry.removeOnNextTick = true
             entry.generation = allocateGenerationLocked()
-            entries[identifier] = entry
+            storeLocked(identifier, entry)
         }
         lock.unlock()
     }
@@ -253,7 +245,7 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
         entry.removeAfterCallback = false
         entry.removeOnNextTick = false
         entry.generation = allocateGenerationLocked()
-        entries[identifier] = entry
+        storeLocked(identifier, entry)
         return true
     }
 
@@ -265,7 +257,7 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
               !entry.isStopped else { return }
         entry.pausedTimeLeft = max(0, entry.nextFireTime - currentTimeStorage)
         entry.generation = allocateGenerationLocked()
-        entries[identifier] = entry
+        storeLocked(identifier, entry)
     }
 
     fileprivate func unpause(_ identifier: LuaString) {
@@ -276,7 +268,7 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
         entry.isStopped = false
         entry.nextFireTime = currentTimeStorage + remaining
         entry.generation = allocateGenerationLocked()
-        entries[identifier] = entry
+        storeLocked(identifier, entry)
     }
 
     fileprivate func toggle(_ identifier: LuaString) {
@@ -291,7 +283,7 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
             entry.pausedTimeLeft = max(0, entry.nextFireTime - currentTimeStorage)
         }
         entry.generation = allocateGenerationLocked()
-        entries[identifier] = entry
+        storeLocked(identifier, entry)
     }
 
     fileprivate func stop(_ identifier: LuaString) {
@@ -305,7 +297,7 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
         entry.removeAfterCallback = false
         entry.removeOnNextTick = false
         entry.generation = allocateGenerationLocked()
-        entries[identifier] = entry
+        storeLocked(identifier, entry)
     }
 
     fileprivate func start(_ identifier: LuaString) {
@@ -319,7 +311,7 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
         entry.removeAfterCallback = false
         entry.removeOnNextTick = false
         entry.generation = allocateGenerationLocked()
-        entries[identifier] = entry
+        storeLocked(identifier, entry)
     }
 
     fileprivate func isPaused(_ identifier: LuaString) -> Bool {
@@ -342,6 +334,72 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return entries[identifier]?.repetitionsLeft
+    }
+
+    // All heap mutations and their entry updates run under the scheduler
+    // lock. Lua callbacks still run outside it and can replace their own ID.
+    private func storeLocked(_ id: LuaString, _ entry: GMLuaTimerEntry) {
+        entries[id] = entry
+        if entry.removeOnNextTick { deferredRemoval.insert(id) }
+        else { deferredRemoval.remove(id) }
+        guard !entry.isStopped, entry.pausedTimeLeft == nil, !entry.removeOnNextTick else {
+            removeDeadlineLocked(id)
+            return
+        }
+        if let index = positions[id] {
+            deadlines[index].time = entry.nextFireTime
+            rebalanceLocked(index)
+        } else {
+            let index = deadlines.count
+            deadlines.append((id, entry.nextFireTime))
+            positions[id] = index
+            rebalanceLocked(index)
+        }
+    }
+
+    private func finishDeferredRemovalsLocked() {
+        guard !deferredRemoval.isEmpty else { return }
+        for id in deferredRemoval { entries.removeValue(forKey: id) }
+        deferredRemoval.removeAll(keepingCapacity: true)
+    }
+
+    private func removeDeadlineLocked(_ id: LuaString) {
+        guard let index = positions.removeValue(forKey: id) else { return }
+        let last = deadlines.removeLast()
+        guard index < deadlines.count else { return }
+        deadlines[index] = last
+        positions[last.id] = index
+        rebalanceLocked(index)
+    }
+
+    private func precedes(_ i: Int, _ j: Int) -> Bool {
+        let a = deadlines[i], b = deadlines[j]
+        return a.time == b.time ? a.id < b.id : a.time < b.time
+    }
+
+    private func swapDeadlinesLocked(_ i: Int, _ j: Int) {
+        deadlines.swapAt(i, j)
+        positions[deadlines[i].id] = i
+        positions[deadlines[j].id] = j
+    }
+
+    private func rebalanceLocked(_ index: Int) {
+        var i = index
+        while i > 0 {
+            let parent = (i - 1) / 2
+            guard precedes(i, parent) else { break }
+            swapDeadlinesLocked(i, parent)
+            i = parent
+        }
+        if i != index { return }
+        while i < deadlines.count / 2 {
+            let left = i * 2 + 1
+            let right = left + 1
+            let child = right < deadlines.count && precedes(right, left) ? right : left
+            guard precedes(child, i) else { break }
+            swapDeadlinesLocked(i, child)
+            i = child
+        }
     }
 
     private func effectiveDelay(_ delay: Double) -> Double {

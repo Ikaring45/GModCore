@@ -23,8 +23,8 @@ public extension SourceBSP {
     func studioAmbient(at position: SourceVector3, hdr: Bool = false) -> SourceAmbientCube? {
         guard position.x.isFinite && position.y.isFinite && position.z.isFinite,
               var leaf = try? leafIndex(containing: position),
-              let indices = try? lump(at: hdr ? 51 : 52),
-              let samples = try? lump(at: hdr ? 55 : 56),
+              let indices = try? auxiliaryLump(at: hdr ? 51 : 52),
+              let samples = try? auxiliaryLump(at: hdr ? 55 : 56),
               indices.descriptor.version == 0, samples.descriptor.version == 1,
               !indices.descriptor.isCompressed, !samples.descriptor.isCompressed,
               indices.descriptor.fileLength == leaves.count * 4,

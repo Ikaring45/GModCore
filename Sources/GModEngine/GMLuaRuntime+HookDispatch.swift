@@ -12,7 +12,7 @@ extension GMLuaRuntime {
                       "PreDrawTranslucentRenderables","PostDrawTranslucentRenderables",
                       "PreDrawEffects","PostDrawEffects","RenderScreenspaceEffects","PostRender"] {
             guard case let .table(entries)? = try? state.rawTableValue(for:.string(LuaString(event)),in:table),
-                  let pairs = try? state.rawTablePairs(in:entries), !pairs.isEmpty else { continue }
+                  (try? state.rawTableIsEmpty(entries)) == false else { continue }
             let args: [LuaValue] = event.hasSuffix("Renderables") ? [.boolean(false),.boolean(false),.boolean(false)] : []
             if event == "PostDrawEffects", let renderCommandState {
                 renderCommandState.scopedPostEffects {
@@ -29,20 +29,23 @@ extension GMLuaRuntime {
 
     // Query the live Lua registry so hook.Add and hook.Remove during
     // gameplay take effect without a restart or a synthetic root panel.
-    func registeredSurfaceHooks() -> Set<String> {
+    private static let surfaceEvents = beforePanelEvents + afterPanelEvents
+
+    func registeredSurfaceHooks(stopAfterFirst: Bool = false) -> Set<String> {
         guard realm == .client, !isClosed, case let .table(hooks) = state.getGlobal("hook"),
               let get = try? state.rawTableValue(for:.string("GetTable"),in:hooks),
               let result = try? state.call(get), case let .table(table)? = result.first else { return [] }
         var events = Set<String>()
-        for event in Self.beforePanelEvents + Self.afterPanelEvents {
+        for event in Self.surfaceEvents {
             guard case let .table(entries)? = try? state.rawTableValue(for:.string(LuaString(event)),in:table),
-                  let pairs = try? state.rawTablePairs(in:entries), !pairs.isEmpty else { continue }
+                  (try? state.rawTableIsEmpty(entries)) == false else { continue }
             events.insert(event)
+            if stopAfterFirst { break }
         }
         return events
     }
 
-    public var hasRegisteredSurfaceHooks: Bool { !registeredSurfaceHooks().isEmpty }
+    public var hasRegisteredSurfaceHooks: Bool { !registeredSurfaceHooks(stopAfterFirst: true).isEmpty }
 
     /// Resolves the live hook dispatcher and active gamemode for every engine
     /// event. Neither value is cached: addons may replace hook.Call and the
@@ -85,22 +88,24 @@ extension GMLuaRuntime {
         named event: String,
         arguments: [LuaValue] = []
     ) -> String? {
-        do {
-            try dispatchHostHook(named: event, arguments: arguments)
-            return nil
-        } catch {
-            let message = "host hook \(event) failed: \(Self.describe(error))"
-            let reporter = state.getGlobal("ErrorNoHaltWithStack")
-            switch reporter {
-            case .luaFunction, .nativeFunction:
-                _ = try? state.call(
-                    reporter,
-                    arguments: [.string(LuaString(message + "\n"))]
-                )
-            default:
-                break
+        state.withContainedFailure {
+            do {
+                try dispatchHostHook(named: event, arguments: arguments)
+                return nil
+            } catch {
+                let message = "host hook \(event) failed: \(Self.describe(error))"
+                let reporter = state.getGlobal("ErrorNoHaltWithStack")
+                switch reporter {
+                case .luaFunction, .nativeFunction:
+                    _ = try? state.call(
+                        reporter,
+                        arguments: [.string(LuaString(message + "\n"))]
+                    )
+                default:
+                    break
+                }
+                return message
             }
-            return message
         }
     }
 }

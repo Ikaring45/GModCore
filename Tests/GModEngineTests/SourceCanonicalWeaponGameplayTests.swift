@@ -4,6 +4,52 @@ import GModLua
 @testable import GModGameSession
 
 final class SourceCanonicalWeaponGameplayTests: XCTestCase {
+    private struct DropWorld: SourceWorldWalkCollisionProvider {
+        let collision: SourceCollisionWorld
+        func traceWorldWalk(_ ray: SourceRay, mask: SourceContents) throws -> SourceGameTrace {
+            collision.trace(ray, mask: mask)
+        }
+        func worldWalkPointContents(at point: SourceVector3, mask: SourceContents) throws -> SourceContents {
+            collision.pointContents(at: point, mask: mask)
+        }
+    }
+
+    func testDropEscapesEmbeddedEyeWithoutPassingThroughLowCeiling() throws {
+        let world = DropWorld(collision: SourceCollisionWorld(primitives: [
+            .axisAlignedBox(SourceAABBCollider(mins: .init(-64,-64,50), maxs: .init(64,64,80)))
+        ]))
+        let eye = SourceVector3(0,0,64)
+        let end = SourceVector3(34,0,58)
+        let ray = SourceRay(start: eye, end: end, mins: .init(-3,-2,-1), maxs: .init(3,2,2))
+        XCTAssertTrue(world.collision.trace(ray).allSolid)
+        XCTAssertTrue(world.collision.trace(SourceRay(start: eye, end: end)).allSolid)
+        let hit = try SourceWeaponDropSimulation.traceDrop(
+            ray, alternateLaunch: .init(0,0,32), world: world
+        )
+        XCTAssertFalse(hit.allSolid || hit.startSolid)
+        XCTAssertGreaterThan(hit.endPosition.x, 0)
+        XCTAssertLessThan(hit.endPosition.z, 50)
+        XCTAssertEqual(hit.plane.normal.z, -1)
+    }
+
+    func testDropRechecksAfterSolidExitAndPreservesExplicitOrigin() throws {
+        let world = DropWorld(collision: SourceCollisionWorld(primitives: [
+            .axisAlignedBox(SourceAABBCollider(mins: .init(-8,-8,-8), maxs: .init(4,8,8))),
+            .axisAlignedBox(SourceAABBCollider(mins: .init(16,-8,-8), maxs: .init(24,8,8)))
+        ]))
+        let ray = SourceRay(start: .zero, end: .init(34,0,0))
+        let hit = try SourceWeaponDropSimulation.traceDrop(ray, alternateLaunch: nil, world: world)
+        XCTAssertFalse(hit.startSolid || hit.allSolid)
+        XCTAssertGreaterThan(hit.endPosition.x, 4)
+        XCTAssertLessThanOrEqual(hit.endPosition.x, 16)
+        XCTAssertEqual(hit.plane.normal.x, -1)
+        let blocked = try SourceWeaponDropSimulation.traceDrop(
+            SourceRay(start: .zero, end: .init(1,0,0)), alternateLaunch: nil, world: world
+        )
+        XCTAssertTrue(blocked.allSolid)
+        XCTAssertEqual(blocked.endPosition, .zero)
+    }
+
     func testScriptedWeaponLifecycleInputSelectionDropAndReplication() throws {
         do {
         let harness = try makeHarness()

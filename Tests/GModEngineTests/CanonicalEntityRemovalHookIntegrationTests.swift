@@ -21,6 +21,29 @@ private final class RemovalHookLog: @unchecked Sendable {
 }
 
 final class CanonicalEntityRemovalHookIntegrationTests: XCTestCase {
+    func testHandledFailureReleasesOnlyTheFailedCallbackLocals() throws {
+        let runtime = GMLuaRuntime(realm:.client, logger:{ _ in })
+        defer { _ = runtime.close() }
+        try runtime.execute("""
+            observed = setmetatable({}, {__mode = "v"})
+            hook = { Call = function()
+                local resource = { n = 42 }
+                observed[1] = resource
+                error("contained")
+            end }
+            ErrorNoHaltWithStack = function(message)
+                collectgarbage("collect")
+                seen = observed[1] and observed[1].n
+            end
+            """)
+        XCTAssertNotNil(runtime.dispatchContainedHostHook(named:"Cleanup"))
+        try runtime.execute("""
+            assert(seen == 42)
+            collectgarbage("collect")
+            assert(observed[1] == nil)
+            """)
+    }
+
     func testRemovalCallbacksAreRealmLocalGenerationSafeAndPurgedOnReconnect()
         throws
     {

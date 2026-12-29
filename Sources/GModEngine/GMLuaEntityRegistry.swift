@@ -469,7 +469,7 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
     public func applyEntityReplicationPacket(
         _ packet: SourceEntityReplicationPacket
     ) throws -> SourceEntityReplicationApplyResult {
-        try applyEntityReplicationPacket(packet, beforeRemoving: { _ in })
+        try applyEntityReplicationPacket(packet, beforeRemoving: { _ in }).result
     }
 
     /// Applies one validated packet while exposing its exact remove operations
@@ -480,7 +480,7 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
     func applyEntityReplicationPacket(
         _ packet: SourceEntityReplicationPacket,
         beforeRemoving: ([LuaValue]) -> Void
-    ) throws -> SourceEntityReplicationApplyResult {
+    ) throws -> (result: SourceEntityReplicationApplyResult, created: [SourceCanonicalEntityIdentity]) {
         guard realm == .client else {
             throw GMLuaCanonicalEntityRegistryError.clientRealmRequired
         }
@@ -494,16 +494,18 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
             let result = candidateState.apply(packet)
             guard case let .applied(clientSnapshot) = result else {
                 lock.unlock()
-                return result
+                return (result, [])
             }
 
             var target: [Int: SourceCanonicalEntitySnapshot] = [:]
+            target.reserveCapacity(clientSnapshot.entities.count)
             for snapshot in clientSnapshot.entities {
                 try Self.validateCanonicalSnapshot(snapshot, isRemoval: false)
                 target[snapshot.identity.entryIndex] = snapshot
             }
             let projection = try prepareCanonicalProjectionLocked(
                 target: target,
+                orderedSnapshots: clientSnapshot.entities,
                 preferredPlayerUserIDs: entityReplicationPlayerUserIDs
             )
 
@@ -535,7 +537,7 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
             entityReplicationPendingReferences.removeAll(keepingCapacity: true)
             lock.unlock()
             state.refreshGarbageCollectionRootProviders()
-            return result
+            return (result, projection.created)
         } catch {
             lock.unlock()
             throw error
@@ -650,12 +652,14 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
         var localPlayerIdentity: (index: Int, generation: UInt64)?
         var invalidations: [(GMLuaTypedObject, GMLuaEntityValue)]
         var snapshotUpdates: [(GMLuaEntityValue, SourceCanonicalEntitySnapshot)]
+        var created: [SourceCanonicalEntityIdentity]
     }
 
     /// Requires `lock` to be held. This method creates detached userdata but
     /// never mutates registry-visible values or existing payloads.
     private func prepareCanonicalProjectionLocked(
         target: [Int: SourceCanonicalEntitySnapshot],
+        orderedSnapshots: [SourceCanonicalEntitySnapshot]? = nil,
         preferredPlayerUserIDs: [Int: Int] = [:]
     ) throws -> CanonicalProjection {
         var candidateValues = values
@@ -663,6 +667,7 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
         var candidateLocalPlayer = localPlayerIdentity
         var invalidations: [(GMLuaTypedObject, GMLuaEntityValue)] = []
         var snapshotUpdates: [(GMLuaEntityValue, SourceCanonicalEntitySnapshot)] = []
+        var created: [SourceCanonicalEntityIdentity] = []
 
         func removeCandidate(at index: Int) {
             guard let removed = candidateValues.removeValue(forKey: index),
@@ -684,7 +689,7 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
         // A full target projection owns only values that have previously been
         // attached to canonical snapshots. Legacy/direct mirrors remain until
         // a matching canonical identity adopts or replaces their slot.
-        for (index, value) in Array(candidateValues) {
+        for (index, value) in values {
             guard let payload = GMLuaTypeSystem.typedObject(from: value)?.payload
                     as? GMLuaEntityValue,
                   let current = payload.canonicalSnapshot else { continue }
@@ -695,7 +700,11 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
             }
         }
 
-        for index in target.keys.sorted() {
+        // Replication has already validated and ordered the final snapshot.
+        // Collect newly attached full handles here, before updates become
+        // visible, to avoid sorting and diffing the entire registry twice.
+        let indices = orderedSnapshots?.map { $0.identity.entryIndex } ?? target.keys.sorted()
+        for index in indices {
             guard let snapshot = target[index] else { continue }
             let incomingKind = Self.luaKind(for: snapshot.kind)
 
@@ -711,6 +720,7 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
                             incoming: incomingKind
                         )
                     }
+                    if payload.canonicalSnapshot == nil { created.append(snapshot.identity) }
                     snapshotUpdates.append((payload, snapshot))
                     continue
                 }
@@ -755,6 +765,7 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
                 payload: payload
             )
             candidateValues[index] = value
+            created.append(snapshot.identity)
             if let userID {
                 candidatePlayerIDs[userID] = (index, snapshot.identity.generation)
             }
@@ -765,7 +776,8 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
             playerIdentityByUserID: candidatePlayerIDs,
             localPlayerIdentity: candidateLocalPlayer,
             invalidations: invalidations,
-            snapshotUpdates: snapshotUpdates
+            snapshotUpdates: snapshotUpdates,
+            created: created
         )
     }
 

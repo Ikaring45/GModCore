@@ -109,6 +109,10 @@ extension GModStudioModelRepository {
 
     func dynamicsModel(_ kind: SourceStudioRig.Kind, modelPath: String? = nil) throws -> SourceStudioRig {
         let path = modelPath ?? (kind == .vehicle ? "models/vehicle.mdl" : "models/player/urban.mdl")
+        return try sharedRig(kind, path:path) { try compileRig(kind, path:path) }
+    }
+
+    private func compileRig(_ kind: SourceStudioRig.Kind, path: String) throws -> SourceStudioRig {
         guard let reader = studioReader else { throw SourceStudioRig.Failure.missing(path) }
         let outcome = renderAssetWithOpaquePHY(for: SourceEntityModelReference(path))
         guard let asset = outcome.asset else {

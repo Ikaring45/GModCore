@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import pathlib
 import re
@@ -56,6 +57,23 @@ def main() -> None:
     workflow_path = root / ".github" / "workflows" / "validate-ipados.yml"
 
     project = require_text(project_path)
+    starter = require_text(root / "Tools/ReadyURL/starter.py")
+    for field, key in (("MARKETING_VERSION", "VERSION"), ("CURRENT_PROJECT_VERSION", "BUILD")):
+        match = re.search(rf'^{key}\s*=\s*"([0-9.]+)"', starter, re.MULTILINE)
+        values = re.findall(rf'\b{field}\s*=\s*([^;]+);', project)
+        if not match or len(values) != 4 or set(values) != {match[1]}:
+            fail(f"app and UI test {field} must match the URL starter {key}")
+
+    resources = root / "Sources/GModApp/Resources"
+    module = (resources / "GModCore.wasm").read_bytes()
+    encoded = require_text(resources / "gmodcore_wasm.txt").strip()
+    if not module.startswith(b"\0asm\x01\0\0\0") or base64.b64encode(module).decode("ascii") != encoded:
+        fail("legacy WebAssembly resources differ. Regenerate both from Sources/GModCore")
+    header = require_text(root / "Sources/GModCore/include/GModCore.h")
+    for symbol in re.findall(r'\b(gm_\w+)\s*\(', header):
+        if symbol.encode("ascii") not in module:
+            fail(f"legacy WebAssembly resource lacks {symbol}")
+
     require_fragments(
         "project",
         project,

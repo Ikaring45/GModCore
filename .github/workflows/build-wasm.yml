@@ -5,6 +5,8 @@ on:
   push:
     paths:
       - "Sources/GModCore/**"
+      - "Sources/GModApp/Resources/GModCore.wasm"
+      - "Sources/GModApp/Resources/gmodcore_wasm.txt"
       - ".github/workflows/build-wasm.yml"
 
 permissions:
@@ -32,12 +34,48 @@ jobs:
             -std=c++17 \
             -O2 \
             -nostdlib \
+            -Wl,--strip-all \
             -Wl,--no-entry \
-            -Wl,--export=gm_test_add \
+            -Wl,--export=gm_abi_version \
+            -Wl,--export=gm_create \
+            -Wl,--export=gm_destroy \
+            -Wl,--export=gm_boot \
+            -Wl,--export=gm_frame \
+            -Wl,--export=gm_tick_interval \
+            -Wl,--export=gm_tick_count \
+            -Wl,--export=gm_is_running \
+            -Wl,--export=gm_log_event_count \
+            -Wl,--export=gm_log_event \
             -Wl,--export-memory \
-            -Wl,--allow-undefined \
             Sources/GModCore/GModCore.cpp \
             -o Sources/GModApp/Resources/GModCore.wasm
+
+      - name: Check the C API and frame clock in the generated module
+        run: |
+          node <<'JS'
+          const assert = require("node:assert/strict")
+          const fs = require("node:fs")
+          const header = fs.readFileSync("Sources/GModCore/include/GModCore.h", "utf8")
+          const bytes = fs.readFileSync("Sources/GModApp/Resources/GModCore.wasm")
+          const api = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports
+          for (const [, name] of header.matchAll(/\b(gm_\w+)\s*\(/g)) {
+            assert.equal(typeof api[name], "function", name)
+          }
+          assert.ok(api.memory instanceof WebAssembly.Memory)
+          const handle = api.gm_create()
+          assert.equal(api.gm_boot(handle), 1)
+          const half = api.gm_tick_interval() / 2
+          assert.equal(api.gm_frame(handle, half), 0)
+          for (const invalid of [NaN, Infinity, -Infinity, -1]) {
+            assert.equal(api.gm_frame(handle, invalid), 0)
+          }
+          assert.equal(api.gm_frame(handle, half), 1)
+          assert.equal(api.gm_tick_count(handle), 1)
+          api.gm_destroy(handle)
+          assert.equal(api.gm_is_running(handle), 0)
+          // Keep the legacy text transport byte-identical to the binary module.
+          fs.writeFileSync("Sources/GModApp/Resources/gmodcore_wasm.txt", bytes.toString("base64") + "\n")
+          JS
 
       - name: Commit WASM
         # Tags and iPad validation branches must keep the tested commit.
@@ -46,7 +84,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add Sources/GModApp/Resources/GModCore.wasm
+          git add Sources/GModApp/Resources/GModCore.wasm Sources/GModApp/Resources/gmodcore_wasm.txt
 
           if git diff --cached --quiet; then
             echo "No WASM changes."

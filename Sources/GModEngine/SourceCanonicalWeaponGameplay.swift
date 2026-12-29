@@ -589,7 +589,10 @@ public enum SourceCanonicalWeaponGameplayBridge {
                     }
                 }
 
-                drops.begin(weapon.identity, launch: explicit ? nil : eye, target: target)
+                drops.begin(
+                    weapon.identity, launch: explicit ? nil : eye, target: target,
+                    alternateLaunch: explicit ? nil : player.transform.origin + player.viewOffset * 0.5
+                )
                 if let table = registry.luaTable(for: arguments[1]) {
                     let onDrop = try state.rawTableValue(
                         for: .string("OnDrop"),
@@ -650,6 +653,11 @@ public final class SourceCanonicalWeaponGameplayController {
     func restoreLoadout(_ inventory: SourceCanonicalWeaponInventory) {
         restoredWeapons = Set(inventory.weapons.map(\.identity)).subtracting(initialized)
         native.resetForLoad()
+    }
+
+    public static func usesNativeViewModel(_ className: String) -> Bool {
+        SourceNativeWeaponGameplay.Weapon(rawValue: className) != nil ||
+            className == SourceCanonicalPhysgunWeaponDefinition.className || className == "gmod_tool"
     }
 
     private let native: SourceNativeWeaponGameplay
@@ -1111,19 +1119,55 @@ private extension SourceCanonicalWeaponInvocation {
 public final class SourceWeaponDropSimulation {
     private struct Flight {
         var launch: SourceVector3?
-        var target: SourceVector3
+        let target: SourceVector3
+        let alternateLaunch: SourceVector3?
     }
     private var flights: [SourceCanonicalEntityIdentity: Flight] = [:]
-    fileprivate func begin(_ identity: SourceCanonicalEntityIdentity, launch: SourceVector3?, target: SourceVector3) {
-        flights[identity] = Flight(launch: launch, target: target)
+    fileprivate func begin(_ identity: SourceCanonicalEntityIdentity, launch: SourceVector3?,
+                           target: SourceVector3, alternateLaunch: SourceVector3?) {
+        flights[identity] = Flight(launch: launch, target: target, alternateLaunch: alternateLaunch)
+    }
+
+    static func traceDrop(_ ray: SourceRay, alternateLaunch: SourceVector3?,
+                          world: any SourceWorldWalkCollisionProvider) throws -> SourceGameTrace {
+        func sweep(_ sweepRay: SourceRay) throws -> SourceGameTrace {
+            let hull = try world.traceWorldWalk(sweepRay, mask: SourceMasks.playerSolid)
+            guard !sweepRay.isRay, hull.startSolid || hull.allSolid else { return hull }
+            // A long weapon may overlap a wall even when its origin is free.
+            let line = SourceRay(start: sweepRay.actualStart, end: sweepRay.actualEnd)
+            return try world.traceWorldWalk(line, mask: SourceMasks.playerSolid)
+        }
+
+        let hit = try sweep(ray)
+        guard hit.startSolid || hit.allSolid else { return hit }
+
+        // A camera embedded in a low ceiling is not a valid resting place.
+        // Sweep from inside the player's hull, keeping the intended endpoint
+        // and respecting any wall in the path. Never override an addon drop.
+        if let alternateLaunch {
+            let alternate = SourceRay(start: alternateLaunch, end: ray.actualEnd,
+                                      mins: -ray.startOffset - ray.extents,
+                                      maxs: -ray.startOffset + ray.extents)
+            let retry = try sweep(alternate)
+            if !retry.startSolid && !retry.allSolid { return retry }
+        }
+
+        // A trace starting in solid reports its exit and hides later hits.
+        // Resume just after the exit so a second obstacle still stops the item.
+        guard !hit.allSolid, hit.fractionLeftSolid.isFinite,
+              hit.fractionLeftSolid >= 0, hit.fractionLeftSolid < 1,
+              ray.delta.length > 0 else { return hit }
+        let epsilon = SourceCollisionConstants.distanceEpsilon * 2
+        let exit = min(1, hit.fractionLeftSolid + epsilon / ray.delta.length)
+        let remainder = SourceRay(start: ray.actualStart + ray.delta * exit, end: ray.actualEnd)
+        return try world.traceWorldWalk(remainder, mask: SourceMasks.playerSolid)
     }
 
     public func advance(host: GMLuaSourceRuntimeAdapter, world: any SourceWorldWalkCollisionProvider,
                         gravity: Float) throws {
         guard !flights.isEmpty else { return }
         let dt = SourceGlobalVars.intervalPerTick
-        let owned = Set(host.canonicalEntitySnapshots.lazy.filter { $0.kind == .player }
-            .flatMap { $0.weaponInventory.weapons.map(\.identity) })
+        let owned = host.ownedWeaponIdentities()
         for (id, flight) in flights {
             guard !owned.contains(id), let item = host.canonicalSnapshot(for: id),
                   item.kind == .weapon, !item.isNotSolid,
@@ -1143,16 +1187,15 @@ public final class SourceWeaponDropSimulation {
             let ray = SourceRay(start: start, end: end,
                                 mins: (bounds?.mins ?? origin) - origin,
                                 maxs: (bounds?.maxs ?? origin) - origin)
-            var hit = try world.traceWorldWalk(ray, mask: SourceMasks.playerSolid)
-            if hit.startSolid || hit.allSolid {
-                // A long weapon can overlap a wall even when its origin is free.
-                hit = try world.traceWorldWalk(SourceRay(start: start, end: end), mask: SourceMasks.playerSolid)
-            }
+            let alternate = flight.launch != nil && origin == flight.target ? flight.alternateLaunch : nil
+            let hit = try Self.traceDrop(ray, alternateLaunch: alternate, world: world)
             var point = hit.endPosition
             var done = false
             if hit.startSolid || hit.allSolid {
+                // Fully enclosed with no reachable exit. Keep the authored
+                // drop origin instead of snapping the item back to the eye.
                 done = true
-                point = start
+                point = origin
             } else if hit.fraction < 1 {
                 let n = hit.plane.normal
                 point = point + n * 0.03125

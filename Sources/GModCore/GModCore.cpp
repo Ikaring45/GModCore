@@ -1,3 +1,4 @@
+#include <float.h>
 #include <stdint.h>
 
 namespace {
@@ -119,8 +120,10 @@ uint32_t gm_frame(
         return 0;
     }
 
-    if (deltaSeconds < 0.0) {
-        deltaSeconds = 0.0;
+    // Ordered comparisons also exclude NaN. Preserve the accumulated
+    // fraction of a tick when a host clock sample is invalid.
+    if (!(deltaSeconds >= 0.0 && deltaSeconds <= DBL_MAX)) {
+        return 0;
     }
 
     // Prevent huge catch-up bursts after a pause.

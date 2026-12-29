@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "sourceScope": "Project-authorized base Garry's Mod lua/, gamemodes/base/, gamemodes/sandbox/, all materials/**/*.png entries, and the exact generated GModSourceMaterialAllowlist.json VMT/VTF closure from garrysmod/garrysmod_dir.vpk and platform/platform_misc_dir.vpk; Workshop, cache, addons, downloads, and all other VPK content excluded.",
   "fileCount": 2162,
-  "byteCount": 14689206,
+  "byteCount": 14689671,
   "files": [
     {
       "logicalPath": "gamemodes/base/backgrounds/bg.jpg",
@@ -1996,8 +1996,8 @@
     },
     {
       "logicalPath": "lua/vgui/diconbrowser.lua",
-      "byteCount": 3463,
-      "sha256": "397174194bc2fa82c99464eadfbd5bfc120eafd631c11368146ad6f82b66a586"
+      "byteCount": 3928,
+      "sha256": "9fa984f99859c4e8c41f5e79b30f998244369bdd06fc3d527ae0982811e6c5e1"
     },
     {
       "logicalPath": "lua/vgui/diconlayout.lua",

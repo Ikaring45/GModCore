@@ -34,6 +34,8 @@ public final class LuaThread: @unchecked Sendable {
     private var hasResumeArguments = false
     private var worker: Thread?
     private var callStack: LuaCallStackBox?
+    private var resumerStack: LuaCallStackBox?
+    private var resumerThread: LuaThread?
     private var failedFrames: [LuaCallFrame]?
     private var _status: Status = .suspended
 
@@ -77,6 +79,10 @@ public final class LuaThread: @unchecked Sendable {
             return .failure(.string("cannot resume non-suspended coroutine"))
         }
 
+        // The caller is blocked on this condition while this coroutine runs.
+        // Its stack is still live when the worker explicitly collects.
+        resumerStack = state?.currentCallStack()
+        resumerThread = LuaThread.current
         if !started {
             started = true
             _status = .running
@@ -118,6 +124,8 @@ public final class LuaThread: @unchecked Sendable {
             condition.wait()
         }
 
+        resumerStack = nil
+        resumerThread = nil
         let captured = event!
         event = nil
         switch captured {
@@ -211,13 +219,23 @@ public final class LuaThread: @unchecked Sendable {
 
     func gcReferences() -> (values: [LuaValue], environments: [LuaEnvironment]) {
         condition.lock(); defer { condition.unlock() }
-        var values = [entry, .table(environmentTable)] + resumeArguments
+        var values = [entry, .table(environmentTable), debugHookState.function] + resumeArguments
         var environments: [LuaEnvironment] = []
-        let frames = failedFrames ?? callStack?.frames ?? []
-        for frame in frames {
-            values.append(frame.callable)
-            values.append(contentsOf: frame.temporaries)
-            if let environment = frame.environment { environments.append(environment) }
+        func append(_ frames: [LuaCallFrame]) {
+            for frame in frames {
+                values.append(frame.callable)
+                values.append(contentsOf: frame.temporaries)
+                if let environment = frame.environment { environments.append(environment) }
+            }
+        }
+        append(callStack?.frames ?? [])
+        if let failedFrames { append(failedFrames) }
+        if let callStack { values.append(contentsOf: callStack.expressionRoots) }
+        if let resumerThread {
+            values.append(.thread(resumerThread))
+        } else if let resumerStack {
+            append(resumerStack.frames)
+            values.append(contentsOf: resumerStack.expressionRoots)
         }
         if let event {
             switch event {
@@ -234,6 +252,7 @@ public final class LuaThread: @unchecked Sendable {
         condition.lock(); defer { condition.unlock() }
         guard _status == .dead || !started else { return }
         entry = .nilValue
+        debugHookState.function = .nilValue
         resumeArguments.removeAll(keepingCapacity: false)
         event = nil
         failedFrames = nil

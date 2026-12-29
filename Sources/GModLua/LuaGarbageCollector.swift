@@ -1,4 +1,23 @@
 import Foundation
+import Dispatch
+
+/// Monotonic VM measurements. Durations cover only collector work, excluding
+/// execution between incremental slices. Heap estimates do not include host assets.
+public struct LuaCollectionMetrics: Equatable, Sendable {
+    public internal(set) var completedCycles: UInt64 = 0
+    public internal(set) var completedSlices: UInt64 = 0
+    public internal(set) var lastPauseNanoseconds: UInt64 = 0
+    public internal(set) var peakPauseNanoseconds: UInt64 = 0
+    public internal(set) var totalPauseNanoseconds: UInt64 = 0
+    public internal(set) var lastReclaimedObjects: Int = 0
+    public internal(set) var lastEstimatedHeapBytes: Int = 0
+    public internal(set) var lastFinalizers: Int = 0
+}
+
+extension LuaState {
+    public var garbageCollectionMetrics: LuaCollectionMetrics { garbageCollector.metrics }
+}
+
 
 /// Result of explicitly closing a Lua state. Lua 5.1 ignores errors raised by
 /// `__gc` while closing, but exposing their text makes embedded-host diagnostics
@@ -70,7 +89,21 @@ final class LuaGarbageCollector {
     // collection commits so string-only loops can drive automatic collection
     // of otherwise unreachable Lua reference objects.
     private var stringAllocationDebtBytes = 0
-    private var incrementalRemainingBytes: Int?
+    private var partialMark: TableMark?
+    private var sample = LuaCollectionMetrics()
+    private var lastTableStorageBytes = 0
+    var metrics: LuaCollectionMetrics {
+        lock.lock(); defer { lock.unlock() }
+        return sample
+    }
+
+    private func recordSlice(since start: UInt64) {
+        let duration = DispatchTime.now().uptimeNanoseconds &- start
+        sample.completedSlices &+= 1
+        sample.lastPauseNanoseconds = duration
+        sample.peakPauseNanoseconds = max(sample.peakPauseNanoseconds, duration)
+        sample.totalPauseNanoseconds &+= duration
+    }
     private var isCollecting = false
     private var bornDuringCollection = Set<ObjectIdentifier>()
     private var isClosing = false
@@ -120,7 +153,7 @@ final class LuaGarbageCollector {
 
     func memoryKilobytes() -> Double {
         lock.lock(); defer { lock.unlock() }
-        return Double(estimatedLiveBytes) / 1024.0
+        return Double(saturatingAdd(estimatedLiveBytes, tableStorageBytes())) / 1024.0
     }
 
     func accountStringAllocation(_ string: LuaString) {
@@ -234,7 +267,7 @@ final class LuaGarbageCollector {
         finalizerGrace.removeAll(keepingCapacity: false)
         bornDuringCollection.removeAll(keepingCapacity: false)
         stringAllocationDebtBytes = 0
-        incrementalRemainingBytes = nil
+        partialMark = nil
     }
 
     func stop() -> Int {
@@ -269,8 +302,8 @@ final class LuaGarbageCollector {
         lock.lock(); defer { lock.unlock() }
         guard running, !isCollecting,
               automaticCollectionPressureBytes >= collectionThresholdBytes,
-              let state else { return }
-        _ = try collect(state: state)
+              state != nil else { return }
+        _ = try step(32)
     }
 
     @discardableResult
@@ -280,32 +313,117 @@ final class LuaGarbageCollector {
         // LUA_GCCOLLECT runs a complete cycle and leaves the threshold active
         // again even when LUA_GCSTOP preceded it. The official gc.lua and
         // locals.lua suites rely on collectgarbage() restoring automatic GC.
+        guard !isCollecting else { return 0 }
         running = true
+        partialMark = nil
+        let start = DispatchTime.now().uptimeNanoseconds
+        defer { recordSlice(since: start) }
         return try collect(state: state)
     }
 
-    /// Performs an incremental amount of work. The mark graph remains atomic so
-    /// Lua cannot observe a half-swept heap; the budget determines how many calls
-    /// are required before that atomic cycle is committed.
+    /// Incrementally traverse the table graph. Mutable stacks, closures,
+    /// userdata and external roots are revisited atomically at commit. Only
+    /// unchanged tables may be skipped then. A detached table discovered by
+    /// an earlier slice can live one extra cycle, as in a tracing collector.
+    private final class TableMark {
+        struct Scan {
+            let table: LuaTable
+            let revision: UInt64
+            let metatableRevision: UInt64?
+            let weakKeys: Bool
+            let weakValues: Bool
+            var changed: Bool {
+                table.gcRevision != revision || table.metatable?.gcRevision != metatableRevision
+            }
+        }
+        var visited = Set<ObjectIdentifier>()
+        var scans: [Scan] = []
+        var frontier: [LuaValue] = []
+        var cursor = 0
+        var slot = 0
+        let maximumTables: Int
+
+        init(state: LuaState, count: Int) {
+            // A script that grows its graph on every step cannot starve sweep.
+            maximumTables = max(1, count)
+            for root in state.garbageCollectionRoots().values {
+                if case .table = root { enqueue(root) }
+            }
+        }
+
+        func enqueue(_ value: LuaValue) {
+            guard let id = value.collectableObjectIdentifier else { return }
+            guard !visited.contains(id) else { return }
+            guard case let .table(table) = value, visited.count < maximumTables else {
+                frontier.append(value)
+                return
+            }
+            visited.insert(id)
+            let mode = table.weakMode
+            scans.append(.init(table: table, revision: table.gcRevision,
+                metatableRevision: table.metatable?.gcRevision,
+                weakKeys: mode.contains("k"), weakValues: mode.contains("v")))
+        }
+
+        func advance(budget: Int) -> Bool {
+            var remaining = budget
+            while cursor < scans.count && remaining > 0 {
+                let scan = scans[cursor]
+                let table = scan.table
+                if !scan.changed {
+                    if slot == 0, let meta = table.metatable { enqueue(.table(meta)) }
+                    let end = min(table.gcSlotCount, slot + remaining)
+                    table.gcVisitPairs(from: slot, until: end) { key, value in
+                        if !scan.weakKeys { enqueue(key) }
+                        if !scan.weakValues { enqueue(value) }
+                    }
+                    remaining -= max(1, end - slot)
+                    slot = end
+                    if end < table.gcSlotCount { return false }
+                } else {
+                    remaining -= 1
+                }
+                cursor += 1
+                slot = 0
+            }
+            return cursor == scans.count
+        }
+
+        func commit(into marks: inout Marks) {
+            for scan in scans where scan.changed {
+                visited.remove(ObjectIdentifier(scan.table))
+                frontier.append(.table(scan.table))
+            }
+            marks.objects = visited
+            visited = []
+        }
+    }
+
     func step(_ sizeKilobytes: Int) throws -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard let state else { return true }
-        if incrementalRemainingBytes == nil {
-            incrementalRemainingBytes = max(1, automaticCollectionPressureBytes)
-        }
-        let multiplier = max(1, stepMultiplier)
-        let baseKilobytes = sizeKilobytes > 0 ? sizeKilobytes : 1
-        let byteBudget = saturatingMultiply(baseKilobytes, 1024)
-        let scaledBudget = saturatingMultiply(byteBudget, multiplier)
-        let workBytes = max(1, scaledBudget / 200)
-        let remaining = incrementalRemainingBytes ?? 0
-        if workBytes < remaining {
-            incrementalRemainingBytes = remaining - workBytes
-            return false
-        }
-        incrementalRemainingBytes = nil
-        _ = try collect(state: state)
+        guard let state, !isCollecting, closeReport == nil else { return true }
+        let start = DispatchTime.now().uptimeNanoseconds
+        defer { recordSlice(since: start) }
+        let slots = saturatingMultiply(max(1, sizeKilobytes), 16)
+        let budget = max(1, saturatingMultiply(slots, max(1, stepMultiplier)) / 200)
+        let slice = partialMark ?? TableMark(state: state, count: tables.count)
+        partialMark = slice
+        guard slice.advance(budget: budget) else { return false }
+        partialMark = nil
+        _ = try collect(state: state, premark: slice)
         return true
+    }
+
+    private var trackedCount: Int {
+        tables.count + functions.count + nativeFunctions.count + userdatas.count + threads.count + environments.count
+    }
+
+    private func tableStorageBytes() -> Int {
+        var bytes = 0
+        for table in tables.values {
+            bytes = saturatingAdd(bytes, table.gcContainerBytes)
+        }
+        return bytes
     }
 
     private var estimatedLiveBytes: Int {
@@ -320,7 +438,7 @@ final class LuaGarbageCollector {
     }
 
     private var automaticCollectionPressureBytes: Int {
-        saturatingAdd(estimatedLiveBytes, stringAllocationDebtBytes)
+        saturatingAdd(saturatingAdd(estimatedLiveBytes, lastTableStorageBytes), stringAllocationDebtBytes)
     }
 
     private func saturatingAdd(_ lhs: Int, _ rhs: Int) -> Int {
@@ -339,85 +457,73 @@ final class LuaGarbageCollector {
     // strong entry before following any references, including native captures,
     // so recursive object and closure cycles always stop at the first edge back.
     private func adoptLocked(_ value: LuaValue) {
-        guard let identifier = value.collectableObjectIdentifier else { return }
-
+        guard let id = value.collectableObjectIdentifier else { return }
+        // Most calls are repeated reads of a callable or a host-owned panel.
+        // Do not allocate a traversal stack for already registered objects.
         switch value {
-        case let .table(table):
-            guard tables[identifier] == nil else { return }
-            if isCollecting { bornDuringCollection.insert(identifier) }
-            tables[identifier] = table
-            if let metatable = table.metatable {
-                adoptLocked(.table(metatable))
+        case .table where tables[id] != nil, .luaFunction where functions[id] != nil,
+             .nativeFunction where nativeFunctions[id] != nil, .thread where threads[id] != nil,
+             .userdata where userdatas[id] != nil: return
+        default: break
+        }
+        var work: [MarkWork] = [.value(value)]
+        func push(_ value: LuaValue) {
+            if value.collectableObjectIdentifier != nil { work.append(.value(value)) }
+        }
+        while let entry = work.popLast() {
+            let start = work.count
+            switch entry {
+            case let .environment(environment):
+                let id = ObjectIdentifier(environment)
+                guard environments[id] == nil else { continue }
+                environments[id] = environment
+                let refs = environment.gcReferences()
+                push(.table(refs.globalTable))
+                if let parent = refs.parent { work.append(.environment(parent)) }
+                for reference in refs.values { push(reference) }
+            case let .value(current):
+                guard let id = current.collectableObjectIdentifier else { continue }
+                switch current {
+                case let .table(table):
+                    guard tables[id] == nil else { continue }
+                    tables[id] = table
+                    if let meta = table.metatable { push(.table(meta)) }
+                    table.gcVisitPairs { key, child in push(key); push(child) }
+                case let .luaFunction(fn):
+                    guard functions[id] == nil else { continue }
+                    functions[id] = fn
+                    push(.table(fn.environmentTable))
+                    work.append(.environment(fn.closure))
+                case let .nativeFunction(fn):
+                    guard nativeFunctions[id] == nil else { continue }
+                    nativeFunctions[id] = fn
+                    if let environment = fn.environment { push(.table(environment)) }
+                    for reference in fn.gcReferences() { push(reference) }
+                case let .userdata(userdata):
+                    guard userdatas[id] == nil else { continue }
+                    userdatas[id] = userdata
+                    nextUserdataSerial &+= 1
+                    userdataSerial[id] = nextUserdataSerial
+                    if let meta = userdata.metatable { push(.table(meta)) }
+                    if let environment = userdata.environment { push(.table(environment)) }
+                case let .thread(thread):
+                    guard threads[id] == nil else { continue }
+                    threads[id] = thread
+                    let refs = thread.gcReferences()
+                    for reference in refs.values { push(reference) }
+                    for environment in refs.environments { work.append(.environment(environment)) }
+                default: continue
+                }
+                if isCollecting { bornDuringCollection.insert(id) }
             }
-            for (key, element) in table.gcPairs() {
-                adoptLocked(key)
-                adoptLocked(element)
-            }
-
-        case let .luaFunction(function):
-            guard functions[identifier] == nil else { return }
-            if isCollecting { bornDuringCollection.insert(identifier) }
-            functions[identifier] = function
-            adoptLocked(.table(function.environmentTable))
-            adoptLocked(function.closure)
-
-        case let .nativeFunction(function):
-            guard nativeFunctions[identifier] == nil else { return }
-            if isCollecting { bornDuringCollection.insert(identifier) }
-            nativeFunctions[identifier] = function
-            if let environment = function.environment {
-                adoptLocked(.table(environment))
-            }
-            for reference in function.gcReferences() {
-                adoptLocked(reference)
-            }
-
-        case let .userdata(userdata):
-            guard userdatas[identifier] == nil else { return }
-            if isCollecting { bornDuringCollection.insert(identifier) }
-            nextUserdataSerial &+= 1
-            userdataSerial[identifier] = nextUserdataSerial
-            userdatas[identifier] = userdata
-            if let metatable = userdata.metatable {
-                adoptLocked(.table(metatable))
-            }
-            if let environment = userdata.environment {
-                adoptLocked(.table(environment))
-            }
-
-        case let .thread(thread):
-            guard threads[identifier] == nil else { return }
-            if isCollecting { bornDuringCollection.insert(identifier) }
-            threads[identifier] = thread
-            let references = thread.gcReferences()
-            for reference in references.values {
-                adoptLocked(reference)
-            }
-            for environment in references.environments {
-                adoptLocked(environment)
-            }
-
-        case .nilValue, .boolean, .number, .string:
-            break
+            // Keep DFS registration order, including reverse-order __gc.
+            if work.count - start > 1 { work[start...].reverse() }
         }
     }
 
-    private func adoptLocked(_ environment: LuaEnvironment) {
-        let identifier = ObjectIdentifier(environment)
-        guard environments[identifier] == nil else { return }
-        environments[identifier] = environment
-        let references = environment.gcReferences()
-        adoptLocked(.table(references.globalTable))
-        if let parent = references.parent {
-            adoptLocked(parent)
-        }
-        for value in references.values {
-            adoptLocked(value)
-        }
-    }
-
-    private func collect(state: LuaState) throws -> Int {
+    private func collect(state: LuaState, premark: TableMark? = nil) throws -> Int {
         guard !isCollecting else { return 0 }
+        let previousCount = trackedCount
         let collectedStringAllocationDebt = stringAllocationDebtBytes
         isCollecting = true
         bornDuringCollection.removeAll(keepingCapacity: true)
@@ -425,6 +531,10 @@ final class LuaGarbageCollector {
 
         let roots = state.garbageCollectionRoots()
         var initialMarks = Marks()
+        if let premark {
+            premark.commit(into: &initialMarks)
+            mark(values: premark.frontier, environments: [], marks: &initialMarks)
+        }
         mark(values: roots.values, environments: roots.environments, marks: &initialMarks)
 
         var potentialFinalizers: [(ObjectIdentifier, LuaUserdata, LuaValue, UInt64)] = []
@@ -437,11 +547,20 @@ final class LuaGarbageCollector {
         }
 
         let potentialIDs = Set(potentialFinalizers.map(\.0))
+        var weakEntriesRemoved = false
         for table in tables.values {
+            let revision = table.gcRevision
             table.gcSweepWeakEntries(
                 marked: initialMarks.objects,
                 preservingFinalizingKeys: potentialIDs
             )
+            if revision != table.gcRevision { weakEntriesRemoved = true }
+        }
+        if potentialFinalizers.isEmpty && !weakEntriesRemoved && bornDuringCollection.isEmpty {
+            sweep(retaining: initialMarks.objects, retainedEnvironments: initialMarks.environments)
+            finalizerGrace.removeAll(keepingCapacity: true)
+            finishCycle(previousCount: previousCount, finalizers: 0, stringDebt: collectedStringAllocationDebt)
+            return 0
         }
 
         // A finalizer itself can be a weak metatable value. Re-read it after
@@ -512,21 +631,24 @@ final class LuaGarbageCollector {
 
         sweep(retaining: retainedObjects, retainedEnvironments: retainedEnvironments)
         finalizerGrace = graceKeys
-        bornDuringCollection.removeAll(keepingCapacity: true)
-        // A finalizer can allocate strings while this atomic collection is in
-        // progress. Retire only the debt that existed when the cycle began.
-        stringAllocationDebtBytes = max(
-            0,
-            stringAllocationDebtBytes - collectedStringAllocationDebt
-        )
-        incrementalRemainingBytes = nil
-        collectionThresholdBytes = max(
-            Self.minimumAutomaticThresholdBytes,
-            saturatingMultiply(estimatedLiveBytes, max(1, pause)) / 100
-        )
-
+        finishCycle(previousCount: previousCount, finalizers: newlyFinalized.count,
+                    stringDebt: collectedStringAllocationDebt)
         if let firstFinalizerError { throw firstFinalizerError }
         return 0
+    }
+
+    private func finishCycle(previousCount: Int, finalizers: Int, stringDebt: Int) {
+        bornDuringCollection.removeAll(keepingCapacity: true)
+        stringAllocationDebtBytes = max(0, stringAllocationDebtBytes - stringDebt)
+        partialMark = nil
+        lastTableStorageBytes = tableStorageBytes()
+        let live = saturatingAdd(estimatedLiveBytes, lastTableStorageBytes)
+        collectionThresholdBytes = max(Self.minimumAutomaticThresholdBytes,
+                                       saturatingMultiply(live, max(1, pause)) / 100)
+        sample.completedCycles &+= 1
+        sample.lastFinalizers = finalizers
+        sample.lastReclaimedObjects = max(0, previousCount - trackedCount)
+        sample.lastEstimatedHeapBytes = live
     }
 
     private func mark(values: [LuaValue], environments: [LuaEnvironment], marks: inout Marks) {
@@ -551,9 +673,10 @@ final class LuaGarbageCollector {
                 case let .table(table):
                     if let metatable = table.metatable { work.append(.value(.table(metatable))) }
                     let mode = table.weakMode
-                    for (key, element) in table.gcPairs() {
-                        if !mode.contains("k") { work.append(.value(key)) }
-                        if !mode.contains("v") { work.append(.value(element)) }
+                    let keys = !mode.contains("k"), values = !mode.contains("v")
+                    table.gcVisitPairs { key, element in
+                        if keys, key.collectableObjectIdentifier != nil { work.append(.value(key)) }
+                        if values, element.collectableObjectIdentifier != nil { work.append(.value(element)) }
                     }
                 case let .luaFunction(function):
                     work.append(.value(.table(function.environmentTable)))

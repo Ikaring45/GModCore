@@ -428,6 +428,31 @@ final class GMLuaEntityRegistryTests: XCTestCase {
         XCTAssertNil(registry.canonicalSnapshot(at: 20))
     }
 
+    func testClientCreatedIdentitiesFollowCommittedHandleOrderWithoutReplayingUpdates() throws {
+        let runtime = GMLuaRuntime(realm: .client, logger: { _ in })
+        defer { _ = runtime.close() }
+        let registry = try XCTUnwrap(runtime.entityRegistry)
+        let generation = SourceEntityReplicationConnectionGeneration(rawValue: 1)
+        XCTAssertTrue(try registry.beginEntityReplication(generation: generation))
+        func apply(_ sequence: UInt64, _ payload: SourceEntityReplicationPayload) throws
+            -> [SourceCanonicalEntityIdentity] {
+            let packet = SourceEntityReplicationPacket(
+                connectionGeneration: generation, sequence: sequence, payload: payload
+            )
+            return try registry.applyEntityReplicationPacket(packet, beforeRemoving: { _ in }).created
+        }
+        let first = canonicalProp(entryIndex: 21, serialNumber: 2, revision: 0, lifecycle: .active, originX: 1)
+        let second = canonicalProp(entryIndex: 22, serialNumber: 2, revision: 0, lifecycle: .active, originX: 2)
+        let updated = canonicalProp(entryIndex: 21, serialNumber: 2, revision: 1, lifecycle: .active, originX: 3)
+        let removed = canonicalProp(entryIndex: 21, serialNumber: 2, revision: 2, lifecycle: .removed, originX: 3)
+        let replacement = canonicalProp(entryIndex: 21, serialNumber: 3, revision: 0, lifecycle: .active, originX: 4)
+        XCTAssertEqual(try apply(1, .snapshot([second, first])), [first.identity, second.identity])
+        XCTAssertEqual(try apply(2, .delta([.update(updated)])), [])
+        XCTAssertEqual(try apply(3, .delta([.remove(removed), .create(replacement)])), [replacement.identity])
+        XCTAssertEqual(try apply(3, .delta([.remove(removed), .create(replacement)])), [])
+        XCTAssertEqual(registry.canonicalEntitySnapshots, [replacement, second])
+    }
+
     func testClientPacketProjectionIsTransactionalAndPreservesSidecarUntilEHANDLEChanges() throws {
         let runtime = GMLuaRuntime(realm: .client, logger: { _ in })
         defer { _ = runtime.close() }

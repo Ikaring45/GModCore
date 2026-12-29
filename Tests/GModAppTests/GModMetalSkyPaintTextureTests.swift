@@ -398,6 +398,55 @@ final class GModMetalSkyPaintTextureTests: XCTestCase {
         XCTAssertNil(try resolver.resolveWorldTexture(named: "skybox/missing"))
     }
 
+    func testSkylineVertexAlphaBlendsVisibleSpansAfterOpaqueSkyGeometry() throws {
+        // The skyline VMT requests vertex alpha even without $translucent.
+        // Light fog does not make its fully transparent sky pixels opaque.
+        var bytes = intensityMap()
+        bytes[21] |= 0x20
+        bytes[52] = UInt8(SourceVTFImageFormat.rgba8888.rawValue)
+        bytes.replaceSubrange(80..<82, with: [90, 130, 170, 0, 85, 110, 140, 105])
+        let texture = bytes
+        let resolver = GModMetalSurfaceSourceMaterialResolver { path in
+            switch path {
+            case "materials/probe/city.vmt":
+                return Data(#"UnlitGeneric { "$basetexture" "probe/city" "$vertexalpha" "1" }"#.utf8)
+            case "materials/probe/city.vtf": return texture
+            default: return nil
+            }
+        }
+        let city = try XCTUnwrap(resolver.resolveWorldTerrainMaterial(named: "probe/city"))
+        let image = try XCTUnwrap(resolver.resolveWorldTexture(named: "probe/city"))
+        XCTAssertEqual(city.lighting?.usesTextureAlpha, true)
+        XCTAssertEqual(city.lighting?.unlit, true)
+        XCTAssertEqual(image.alphaRepresentation, .straight)
+        XCTAssertEqual(image.premultipliedRGBA8, Data([90, 130, 170, 0, 85, 110, 140, 105]))
+        let ranges = [
+            GModMetalWorldMaterialRange(materialName: "probe/city", firstIndex: 0, indexCount: 9,
+                bitmap: image, terrainMaterial: city, renderLayer: .sky3D),
+            GModMetalWorldMaterialRange(materialName: "probe/ground", firstIndex: 9, indexCount: 3,
+                bitmap: nil, renderLayer: .sky3D),
+            GModMetalWorldMaterialRange(materialName: "probe/wall", firstIndex: 12, indexCount: 3,
+                bitmap: nil, renderLayer: .world)
+        ]
+        let visible: [GModMetalWorldVisibleIndexSpan] = [
+            .init(materialRangeIndex: 0, firstIndex: 0, indexCount: 3),
+            .init(materialRangeIndex: 0, firstIndex: 6, indexCount: 3),
+            .init(materialRangeIndex: 1, firstIndex: 9, indexCount: 3)
+        ]
+        let batches = GModMetalSky3DDrawBatch.ordered(ranges: ranges, visibleSpans: visible) { first, _ in
+            Float(first)
+        }
+        XCTAssertEqual(batches.map(\.materialRangeIndex), [1, 0, 0])
+        XCTAssertEqual(batches.map(\.blend), [.opaque, .alpha, .alpha])
+        XCTAssertEqual(batches.compactMap(\.visibleSpans), [2..<3, 1..<2, 0..<1])
+        let all = GModMetalSky3DDrawBatch.ordered(ranges: ranges, visibleSpans: nil) { _, _ in 0 }
+        XCTAssertEqual(all.map(\.blend), [.opaque, .alpha])
+        XCTAssertTrue(all.allSatisfy { $0.visibleSpans == nil })
+        XCTAssertTrue(GModMetalSky3DDrawBatch.ordered(
+            ranges: ranges, visibleSpans: [], depth: { _, _ in 0 }
+        ).isEmpty)
+    }
+
     func testVertexLitAlphaTestSurvivesWorldTerrainResolution() throws {
         let texture = intensityMap()
         let resolver = GModMetalSurfaceSourceMaterialResolver { path in

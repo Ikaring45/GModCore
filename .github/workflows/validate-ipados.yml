@@ -536,18 +536,43 @@ jobs:
             -only-testing:GModAppTests/GModMetalSky3DVisibilityTests/testDryCameraBelowRemoteWaterDoesNotHideSky \
             -only-testing:GModAppTests/GModLoadingPageTests \
             -only-testing:GModAppTests/GModTouchInputTests \
+            -only-testing:GModAppTests/GModGameOverlaySurfaceFramePacerTests \
+            -only-testing:GModAppTests/GModMetalSkyPaintTextureTests/testSkylineVertexAlphaBlendsVisibleSpansAfterOpaqueSkyGeometry \
             -only-testing:GModAppTests/GModOptionBindingsTests \
             -only-testing:GModEngineTests/GMLuaRenderTests \
             -only-testing:GModEngineTests/GMLuaLanguageTests \
             -only-testing:GModEngineTests/SourcePaintDecalTests \
             -only-testing:GModAppTests/GModMetalWorldSceneTests/testOffscreenViewsRespectTheirOwnFrustumAndClipInsteadOfPlayerPVS \
-            -only-testing:GModAppTests/GModMetalFirstPersonViewModelSceneTests/testHandsAndWeaponSkylightFollowsLocalProbeAndLeafVisibility \
+            -only-testing:GModAppTests/GModMetalFirstPersonViewModelSceneTests \
             -only-testing:GModEngineTests/SourceOwnedWeaponSelectorCatalogTests \
             -only-testing:GModEngineTests/GModPlayableWeaponSelectorIntegrationTests/testLaneCatalogQueuesNextAndOrderedDrainUpdatesBothRealms \
             -only-testing:GModEngineTests/GMLuaSandboxButtonTests \
             -only-testing:GModAppTests/GModMenuAudioTests \
             -only-testing:GModEngineTests/GModOptionsRuntimeTests \
-            -only-testing:GModEngineTests/LuaStateHostCallTests/testPanelLookupAndCoroutinesKeepSeparateDebugStacks \
+            -only-testing:GModAppTests/GModMetalSurfaceSceneTests/testNonPNGBadgesAreRestrictedToBundledGameIconsAndRespectSizeLimits \
+            -only-testing:GModEngineTests/GModMountedActorTests/testExitRejectsWallDynamicObstructionAndUnavailableGround \
+            -only-testing:GModEngineTests/GModBundledClientContentTests/testBrowserUsesLiteralFilterForBothPendingAndExistingIcons \
+            -only-testing:GModEngineTests/CanonicalEntityRemovalHookIntegrationTests/testHandledFailureReleasesOnlyTheFailedCallbackLocals \
+            -only-testing:GModEngineTests/GarrysPADContentPackTests/testZIPCommentsCanContainEndMarkersAndEmptyRecords \
+            -only-testing:GModEngineTests/GarrysPADContentPackTests/testZIPRejectsTruncatedComment \
+            -only-testing:GModEngineTests/GModContentIntegrityTests/testStoredEntryStreamingHashesChunksChecksCRCAndCancels \
+            -only-testing:GModEngineTests/GModWorkshopImportTests/testCacheRetainsSelectedAndMountedDownloadsUntilReleased \
+            -only-testing:GModEngineTests/GModWorkshopImportTests/testCacheTrimsOnlyExactReceiptsAndBoundsHistory \
+            -only-testing:GModEngineTests/SourceBSPTests/testRejectsNonFinitePlaneAndVertexComponentsBeforeBuildingCollision \
+            -only-testing:GModEngineTests/SourceBSPTests/testRejectsInvalidLZMAEnvelopesAndNonFiniteExpandedGeometry \
+            -only-testing:GModEngineTests/GMLuaEntityRegistryTests/testClientCreatedIdentitiesFollowCommittedHandleOrderWithoutReplayingUpdates \
+            -only-testing:GModEngineTests/GMLuaTimerTests \
+            -only-testing:GModEngineTests/LuaSourceChunkCacheTests \
+            -only-testing:GModEngineTests/LuaAutomaticGarbageCollectionTests \
+            -only-testing:GModEngineTests/SourceCanonicalWeaponGameplayTests/testDropEscapesEmbeddedEyeWithoutPassingThroughLowCeiling \
+            -only-testing:GModEngineTests/SourceCanonicalWeaponGameplayTests/testDropRechecksAfterSolidExitAndPreservesExplicitOrigin \
+            -only-testing:GModEngineTests/GMLuaVGUIRegistryTests/testConcurrentNativeSnapshotSeesAtomicPanelSize \
+            -only-testing:GModEngineTests/GMLuaVGUIRegistryTests/testDrawOnTopSeparatesRaisedDescendantsFromRecursivePaint \
+            -only-testing:GModEngineTests/GMLuaVGUIRegistryTests/testCachedPaintOrderSurvivesReparentDuringPaintUntilNextFrame \
+            -only-testing:GModEngineTests/GMLuaVGUIRegistryTests/testIndexedChildIterationTracksReparentAndDeferredRemoval \
+            -only-testing:GModEngineTests/GMLuaVGUIRegistryTests/testDisabledTextEntryOccludesPointerAndRejectsHostInput \
+            -only-testing:GModEngineTests/GMLuaVGUIRegistryTests/testSnapshotReuseKeepsLivePaintAndInvalidatesOnPanelChanges \
+            -only-testing:GModEngineTests/LuaStateHostCallTests \
             -only-testing:GModEngineTests/SourceVTFTests \
             -only-testing:GModEngineTests/ReadyAssetLookupTests \
             -only-testing:GModEngineTests/GModContentPackGameFileSystemTests/testSessionReusesOnlyAnUnchangedMountedBase \
@@ -569,7 +594,7 @@ jobs:
             -only-testing:GModEngineTests/GMLuaVGUIRegistryTests/testFillBeforeLabelUsesRemainingSliderSpaceWithoutOverlappingText \
             -only-testing:GModEngineTests/GMLuaVGUIRegistryTests/testBrokenHintCallbacksDoNotBlankIndependentMenuAndAreLoggedOnce \
             -only-testing:GModEngineTests/GMLuaVGUIRegistryTests/testStockGroupArrowRotationPreservesCenterAndFlipsUVWithoutApproximation \
-            -only-testing:GModEngineTests/LuaStateHostCallTests/testHexadecimalStringEscapesAreOptInAndRemainBytes \
+            -only-testing:GModEngineTests/GModImpactPlaybackTests \
             -only-testing:GModEngineTests/GModPlayableSessionLaneTests/testRetinaViewportCanSwitchStockQAndCAfterHintCallbacks \
             -only-testing:GModEngineTests/GModPlayableSessionLaneTests/testJapaneseClientTextEditsUseFocusAndInputEpochs \
             -only-testing:GModEngineTests/GModPlayableSessionLaneTests/testSpawnMenuRemainsTexturedAcrossPassiveHostFrames \

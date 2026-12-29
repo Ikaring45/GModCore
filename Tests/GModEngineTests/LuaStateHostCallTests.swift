@@ -2,6 +2,283 @@ import XCTest
 import GModLua
 
 final class LuaStateHostCallTests: XCTestCase {
+    func testLocalShadowingAndSharedUpvalues() throws {
+        let lua = LuaState(output: { _ in })
+        defer { _ = lua.close() }
+        try lua.execute("""
+            local x=10
+            local function f() return x end
+            local x=20
+            assert(f()==10 and x==20)
+            local function g(value) x=value end
+            g(44)
+            assert(f()==10 and x==44)
+            assert(debug.setupvalue(f,1,13)=="x")
+            assert(f()==13 and x==44)
+            local function h()
+               local y=11
+               local function first() return y end
+               local y=22
+               local function second() return y end
+               local n,a=debug.getlocal(1,1)
+               local m,b=debug.getlocal(1,3)
+               assert(n=="y" and m=="y" and a==11 and b==22)
+               assert(debug.setlocal(1,1,12)=="y")
+               assert(debug.setlocal(1,3,23)=="y")
+               return first,second
+            end
+            local p,q=h()
+            collectgarbage()
+            assert(p()==12 and q()==23)
+            local function recursive(n)
+               if n==0 then return 4 end
+               return recursive(n-1)+1
+            end
+            local old=recursive
+            local function recursive() return 99 end
+            assert(old(3)==7 and recursive()==99)
+            """)
+    }
+
+    func testTransitiveCapturesRespectDefinitionScope() throws {
+        let lua = LuaState(output: { _ in })
+        defer { _ = lua.close() }
+        try lua.execute("""
+            local a={n=17}
+            local function outer()
+                return function()
+                    return function()
+                        a.n=a.n+1
+                        return a.n
+                    end
+                end
+            end
+            local a=123
+            local first=outer()()
+            collectgarbage()
+            assert(first()==18 and outer()()()==19 and a==123)
+            later=4
+            local function before() return later end
+            local later=7
+            assert(before()==4 and later==7)
+            local weak=setmetatable({},{__mode="v"})
+            local function build()
+               local used={x=2}
+               local unused={x=3}
+               weak[1]=unused
+               return function() return used.x end
+            end
+            local keep=build()
+            collectgarbage()
+            assert(keep()==2 and weak[1]==nil)
+            """)
+    }
+
+    func testExpressionRootsAcrossCollections() throws {
+        let lua = LuaState(output: { _ in })
+        defer { _ = lua.close() }
+        try lua.execute("""
+            local function make() return {x=42} end
+            local function key() collectgarbage(); return "x" end
+            assert(make()[key()]==42)
+            local function build()
+                local slot=make()
+                return function(_) return slot.x end
+            end
+            assert(build()(key())==42)
+            local got
+            local function sink()
+                return setmetatable({}, {__newindex=function(t,k,v)
+                    collectgarbage()
+                    got=v
+                end})
+            end
+            local b
+            sink()[key()],b=key(),make()
+            assert(got=="x" and b.x==42)
+            local function cat()
+                return setmetatable(make(), {__concat=function(t,v) return t.x..v end})
+            end
+            assert(cat()..key()=="42x")
+            repeat
+                local t=make()
+            until key()=="x" and t.x==42
+            local function ending() return make() end
+            debug.sethook(function(event) collectgarbage() end,"r")
+            local returned=ending()
+            debug.sethook()
+            assert(returned.x==42)
+            """)
+    }
+
+    func testCoroutineCollectionsRetainCallingStacks() throws {
+        let lua = LuaState(output: { _ in })
+        defer { _ = lua.close() }
+        try lua.execute("""
+            local function make() return {x=41} end
+            local co=coroutine.create(function()
+               local inside=make()
+               local worker=coroutine.create(function()
+                  collectgarbage()
+               end)
+               assert(coroutine.resume(worker))
+               assert(inside.x==41)
+               return make()[coroutine.yield("waiting")]
+            end)
+            local outside=make()
+            local ok,v=coroutine.resume(co)
+            assert(ok and v=="waiting" and outside.x==41)
+            collectgarbage()
+            local done,result=coroutine.resume(co,"x")
+            assert(done and result==41)
+            """)
+    }
+
+    func testTailCallsReleasePriorLocalsAndRestoreDepth() throws {
+        let lua = LuaState(output: { _ in })
+        defer { _ = lua.close() }
+        try lua.execute("""
+            local weak=setmetatable({}, {__mode="v"})
+            local function rec(n)
+                if n==0 then
+                    collectgarbage()
+                    assert(next(weak)==nil)
+                    local info=debug.getinfo(2,"S")
+                    assert(info.what=="tail")
+                    return 37
+                end
+                local x={n=n}
+                weak[n]=x
+                return rec(n-1)
+            end
+            assert(rec(900)==37)
+            local function fail(n)
+                if n==0 then error("intentional") end
+                return fail(n-1)+1
+            end
+            for i=1,25 do assert(not pcall(fail,16)) end
+            assert(rec(4)==37)
+            """)
+    }
+
+    func testCountHookCadenceAndLua51Reference() throws {
+        let lua = LuaState(output: { _ in })
+        defer { _ = lua.close() }
+        let values = try lua.executeReturningValues("""
+            local function count(interval)
+                local n=0
+                debug.sethook(function(e) if e=="count" then n=n+1 end end, "", interval)
+                local x=0
+                for i=1,5 do x=x+i end
+                debug.sethook()
+                return n
+            end
+            local all=count(1)
+            assert(count(1)==all and count(0)==0)
+            return all,count(2),count(3),count(5),count(7),count(10)
+            """)
+        // Recorded using the same program on PUC Lua 5.1. The count callback
+        // itself changes the countdown even when recursive events are masked.
+        let expected: [Double] = [19, 18, 17, 3, 7, 2]
+        XCTAssertEqual(values.compactMap { if case let .number(n) = $0 { return n }; return nil }, expected)
+    }
+
+    func testProxyChainsUseActualReceiversAndBoundMixedCycles() throws {
+        let lua = LuaState(output: { _ in })
+        defer { _ = lua.close() }
+        try lua.execute("""
+            local proxy, data = newproxy(true), {}
+            local meta = getmetatable(proxy)
+            meta.__index = function(self, k)
+                assert(self == proxy)
+                return data[k]
+            end
+            meta.__newindex = function(self, k, v)
+                assert(self == proxy)
+                data[k] = v
+            end
+            local view = setmetatable({visible = false}, {__index = proxy, __newindex = proxy})
+            view.label = "Options"
+            view.visible = true
+            assert(view.label == "Options" and rawget(view, "label") == nil)
+            assert(data.label == "Options" and data.visible == nil and view.visible)
+            local strings = setmetatable({}, {__index = "proxy"})
+            assert(strings.upper == string.upper)
+            meta.__index, meta.__newindex = view, view
+            local ok, err = pcall(function() return view.bad end)
+            assert(not ok and string.find(err, "loop in gettable", 1, true))
+            ok, err = pcall(function() view.bad = 5 end)
+            assert(not ok and string.find(err, "loop in settable", 1, true))
+            """, sourceName: "@proxy.lua")
+    }
+
+    func testSequenceLengthAfterSparseEditsMetatableChangesAndWeakCollection() throws {
+        let lua = LuaState(output: { _ in })
+        defer { _ = lua.close() }
+        try lua.execute("""
+            local t = {}
+            for i = 1, 256 do
+                if i % 2 == 0 then table.insert(t, i) else t[#t + 1] = i end
+                assert(#t == i)
+            end
+            t[22], t[10], t[9.5] = nil, nil, "ignored"
+            assert(#t == 9 and table.getn(t) == 9)
+            rawset(t, 10, false)
+            assert(#t == 21)
+            t[22] = 22
+            assert(#t == 256 and table.remove(t) == 256 and #t == 255)
+            t[1] = {}
+            assert(#t == 255)
+            setmetatable(t, {__mode = "v"})
+            collectgarbage("collect")
+            assert(#t == 0 and next(t) ~= nil)
+            setmetatable(t, nil)
+            t[1] = {}
+            collectgarbage("collect")
+            assert(#t == 255)
+            """, sourceName: "@sequence.lua")
+    }
+
+    func testPanelRegistryDeletionAllowsNextWithoutRetainingDeletedKeys() throws {
+        let lua = LuaState(output: { _ in })
+        defer { _ = lua.close() }
+        let registry = LuaTable()
+        lua.setGlobal("panels", value: .table(registry))
+        weak var deleted: LuaTable?
+        do {
+            let panel = LuaTable()
+            deleted = panel
+            try lua.setRawTableValue(.boolean(true), for: .table(panel), in: registry)
+            XCTAssertFalse(try lua.rawTableIsEmpty(registry))
+            try lua.setRawTableValue(.nilValue, for: .table(panel), in: registry)
+        }
+        try lua.execute(#"collectgarbage("collect")"#)
+        XCTAssertNil(deleted)
+        XCTAssertTrue(try lua.rawTableIsEmpty(registry))
+        try lua.execute("""
+            setmetatable(panels, {__mode = "kv"})
+            local keep = {}
+            for i = 1, 256 do
+                keep[i] = {}
+                panels[keep[i]] = i
+            end
+            local count = 0
+            for panel, id in pairs(panels) do
+                assert(keep[id] == panel)
+                panels[panel] = nil
+                count = count + 1
+            end
+            assert(count == 256 and next(panels) == nil)
+            panels.title = "HUD"
+            panels[keep[3]] = 3
+            panels[keep[3]] = nil
+            panels[keep[3]] = 4
+            local n = 0
+            for k, v in pairs(panels) do n = n + 1 end
+            assert(n == 2)
+            """, sourceName: "@panels.lua")
+    }
+
     func testPanelLookupAndCoroutinesKeepSeparateDebugStacks() throws {
         let lua = LuaState(output: { _ in })
         defer { _ = lua.close() }

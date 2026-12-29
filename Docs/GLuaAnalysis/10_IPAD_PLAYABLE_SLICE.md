@@ -29,7 +29,7 @@ engine compatibility.
 
 The bundle contains only explicitly selected project-authorized base content:
 
-- 2,162 client-content files totaling 14,689,206 bytes;
+- 2,162 client-content files totaling 14,689,671 bytes;
 - 1,698 material files totaling 12,369,996 bytes;
 - a Source material closure of 72 VMT plus 46 VTF files totaling 3,013,414
   encoded bytes;

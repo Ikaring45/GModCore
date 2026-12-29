@@ -2,6 +2,7 @@ import Dispatch
 import Foundation
 import XCTest
 import GModEngine
+import GModGameAssets
 import GModLua
 @testable import GModMetal
 #if canImport(GModApp)
@@ -243,6 +244,20 @@ final class GModMetalSurfaceSceneTests: XCTestCase {
             GModMetalSurfaceSamplerConfiguration.allSourceConfigurations.count,
             6
         )
+    }
+
+    func testNonPNGBadgesAreRestrictedToBundledGameIconsAndRespectSizeLimits() throws {
+        let resolver = GModMetalSurfacePNGResolver { try GModGameAssets.clientContentData(for: $0) }
+        for badge in ["ageofchivalry", "left4dead2", "dystopia", "insmod"] {
+            let bitmap = try XCTUnwrap(resolver.resolveSurfaceTexture(named: "games/16/\(badge).png"))
+            XCTAssertEqual(bitmap.width, 16)
+            XCTAssertEqual(bitmap.height, 16)
+            XCTAssertEqual(bitmap.premultipliedRGBA8.count, 1024)
+        }
+        let bytes = try GModGameAssets.clientContentData(for: "materials/games/16/dystopia.png")
+        let limited = GModMetalSurfacePNGResolver(maximumPNGWidth: 15) { _ in bytes }
+        XCTAssertThrowsError(try limited.resolveSurfaceTexture(named: "games/16/dystopia.png"))
+        XCTAssertThrowsError(try limited.resolveSurfaceTexture(named: "icon16/dystopia.png"))
     }
 
     func testPNGResolverRequiresRealBytesAndPremultipliesStraightAlpha() throws {

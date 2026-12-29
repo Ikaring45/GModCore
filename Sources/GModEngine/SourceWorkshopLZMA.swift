@@ -23,6 +23,26 @@ public enum SourceWorkshopLZMA {
         }
     }
 
+    /// Source BSP uses a 17-byte Valve envelope instead of LZMA-alone.
+    /// Share the range decoder directly, without copying the compressed
+    /// payload or accepting the Workshop-only footer as part of a map.
+    static func decodeValveLump(_ data: Data, declaredSize: UInt32, limit: Int) throws -> Data {
+        guard declaredSize > 0, Int(declaredSize) <= limit else { throw Failure.limit }
+        return try data.withUnsafeBytes { (input: UnsafeRawBufferPointer) -> Data in
+            guard input.count >= 22 else { throw Failure.truncated }
+            func word(_ offset: Int) -> UInt32 {
+                UInt32(littleEndian: input.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+            }
+            guard word(0) == 0x414D_5A4C, word(4) == declaredSize,
+                  Int(word(8)) == input.count - 17, input[12] < 9 * 5 * 5,
+                  input[17] == 0 else { throw Failure.invalidHeader }
+            var decoder = Decoder(input: input, properties: Int(input[12]),
+                                  dictionary: max(4096, Int(clamping: word(13))),
+                                  streamOffset: 17)
+            return try decoder.run(maximum: Int(declaredSize), unknown: false, allowWorkshopFooter: false)
+        }
+    }
+
     /// Offsets in a flat array of 11-bit adaptive probabilities. The state
     /// and position tables reserve 12 states and 16 positions respectively.
     enum Model {
@@ -45,12 +65,13 @@ public enum SourceWorkshopLZMA {
         let dictionary: Int
         let lc, literalMask, positionMask: Int
         var probabilities: [UInt16]
-        var position = 18
+        var position: Int
         var range = UInt32.max
         var code: UInt32
 
-        init(input: UnsafeRawBufferPointer, properties: Int, dictionary: Int) {
+        init(input: UnsafeRawBufferPointer, properties: Int, dictionary: Int, streamOffset: Int = 13) {
             self.input = input
+            position = streamOffset + 5
             self.dictionary = dictionary
             lc = properties % 9
             let lp = (properties / 9) % 5
@@ -58,7 +79,7 @@ public enum SourceWorkshopLZMA {
             positionMask = (1 << (properties / 45)) - 1
             // Even the largest legal property byte allocates at most 6.1 MiB.
             probabilities = Array(repeating: 1024, count: Model.literal + (768 << (lc + lp)))
-            code = UInt32(bigEndian: input.loadUnaligned(fromByteOffset: 14, as: UInt32.self))
+            code = UInt32(bigEndian: input.loadUnaligned(fromByteOffset: streamOffset + 1, as: UInt32.self))
         }
 
         @inline(__always)
@@ -153,15 +174,15 @@ public enum SourceWorkshopLZMA {
         /// Steam legacy files append the raw byte count and a little-endian
         /// footer. Inspect only after the range stream has terminated so a
         /// coincidental suffix in compressed data is never stripped.
-        func validEnd(_ count: Int) -> Bool {
+        func validEnd(_ count: Int, allowWorkshopFooter: Bool) -> Bool {
             if position == input.count { return true }
-            guard input.count - position == 8 else { return false }
+            guard allowWorkshopFooter, input.count - position == 8 else { return false }
             let size = UInt32(littleEndian: input.loadUnaligned(fromByteOffset: position, as: UInt32.self))
             let magic = UInt32(littleEndian: input.loadUnaligned(fromByteOffset: position + 4, as: UInt32.self))
             return magic == 0xbeef_cace && size == count
         }
 
-        mutating func run(maximum: Int, unknown: Bool) throws -> Data {
+        mutating func run(maximum: Int, unknown: Bool, allowWorkshopFooter: Bool = true) throws -> Data {
             guard code < range else { throw Failure.invalidStream }
             var output = Data()
             output.reserveCapacity(min(maximum, 1 << 20))
@@ -169,7 +190,7 @@ public enum SourceWorkshopLZMA {
             var d0 = 1, d1 = 1, d2 = 1, d3 = 1
             while true {
                 // Known-size streams can legitimately finish without an end marker.
-                if !unknown && output.count == maximum && code == 0 && validEnd(output.count) {
+                if !unknown && output.count == maximum && code == 0 && validEnd(output.count, allowWorkshopFooter: allowWorkshopFooter) {
                     return output
                 }
                 let pos = output.count & positionMask
@@ -189,7 +210,7 @@ public enum SourceWorkshopLZMA {
                     let encoded = try distance(length: count)
                     if encoded == 0xffff_ffff {
                         guard unknown || output.count == maximum else { throw Failure.sizeMismatch }
-                        guard count == 2, validEnd(output.count), code == 0 else { throw Failure.invalidStream }
+                        guard count == 2, validEnd(output.count, allowWorkshopFooter: allowWorkshopFooter), code == 0 else { throw Failure.invalidStream }
                         return output
                     }
                     (d3, d2, d1, d0) = (d2, d1, d0, encoded + 1)

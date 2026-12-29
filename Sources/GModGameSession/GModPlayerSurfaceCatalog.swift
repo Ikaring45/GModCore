@@ -97,6 +97,20 @@ final class GModPlayerSurfaceCatalog {
         return nil
     }
 
+    /// Soft impacts depend on the hardness of the *other* material and
+    /// the emitting surface's own minimum velocity for hard impacts.
+    func impactScript(source: String, target: String, speed: Float) -> String? {
+        guard source.lowercased() != "default_silent", target.lowercased() != "default_silent" else { return nil }
+        func scalar(_ name: String, _ key: String, _ fallback: Float) -> Float {
+            guard let raw = property(name, key: key), let value = Float(raw), value.isFinite else { return fallback }
+            return value
+        }
+        let soft = scalar(target, "audiohardnessfactor", 1) < scalar(source, "impacthardthreshold", 0.5)
+            || speed < scalar(source, "audiohardminvelocity", 0)
+        let name = (soft ? property(source, key: "impactsoft") : nil) ?? property(source, key: "impacthard")
+        return name?.isEmpty == false ? name : nil
+    }
+
     func surface(named name: String) -> Surface? {
         guard let material = properties?.material(named: name) else { return nil }
         return Surface(friction: material.resolvedPhysics.friction,

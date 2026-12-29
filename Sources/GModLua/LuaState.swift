@@ -1,8 +1,35 @@
 import Foundation
 
 final class LuaEnvironment {
-    private var values: [String: LuaValue] = [:]
-    private var order: [String] = []
+    // A declaration allocates a fresh slot, even if a local with this name
+    // exists in the same block. Promote only captured slots to shared cells.
+    private final class Cell {
+        var value: LuaValue
+        init(_ value: LuaValue) { self.value = value }
+    }
+
+    private enum Binding {
+        case direct(LuaValue)
+        case shared(Cell)
+
+        var value: LuaValue {
+            get {
+                switch self {
+                case let .direct(value): return value
+                case let .shared(cell): return cell.value
+                }
+            }
+            set {
+                switch self {
+                case .direct: self = .direct(newValue)
+                case let .shared(cell): cell.value = newValue
+                }
+            }
+        }
+    }
+
+    private var slots: [(name: String, binding: Binding)] = []
+    private var visible: [String: Int] = [:]
     private let parent: LuaEnvironment?
     private let isFunctionScopeRoot: Bool
     var globalTable: LuaTable
@@ -41,12 +68,27 @@ final class LuaEnvironment {
     }
 
     func define(_ name: String, value: LuaValue) {
-        if values[name] == nil { order.append(name) }
-        values[name] = value
+        visible[name] = slots.count
+        slots.append((name, .direct(value)))
+    }
+
+    // Freeze lexical visibility at definition time, but share subsequent
+    // writes (including debug.setlocal/setupvalue) to each captured slot.
+    func capturedScope(_ names: [String]) -> LuaEnvironment {
+        let scope = LuaEnvironment(globalTable: globalTable, inheritVarargs: false)
+        for name in names {
+            guard let (owner, index) = findSlot(name) else { continue }
+            if case let .direct(value) = owner.slots[index].binding {
+                owner.slots[index].binding = .shared(Cell(value))
+            }
+            scope.visible[name] = scope.slots.count
+            scope.slots.append(owner.slots[index])
+        }
+        return scope
     }
 
     func directEntries() -> [(String, LuaValue)] {
-        order.compactMap { name in values[name].map { (name, $0) } }
+        slots.map { ($0.name, $0.binding.value) }
     }
 
     func activeFunctionEntries() -> [(String, LuaValue)] {
@@ -72,41 +114,35 @@ final class LuaEnvironment {
 
         var remaining = index
         for environment in chain.reversed() {
-            let entries = environment.directEntries()
-            if remaining <= entries.count {
+            if remaining <= environment.slots.count {
                 guard remaining >= 1 else { return nil }
-                let name = entries[remaining - 1].0
-                environment.values[name] = value
-                return name
+                environment.slots[remaining - 1].binding.value = value
+                return environment.slots[remaining - 1].name
             }
-            remaining -= entries.count
+            remaining -= environment.slots.count
         }
         return nil
     }
 
-    func capturedEntries() -> [(String, LuaValue)] {
-        var result: [(String, LuaValue)] = []
-        var seen = Set<String>()
+    private func findSlot(_ name: String) -> (LuaEnvironment, Int)? {
         var cursor: LuaEnvironment? = self
-        while let env = cursor {
-            for (name, value) in env.directEntries() where !seen.contains(name) {
-                seen.insert(name)
-                result.append((name, value))
-            }
-            cursor = env.parent
+        while let environment = cursor {
+            if let index = environment.visible[name] { return (environment, index) }
+            cursor = environment.parent
         }
-        return result
+        return nil
     }
 
     func localValue(_ name: String) -> LuaValue? {
-        findLocal(name)
+        guard let (owner, index) = findSlot(name) else { return nil }
+        return owner.slots[index].binding.value
     }
 
     func bindingKind(_ name: String) -> String? {
         var crossedFunctionBoundary = false
         var cursor: LuaEnvironment? = self
         while let environment = cursor {
-            if environment.values[name] != nil {
+            if environment.visible[name] != nil {
                 return crossedFunctionBoundary ? "upvalue" : "local"
             }
             if environment.isFunctionScopeRoot { crossedFunctionBoundary = true }
@@ -115,28 +151,20 @@ final class LuaEnvironment {
         return nil
     }
 
-    private func findLocal(_ name: String) -> LuaValue? {
-        if let value = values[name] { return value }
-        return parent?.findLocal(name)
-    }
-
     func gcReferences() -> (parent: LuaEnvironment?, globalTable: LuaTable, values: [LuaValue]) {
-        (parent, globalTable, Array(values.values))
+        (parent, globalTable, slots.map { $0.binding.value })
     }
 
     func gcClearValues() {
-        values.removeAll(keepingCapacity: false)
-        order.removeAll(keepingCapacity: false)
+        slots.removeAll(keepingCapacity: false)
+        visible.removeAll(keepingCapacity: false)
     }
 
     @discardableResult
     func assignExisting(_ name: String, value: LuaValue) -> Bool {
-        if values[name] != nil {
-            values[name] = value
-            return true
-        }
-        if let parent { return parent.assignExisting(name, value: value) }
-        return false
+        guard let (owner, index) = findSlot(name) else { return false }
+        owner.slots[index].binding.value = value
+        return true
     }
 }
 
@@ -169,10 +197,40 @@ struct LuaCallFrame {
     var temporaries: [LuaValue]
     var currentLine: Int
     var lastHookLine: Int?
+    var tailRootSource: String? = nil
 }
 
 final class LuaCallStackBox {
     var frames: [LuaCallFrame] = []
+    var luaDepth = 0
+    var expressionRoots: [LuaValue] = []
+}
+
+/// Swift locals do not count as Lua roots. Keep intermediate object values
+/// visible across later calls, metamethods, hooks and coroutine suspension.
+/// These registers are internal, separate from debug.getlocal's visible slots.
+private struct LuaExpressionRoots {
+    private let stack: LuaCallStackBox
+    private let base: Int
+
+    init(_ stack: LuaCallStackBox) {
+        self.stack = stack
+        self.base = stack.expressionRoots.count
+    }
+
+    func keep(_ value: LuaValue) {
+        switch value {
+        case .table, .luaFunction, .nativeFunction, .thread, .userdata:
+            stack.expressionRoots.append(value)
+        default: break
+        }
+    }
+
+    func restore() {
+        if stack.expressionRoots.count > base {
+            stack.expressionRoots.removeSubrange(base...)
+        }
+    }
 }
 
 final class LuaDebugHookState {
@@ -334,6 +392,13 @@ public final class LuaState {
         return try table.rawValue(for: key)
     }
 
+    /// Checks for any live key without materializing a table of pairs or
+    /// running a script. In particular, sparse hook tables have no sequence.
+    public func rawTableIsEmpty(_ table: LuaTable) throws -> Bool {
+        try ensureOpen()
+        return try table.nextPair(after: nil) == nil
+    }
+
     /// Enumerates the currently live entries without invoking `__pairs`,
     /// `__index`, or any other Lua code. Engine persistence adapters use this
     /// boundary to serialize documented data tables while LuaTable keeps its
@@ -413,6 +478,7 @@ public final class LuaState {
         fallbackCallerLevel level: Int = 2
     ) -> String? {
         for frame in currentCallStack().frames.reversed() {
+            if let source = frame.tailRootSource { return source }
             guard case let .luaFunction(function) = frame.callable,
                   function.lineDefined == 0 else { continue }
             return function.sourceName
@@ -444,14 +510,15 @@ public final class LuaState {
     /// definitive, matching lua_load's pull-based reader contract.
     func parseSourceChunk(_ source: String, sourceName: String) throws -> LuaChunk {
         try ensureOpen()
-        if let cached = LuaSourceChunkCache.shared.chunk(for: source) {
+        let cache = hexadecimalStringEscapes ? LuaSourceChunkCache.glua : LuaSourceChunkCache.shared
+        if let cached = cache.chunk(for: source) {
             sourceChunkCacheHitCount &+= 1
             return cached
         }
         sourceChunkCacheMissCount &+= 1
         do {
             let chunk = try parseRawSourceChunk(source)
-            LuaSourceChunkCache.shared.insert(chunk, for: source)
+            cache.insert(chunk, for: source)
             return chunk
         } catch {
             throw syntaxDiagnostic(
@@ -551,19 +618,20 @@ public final class LuaState {
         closure: LuaEnvironment
     ) -> LuaFunction {
         let parent = currentLuaFunction()
+        let names = discoverUpvalueNames(in: prototype, closure: closure)
         let function = LuaFunction(
             parameters: prototype.parameters,
             isVararg: prototype.isVararg,
             hasCompatibilityArg: prototype.isVararg,
             needsCompatibilityArgTable: prototype.needsCompatibilityArgTable,
             body: prototype.body,
-            closure: closure,
+            closure: closure.capturedScope(names),
             environmentTable: parent?.environmentTable ?? closure.globalTable,
             sourceName: parent?.sourceName ?? "=(chunk)",
             lineDefined: prototype.lineDefined,
             lastLineDefined: prototype.lastLineDefined,
             activeLines: prototype.activeLines,
-            upvalueNames: discoverUpvalueNames(in: prototype, closure: closure)
+            upvalueNames: names
         )
         garbageCollector.adopt(.luaFunction(function))
         return function
@@ -599,6 +667,15 @@ public final class LuaState {
             }
         }
 
+        // An outer function also captures the upvalues used exclusively by
+        // its children, so a grandchild can outlive the declaring function.
+        func visitFunction(_ nested: LuaFunctionPrototype, scopes: [Set<String>]) {
+            var parameters = Set(nested.parameters)
+            if nested.isVararg { parameters.insert("arg") }
+            var nestedScopes = scopes + [parameters]
+            visitBlock(nested.body, scopes: &nestedScopes)
+        }
+
         func visitExpression(_ expression: LuaExpression, scopes: [Set<String>]) {
             switch expression {
             case let .variable(name): record(name, scopes: scopes)
@@ -628,9 +705,8 @@ public final class LuaState {
             case let .methodCall(receiver, _, arguments):
                 visitExpression(receiver, scopes: scopes)
                 arguments.forEach { visitExpression($0, scopes: scopes) }
-            case .function:
-                // Nested functions own their free-variable list.
-                break
+            case let .function(nested):
+                visitFunction(nested, scopes: scopes)
             case .number, .string, .boolean, .nilValue, .vararg:
                 break
             }
@@ -643,15 +719,17 @@ public final class LuaState {
                     expressions.forEach { visitExpression($0, scopes: scopes) }
                     scopes[scopes.count - 1].formUnion(localNames)
 
-                case let .localFunction(name, _, _):
+                case let .localFunction(name, nested, _):
                     scopes[scopes.count - 1].insert(name)
+                    visitFunction(nested, scopes: scopes)
 
                 case let .assignment(targets, expressions, _):
                     targets.forEach { visitTarget($0, scopes: scopes) }
                     expressions.forEach { visitExpression($0, scopes: scopes) }
 
-                case let .functionDeclaration(target, _, _):
+                case let .functionDeclaration(target, nested, _):
                     visitTarget(target, scopes: scopes)
+                    visitFunction(nested, scopes: scopes)
 
                 case let .ifStatement(branches, elseBody, _):
                     for branch in branches {
@@ -761,9 +839,26 @@ public final class LuaState {
 
         case let .assignment(targets, expressions, line):
             try traceInstruction(stack, line: line)
+            if hasConfiguredDebugHooks, targets.count == 1, expressions.count == 1,
+               case let .binary(lhs, _, rhs) = expressions[0] {
+                // Register operands are free. Nonlocal operands require GETUPVAL
+                // or GETGLOBAL and a nonlocal destination needs a separate store.
+                for operand in [lhs, rhs] {
+                    if case let .variable(name) = operand, environment.bindingKind(name) != "local" {
+                        try countInstructions(1)
+                    }
+                }
+                if case let .variable(name) = targets[0], environment.bindingKind(name) != "local" {
+                    try countInstructions(1)
+                }
+            }
             // Resolve all indexed LHS expressions before writing anything.
-            let resolved = try targets.map { try resolveTarget($0, environment: environment) }
+            let roots = LuaExpressionRoots(stack)
+            defer { roots.restore() }
+            let resolved = try targets.map { try resolveTarget($0, environment: environment, roots: roots) }
             let values = try evaluateExpressionList(expressions, environment: environment)
+            // The first store may invoke __newindex and collect before later stores.
+            if resolved.count > 1 { for value in values.prefix(resolved.count) { roots.keep(value) } }
             for index in resolved.indices {
                 let value = index < values.count ? values[index] : .nilValue
                 try assignResolved(resolved[index], value: value, environment: environment)
@@ -773,7 +868,10 @@ public final class LuaState {
         case let .functionDeclaration(target, prototype, line):
             try traceInstruction(stack, line: line)
             let function = makeLuaFunction(from: prototype, closure: environment)
-            let resolved = try resolveTarget(target, environment: environment)
+            let roots = LuaExpressionRoots(stack)
+            defer { roots.restore() }
+            roots.keep(.luaFunction(function))
+            let resolved = try resolveTarget(target, environment: environment, roots: roots)
             try assignResolved(resolved, value: .luaFunction(function), environment: environment)
             return .normal
 
@@ -782,7 +880,7 @@ public final class LuaState {
                 try traceInstruction(stack, line: branch.conditionLine)
                 if try evaluateSingle(branch.condition, environment: environment).isTruthy {
                     let control = try executeBlock(branch.body, environment: environment.child(), stack: stack)
-                    if case .normal = control { try traceInstruction(stack, line: endLine) }
+                    if case .normal = control { try traceInstruction(stack, line: endLine, count: false) }
                     return control
                 }
             }
@@ -818,6 +916,10 @@ public final class LuaState {
                 case .returned, .tailCall: return control
                 case .normal, .continueLoop: break
                 }
+                // Locals declared inside repeat stay alive through its until test.
+                let frame = stack.frames.count - 1
+                stack.frames[frame].environment = loopEnvironment
+                defer { stack.frames[frame].environment = environment }
                 try traceInstruction(stack, line: conditionLine, forceLineEvent: true)
                 if try evaluateSingle(condition, environment: loopEnvironment).isTruthy { break }
             } while true
@@ -826,8 +928,11 @@ public final class LuaState {
         case let .numericFor(name, startExpression, limitExpression, stepExpression, body, line, controlLine, endLine):
             try traceInstruction(stack, line: controlLine, forceLineEvent: true)
             var current = try numericValue(evaluateSingle(startExpression, environment: environment))
+            if hasConfiguredDebugHooks { try countInstructions(1) } // limit register
             let limit = try numericValue(evaluateSingle(limitExpression, environment: environment))
+            if hasConfiguredDebugHooks { try countInstructions(1) } // step register
             let step = try stepExpression.map { try numericValue(evaluateSingle($0, environment: environment)) } ?? 1.0
+            if hasConfiguredDebugHooks { try countInstructions(2) } // FORPREP and initial FORLOOP
             func shouldRun(_ value: Double) -> Bool { step > 0 ? value <= limit : value >= limit }
 
             while shouldRun(current) {
@@ -845,7 +950,7 @@ public final class LuaState {
                 current += step
                 try traceInstruction(stack, line: line, forceLineEvent: true)
             }
-            try traceInstruction(stack, line: endLine)
+            try traceInstruction(stack, line: endLine, count: false)
             return .normal
 
         case let .genericFor(names, expressions, body, line, expressionLine, endLine):
@@ -918,6 +1023,19 @@ public final class LuaState {
 
         case let .expression(expression, line):
             try traceInstruction(stack, line: line)
+            if hasConfiguredDebugHooks, case let .call(callee, arguments) = expression {
+                // Account for the call register and any GETTABLEs in a field
+                // chain. Arguments occupy contiguous registers before CALL.
+                var base = callee
+                var loads = 1 + arguments.count
+                while case let .field(parent, _) = base {
+                    base = parent
+                    loads += 1
+                }
+                if loads > 1, case let .variable(name) = base,
+                   environment.bindingKind(name) == "local", case .field = callee { loads -= 1 }
+                try countInstructions(loads)
+            }
             _ = try evaluateMulti(expression, environment: environment)
             return .normal
         }
@@ -925,16 +1043,20 @@ public final class LuaState {
 
     // MARK: - Assignment
 
-    private func resolveTarget(_ target: LuaAssignmentTarget, environment: LuaEnvironment) throws -> LuaResolvedTarget {
+    private func resolveTarget(_ target: LuaAssignmentTarget, environment: LuaEnvironment,
+                               roots: LuaExpressionRoots) throws -> LuaResolvedTarget {
         switch target {
         case let .variable(name):
             return .variable(name)
         case let .field(baseExpression, name):
             let receiver = try evaluateSingle(baseExpression, environment: environment)
+            roots.keep(receiver)
             return .indexed(receiver, .string(LuaString(name)))
         case let .index(baseExpression, keyExpression):
             let receiver = try evaluateSingle(baseExpression, environment: environment)
+            roots.keep(receiver)
             let key = try evaluateSingle(keyExpression, environment: environment)
+            roots.keep(key)
             return .indexed(receiver, key)
         }
     }
@@ -1038,6 +1160,9 @@ public final class LuaState {
         switch expression {
         case let .call(calleeExpression, argumentExpressions):
             let callable = try evaluateSingle(calleeExpression, environment: environment)
+            let roots = LuaExpressionRoots(currentCallStack())
+            defer { roots.restore() }
+            roots.keep(callable)
             let arguments = try evaluateExpressionList(argumentExpressions, environment: environment)
             let site = callSite(for: calleeExpression, environment: environment)
             return LuaPreparedCall(
@@ -1061,6 +1186,9 @@ public final class LuaState {
                     environment: environment
                 )
             }
+            let roots = LuaExpressionRoots(currentCallStack())
+            defer { roots.restore() }
+            roots.keep(callable)
             let arguments = try evaluateExpressionList(argumentExpressions, environment: environment, receiver: receiver)
             return LuaPreparedCall(
                 callable: callable,
@@ -1162,6 +1290,9 @@ public final class LuaState {
 
         case let .index(baseExpression, keyExpression):
             let receiver = try evaluateSingle(baseExpression, environment: environment)
+            let roots = LuaExpressionRoots(currentCallStack())
+            defer { roots.restore() }
+            roots.keep(receiver)
             let key = try evaluateSingle(keyExpression, environment: environment)
             do {
                 return try getIndexedValue(receiver: receiver, key: key)
@@ -1288,62 +1419,77 @@ public final class LuaState {
         }
     }
 
-    private func getIndexedValue(receiver: LuaValue, key: LuaValue) throws -> LuaValue {
-        switch receiver {
-        case let .table(table):
-            return try getTableValue(table: table, receiver: receiver, key: key, depth: 0)
-        case let .userdata(userdata):
-            return try getUserdataValue(userdata: userdata, receiver: receiver, key: key, depth: 0)
-        default:
-            if let metatable = metatable(of: receiver) {
-                let index = metatable.rawValue(forString: Self.indexKey)
-                switch index {
-                case let .table(table):
-                    return try getTableValue(table: table, receiver: .table(table), key: key, depth: 1)
-                case .luaFunction, .nativeFunction:
-                    return try callValue(index, arguments: [receiver, key]).first ?? .nilValue
-                case .nilValue:
-                    break
-                default:
-                    throw LuaError.runtime("attempt to index a \(index.typeName) value")
+    /// In a proxy chain each non-function metamethod becomes the next
+    /// receiver, even for userdata and primitives. Keep one shared loop bound
+    /// so mixed chains are stack safe and callbacks see the actual receiver.
+    func getIndexedValue(receiver: LuaValue, key: LuaValue) throws -> LuaValue {
+        var current = receiver
+        for _ in 0..<Self.maxMetatableChainDepth {
+            let fallback: LuaValue
+            if case let .table(table) = current {
+                let raw = try table.rawValue(for: key)
+                if !isNil(raw) { return raw }
+                guard let metatable = table.metatable else { return .nilValue }
+                fallback = metatable.rawValue(forString: Self.indexKey)
+                if isNil(fallback) { return .nilValue }
+            } else {
+                guard let metatable = metatable(of: current) else {
+                    throw LuaError.runtime("attempt to index a \(current.typeName) value")
+                }
+                fallback = metatable.rawValue(forString: Self.indexKey)
+                if isNil(fallback) {
+                    throw LuaError.runtime("attempt to index a \(current.typeName) value")
                 }
             }
-            // The string library is exposed as the implicit string metatable's
-            // __index table. Keep this fallback until the library installs that
-            // metatable explicitly during bootstrap.
-            if case .string = receiver,
-               case let .string(keyName) = key,
-               case let .table(stringLibrary) = getGlobal("string") {
-                return stringLibrary.rawValue(forString: keyName)
+            switch fallback {
+            case .luaFunction, .nativeFunction:
+                return try callValue(fallback, arguments: [current, key]).first ?? .nilValue
+            default:
+                current = fallback
             }
-            throw LuaError.runtime("attempt to index a \(receiver.typeName) value")
         }
+        throw LuaError.runtime("loop in gettable")
     }
 
     private func setIndexedValue(receiver: LuaValue, key: LuaValue, value: LuaValue) throws {
-        switch receiver {
-        case let .table(table):
-            try setTableValue(table: table, receiver: receiver, key: key, value: value, depth: 0)
-        case let .userdata(userdata):
-            try setUserdataValue(userdata: userdata, receiver: receiver, key: key, value: value, depth: 0)
-        default:
-            if let metatable = metatable(of: receiver) {
-                let newIndex = metatable.rawValue(forString: Self.newIndexKey)
-                switch newIndex {
-                case let .table(table):
-                    try setTableValue(table: table, receiver: .table(table), key: key, value: value, depth: 1)
+        var current = receiver
+        for _ in 0..<Self.maxMetatableChainDepth {
+            let fallback: LuaValue
+            if case let .table(table) = current {
+                // A plain table has no __newindex. Avoid hashing the same key
+                // twice for the common case of an ordinary script assignment.
+                guard let metatable = table.metatable else {
+                    try table.rawSetValue(value, for: key)
                     return
-                case .luaFunction, .nativeFunction:
-                    _ = try callValue(newIndex, arguments: [receiver, key, value])
+                }
+                let existing = try table.rawValue(for: key)
+                if !isNil(existing) {
+                    try table.rawSetValue(value, for: key)
                     return
-                case .nilValue:
-                    break
-                default:
-                    throw LuaError.runtime("attempt to index a \(newIndex.typeName) value")
+                }
+                fallback = metatable.rawValue(forString: Self.newIndexKey)
+                if isNil(fallback) {
+                    try table.rawSetValue(value, for: key)
+                    return
+                }
+            } else {
+                guard let metatable = metatable(of: current) else {
+                    throw LuaError.runtime("attempt to index a \(current.typeName) value")
+                }
+                fallback = metatable.rawValue(forString: Self.newIndexKey)
+                if isNil(fallback) {
+                    throw LuaError.runtime("attempt to index a \(current.typeName) value")
                 }
             }
-            throw LuaError.runtime("attempt to index a \(receiver.typeName) value")
+            switch fallback {
+            case .luaFunction, .nativeFunction:
+                _ = try callValue(fallback, arguments: [current, key, value])
+                return
+            default:
+                current = fallback
+            }
         }
+        throw LuaError.runtime("loop in settable")
     }
 
     // MARK: - Calls
@@ -1377,8 +1523,8 @@ public final class LuaState {
                 captureFailureFrames(stack.frames)
                 throw error
             }
-            try traceReturnHook()
             garbageCollector.adopt(results)
+            try traceReturnHook(preserving: results)
             return results
 
         case let .luaFunction(function):
@@ -1419,15 +1565,9 @@ public final class LuaState {
         callNameWhat initialCallNameWhat: String
     ) throws -> [LuaValue] {
         let stack = currentCallStack()
-        // Native and tail frames can only reduce the active Lua count.
-        // Inspect them only if the total frame count reaches the depth limit.
-        if stack.frames.count >= Self.maxLuaCallDepth {
-            var depth = 0
-            for frame in stack.frames where !frame.isTailCall {
-                if case .luaFunction = frame.callable { depth += 1 }
-                if depth >= Self.maxLuaCallDepth { throw LuaError.runtime("stack overflow") }
-            }
-        }
+        guard stack.luaDepth < Self.maxLuaCallDepth else { throw LuaError.runtime("stack overflow") }
+        stack.luaDepth += 1
+        defer { stack.luaDepth -= 1 }
         let baseDepth = stack.frames.count
         var function = initialFunction
         var arguments = initialArguments
@@ -1441,9 +1581,9 @@ public final class LuaState {
             }
         }
 
-        func unwindTailFrames() throws {
+        func unwindTailFrames(preserving values: [LuaValue] = []) throws {
             while stack.frames.count > baseDepth, stack.frames.last?.isTailCall == true {
-                try traceTailReturnHook()
+                try traceReturnHook(preserving: values, tail: true)
                 _ = stack.frames.popLast()
             }
         }
@@ -1517,14 +1657,15 @@ public final class LuaState {
                     // historical tail pseudo frame is not a valid level, but
                     // `return getfenv(1)` must still see its active caller.
                     stack.frames[stack.frames.count - 1] = LuaCallFrame(
-                        callable: .luaFunction(function),
-                        environment: callEnvironment,
-                        name: callName,
-                        nameWhat: callNameWhat,
+                        callable: .nilValue,
+                        environment: nil,
+                        name: nil,
+                        nameWhat: "",
                         isTailCall: true,
                         temporaries: [],
-                        currentLine: stack.frames[stack.frames.count - 1].currentLine,
-                        lastHookLine: stack.frames[stack.frames.count - 1].lastHookLine
+                        currentLine: -1,
+                        lastHookLine: nil,
+                        tailRootSource: function.lineDefined == 0 ? function.sourceName : nil
                     )
                     function = nextFunction
                     arguments = tailCall.arguments
@@ -1540,9 +1681,9 @@ public final class LuaState {
                         callName: tailCall.name,
                         callNameWhat: tailCall.nameWhat
                     )
-                    try traceReturnHook()
+                    try traceReturnHook(preserving: values)
                     _ = stack.frames.popLast()
-                    try unwindTailFrames()
+                    try unwindTailFrames(preserving: values)
                     return values
                 } catch {
                     cleanFrames()
@@ -1551,9 +1692,9 @@ public final class LuaState {
 
             case let .returned(values):
                 do {
-                    try traceReturnHook()
+                    try traceReturnHook(preserving: values)
                     _ = stack.frames.popLast()
-                    try unwindTailFrames()
+                    try unwindTailFrames(preserving: values)
                     return values
                 } catch {
                     cleanFrames()
@@ -1562,6 +1703,7 @@ public final class LuaState {
 
             case .normal:
                 do {
+                    if hasConfiguredDebugHooks { try countInstructions(1) } // implicit RETURN
                     try traceReturnHook()
                     _ = stack.frames.popLast()
                     try unwindTailFrames()
@@ -1579,84 +1721,6 @@ public final class LuaState {
                 cleanFrames()
                 throw LuaError.runtime("no loop to continue")
             }
-        }
-    }
-
-    // MARK: - Metatables
-
-    func getTableValue(table: LuaTable, receiver: LuaValue, key: LuaValue, depth: Int) throws -> LuaValue {
-        guard depth < Self.maxMetatableChainDepth else { throw LuaError.runtime("loop in gettable") }
-        let raw = try table.rawValue(for: key)
-        if !isNil(raw) { return raw }
-        guard let metatable = table.metatable else { return .nilValue }
-        let index = metatable.rawValue(forString: Self.indexKey)
-
-        switch index {
-        case .nilValue: return .nilValue
-        case let .table(fallbackTable):
-            return try getTableValue(table: fallbackTable, receiver: .table(fallbackTable), key: key, depth: depth + 1)
-        case .luaFunction, .nativeFunction:
-            return try callValue(index, arguments: [receiver, key]).first ?? .nilValue
-        default:
-            throw LuaError.runtime("attempt to index a \(index.typeName) value")
-        }
-    }
-
-    private func setTableValue(table: LuaTable, receiver: LuaValue, key: LuaValue, value: LuaValue, depth: Int) throws {
-        guard depth < Self.maxMetatableChainDepth else { throw LuaError.runtime("loop in settable") }
-        let existing = try table.rawValue(for: key)
-        if !isNil(existing) {
-            try table.rawSetValue(value, for: key)
-            return
-        }
-        guard let metatable = table.metatable else {
-            try table.rawSetValue(value, for: key)
-            return
-        }
-        let newIndex = metatable.rawValue(forString: Self.newIndexKey)
-        switch newIndex {
-        case .nilValue:
-            try table.rawSetValue(value, for: key)
-        case let .table(targetTable):
-            try setTableValue(table: targetTable, receiver: .table(targetTable), key: key, value: value, depth: depth + 1)
-        case .luaFunction, .nativeFunction:
-            _ = try callValue(newIndex, arguments: [receiver, key, value])
-        default:
-            throw LuaError.runtime("attempt to index a \(newIndex.typeName) value")
-        }
-    }
-
-    private func getUserdataValue(userdata: LuaUserdata, receiver: LuaValue, key: LuaValue, depth: Int) throws -> LuaValue {
-        guard depth < Self.maxMetatableChainDepth else { throw LuaError.runtime("loop in gettable") }
-        guard let metatable = userdata.metatable else {
-            throw LuaError.runtime("attempt to index a userdata value")
-        }
-        let index = metatable.rawValue(forString: Self.indexKey)
-        switch index {
-        case .nilValue:
-            throw LuaError.runtime("attempt to index a userdata value")
-        case let .table(table):
-            return try getTableValue(table: table, receiver: .table(table), key: key, depth: depth + 1)
-        case .luaFunction, .nativeFunction:
-            return try callValue(index, arguments: [receiver, key]).first ?? .nilValue
-        default:
-            throw LuaError.runtime("attempt to index a \(index.typeName) value")
-        }
-    }
-
-    private func setUserdataValue(userdata: LuaUserdata, receiver: LuaValue, key: LuaValue, value: LuaValue, depth: Int) throws {
-        guard depth < Self.maxMetatableChainDepth else { throw LuaError.runtime("loop in settable") }
-        guard let metatable = userdata.metatable else {
-            throw LuaError.runtime("attempt to index a userdata value")
-        }
-        let newIndex = metatable.rawValue(forString: Self.newIndexKey)
-        switch newIndex {
-        case let .table(table):
-            try setTableValue(table: table, receiver: .table(table), key: key, value: value, depth: depth + 1)
-        case .luaFunction, .nativeFunction:
-            _ = try callValue(newIndex, arguments: [receiver, key, value])
-        default:
-            throw LuaError.runtime("attempt to index a userdata value")
         }
     }
 
@@ -1745,7 +1809,13 @@ public final class LuaState {
         flatten(left)
         flatten(right)
 
-        let values = try expressions.map { try evaluateSingle($0, environment: environment) }
+        let roots = LuaExpressionRoots(currentCallStack())
+        defer { roots.restore() }
+        let values = try expressions.map { operand in
+            let value = try evaluateSingle(operand, environment: environment)
+            roots.keep(value)
+            return value
+        }
         let strings = values.map(primitiveConcatString)
         if strings.allSatisfy({ $0 != nil }) {
             let pieces = strings.compactMap { $0 }
@@ -1974,7 +2044,9 @@ public final class LuaState {
                 if let environment = frame.environment { environments.append(environment) }
             }
         }
-        appendFrames(currentCallStack().frames)
+        let current = currentCallStack()
+        appendFrames(current.frames)
+        values.append(contentsOf: current.expressionRoots)
         if let mainFailureFrames { appendFrames(mainFailureFrames) }
         return (values, environments)
     }
@@ -1999,6 +2071,14 @@ public final class LuaState {
             return thread.failureFramesSnapshot()
         }
         return mainFailureFrames
+    }
+
+    /// A host callback can report an error and continue. Release the failed
+    /// stack after its reporter returns, but preserve any enclosing traceback.
+    public func withContainedFailure<T>(_ body: () throws -> T) rethrows -> T {
+        let hadFailure = failureFramesForCurrentThread() != nil
+        defer { if !hadFailure { clearFailureFramesForCurrentThread() } }
+        return try body()
     }
 
     func clearFailureFramesForCurrentThread() {
@@ -2065,24 +2145,33 @@ public final class LuaState {
         setDebugHook(function: .nilValue, mask: "", count: 0, thread: thread)
     }
 
-    private func traceInstruction(_ stack: LuaCallStackBox, line: Int, forceLineEvent: Bool = false) throws {
+    /// Lua 5.1 decrements and reloads the counter even inside a hook.
+    /// Only the recursive notification is suppressed.
+    private func countInstructions(_ count: Int) throws {
+        let hookState = debugHookState()
+        guard hookState.count > 0 else { return }
+        for _ in 0..<count {
+            guard hookState.count > 0 else { break }
+            hookState.countdown -= 1
+            if hookState.countdown <= 0 {
+                hookState.countdown = hookState.count
+                if hookState.depth == 0 {
+                    try invokeDebugHook(event: "count", line: nil, state: hookState)
+                }
+            }
+        }
+    }
+
+    private func traceInstruction(_ stack: LuaCallStackBox, line: Int, forceLineEvent: Bool = false,
+                                  count: Bool = true) throws {
         guard !stack.frames.isEmpty else { return }
         let frameIndex = stack.frames.count - 1
         stack.frames[frameIndex].currentLine = line
 
         guard hasConfiguredDebugHooks else { return }
         let hookState = debugHookState()
-        guard hookState.depth == 0, !isNil(hookState.function) else { return }
-
-        if hookState.count > 0 {
-            hookState.countdown -= 1
-            if hookState.countdown <= 0 {
-                hookState.countdown = hookState.count
-                try invokeDebugHook(event: "count", line: nil, state: hookState)
-            }
-        }
-
-        guard hookState.mask.contains("l") else { return }
+        if count && hookState.count > 0 { try countInstructions(1) }
+        guard hookState.depth == 0, hookState.mask.contains("l"), !isNil(hookState.function) else { return }
         if forceLineEvent || stack.frames[frameIndex].lastHookLine != line {
             stack.frames[frameIndex].lastHookLine = line
             try invokeDebugHook(event: "line", line: line, state: hookState)
@@ -2096,18 +2185,14 @@ public final class LuaState {
         try invokeDebugHook(event: "call", line: nil, state: hookState)
     }
 
-    private func traceReturnHook() throws {
+    private func traceReturnHook(preserving values: [LuaValue] = [], tail: Bool = false) throws {
         guard hasConfiguredDebugHooks else { return }
         let hookState = debugHookState()
         guard hookState.depth == 0, hookState.mask.contains("r"), !isNil(hookState.function) else { return }
-        try invokeDebugHook(event: "return", line: nil, state: hookState)
-    }
-
-    private func traceTailReturnHook() throws {
-        guard hasConfiguredDebugHooks else { return }
-        let hookState = debugHookState()
-        guard hookState.depth == 0, hookState.mask.contains("r"), !isNil(hookState.function) else { return }
-        try invokeDebugHook(event: "tail return", line: nil, state: hookState)
+        let roots = LuaExpressionRoots(currentCallStack())
+        defer { roots.restore() }
+        for value in values { roots.keep(value) }
+        try invokeDebugHook(event: tail ? "tail return" : "return", line: nil, state: hookState)
     }
 
     private func invokeDebugHook(event: String, line: Int?, state: LuaDebugHookState) throws {

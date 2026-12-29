@@ -66,7 +66,12 @@ public extension SourceDeterministicPhysicsEnvironment {
         try clipDynamicBodies(ray, excludingVehicle: excludingVehicle, flashlight: false)
     }
 
-    private func clipDynamicBodies(_ ray: SourceRay, excludingVehicle: Bool, flashlight: Bool) throws -> SourceGameTrace {
+    func clipDynamicBodies(_ ray: SourceRay, excluding entity: SourceCanonicalEntityIdentity) throws -> SourceGameTrace {
+        try clipDynamicBodies(ray, excludingVehicle: false, flashlight: false, excluding: entity)
+    }
+
+    private func clipDynamicBodies(_ ray: SourceRay, excludingVehicle: Bool, flashlight: Bool,
+                                   excluding entity: SourceCanonicalEntityIdentity? = nil) throws -> SourceGameTrace {
         var best = SourceGameTrace(ray: ray)
         guard let ivp, !bodies.isEmpty || ivp.rigs.contains(where: { !$0.isEmpty }) else { return best }
         let sorted = bodies.values.sorted {
@@ -75,7 +80,7 @@ public extension SourceDeterministicPhysicsEnvironment {
                 a.entityIdentity.handle < b.entityIdentity.handle
         }
         let segments = ivp.rigs.flatMap { excludingVehicle ? $0.figure : $0.segments }
-        for body in sorted + segments.map({ $0.body }) where body.isCollisionEnabled {
+        for body in sorted + segments.map({ $0.body }) where body.isCollisionEnabled && body.bodyID.entityIdentity != entity {
             let group = ivp.group(of: body.bodyID)
             guard flashlight ? Self.flashlightHits(group: group) : SourceNativeRuntime.shouldCollide(8,group) else { continue }
             let hit = try ivp.tracePlayer(ray, against: body)

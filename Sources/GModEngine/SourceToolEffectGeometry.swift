@@ -23,6 +23,65 @@ public struct SourceToolVertex: Sendable, Equatable {
     }
 }
 
+/// Immutable bounds over contiguous groups of triangles. Returning candidates
+/// in original order preserves clipping, blend order and the decal vertex cap.
+public struct SourceDecalIndex: Sendable, Equatable {
+    private static let block = 16 * 3
+    private struct Bounds: Sendable, Equatable {
+        var low = SIMD3<Float>(repeating: .infinity)
+        var high = SIMD3<Float>(repeating: -.infinity)
+
+        mutating func add(_ p: SIMD3<Float>) {
+            for axis in 0..<3 {
+                low[axis] = min(low[axis], p[axis])
+                high[axis] = max(high[axis], p[axis])
+            }
+        }
+        func overlaps(_ lo: SIMD3<Float>, _ hi: SIMD3<Float>) -> Bool {
+            for axis in 0..<3 where high[axis] < lo[axis] || low[axis] > hi[axis] { return false }
+            return true
+        }
+    }
+    private let indices: [UInt32]
+    private let leaves: [Bounds]
+    private let parents: [Bounds]
+
+    public init(positions: [SIMD3<Float>], indices: [UInt32]) {
+        self.indices = indices
+        var leaves: [Bounds] = [], parents: [Bounds] = []
+        for first in stride(from: 0, to: indices.count, by: Self.block) {
+            var box = Bounds()
+            for i in first..<min(first + Self.block, indices.count) {
+                let j = Int(indices[i])
+                if positions.indices.contains(j) { box.add(positions[j]) }
+            }
+            if leaves.count % 16 == 0 { parents.append(Bounds()) }
+            if box.low.x <= box.high.x {
+                let p = parents.count - 1
+                parents[p].add(box.low)
+                parents[p].add(box.high)
+            }
+            leaves.append(box)
+        }
+        self.leaves = leaves
+        self.parents = parents
+    }
+
+    public func candidates(center: SIMD3<Float>, size: SIMD2<Float>, depth: Float) -> [UInt32] {
+        let half = SIMD3<Float>(size.x * 0.5, size.y * 0.5, depth)
+        let extent = SIMD3<Float>(repeating: sqrt(SourceToolGeometry.dot(half, half)))
+        let lo = center - extent, hi = center + extent
+        var result: [UInt32] = []
+        for p in parents.indices where parents[p].overlaps(lo, hi) {
+            for b in (p * 16)..<min(p * 16 + 16, leaves.count) where leaves[b].overlaps(lo, hi) {
+                let first = b * Self.block
+                result.append(contentsOf: indices[first..<min(first + Self.block, indices.count)])
+            }
+        }
+        return result
+    }
+}
+
 /// Clip a decal to receiver triangles in receiver-local space. A moving prop
 /// keeps its clipped mesh while the renderer changes only the instance pose.
 public enum SourceToolGeometry {

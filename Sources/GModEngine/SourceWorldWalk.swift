@@ -1664,6 +1664,13 @@ public struct SourceWorldWalkSolver: Sendable {
         return environment
     }
 
+    // MASK_WATER includes MOVEABLE to select entities during a trace.
+    // That bit alone does not make a point liquid. Asking for SOLID here
+    // would also run a line test against every movable body at each sample.
+    // Keep the six current bits even when the last probe is dry.
+    private static let liquidContents: SourceContents = [.water, .slime]
+    private static let liquidProbeMask = liquidContents.union(SourceMasks.current)
+
     private func waterEnvironment(
         at origin: SourceVector3,
         hull: PlayerHull,
@@ -1677,11 +1684,11 @@ public struct SourceWorldWalkSolver: Sendable {
         )
         let feetContents = try collisionProvider.worldWalkPointContents(
             at: feetPoint,
-            mask: SourceMasks.all
+            mask: Self.liquidProbeMask
         )
         var level = SourcePlayerWaterLevel.notInWater
         var lastContents = feetContents
-        if !feetContents.intersection(SourceMasks.water).isEmpty {
+        if !feetContents.intersection(Self.liquidContents).isEmpty {
             level = .feet
             let waistPoint = SourceVector3(
                 feetPoint.x,
@@ -1690,12 +1697,12 @@ public struct SourceWorldWalkSolver: Sendable {
             )
             let waistContents = try collisionProvider.worldWalkPointContents(
                 at: waistPoint,
-                mask: SourceMasks.all
+                mask: Self.liquidProbeMask
             )
             // CheckWater retains the last probe's complete contents even when
             // that probe is dry; current selection below observes that value.
             lastContents = waistContents
-            if !waistContents.intersection(SourceMasks.water).isEmpty {
+            if !waistContents.intersection(Self.liquidContents).isEmpty {
                 level = .waist
                 let eyeContents = try collisionProvider.worldWalkPointContents(
                     at: SourceVector3(
@@ -1703,10 +1710,10 @@ public struct SourceWorldWalkSolver: Sendable {
                         feetPoint.y,
                         origin.z + viewOffset.z
                     ),
-                    mask: SourceMasks.all
+                    mask: Self.liquidProbeMask
                 )
                 lastContents = eyeContents
-                if !eyeContents.intersection(SourceMasks.water).isEmpty {
+                if !eyeContents.intersection(Self.liquidContents).isEmpty {
                     level = .eyes
                 }
             }

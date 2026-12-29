@@ -473,6 +473,7 @@ private extension GModFirstPersonViewModelMetalSceneBuilder {
                 sourceFieldOfViewDegrees:
                     projection.viewModelFieldOfViewDegrees,
                 weaponColor: projection.weaponColor,
+                muzzlePosition: animatedResource?.model.muzzlePosition,
                 playerColor: projection.playerColor,
                 resource: resourceInput,
                 hands: handGeometry,

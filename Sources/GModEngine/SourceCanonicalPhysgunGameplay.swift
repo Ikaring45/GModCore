@@ -272,11 +272,16 @@ public struct SourceCanonicalPhysgunFailure: Equatable, Sendable {
 public struct SourceCanonicalPhysgunTickReport: Equatable, Sendable {
     public let events: [SourceCanonicalPhysgunEvent]
     public let failures: [SourceCanonicalPhysgunFailure]
+    /// A free beam ends on the traced world or at maximum reach. A held beam
+    /// is resolved separately by the CLIENT DrawPhysgunBeam hook.
+    public let freeBeamEnd: SourceVector3?
 
     public init(
         events: [SourceCanonicalPhysgunEvent] = [],
-        failures: [SourceCanonicalPhysgunFailure] = []
+        failures: [SourceCanonicalPhysgunFailure] = [],
+        freeBeamEnd: SourceVector3? = nil
     ) {
+        self.freeBeamEnd = freeBeamEnd
         self.events = events
         self.failures = failures
     }
@@ -354,6 +359,9 @@ public final class SourceCanonicalPhysgunGameplayController {
 
     private let runtime: GMLuaRuntime
     private weak var host: (any SourceCanonicalPhysgunHost)?
+    // A trigger held over empty space can sweep onto a prop. Only a miss
+    // renews this state, so freezing or rejecting a pickup requires release.
+    private var seekingWeapon: [SourceCanonicalEntityIdentity: SourceCanonicalEntityIdentity] = [:]
     private var heldByPlayer: [SourceCanonicalEntityIdentity: HeldBody] = [:]
     private var pendingUnfreezeResults:
         [SourceCanonicalEntityIdentity: [TargetedUnfreezeResult]] = [:]
@@ -405,6 +413,7 @@ public final class SourceCanonicalPhysgunGameplayController {
         playerIdentity: SourceCanonicalEntityIdentity,
         manipulationInput: SourceCanonicalPhysgunManipulationInput = .idle
     ) -> SourceCanonicalPhysgunTickReport {
+        let seeking = seekingWeapon.removeValue(forKey: playerIdentity)
         guard let host,
               let registry = runtime.entityRegistry,
               let player = host.canonicalSnapshot(for: playerIdentity),
@@ -580,6 +589,20 @@ public final class SourceCanonicalPhysgunGameplayController {
                         )
                     )
                 }
+                if held.grabDistance < previousDistance {
+                    // Project the nearest corner in the new orientation. Near
+                    // must never pull an off-center grasp through the eye, or
+                    // push an already close object away on the first input.
+                    let direction = SourceEntityTransform(origin: .zero, angles: held.targetAngles)
+                        .inverseTransformDirectionToLocal(player.transform.angles.sourceBasis.forward)
+                    let bounds = body.localAxisAlignedBounds
+                    let near = SourceVector3(
+                        direction.x >= 0 ? bounds.mins.x : bounds.maxs.x,
+                        direction.y >= 0 ? bounds.mins.y : bounds.maxs.y,
+                        direction.z >= 0 ? bounds.mins.z : bounds.maxs.z)
+                    let clearance = max(24, 16 + direction.dot(held.localGrabPoint - near))
+                    held.grabDistance = max(held.grabDistance, min(previousDistance, clearance))
+                }
                 heldByPlayer[player.identity] = held
                 if held.grabDistance != previousDistance {
                     events.append(event(.distanceChanged, held: held))
@@ -618,7 +641,7 @@ public final class SourceCanonicalPhysgunGameplayController {
               activeWeapon.kind == .weapon,
               activeWeapon.className == SourceCanonicalPhysgunWeaponDefinition.className,
               buttons.current.contains(.attack),
-              !buttons.previous.contains(.attack) else {
+              !buttons.previous.contains(.attack) || seeking == activeWeapon.identity else {
             return SourceCanonicalPhysgunTickReport(
                 events: events,
                 failures: failures
@@ -630,14 +653,19 @@ public final class SourceCanonicalPhysgunGameplayController {
         }
 
         let traceHit: TraceHit
+        var endpoint: SourceVector3?
         do {
             guard let hit = try trace(
                 player: player,
                 playerValue: playerValue,
                 weaponValue: weaponValue,
                 registry: registry,
-                host: host
-            ) else { return .idle }
+                host: host,
+                reportEndpoint: { endpoint = $0 }
+            ) else {
+                seekingWeapon[playerIdentity] = activeWeapon.identity
+                return .init(events: events, failures: failures, freeBeamEnd: endpoint)
+            }
             traceHit = hit
         } catch {
             failures.append(SourceCanonicalPhysgunFailure(
@@ -722,7 +750,8 @@ public final class SourceCanonicalPhysgunGameplayController {
         playerValue: LuaValue,
         weaponValue: LuaValue,
         registry: GMLuaEntityRegistry,
-        host: any SourceCanonicalPhysgunHost
+        host: any SourceCanonicalPhysgunHost,
+        reportEndpoint: (SourceVector3) -> Void = { _ in }
     ) throws -> TraceHit? {
         guard let typeSystem = runtime.typeSystem else {
             throw LuaError.runtime("weapon_physgun trace requires the GLua type system")
@@ -786,7 +815,12 @@ public final class SourceCanonicalPhysgunGameplayController {
                 "util.TraceLine returned \(value.typeName), expected table"
             )
         }
-        guard try boolean(named: "Hit", in: result) else { return nil }
+        guard try boolean(named: "Hit", in: result) else {
+            reportEndpoint(end)
+            return nil
+        }
+        let hitPosition = try tracePosition(result)
+        reportEndpoint(hitPosition)
         let entityValue = try runtime.state.rawTableValue(
             for: .string("Entity"),
             in: result
@@ -807,6 +841,10 @@ public final class SourceCanonicalPhysgunGameplayController {
               body.motionType == .dynamicBody else {
             return nil
         }
+        return TraceHit(entity: entity, body: body, hitPosition: hitPosition)
+    }
+
+    private func tracePosition(_ result: LuaTable) throws -> SourceVector3 {
         let hitValue = try runtime.state.rawTableValue(
             for: .string("HitPos"),
             in: result
@@ -825,7 +863,7 @@ public final class SourceCanonicalPhysgunGameplayController {
               hitPosition.z.isFinite else {
             throw LuaError.runtime("weapon_physgun trace returned non-finite HitPos")
         }
-        return TraceHit(entity: entity, body: body, hitPosition: hitPosition)
+        return hitPosition
     }
 
     private func permission(

@@ -20,7 +20,7 @@ $files = @($manifest.files)
 if ([int] $manifest.fileCount -ne $files.Count) {
     throw 'Manifest fileCount does not match its entries'
 }
-if ([int] $manifest.fileCount -ne 2162 -or [int64] $manifest.byteCount -ne 14689206) {
+if ([int] $manifest.fileCount -ne 2162 -or [int64] $manifest.byteCount -ne 14689671) {
     throw 'Unexpected authorized client-content inventory size'
 }
 $scope = [string] $manifest.sourceScope

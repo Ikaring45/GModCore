@@ -5,6 +5,51 @@ import GModGameAssets
 import GModLua
 
 final class GModBundledClientContentTests: XCTestCase {
+    func testBrowserUsesLiteralFilterForBothPendingAndExistingIcons() throws {
+        let state = LuaState(output: { _ in })
+        let script = try GModGameAssets.clientContentData(for: "lua/vgui/diconbrowser.lua")
+        try state.execute("""
+        AccessorFunc = function() end
+        IsValid = function(x) return x ~= nil end
+        derma = { DefineControl = function(_, _, t) browser = t end }
+        local files = {"a%.png", "b[.png"}
+        for i = 1, 23 do files[i + 2] = "badge" .. i .. ".png" end
+        files[26] = "a%b.png"
+        file = { Find = function(p) if p == "materials/icon16/*.png" then return files end return {} end }
+        table.Add = function() end
+        timer = { Simple = function(_, f) pending = f end }
+        """)
+        try state.execute(String(decoding: script, as: UTF8.self))
+        try state.execute("""
+        local buttons, layouts = {}, 0
+        local noop = function() end
+        browser.IconLayout = {
+            Layout = function() layouts = layouts + 1 end,
+            GetChildren = function() return buttons end,
+            Clear = function() buttons = {} end,
+            Add = function()
+                local b = { SetOnViewMaterial = noop, SetTooltip = noop, GetImage = noop,
+                            SetSize = noop, SetPos = noop, SetStretchToFit = noop,
+                            SetVisible = function(self, value) self.visible = value end }
+                buttons[#buttons + 1] = b
+                return b
+            end
+        }
+        browser:Fill()
+        browser:FilterByText("[")
+        pending()
+        assert(#buttons == 24 and buttons[2].visible and not buttons[1].visible)
+        browser:FilterByText("%")
+        pending()
+        assert(#buttons == 26 and buttons[1].visible and not buttons[2].visible)
+        assert(buttons[26].visible and not buttons[25].visible and layouts == 4)
+        browser:Fill()
+        browser:Clear()
+        pending()
+        assert(#buttons == 0)
+        """)
+    }
+
     func testRealBundledVTFResolverRetainsEveryAuthoredMip() throws {
         let encoded = try GModGameAssets.clientContentData(
             for: "materials/vgui/gmod_tool.vtf"
@@ -34,8 +79,8 @@ final class GModBundledClientContentTests: XCTestCase {
         XCTAssertEqual(manifest.formatVersion, 1)
         XCTAssertEqual(manifest.fileCount, 2_162)
         XCTAssertEqual(manifest.files.count, 2_162)
-        XCTAssertEqual(manifest.byteCount, 14_689_206)
-        XCTAssertEqual(manifest.files.reduce(0) { $0 + $1.byteCount }, 14_689_206)
+        XCTAssertEqual(manifest.byteCount, 14_689_671)
+        XCTAssertEqual(manifest.files.reduce(0) { $0 + $1.byteCount }, 14_689_671)
         XCTAssertEqual(Set(manifest.files.map(\.logicalPath)).count, 2_162)
         XCTAssertEqual(
             Set(manifest.files.map { $0.logicalPath.lowercased() }).count,

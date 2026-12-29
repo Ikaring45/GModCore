@@ -57,63 +57,70 @@ function PANEL:Fill()
 		table.Add( local_IconList, file.Find( "materials/games/16/*.png", "MOD" ) )
 	end
 
-	for k, v in SortedPairs( local_IconList ) do
+	local epoch = ( self.FillEpoch or 0 ) + 1
+	self.FillEpoch = epoch
+	local function addIcon( k, v )
+		local btn = self.IconLayout:Add( "DImageButton" )
+		btn.FilterText = string.lower( v )
+		if ( k > local_IconList_Split and k > local_IconList_FlagSplit ) then
+			btn:SetOnViewMaterial( "games/16/" .. v )
+		elseif  (k > local_IconList_Split ) then
+			btn:SetOnViewMaterial( "flags16/" .. v )
+		else
+			btn:SetOnViewMaterial( "icon16/" .. v )
+		end
+		btn:SetTooltip( btn:GetImage() )
+		btn:SetSize( 22, 22 )
+		btn:SetPos( -22, -22 )
+		btn:SetStretchToFit( false )
 
-		timer.Simple( k * 0.001, function()
+		btn.DoClick = function()
 
-			if ( !IsValid( self ) ) then return end
-			if ( !IsValid( self.IconLayout ) ) then return end
+			self.m_pSelectedIcon = btn
+			self.m_strSelectedIcon = btn:GetImage()
+			self:OnChangeInternal()
 
-			local btn = self.IconLayout:Add( "DImageButton" )
-			btn.FilterText = string.lower( v )
-			if ( k > local_IconList_Split and k > local_IconList_FlagSplit ) then
-				btn:SetOnViewMaterial( "games/16/" .. v )
-			elseif  (k > local_IconList_Split ) then
-				btn:SetOnViewMaterial( "flags16/" .. v )
-			else
-				btn:SetOnViewMaterial( "icon16/" .. v )
-			end
-			btn:SetTooltip( btn:GetImage() )
-			btn:SetSize( 22, 22 )
-			btn:SetPos( -22, -22 )
-			btn:SetStretchToFit( false )
+		end
 
-			btn.DoClick = function()
+		btn.Paint = function( pnl, w, h )
 
-				self.m_pSelectedIcon = btn
-				self.m_strSelectedIcon = btn:GetImage()
-				self:OnChangeInternal()
+			if ( self.m_pSelectedIcon != pnl ) then return end
 
-			end
+			derma.SkinHook( "Paint", "Selection", pnl, w, h )
 
-			btn.Paint = function( pnl, w, h )
+		end
 
-				if ( self.m_pSelectedIcon != pnl ) then return end
+		if ( !self.m_pSelectedIcon || self.m_strSelectedIcon == btn:GetImage() ) then
+			self.m_pSelectedIcon = btn
+			--self:ScrollToChild( btn )
+		end
 
-				derma.SkinHook( "Paint", "Selection", pnl, w, h )
-
-			end
-
-			if ( !self.m_pSelectedIcon || self.m_strSelectedIcon == btn:GetImage() ) then
-				self.m_pSelectedIcon = btn
-				--self:ScrollToChild( btn )
-			end
-
-			self.IconLayout:Layout()
-
-		end )
-
+		btn:SetVisible( btn.FilterText:find( self.FilterString or "", 1, true ) != nil )
 	end
+
+	local first = 1
+	local function fillBatch()
+		if ( !IsValid( self ) or !IsValid( self.IconLayout ) or self.FillEpoch != epoch ) then return end
+		local last = math.min( first + 23, #local_IconList )
+		for k = first, last do
+			addIcon( k, local_IconList[k] )
+		end
+		self.IconLayout:Layout()
+		first = last + 1
+		if ( first <= #local_IconList ) then timer.Simple( 0.024, fillBatch ) end
+	end
+	timer.Simple( 0.001, fillBatch )
 
 end
 
 function PANEL:FilterByText( text )
 
 	local text_lwr = string.lower( text )
+	self.FilterString = text_lwr
 
 	for k, v in ipairs( self.IconLayout:GetChildren() ) do
 
-		v:SetVisible( v.FilterText:find( text_lwr ) != nil )
+		v:SetVisible( ( v.FilterText or "" ):find( text_lwr, 1, true ) != nil )
 
 	end
 
@@ -136,6 +143,7 @@ function PANEL:OnChangeInternal()
 end
 
 function PANEL:Clear()
+	self.FillEpoch = ( self.FillEpoch or 0 ) + 1
 	self.IconLayout:Clear()
 end
 

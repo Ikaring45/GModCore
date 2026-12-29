@@ -133,7 +133,8 @@ final class GModFootstepPlaybackTests: XCTestCase {
                      "Weapon_CombineGuard.Special1", "Weapon_Crossbow.Reload", "Weapon_Crossbow.Single",
                      "Weapon_IRifle.Single", "Weapon_Pistol.Single", "Weapon_SMG1.Reload",
                      "Weapon_SMG1.Single", "Weapon_Shotgun.Single", "Wood.BulletImpact",
-                     "SolidMetal.BulletImpact", "Concrete.BulletImpact"]
+                     "SolidMetal.BulletImpact", "Concrete.BulletImpact",
+                     "weapons/physcannon/superphys_hold_loop.wav", "weapons/physgun_off.wav"]
         _ = try game.drainClientSurfaceSoundRequests()
         for name in names {
             try game.clientRuntime.execute("surface.PlaySound('\(name)')", sourceName: "=(authored sounds)")

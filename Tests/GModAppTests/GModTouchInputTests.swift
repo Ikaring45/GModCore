@@ -52,6 +52,8 @@ final class GModTouchInputTests: XCTestCase {
         XCTAssertEqual(beam?.start, SourceVector3(14, -5, 60))
         XCTAssertEqual(beam?.end, hit)
         XCTAssertEqual(beam?.kind, .beam)
+        XCTAssertEqual(beam?.isPhysgunBeam, true)
+        XCTAssertFalse(SourceSandboxLine(start: eye, end: hit, kind: .beam).isPhysgunBeam)
         XCTAssertNil(GModPhysgunTouchInput.beam(eye: eye, angles: .zero, hit: hit, drawsDefaultEffects: false))
         XCTAssertNil(GModPhysgunTouchInput.beam(eye: eye, angles: .zero, hit: .init(.nan, 0, 0), drawsDefaultEffects: true))
     }
@@ -96,12 +98,18 @@ final class GModTouchInputTests: XCTestCase {
         XCTAssertFalse(lifecycle.accept(.cancelled))
     }
 
-    func testSourceMovementDeadZoneAndQuadraticResponse() {
-        for raw in [0, 0.149, 0.15, -0.15, .infinity, .nan] as [Double] {
+    func testTouchMovementUsesRadialDeadZoneAndFullDiagonalTravel() throws {
+        for raw in [0, 0.09, 0.10, -0.10, .infinity, .nan] as [Double] {
             XCTAssertEqual(GModJoystickTouchState.movementAxis(raw), 0)
         }
-        XCTAssertEqual(GModJoystickTouchState.movementAxis(0.575), 0.25, accuracy: 0.0001)
-        XCTAssertEqual(GModJoystickTouchState.movementAxis(-0.575), -0.25, accuracy: 0.0001)
+        XCTAssertEqual(GModJoystickTouchState.movementAxis(0.50), 0.50, accuracy: 0.0001)
+        XCTAssertEqual(GModJoystickTouchState.movementAxis(-0.50), -0.50, accuracy: 0.0001)
+        var stick = GModJoystickTouchState()
+        let neutral = try XCTUnwrap(stick.consume(sample(x: 50, y: 50, phase: .began), radius: 40))
+        XCTAssertEqual(neutral, .zero)
+        let diagonal = try XCTUnwrap(stick.consume(sample(x: 90, y: 10, phase: .moved), radius: 40))
+        XCTAssertEqual(diagonal.forward, diagonal.side, accuracy: 0.0001)
+        XCTAssertEqual(diagonal.forward * diagonal.forward + diagonal.side * diagonal.side, 1, accuracy: 0.0001)
         XCTAssertEqual(GModJoystickTouchState.movementAxis(1.2), 1)
     }
 

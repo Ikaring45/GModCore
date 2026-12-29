@@ -18,6 +18,30 @@ private struct PaintWorldTrace: GMLuaTraceProvider {
 }
 
 final class SourcePaintDecalTests: XCTestCase {
+    func testIndexedDecalMatchesFullMeshIncludingBlockAndParentEdges() {
+        typealias V = SIMD3<Float>
+        var vertices: [V] = []
+        for i in 0..<1031 {
+            let x = Float(i) * 3
+            vertices += [V(x,-1,0), V(x+2,-1,0), V(x,1,0)]
+        }
+        let indices = vertices.indices.map { UInt32($0) }
+        let index = SourceDecalIndex(positions: vertices, indices: indices)
+        for i in [0,15,16,255,256,1025,1030] {
+            let center = V(Float(i)*3,0,0)
+            let size = SIMD2<Float>(6,3)
+            func mesh(_ subset: [UInt32]) -> [SourceToolVertex] {
+                SourceToolGeometry.decal(center:center,normal:V(0,0,1),tangent:V(1,0,0),
+                    size:size,uvMin:.zero,uvMax:SIMD2(repeating:1),depth:1.5,
+                    indices:subset,vertexCount:vertices.count,point:{ vertices[$0] })
+            }
+            let near = index.candidates(center:center,size:size,depth:1.5)
+            XCTAssertLessThan(near.count, indices.count / 10)
+            XCTAssertFalse(mesh(near).isEmpty)
+            XCTAssertEqual(mesh(near), mesh(indices))
+        }
+    }
+
     private func files() throws -> LuaMemoryFileSystem {
         // Header-only metadata for the projection layer. No pixel decoding.
         func dimensions(_ w: Int, _ h: Int) -> Data {

@@ -1,26 +1,48 @@
 import XCTest
+import GModEngine
 @testable import GModApp
 
 final class GModGameOverlaySurfaceFramePacerTests: XCTestCase {
+    func testCoalescedDrawsPreserveElapsedWalkAndFallTime() {
+        let engine = GMEngine()
+        engine.boot()
+        var pending = GModGameFixedTickCatchUpAccumulator()
+        var ticks = 0
+        for index in 1...600 {
+            pending.submit(engine.frame(deltaTime: 1.0 / 60))
+            if index.isMultiple(of: 2) { ticks += pending.takePendingTicks() }
+        }
+        XCTAssertEqual(ticks, Int(engine.tickCount))
+        XCTAssertEqual(ticks, 666)
+        pending.submit(3)
+        pending.reset()
+        XCTAssertEqual(pending.takePendingTicks(), 0)
+    }
+
     func testTransientSurfaceStallCannotCreatePermanentFixedTickCatchUp() {
         var catchUp = GModGameFixedTickCatchUpAccumulator()
 
-        // A single delayed host frame may legitimately ask GMEngine for its
-        // full eight-tick budget, but the app mailbox must not add later
-        // requests on top of that already-accumulated engine budget.
+        // Three distinct render frames completed while one simulation
+        // batch was running. Retain all four elapsed ticks exactly once.
+        catchUp.submit(1)
+        catchUp.submit(2)
+        catchUp.submit(1)
+        XCTAssertEqual(catchUp.takePendingTicks(), 4)
+        XCTAssertEqual(catchUp.takePendingTicks(), 0)
+        // A larger backlog is capped at 120 ms.
         catchUp.submit(8)
         XCTAssertEqual(catchUp.pendingTickCount, 8)
         catchUp.submit(3)
         XCTAssertEqual(catchUp.takePendingTicks(), 8)
 
-        // Model a one-second Hint Surface stall at 120 Hz. Repeated ordinary
-        // frames coalesce to the newest one-tick budget instead of replaying
-        // the entire stale interval ahead of current movement input.
+        // Even many draws during a Hint stall can contribute at most eight
+        // ticks, and a corrupt count must not overflow the counter.
         for _ in 0..<120 {
             catchUp.submit(1)
         }
-        XCTAssertEqual(catchUp.pendingTickCount, 1)
-        XCTAssertEqual(catchUp.takePendingTicks(), 1)
+        catchUp.submit(Int.max)
+        XCTAssertEqual(catchUp.pendingTickCount, 8)
+        XCTAssertEqual(catchUp.takePendingTicks(), 8)
         XCTAssertEqual(catchUp.pendingTickCount, 0)
 
         // Once the slow work is gone, the very next ordinary host frame is

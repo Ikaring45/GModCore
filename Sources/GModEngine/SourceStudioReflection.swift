@@ -89,7 +89,8 @@ public final class SourceStudioReflectionLibrary {
     public init(map: SourceBSP, pak: SourceBSPPakFileSystem) {
         self.shadows = .init(map: map)
         self.pak = pak
-        guard let data = try? map.lump(at:42).data, data.count <= 16*4096, data.count % 16 == 0 else {
+        guard let lump = try? map.auxiliaryLump(at: 42), !lump.descriptor.isCompressed,
+              lump.data.count <= 16*4096, lump.data.count % 16 == 0 else {
             samples = []
             return
         }
@@ -97,7 +98,7 @@ public final class SourceStudioReflectionLibrary {
         for entry in pak.entries where entry.path.hasPrefix("materials/maps/") && entry.path.hasSuffix(".vtf") {
             if let name = entry.path.split(separator:"/").last { paths[String(name)] = entry.path }
         }
-        samples = data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+        samples = lump.data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
             func int(_ i: Int) -> Int32 { Int32(littleEndian:bytes.loadUnaligned(fromByteOffset:i,as:Int32.self)) }
             var found: [Sample] = []
             for i in stride(from:0,to:bytes.count,by:16) {

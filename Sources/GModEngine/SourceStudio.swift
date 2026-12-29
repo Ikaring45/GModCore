@@ -373,6 +373,7 @@ public struct SourceStudioModel: Sendable {
     public let bones: [SourceStudioBone]
     public let hitboxSets: [SourceStudioHitboxSet]
     public let sequences: [SourceStudioSequence]
+    private let muzzle: SourceStudioVehicle.Attachment?
 
     /// `expectedChecksum` is the checksum read from a companion PHY/VTX/VVD
     /// header. A standalone MDL has no independent checksum oracle, so callers
@@ -490,6 +491,19 @@ public struct SourceStudioModel: Sendable {
         bones = parsedBones
         hitboxSets = parsedHitboxSets
         sequences = parsedSequences
+        // Reuse the validated mstudioattachment_t reader. An absent or invalid
+        // optional attachment must not invalidate otherwise drawable geometry.
+        if try reader.int32(at: 240, field: "studiohdr_t.numlocalattachments") > 0 {
+            muzzle = try? SourceStudioVehicle.attachments(data, bones: boneCount)["muzzle"]
+        } else {
+            muzzle = nil
+        }
+    }
+
+    public func muzzlePosition(in transforms: [SourceStudioMatrix3x4]) -> SourceVector3? {
+        guard let muzzle, transforms.indices.contains(muzzle.bone) else { return nil }
+        let point = muzzle.position(transforms)
+        return point.lengthSquared.isFinite ? point : nil
     }
 
     /// Builds the default compiled bone pose exactly in Source's order:

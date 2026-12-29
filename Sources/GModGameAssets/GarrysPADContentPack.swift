@@ -77,7 +77,8 @@ public final class GarrysPADContentPack: @unchecked Sendable {
     public let archiveURL: URL
     public let entries: [String: Entry]
 
-    private let lock = NSLock()
+    // Entries are immutable. Each read owns its own file descriptor and
+    // cursor, so a streaming callback may safely read another entry.
 
     public init(
         url: URL,
@@ -154,8 +155,6 @@ public final class GarrysPADContentPack: @unchecked Sendable {
             throw GarrysPADContentPackError.truncatedEntry(path)
         }
 
-        lock.lock()
-        defer { lock.unlock() }
         let handle: FileHandle
         do {
             handle = try FileHandle(forReadingFrom: archiveURL)
@@ -195,8 +194,6 @@ public final class GarrysPADContentPack: @unchecked Sendable {
             )
         }
 
-        lock.lock()
-        defer { lock.unlock() }
         let handle: FileHandle
         do {
             handle = try FileHandle(forReadingFrom: archiveURL)
@@ -299,8 +296,6 @@ public final class GarrysPADContentPack: @unchecked Sendable {
             )
         }
 
-        lock.lock()
-        defer { lock.unlock() }
         let handle: FileHandle
         do {
             handle = try FileHandle(forReadingFrom: archiveURL)
@@ -431,19 +426,13 @@ public final class GarrysPADContentPack: @unchecked Sendable {
             count: tailCount,
             context: "end of central directory"
         )
-        guard let eocdInTail = lastSignature(0x0605_4B50, in: tail) else {
-            throw GarrysPADContentPackError.invalidArchive("end-of-central-directory record missing")
-        }
-        guard eocdInTail + 22 <= tail.count else {
-            throw GarrysPADContentPackError.invalidArchive("truncated end-of-central-directory record")
-        }
-        let archiveCommentCount = Int(u16(tail, eocdInTail + 20))
-        guard eocdInTail + 22 + archiveCommentCount == tail.count else {
+        let tailOffset = fileSize - UInt64(tailCount)
+        guard let eocdInTail = endRecordIndex(in: tail, tailOffset: tailOffset) else {
             throw GarrysPADContentPackError.invalidArchive(
-                "end-of-central-directory comment length is inconsistent"
+                "end-of-central-directory record missing or inconsistent comment length"
             )
         }
-        let eocdOffset = fileSize - UInt64(tailCount) + UInt64(eocdInTail)
+        let eocdOffset = tailOffset + UInt64(eocdInTail)
         let diskNumber = u16(tail, eocdInTail + 4)
         let centralDisk = u16(tail, eocdInTail + 6)
         guard diskNumber == 0, centralDisk == 0 else {
@@ -616,12 +605,22 @@ public final class GarrysPADContentPack: @unchecked Sendable {
         .invalidArchive("truncated ZIP64 extra field for \(path)")
     }
 
-    private static func lastSignature(_ signature: UInt32, in data: Data) -> Int? {
-        guard data.count >= 4 else { return nil }
-        for index in stride(from: data.count - 4, through: 0, by: -1) {
-            if u32(data, index) == signature { return index }
+    private static func endRecordIndex(in data: Data, tailOffset: UInt64) -> Int? {
+        // A ZIP comment can contain the marker, even a complete empty end
+        // record. Prefer the candidate adjacent to its directory or ZIP64
+        // locator. Keep support for a gap and locators outside the tail.
+        var fallback: Int?
+        for index in stride(from: data.count - 22, through: 0, by: -1) {
+            guard u32(data, index) == 0x0605_4B50,
+                  index + 22 + Int(u16(data, index + 20)) == data.count else { continue }
+            let directoryEnd = UInt64(u32(data, index + 16)) + UInt64(u32(data, index + 12))
+            if directoryEnd == tailOffset + UInt64(index) ||
+                (index >= 20 && u32(data, index - 20) == 0x0706_4B50) {
+                return index
+            }
+            fallback = index
         }
-        return nil
+        return fallback
     }
 
     private static func readExactly(

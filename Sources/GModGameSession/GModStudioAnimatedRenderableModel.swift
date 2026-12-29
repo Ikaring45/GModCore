@@ -36,6 +36,7 @@ public struct GModStudioAnimatedRenderableModelSnapshot: Sendable, Equatable {
     public let frame: Int
     public let fraction: SourceStudioAnimationFrameFraction
     public let boneModelTransforms: [SourceStudioMatrix3x4]
+    public let muzzlePosition: SourceVector3?
     public let vertices: [GModStudioAnimatedRenderableVertex]
     public let indices: [UInt32]
     public let drawRanges: [GModStudioRenderableDrawRange]
@@ -238,6 +239,7 @@ public enum GModStudioAnimatedRenderableModelCompiler {
             frame: frame,
             fraction: fraction,
             boneModelTransforms: modelTransforms,
+            muzzlePosition: studioModel.muzzlePosition(in: modelTransforms),
             vertices: skinnedVertices,
             indices: renderable.indices,
             drawRanges: renderable.drawRanges

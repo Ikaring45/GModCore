@@ -246,29 +246,32 @@ public final class SourceBSPDetailedWorldCollisionProvider:
             )
         }
 
+        // These private scenes contain immutable displacement triangles
+        // only. Validate the sweep once, then use the same static BVH and
+        // narrow phase as executeQuery, avoiding a transaction and a full
+        // physics snapshot per material on every movement probe.
+        let query = try SourcePhysicsQueryCommand(
+            queryID: sequence, geometry: geometry, contentsMask: mask.rawValue,
+            collisionGroup: collisionGroup, scope: .staticOnly, ignoredEntities: []
+        )
         for group in displacementGroups
         where !group.contents.intersection(mask).isEmpty {
-            let query = try SourcePhysicsQueryCommand(
-                queryID: sequence,
-                geometry: geometry,
-                contentsMask: mask.rawValue,
-                collisionGroup: collisionGroup,
-                scope: .staticOnly,
-                ignoredEntities: []
-            )
-            let snapshot = try group.environment.execute(
-                SourcePhysicsCommandBatch(commands: [
-                    SourcePhysicsCommand(
-                        sequence: sequence,
-                        payload: .query(query)
-                    ),
-                ])
-            )
-            guard let queryResult = snapshot.queryResults.first else {
-                throw SourceBSPDetailedWorldCollisionProviderError
-                    .missingQueryResult
+            guard let scene = group.environment.staticCollisionScene else {
+                throw SourceBSPDetailedWorldCollisionProviderError.missingQueryResult
             }
-            guard let hit = queryResult.hit else { continue }
+            let hit: SourcePhysicsQueryHitSnapshot?
+            switch query.geometry {
+            case let .lineSegment(start, end):
+                hit = try group.environment.lineHitStaticScene(
+                    start: start, end: end, scene: scene
+                )
+            case let .sweptHull(start, end, minimums, maximums):
+                hit = try group.environment.sweptHullStaticSceneHit(
+                    start: start, end: end, minimums: minimums,
+                    maximums: maximums, scene: scene
+                )
+            }
+            guard let hit else { continue }
             let candidate = displacementTrace(
                 hit: hit,
                 ray: ray,
