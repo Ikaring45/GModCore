@@ -1,14 +1,28 @@
-## Sandbox and keyboard controls on iPad
+## Sandbox and keyboard controls on iPad · Candidate notes
 
 - Quick and the URL package use the same rebuilt game library. A release check compares the library bytes for each Apple SDK.
+- Water and mirror views on maps such as `gm_construct` skip geometry outside each camera's frustum or behind its clip plane. Camera movement reuses texture and geometry checks, and updates the playfield separately from the touch controls.
+- Hands and weapons use nearby BSP lighting and sky visibility. This approximates shelter with light probes. Physgun glow follows the weapon tint.
+- Weapon sound names resolve through mounted sound scripts. Bullets use the struck surface to select decals and sound. A short moving tracer replaces the large yellow impact marker.
+- Dropped weapons fall from in front of the player. Driving hides first-person arms and switches the touch controls to brake, park, boost and exit. Walking controls have larger touch targets.
+- The language selection in Options applies to live VGUI text. English and Japanese labels use the available phrase and object names. Add-ons can still display untranslated text.
+- The simulation keeps elapsed movement ticks when multiple draws arrive between updates. The thumbstick uses radial travel, so diagonal movement can reach full speed. The fixed-step catch-up limit is eight ticks.
+- The Physgun uses the model's animated muzzle, a tapered beam and contact glow. Sweep the beam onto an object without releasing Fire. Use the mouse wheel or hold Near or Far to change distance. Press E or T and move the mouse or use the arrows to rotate while holding an object.
+- Mounted models supply weapon draw and Physgun fire, hold and freeze sequences. Falling props select an impact sound using the materials and relative contact speed. Resting contacts stay quiet.
+- The distant city in `gm_flatgrass` blends over the sky terrain. Its position follows the map, so only some directions show buildings.
+- Lua now preserves local bindings across redeclarations and protects temporary values during collection. Table graph marking runs in slices. VGUI paints raised panels after ordinary siblings and reuses unchanged layout snapshots. Lua checks the native stack on Apple platforms and Windows. Replacing package searchers releases old references, and clearing the package global preserves cached modules.
+- The game reuses immutable meshes for matching vehicles and ragdolls, while each actor keeps its own pose, input and shadow. Decal projection checks nearby groups of triangles. If there is no clear path to walkable ground, Use keeps you in the vehicle.
+- Game sounds load from archives on a worker queue. Impact volume and stereo position use the listener's location at the time of the sound. The icon browser applies literal searches to both visible icons and arriving batches.
+- New Workshop downloads keep the selected and mounted files. The app trims its unused, unchanged downloads to eight items and 256 MiB. It leaves external files and older downloads without ownership records alone.
+- BSP loading checks for invalid coordinates and decodes supported Valve LZMA lumps within size limits.
 - Keyboard controls now cover continuous aim, firing, weapon slots and Physgun manipulation. Holding Q or C sends one toggle per press. Touch and hardware inputs can share a device key.
 - Local Sandbox saves restore weapon order, the equipped weapon and both magazines. Loading clears pending shots and live projectiles. Older saves without loadout data keep the current inventory.
 - NPCs use class and individual relationship priorities for targeting. Mobile NPCs can retreat from feared targets. Friendly-fire checks account for allies and squad members.
 - Buttons release held devices when removed or reassigned. Releasing one control keeps the output active while another control still holds it.
 
-**[Download Quick](https://github.com/Ikaring45/GModCore/releases/download/0.2.7/GarrysPAD-0.2.7-Quick.swiftpm.zip)** to play without fetching a package from GitHub. **[Download the URL starter](https://github.com/Ikaring45/GModCore/releases/download/0.2.7/GarrysPAD-0.2.7-Playgrounds.swiftpm.zip)** if you want to update through Swift Package Manager. Both editions include the same precompiled game code for arm64 iPads. Both need a game content ZIP from your own installation.
+**This branch is under test.** Use [0.2.6](https://github.com/Ikaring45/GModCore/releases/tag/0.2.6) for the current public release. For testing, open the Quick candidate as its own project or use a URL starter pinned to the validation commit. Both require a content ZIP from your own installation.
 
-**Upgrading the URL package?** Update **GModCore** to **0.2.7**, keep **GModApp** selected and press **Run**. If your view already calls `GModMainView()`, keep it. No extra framework or source files are needed.
+Keep your previous document and saves. If your URL project already calls `GModMainView()`, keep that view. The Quick project has its own entry point.
 
 ### Open a downloaded project
 
@@ -24,7 +38,7 @@
 https://github.com/Ikaring45/GModCore
 ~~~
 
-2. Select **0.2.7** and add **GModApp**. Keep `MyApp.swift` unchanged.
+2. For the public release select **0.2.6** and add **GModApp**. If your editor supports revisions, use the full commit ID from the [validation branch](https://github.com/Ikaring45/GModCore/tree/codex/ipad-validation-0.2.7) for the candidate. Keep `MyApp.swift` unchanged.
 3. Replace the entire default `ContentView.swift` with the following code. Keep only one copy of the view.
 
 ```swift
@@ -38,7 +52,7 @@ struct ContentView: View {
 
 4. Tap **Run**. At **Choose ZIP from Files**, select your existing **Playable** or **CompleteBase** game content ZIP. Keep it compressed. The content pack comes from your own installation.
 
-[Download ContentView.swift](https://github.com/Ikaring45/GModCore/releases/download/0.2.7/ContentView.swift) · [Apple’s package instructions](https://developer.apple.com/documentation/swift-playgrounds/add-a-swift-package)
+[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/codex/ipad-validation-0.2.7/Apps/GarrysPADPlayground/ContentView.swift) · [Apple’s package instructions](https://developer.apple.com/documentation/swift-playgrounds/add-a-swift-package)
 
 ### External keyboard
 
@@ -52,16 +66,17 @@ Connect a keyboard to your iPad and start a map. Use **Options → Keyboard** to
 | 1 through 9, then 0 | Select a weapon slot. Press again to cycle the weapons you own in that slot. |
 | U · X · G | Previous weapon · Next weapon · Drop weapon |
 | P · Hold J · Tap K while grabbing | Equip Physgun · Grab · Freeze |
-| N / M · T + arrows | Move a held object closer / farther · Rotate it |
+| N / M or mouse wheel · Hold E or T + arrows or mouse | Move a held object closer / farther · Rotate it |
 | E · F · V · Z | Use or enter a vehicle · Flashlight · Noclip · Undo |
+| In a vehicle | W / S for throttle and reverse, A / D to steer, Space to brake, Ctrl for the handbrake, Shift for boost where supported, E to leave |
 | Q · C | Toggle the spawn or context menu. Tap the screen to choose items. |
 | Esc | Close Q or C, pause the game, or resume from the pause screen |
 | Numeric keypad | Operate bound Sandbox devices independently of the weapon row |
 
-To test the Physgun, spawn a prop in Q, close Q, press **P**, aim with the arrows and hold **J**. Press **K** to freeze it. Aim at the frozen prop and press **R** to release it. The number row, keypad and Esc have fixed roles. Menu text fields take priority over game shortcuts.
+To test the Physgun, spawn a prop in Q, close Q, press **P**, aim with the arrows and hold **J**. While holding it, try the mouse wheel for distance or hold **E** and move the mouse to rotate. Press **K** to freeze it. Aim at the frozen prop and press **R** to release it. The number row, keypad and Esc have fixed roles. Menu text fields take priority over game shortcuts.
 
 ### Verification and limits
 
-[Quick library build](https://github.com/Ikaring45/GModCore/actions/runs/52541956686) · [Apple host and tests](https://github.com/Ikaring45/GModCore/actions/runs/52541956940) · [File checksums](https://github.com/Ikaring45/GModCore/releases/download/0.2.7/SHA256SUMS.txt) · [Guide and known issues](https://github.com/Ikaring45/GModCore/blob/0.2.7/README.md)
+[Quick library build](https://github.com/Ikaring45/GModCore/actions/runs/52576586954) · [Apple host and tests](https://github.com/Ikaring45/GModCore/actions/runs/52574741245) · [Guide and known issues](https://github.com/Ikaring45/GModCore/blob/codex/ipad-validation-0.2.7/README.md)
 
 Apple SDK builds and iPad Simulator launch checks do not establish physical iPad performance or hardware keyboard delivery in Swift Playgrounds. The paid game and personal content pack are separate. Keep your content pack private.

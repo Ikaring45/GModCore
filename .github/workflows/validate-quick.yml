@@ -23,17 +23,17 @@ jobs:
       matrix:
         include:
           - sdk: iphoneos
-            host: macos-15-intel
+            host: macos-26-intel
             triple: arm64-apple-ios16.0
           - sdk: iphonesimulator
-            host: macos-15
+            host: macos-26
             triple: arm64-apple-ios16.0-simulator
     runs-on: ${{ matrix.host }}
     timeout-minutes: 55
     env:
       SDK: ${{ matrix.sdk }}
       TRIPLE: ${{ matrix.triple }}
-      LIBRARY_RUN: ${{ inputs.library_run || '52541956686' }}
+      LIBRARY_RUN: ${{ inputs.library_run || '52576586954' }}
     steps:
       - uses: actions/checkout@v4
         with:

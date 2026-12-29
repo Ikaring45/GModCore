@@ -1,10 +1,10 @@
 # Garry's PAD in Swift Playgrounds
 
-## Swift Playgrounds on iPad · [0.2.7](https://github.com/Ikaring45/GModCore/releases/tag/0.2.7)
+## Swift Playgrounds on iPad · 0.2.7 candidate
 
-**[Download Quick](https://github.com/Ikaring45/GModCore/releases/download/0.2.7/GarrysPAD-0.2.7-Quick.swiftpm.zip)** to play without fetching a package from GitHub. **[Download the URL starter](https://github.com/Ikaring45/GModCore/releases/download/0.2.7/GarrysPAD-0.2.7-Playgrounds.swiftpm.zip)** if you want to update through Swift Package Manager. Both editions include the same precompiled game code for arm64 iPads. Both need a game content ZIP from your own installation.
+**This branch is under test.** Use [0.2.6](https://github.com/Ikaring45/GModCore/releases/tag/0.2.6) for the current public release. For testing, open the Quick candidate as its own project or use a URL starter pinned to the validation commit. Both require a content ZIP from your own installation.
 
-**Upgrading the URL package?** Update **GModCore** to **0.2.7**, keep **GModApp** selected and press **Run**. If your view already calls `GModMainView()`, keep it. No extra framework or source files are needed.
+Keep your previous document and saves. If your URL project already calls `GModMainView()`, keep that view. The Quick project has its own entry point.
 
 ### Open a downloaded project
 
@@ -20,7 +20,7 @@
 https://github.com/Ikaring45/GModCore
 ~~~
 
-2. Select **0.2.7** and add **GModApp**. Keep `MyApp.swift` unchanged.
+2. For the public release select **0.2.6** and add **GModApp**. If your editor supports revisions, use the full commit ID from the [validation branch](https://github.com/Ikaring45/GModCore/tree/codex/ipad-validation-0.2.7) for the candidate. Keep `MyApp.swift` unchanged.
 3. Replace the entire default `ContentView.swift` with the following code. Keep only one copy of the view.
 
 ```swift
@@ -34,7 +34,7 @@ struct ContentView: View {
 
 4. Tap **Run**. At **Choose ZIP from Files**, select your existing **Playable** or **CompleteBase** game content ZIP. Keep it compressed. The content pack comes from your own installation.
 
-[Download ContentView.swift](https://github.com/Ikaring45/GModCore/releases/download/0.2.7/ContentView.swift) · [Apple’s package instructions](https://developer.apple.com/documentation/swift-playgrounds/add-a-swift-package)
+[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/codex/ipad-validation-0.2.7/Apps/GarrysPADPlayground/ContentView.swift) · [Apple’s package instructions](https://developer.apple.com/documentation/swift-playgrounds/add-a-swift-package)
 
 ### What to expect on the first run
 
@@ -42,8 +42,8 @@ For a URL project, Git downloads the repository and Playgrounds must copy resour
 
 | Symptom | What to try |
 | --- | --- |
-| `PACKAGE-TARGET:PADRuntime` or `Could not decode ContextModel parameter` | Confirm the resolved version is **0.2.7**. If the old reference is stuck, remove only the package and add it again. |
-| `Quick.o` missing or `GarrysPADQuickRoot` undefined | The editor may handle library search paths differently. Try the standalone [0.2.7 Quick app](https://github.com/Ikaring45/GModCore/releases/download/0.2.7/GarrysPAD-0.2.7-Quick.swiftpm.zip) or the older [source-only 0.2.5 Compact app](https://github.com/Ikaring45/GModCore/releases/download/0.2.5/GarrysPAD-0.2.5-Compact.swiftpm.zip). Open either as its own document. |
+| `PACKAGE-TARGET:PADRuntime` or `Could not decode ContextModel parameter` | Confirm the resolved commit matches the intended project. If the old reference is stuck, remove only the package and add it again. |
+| `Quick.o` missing or `GarrysPADQuickRoot` undefined | The editor may handle library search paths differently. Try the standalone Quick candidate or the older [source-only 0.2.5 Compact app](https://github.com/Ikaring45/GModCore/releases/download/0.2.5/GarrysPAD-0.2.5-Compact.swiftpm.zip). Open either as its own document. |
 | `No such module 'GModApp'` | Select **GModApp** in the package’s products. |
 | Run stops or the editor closes | Record the first error, iPad model, iPadOS and Playgrounds versions. A simulator test cannot establish how the editor links on your device. |
 
@@ -59,13 +59,14 @@ Connect a keyboard to your iPad and start a map. Use **Options → Keyboard** to
 | 1 through 9, then 0 | Select a weapon slot. Press again to cycle the weapons you own in that slot. |
 | U · X · G | Previous weapon · Next weapon · Drop weapon |
 | P · Hold J · Tap K while grabbing | Equip Physgun · Grab · Freeze |
-| N / M · T + arrows | Move a held object closer / farther · Rotate it |
+| N / M or mouse wheel · Hold E or T + arrows or mouse | Move a held object closer / farther · Rotate it |
 | E · F · V · Z | Use or enter a vehicle · Flashlight · Noclip · Undo |
+| In a vehicle | W / S for throttle and reverse, A / D to steer, Space to brake, Ctrl for the handbrake, Shift for boost where supported, E to leave |
 | Q · C | Toggle the spawn or context menu. Tap the screen to choose items. |
 | Esc | Close Q or C, pause the game, or resume from the pause screen |
 | Numeric keypad | Operate bound Sandbox devices independently of the weapon row |
 
-To test the Physgun, spawn a prop in Q, close Q, press **P**, aim with the arrows and hold **J**. Press **K** to freeze it. Aim at the frozen prop and press **R** to release it. The number row, keypad and Esc have fixed roles. Menu text fields take priority over game shortcuts.
+To test the Physgun, spawn a prop in Q, close Q, press **P**, aim with the arrows and hold **J**. While holding it, try the mouse wheel for distance or hold **E** and move the mouse to rotate. Press **K** to freeze it. Aim at the frozen prop and press **R** to release it. The number row, keypad and Esc have fixed roles. Menu text fields take priority over game shortcuts.
 
 ## Playing the game
 
@@ -81,6 +82,14 @@ the right pad looks, **JUMP** jumps, **Q** opens the live Sandbox Spawnmenu,
 and view for Resume Game. See the [compatibility notes](../../README.md#compatibility-and-diagnostics) for current limits.
 
 If the ZIP cannot be opened, the app reports the error and lets you choose a different pack.
+
+### Testing the changes on iPad
+
+1. In `gm_construct`, walk from the sun into the garage with a weapon equipped. Compare the hands in shade, then face the water and turn the camera. Reflections remain enabled when the map and settings allow them.
+2. Shoot a wood crate and a concrete wall to compare the sounds and impact marks. Press **G** to drop the weapon. It should clear your view and fall to the floor.
+3. With the **Gravity Gun**, tap **ALT** or **K** to pick up a nearby movable prop, then **FIRE** or **J** to launch it. The **Physgun** has a separate grab and freeze action.
+4. Press **E** or **USE** beside a drivable vehicle. Use the left stick to steer and accelerate. Look around with the right pad, then exit and check that your hands reappear.
+5. Open Options and switch between **English** and **日本語**. Try the Q menu and compare item names. Translation coverage depends on the language files in the mounted content.
 
 ## Creating the ZIP on the Windows PC
 
