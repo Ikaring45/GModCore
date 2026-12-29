@@ -1,4 +1,10 @@
 import Foundation
+#if os(Windows)
+import func WinSDK.GetCurrentThreadStackLimits
+import typealias WinSDK.ULONG_PTR
+#elseif canImport(Darwin)
+import Darwin
+#endif
 
 final class LuaEnvironment {
     // A declaration allocates a fresh slot, even if a local with this name
@@ -201,15 +207,51 @@ struct LuaCallFrame {
 }
 
 final class LuaCallStackBox {
+    // Set while a yielded worker is parked under its condition lock.
+    // Never reused by a different coroutine or by the resuming thread.
+    var isDiscarding = false
     var frames: [LuaCallFrame] = []
     var luaDepth = 0
     var expressionRoots: [LuaValue] = []
+
+    // The call stack box is created on its owning native thread. A fixed Lua
+    // depth is insufficient on a coroutine or a debug build with larger frames.
+    // Reserve room to turn recursion into a Lua error and unwind through pcall.
+    #if os(Windows) || canImport(Darwin)
+    private let nativeStackFloor: UInt = {
+        #if os(Windows)
+        var lower: ULONG_PTR = 0, upper: ULONG_PTR = 0
+        GetCurrentThreadStackLimits(&lower, &upper)
+        let high = UInt(upper), low = UInt(lower)
+        #else
+        let thread = pthread_self()
+        let high = UInt(bitPattern: pthread_get_stackaddr_np(thread))
+        let size = pthread_get_stacksize_np(thread)
+        let low = high - min(high, UInt(size))
+        #endif
+        guard high > low else { return 0 }
+        let reserve = min((high - low) / 12, 192 * 1024)
+        return low + reserve
+    }()
+    #endif
+
+    func hasCallHeadroom() -> Bool {
+        #if os(Windows) || canImport(Darwin)
+        var marker: UInt8 = 0
+        return withUnsafePointer(to: &marker) { pointer in
+            let address = UInt(bitPattern: pointer)
+            return address > nativeStackFloor
+        }
+        #else
+        return true
+        #endif
+    }
 }
 
 /// Swift locals do not count as Lua roots. Keep intermediate object values
 /// visible across later calls, metamethods, hooks and coroutine suspension.
 /// These registers are internal, separate from debug.getlocal's visible slots.
-private struct LuaExpressionRoots {
+struct LuaExpressionRoots {
     private let stack: LuaCallStackBox
     private let base: Int
 
@@ -1500,9 +1542,10 @@ public final class LuaState {
         callName: String? = nil,
         callNameWhat: String = ""
     ) throws -> [LuaValue] {
+        let stack = currentCallStack()
+        if stack.isDiscarding { throw LuaThreadDiscarded() }
         switch callable {
         case let .nativeFunction(function):
-            let stack = currentCallStack()
             stack.frames.append(LuaCallFrame(
                 callable: callable,
                 environment: nil,
@@ -1523,6 +1566,9 @@ public final class LuaState {
                 captureFailureFrames(stack.frames)
                 throw error
             }
+            // A native protected call, including pcall/load, might have
+            // caught the unwind. End it before results or hooks can run.
+            if stack.isDiscarding { throw LuaThreadDiscarded() }
             garbageCollector.adopt(results)
             try traceReturnHook(preserving: results)
             return results
@@ -1530,6 +1576,7 @@ public final class LuaState {
         case let .luaFunction(function):
             let results = try callLuaFunction(
                 function,
+                stack: stack,
                 arguments: arguments,
                 callName: callName,
                 callNameWhat: callNameWhat
@@ -1560,12 +1607,14 @@ public final class LuaState {
 
     private func callLuaFunction(
         _ initialFunction: LuaFunction,
+        stack: LuaCallStackBox,
         arguments initialArguments: [LuaValue],
         callName initialCallName: String?,
         callNameWhat initialCallNameWhat: String
     ) throws -> [LuaValue] {
-        let stack = currentCallStack()
-        guard stack.luaDepth < Self.maxLuaCallDepth else { throw LuaError.runtime("stack overflow") }
+        guard stack.luaDepth < Self.maxLuaCallDepth, stack.hasCallHeadroom() else {
+            throw LuaError.runtime("stack overflow")
+        }
         stack.luaDepth += 1
         defer { stack.luaDepth -= 1 }
         let baseDepth = stack.frames.count

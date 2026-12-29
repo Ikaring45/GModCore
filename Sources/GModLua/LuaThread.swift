@@ -1,5 +1,8 @@
 import Foundation
 
+/// Internal stack unwind only. A cancelled yield has no Lua resume values.
+struct LuaThreadDiscarded: Error {}
+
 enum LuaThreadResumeResult {
     case success([LuaValue])
     case failure(LuaValue)
@@ -33,6 +36,7 @@ public final class LuaThread: @unchecked Sendable {
     private var resumeArguments: [LuaValue] = []
     private var hasResumeArguments = false
     private var worker: Thread?
+    private var workerExited = false
     private var callStack: LuaCallStackBox?
     private var resumerStack: LuaCallStackBox?
     private var resumerThread: LuaThread?
@@ -90,7 +94,13 @@ public final class LuaThread: @unchecked Sendable {
             let thread = Thread { [weak self] in
                 guard let self else { return }
                 Thread.current.threadDictionary[Self.tlsKey] = self
-                defer { Thread.current.threadDictionary.removeObject(forKey: Self.tlsKey) }
+                defer {
+                    Thread.current.threadDictionary.removeObject(forKey: Self.tlsKey)
+                    self.condition.lock()
+                    self.workerExited = true
+                    self.condition.broadcast()
+                    self.condition.unlock()
+                }
                 do {
                     guard let state = self.state else {
                         self.finish(.failed(.string("coroutine state released")))
@@ -134,6 +144,8 @@ public final class LuaThread: @unchecked Sendable {
             condition.unlock()
             return .success(values)
         case let .returned(values):
+            // A retained dead coroutine has no live entry activation.
+            entry = .nilValue
             finished = true
             _status = .dead
             condition.unlock()
@@ -163,8 +175,10 @@ public final class LuaThread: @unchecked Sendable {
         }
 
         if finished {
+            // Only the collector may retire a suspended worker. Unwind
+            // through native frames without returning to the Lua program.
             condition.unlock()
-            throw LuaError.runtime("cannot resume dead coroutine")
+            throw LuaThreadDiscarded()
         }
 
         let arguments = resumeArguments
@@ -250,7 +264,19 @@ public final class LuaThread: @unchecked Sendable {
 
     func gcClearReferences() {
         condition.lock(); defer { condition.unlock() }
-        guard _status == .dead || !started else { return }
+        if started && !finished {
+            // A yielded event belongs to its resumer until consumed. Never
+            // cancel an active worker, its resumer, or a resume in flight.
+            guard _status == .suspended, event == nil, !hasResumeArguments,
+                  resumerThread == nil, resumerStack == nil else { return }
+            callStack?.isDiscarding = true
+            finished = true
+            _status = .dead
+            condition.broadcast()
+            while !workerExited { condition.wait() }
+        }
+        finished = true
+        _status = .dead
         entry = .nilValue
         debugHookState.function = .nilValue
         resumeArguments.removeAll(keepingCapacity: false)

@@ -114,7 +114,12 @@ targets += [
         name: "GModEngineTests",
         dependencies: ["GModEngine", "GModLua", "GModGameAssets", "GModGameSession"],
         path: "Tests/GModEngineTests",
-        resources: [.copy("Fixtures")]
+        resources: [.copy("Fixtures")],
+        linkerSettings: [
+            // Match the playable session worker when executing GLua on the
+            // Windows XCTest main thread, including debug-only Swift frames.
+            .unsafeFlags(["-Xlinker", "/STACK:16777216"], .when(platforms: [.windows]))
+        ]
     )
 ]
 #if !os(Windows) && !os(Linux)

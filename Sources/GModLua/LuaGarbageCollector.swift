@@ -104,6 +104,26 @@ final class LuaGarbageCollector {
         sample.peakPauseNanoseconds = max(sample.peakPauseNanoseconds, duration)
         sample.totalPauseNanoseconds &+= duration
     }
+    // Never join a suspended worker with the collector lock held. A native
+    // defer on the worker may inspect this heap while unwinding. Retire
+    // workers only after the heap transaction is complete and before the
+    // collector returns control to the mutator.
+    private var retiredThreads: [LuaThread] = []
+    private var retiringWorkers = false
+    private func unlockAndRetireThreads(since start: UInt64? = nil) {
+        if !retiredThreads.isEmpty {
+            let retired = retiredThreads
+            retiredThreads = []
+            retiringWorkers = true
+            lock.unlock()
+            for thread in retired { thread.gcClearReferences() }
+            lock.lock()
+            retiringWorkers = false
+        }
+        if let start { recordSlice(since: start) }
+        lock.unlock()
+    }
+
     private var isCollecting = false
     private var bornDuringCollection = Set<ObjectIdentifier>()
     private var isClosing = false
@@ -111,7 +131,9 @@ final class LuaGarbageCollector {
 
     var hasClosed: Bool {
         lock.lock(); defer { lock.unlock() }
-        return closeReport != nil
+        // A host wrapper may catch the unwind or run a defer. It can
+        // inspect metrics, but it must not mutate the live realm.
+        return closeReport != nil || (retiringWorkers && state?.currentCallStack().isDiscarding == true)
     }
 
     func attach(to state: LuaState) {
@@ -170,7 +192,7 @@ final class LuaGarbageCollector {
     /// than re-separated in this same close. Errors are collected and ignored
     /// until every snapshotted finalizer has run.
     func close() -> LuaCloseReport {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock(); defer { unlockAndRetireThreads() }
         if let closeReport { return closeReport }
         if isClosing {
             return LuaCloseReport(
@@ -180,7 +202,7 @@ final class LuaGarbageCollector {
                 errorMessages: ["recursive LuaState.close() ignored"]
             )
         }
-        if isCollecting {
+        if isCollecting || retiringWorkers {
             return LuaCloseReport(
                 finalizedUserdataCount: 0,
                 additionalPasses: 0,
@@ -253,7 +275,7 @@ final class LuaGarbageCollector {
         }
         for function in nativeFunctions.values { function.environment = nil }
         for userdata in userdatas.values { userdata.gcClearReferences() }
-        for thread in threads.values { thread.gcClearReferences() }
+        retiredThreads.append(contentsOf: threads.values)
         for environment in environments.values { environment.gcClearValues() }
 
         tables.removeAll(keepingCapacity: false)
@@ -299,16 +321,18 @@ final class LuaGarbageCollector {
     /// A statement boundary is a safe point: expression temporaries have been
     /// assigned to their Lua environment and are visible to root enumeration.
     func safePoint() throws {
-        lock.lock(); defer { lock.unlock() }
-        guard running, !isCollecting,
-              automaticCollectionPressureBytes >= collectionThresholdBytes,
-              state != nil else { return }
-        _ = try step(32)
+        lock.lock()
+        let shouldStep = running && !isCollecting &&
+            automaticCollectionPressureBytes >= collectionThresholdBytes && state != nil
+        lock.unlock()
+        if shouldStep { _ = try step(32) }
     }
 
     @discardableResult
     func fullCollection() throws -> Int {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        var start: UInt64?
+        defer { unlockAndRetireThreads(since: start) }
         guard let state else { return 0 }
         // LUA_GCCOLLECT runs a complete cycle and leaves the threshold active
         // again even when LUA_GCSTOP preceded it. The official gc.lua and
@@ -316,8 +340,7 @@ final class LuaGarbageCollector {
         guard !isCollecting else { return 0 }
         running = true
         partialMark = nil
-        let start = DispatchTime.now().uptimeNanoseconds
-        defer { recordSlice(since: start) }
+        start = DispatchTime.now().uptimeNanoseconds
         return try collect(state: state)
     }
 
@@ -426,10 +449,11 @@ final class LuaGarbageCollector {
     }
 
     func step(_ sizeKilobytes: Int) throws -> Bool {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        var start: UInt64?
+        defer { unlockAndRetireThreads(since: start) }
         guard let state, !isCollecting, closeReport == nil else { return true }
-        let start = DispatchTime.now().uptimeNanoseconds
-        defer { recordSlice(since: start) }
+        start = DispatchTime.now().uptimeNanoseconds
         let slots = saturatingMultiply(max(1, sizeKilobytes), 16)
         let budget = max(1, saturatingMultiply(slots, max(1, stepMultiplier)) / 200)
         let slice = partialMark ?? TableMark(state: state, count: tables.count)
@@ -746,7 +770,7 @@ final class LuaGarbageCollector {
             finalizerGrace.remove(identifier)
         }
         for (identifier, thread) in threads where !marked.contains(identifier) {
-            thread.gcClearReferences()
+            retiredThreads.append(thread)
             threads.removeValue(forKey: identifier)
         }
         for (identifier, environment) in environments where !retainedEnvironments.contains(identifier) {

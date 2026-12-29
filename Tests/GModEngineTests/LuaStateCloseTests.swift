@@ -1,7 +1,83 @@
+import Foundation
 import GModLua
 import XCTest
 
 final class LuaStateCloseTests: XCTestCase {
+    func testCollectionUnwindsProtectedYieldsWithoutReenteringLua() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        weak var victim: LuaThread?
+        try state.execute("""
+            victim = coroutine.create(function()
+                xpcall(function()
+                    pcall(function() coroutine.yield("parked") end)
+                    returned = true
+                end, function() handled = true end)
+                done = true
+            end)
+            local ok, value = coroutine.resume(victim)
+            assert(ok and value == "parked")
+            """)
+        if case let .thread(thread) = state.getGlobal("victim") { victim = thread }
+        else { return XCTFail("Missing suspended worker") }
+        try state.execute("""
+            victim = nil
+            collectgarbage("collect")
+            assert(not returned and not handled and not done)
+            """)
+        for _ in 0..<100 where victim != nil { Thread.sleep(forTimeInterval: 0.002) }
+        XCTAssertNil(victim)
+    }
+
+    func testCloseReleasesSuspendedModuleLoader() throws {
+        weak var owner: LuaState?
+        weak var victim: LuaThread?
+        func run() throws {
+            let state = LuaState(output: { _ in })
+            owner = state
+            defer { _ = state.close() }
+            try state.execute("""
+                package.preload.park = function() coroutine.yield(42) return {} end
+                co = coroutine.create(function() require("park") end)
+                local ok, value = coroutine.resume(co)
+                assert(ok and value == 42)
+                """)
+            if case let .thread(thread) = state.getGlobal("co") { victim = thread }
+            else { return XCTFail("Missing suspended loader") }
+        }
+        try run()
+        for _ in 0..<100 where victim != nil || owner != nil { Thread.sleep(forTimeInterval: 0.002) }
+        XCTAssertNil(victim)
+        XCTAssertNil(owner)
+    }
+
+    func testCollectorMeasuresProtectedHostUnwindWithoutHoldingHeapLock() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        state.register("protectedHost") { [unowned state] arguments in
+            do { return try state.call(arguments[0]) }
+            catch {
+                _ = state.garbageCollectionMetrics
+                Thread.sleep(forTimeInterval: 0.01)
+                state.setGlobal("reentered", value: .boolean(true))
+                try? state.execute("scriptAfter = true")
+                return [.boolean(false)]
+            }
+        }
+        try state.execute("""
+            local co = coroutine.create(function()
+                protectedHost(function() coroutine.yield(42) end)
+                resumed = true
+            end)
+            local ok, value = coroutine.resume(co)
+            assert(ok and value == 42)
+            co = nil
+            collectgarbage("collect")
+            assert(not resumed and not reentered and not scriptAfter)
+            """)
+        XCTAssertGreaterThanOrEqual(state.garbageCollectionMetrics.lastPauseNanoseconds, 5_000_000)
+    }
+
     func testCloseFinalizesReachableUserdataInReverseOrderAndIsIdempotent() throws {
         let state = LuaState(output: { _ in })
         var events: [String] = []

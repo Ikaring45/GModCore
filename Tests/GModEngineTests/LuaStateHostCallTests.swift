@@ -2,6 +2,71 @@ import XCTest
 import GModLua
 
 final class LuaStateHostCallTests: XCTestCase {
+    #if os(Windows) || canImport(Darwin)
+    func testNonTailOverflowCanBeCaughtRepeatedlyAndOnCoroutine() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        try state.execute("""
+            local function f(n) return 1 + f(n+1) end
+            local function check()
+                local ok, msg = pcall(f, 0)
+                assert(not ok and string.find(msg, "stack overflow", 1, true))
+                assert((function() return 42 end)() == 42)
+            end
+            check()
+            check()
+            local ok, msg = coroutine.resume(coroutine.create(check))
+            assert(ok, msg)
+            """)
+    }
+    #endif
+
+    func testRequireRetainsItsCacheAndSearchersWhenPackageGlobalIsCleared() throws {
+        let lua = LuaState(output: { _ in })
+        defer { _ = lua.close() }
+        try lua.execute("""
+            assert(debug.getregistry()._LOADED == package.loaded)
+            package.preload.once = function() return {x=2} end
+            package.preload.later = function() return {y=3} end
+            assert(require("once").x==2)
+            package.preload.once = nil
+            package = nil
+            collectgarbage()
+            assert(require("once").x==2)
+            assert(require("later").y==3)
+            """)
+    }
+
+    func testReplacingPackageTablesReleasesOldLoadersAndProtectsActiveSearch() throws {
+        let lua = LuaState(output: { _ in })
+        defer { _ = lua.close() }
+        try lua.execute("""
+            local old = setmetatable({package.preload,package.loaders}, {__mode="v"})
+            local finalized = 0
+            do
+                local u = newproxy(true)
+                getmetatable(u).__gc = function() finalized = finalized + 1 end
+                package.preload.old = function() return u end
+            end
+            package.preload = {current = function() return 42 end}
+            collectgarbage()
+            collectgarbage()
+            assert(not old[1] and finalized == 1 and require("current") == 42)
+            package.loaders = {
+                function()
+                    package.loaders = {}
+                    debug.getregistry()._LOADED = {adopted=17}
+                    collectgarbage()
+                end,
+                function() return function() return "found" end end
+            }
+            assert(require("second") == "found")
+            assert(require("adopted") == 17)
+            collectgarbage()
+            assert(not old[2])
+            """)
+    }
+
     func testLocalShadowingAndSharedUpvalues() throws {
         let lua = LuaState(output: { _ in })
         defer { _ = lua.close() }

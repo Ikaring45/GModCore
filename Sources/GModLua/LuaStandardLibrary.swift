@@ -557,6 +557,9 @@ extension LuaState {
         let preload = LuaTable()
         let loaders = LuaTable()
 
+        // Lua 5.1 keeps the module cache in the registry. The searchers and
+        // require also capture package state even after _G.package is cleared.
+        registryTable.rawSetValue(.table(loaded), forString: "_LOADED")
         package.rawSetValue(.table(loaded), forString: "loaded")
         package.rawSetValue(.table(preload), forString: "preload")
         package.rawSetValue(.table(loaders), forString: "loaders")
@@ -566,12 +569,15 @@ extension LuaState {
 
         let preloadLoader = LuaNativeFunctionBox({ args in
             guard let name = args.first, case let .string(moduleName) = name else { return [.string("\n\tinvalid module name")] }
+            guard case let .table(preload) = package.rawValue(forString: "preload") else {
+                throw LuaError.runtime("'package.preload' must be a table")
+            }
             let candidate = preload.rawValue(forString: moduleName)
             if self.isNil(candidate) {
                 return [.string(LuaString("\n\tno field package.preload['\(moduleName.utf8String)']"))]
             }
             return [candidate]
-        }, debugName: "package.loader.preload")
+        }, debugName: "package.loader.preload", gcReferences: { [.table(package)] })
 
         let fileLoader = LuaNativeFunctionBox({ args in
             guard let nameValue = args.first, case let .string(moduleName) = nameValue else { return [.string("\n\tinvalid module name")] }
@@ -591,19 +597,30 @@ extension LuaState {
                 }
             }
             return [.string(LuaString(errors))]
-        }, debugName: "package.loader.lua")
+        }, debugName: "package.loader.lua", gcReferences: { [.table(package)] })
 
         loaders.rawSetValue(.nativeFunction(preloadLoader), forNumber: 1)
         loaders.rawSetValue(.nativeFunction(fileLoader), forNumber: 2)
 
         setGlobal("package", value: .table(package))
 
-        register("require") { [unowned self] args in
+        let require = LuaNativeFunctionBox({ [unowned self] args in
             guard let first = args.first, case let .string(name) = first else {
                 throw LuaError.runtime("bad argument #1 to 'require' (string expected)")
             }
+            guard case let .table(loaded) = self.registryTable.rawValue(forString: "_LOADED") else {
+                throw LuaError.runtime("registry _LOADED must be a table")
+            }
             let already = loaded.rawValue(forString: name)
             if already.isTruthy { return [already] }
+            guard case let .table(loaders) = package.rawValue(forString: "loaders") else {
+                throw LuaError.runtime("'package.loaders' must be a table")
+            }
+            // A searcher can replace either table and collect before returning.
+            let roots = LuaExpressionRoots(self.currentCallStack())
+            defer { roots.restore() }
+            roots.keep(.table(loaded))
+            roots.keep(.table(loaders))
 
             var diagnostics = ""
             var index = 1
@@ -638,13 +655,17 @@ extension LuaState {
             }
             let final = loaded.rawValue(forString: name)
             return [self.isNil(final) ? .boolean(true) : final]
-        }
+        }, debugName: "require", gcReferences: { [.table(package)] })
+        setGlobal("require", value: .nativeFunction(require))
 
         register("module") { [unowned self] args in
             guard let first = args.first, case let .string(name) = first else {
                 throw LuaError.runtime("bad argument #1 to 'module' (string expected)")
             }
             let components = name.utf8String.split(separator: ".").map(String.init)
+            guard case let .table(loaded) = self.registryTable.rawValue(forString: "_LOADED") else {
+                throw LuaError.runtime("registry _LOADED must be a table")
+            }
             let alreadyLoaded = loaded.rawValue(forString: name)
             let moduleTable: LuaTable
             if case let .table(table) = alreadyLoaded {
