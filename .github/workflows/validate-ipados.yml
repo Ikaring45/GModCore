@@ -46,10 +46,10 @@ jobs:
         with:
           lfs: true
 
-      - name: Check the public manifest and select the source build
+      - name: Check the public manifest and enable developer tests
         run: |
           python3 Tools/ReadyURL/manifest.py check
-          python3 Tools/ReadyURL/manifest.py source
+          python3 Tools/ReadyURL/manifest.py developer
 
       - name: Verify bundled map LFS payloads
         run: |
@@ -691,7 +691,7 @@ jobs:
 
       - name: Restore the public manifest
         if: always()
-        run: python3 Tools/ReadyURL/manifest.py ready
+        run: python3 Tools/ReadyURL/manifest.py public
 
       - name: Confirm validation did not modify tracked sources
         if: ${{ always() && steps.package_tests.outputs.exit_code != '' }}

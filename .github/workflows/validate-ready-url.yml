@@ -2,22 +2,21 @@ name: Validate GModApp from the public Git URL
 on:
   workflow_dispatch:
   push:
-    branches: ["codex/ipad-validation-0.2.3"]
-    tags: ["0.2.3"]
+    branches: ["codex/ipad-validation-0.2.4"]
+    tags: ["0.2.4"]
     paths:
       - "Package.swift"
-      - "Binaries/PADRuntime.xcframework/**"
-      - "Sources/**/Ready*.swift"
+      - "Sources/**/*.swift"
       - "Tools/ReadyURL/**"
       - ".github/workflows/validate-ready-url.yml"
 permissions:
   contents: read
 env:
-  READY_EXACT_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+  PLAYGROUNDS_EXACT_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
 jobs:
   device:
     runs-on: macos-15-intel
-    timeout-minutes: 25
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,7 +35,7 @@ jobs:
   simulator:
     if: github.ref_type != 'tag'
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
         with:

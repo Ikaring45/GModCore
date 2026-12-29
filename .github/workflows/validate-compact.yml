@@ -2,7 +2,7 @@ name: Verify the standalone Compact source app
 on:
   workflow_dispatch:
   push:
-    branches: ["codex/ipad-validation-0.2.3"]
+    branches: ["codex/ipad-validation-0.2.4"]
     paths:
       - "Tools/IVPReference/playgrounds.py"
       - ".github/workflows/validate-compact.yml"

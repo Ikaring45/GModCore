@@ -2,7 +2,6 @@
 import hashlib
 import json
 import os
-import plistlib
 import re
 import shutil
 import subprocess
@@ -12,12 +11,13 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 URL = "https://github.com/Ikaring45/GModCore"
-LIB_HASHES = json.loads(Path(__file__).with_name("library-hashes.json").read_bytes())
 EXPECTED = {
-    "GModGameAssets": ["ReadyResources.swift"],
-    "GModEngine": ["ReadyResources.swift"],
-    "GModApp": ["ReadyRoot.swift"],
-    "PADRuntime": [],
+    "GModGameAssets": [],
+    "GModLua": ["GModGameAssets"],
+    "GModEngine": ["GModLua"],
+    "GModGameSession": ["GModEngine", "GModGameAssets", "GModLua"],
+    "GModMetal": ["GModGameSession", "GModEngine"],
+    "GModApp": ["GModEngine", "GModLua", "GModMetal", "GModGameAssets", "GModGameSession"],
 }
 
 
@@ -44,25 +44,34 @@ def prepare(host, revision, version=None):
     return project
 
 
-def check_graph(checkout, sdk):
-    binary = checkout / "Binaries/PADRuntime.xcframework"
-    info = plistlib.loads((binary / "Info.plist").read_bytes())
-    assert set(LIB_HASHES) == {"ios-arm64", "ios-arm64-simulator"}
-    assert {lib["LibraryIdentifier"] for lib in info["AvailableLibraries"]} == set(LIB_HASHES)
-    for lib in info["AvailableLibraries"]:
-        assert lib["SupportedPlatform"] == "ios"
-        assert lib["SupportedArchitectures"] == ["arm64"]
-        library = binary / lib["LibraryIdentifier"] / lib["LibraryPath"]
-        assert hashlib.sha256(library.read_bytes()).hexdigest() == LIB_HASHES[lib["LibraryIdentifier"]]
-        assert (library.parent / "Headers/module.modulemap").is_file()
-    variant = "simulator" if sdk == "iphonesimulator" else None
-    assert any(lib.get("SupportedPlatformVariant") == variant for lib in info["AvailableLibraries"])
+def check_graph(checkout):
     graph = json.loads(run("swift", "package", "describe", "--type", "json", cwd=checkout))
+    manifest = json.loads(run("swift", "package", "dump-package", cwd=checkout))
+    check_apple_targets(checkout, graph, manifest)
+
+
+def check_apple_targets(checkout, graph, manifest):
     assert not graph["dependencies"]
     assert [(p["name"], p["targets"]) for p in graph["products"]] == [("GModApp", ["GModApp"])]
-    files = {t["name"]: t.get("sources", []) for t in graph["targets"]}
-    assert files == EXPECTED, files
-    print("URL target sources", files, flush=True)
+    assert {t["name"] for t in manifest["targets"]} == set(EXPECTED)
+    assert all(t["type"] == "regular" for t in manifest["targets"])
+    for forbidden in ("unsafeFlags", "PADRuntime", "binaryTarget", ".xcframework"):
+        assert forbidden not in json.dumps(manifest), forbidden
+    targets = {t["name"]: t for t in graph["targets"]}
+    assert set(targets) == set(EXPECTED)
+    count = 0
+    for name, deps in EXPECTED.items():
+        target = targets[name]
+        assert target["module_type"] == "SwiftTarget", name
+        assert sorted(target.get("target_dependencies", [])) == sorted(deps), name
+        files = sorted(target["sources"])
+        assert files and all(f.endswith(".swift") for f in files)
+        assert all(f not in ("ReadyRoot.swift", "ReadyResources.swift") for f in files)
+        assert files == sorted(p.name for p in (checkout / "Sources" / name).glob("*.swift")), name
+        count += len(files)
+    assert "GModMainView.swift" in targets["GModApp"]["sources"]
+    assert not (checkout / "Binaries/PADRuntime.xcframework").exists()
+    print(f"Verified {len(targets)} Swift-only libraries and {count} source files with no external targets", flush=True)
 
 
 def check_resources(app):
@@ -93,16 +102,16 @@ def main(sdk):
     rev = os.environ["GITHUB_SHA"]
     temp = Path(os.environ["RUNNER_TEMP"]) / "url-check"
     host = temp / "host"
-    project = prepare(host, rev, os.environ.get("READY_EXACT_VERSION"))
+    project = prepare(host, rev, os.environ.get("PLAYGROUNDS_EXACT_VERSION"))
     packages = temp / "packages"
     derived = temp / "derived"
-    args = ["xcodebuild", "-project", str(project), "-scheme", "GarrysPAD",
+    args = ["xcodebuild", "-quiet", "-project", str(project), "-scheme", "GarrysPAD",
             "-clonedSourcePackagesDirPath", str(packages), "-derivedDataPath", str(derived)]
     subprocess.run(args + ["-resolvePackageDependencies"], check=True, cwd=host)
     checkout, = [p for p in (packages / "checkouts").iterdir() if p.name.lower() == "gmodcore"]
     assert run("git", "rev-parse", "HEAD", cwd=checkout) == rev
     print("Resolved", URL, rev, flush=True)
-    check_graph(checkout, sdk)
+    check_graph(checkout)
     options = ["ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "IPHONEOS_DEPLOYMENT_TARGET=16.0",
                "-disableAutomaticPackageResolution"]
     if sdk == "iphoneos":
@@ -126,8 +135,8 @@ def main(sdk):
     # Compile the actual default Playgrounds view as a separate client, with
     # no -package-name argument or custom Swift settings from the Xcode host.
     if sdk == "iphoneos":
-        # Xcode has already staged PADRuntime under Products/include.
-        assert (app.parent / "include/module.modulemap").is_file()
+        for name in EXPECTED:
+            assert (app.parent / (name + ".swiftmodule")).exists(), name
         subprocess.run([
             "xcrun", "swiftc", "-typecheck", "-parse-as-library", "-swift-version", "5",
             "-module-name", "AppModule", "-target", "arm64-apple-ios16.0",

@@ -12,9 +12,9 @@ ROOT = "Garry's PAD.swiftpm/"
 URL = "https://github.com/Ikaring45/GModCore"
 BASE_HASH = "cb1f7f156dece1af2ca30e2cb3fb0ed7ff4b2ba94640cdf42a716a9e4c70091d"
 CACHE = ROOT + ".swiftpm/playgrounds/CachedManifest.plist"
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 UPPER = "0.3.0"
-BUILD = "203"
+BUILD = "204"
 REPO = Path(__file__).resolve().parents[2]
 
 
@@ -55,7 +55,7 @@ def create(template, revision, dest):
         assert lock["pins"][0]["location"] == URL and len(lock["pins"]) == 1
         lock["pins"][0]["state"] = {"revision": revision, "version": VERSION}
         code = (REPO / "Apps/GarrysPADPlayground/ContentView.swift").read_text(encoding="utf8")
-        for document in ["README.md", "Apps/GarrysPADPlayground/README.md", "RELEASE_NOTES_0.2.3.md"]:
+        for document in ["README.md", "Apps/GarrysPADPlayground/README.md", "RELEASE_NOTES_0.2.4.md"]:
             assert f"```swift\n{code.strip()}\n```" in (REPO / document).read_text(encoding="utf8")
         changes = {
             ROOT + "ContentView.swift": code.encode(),

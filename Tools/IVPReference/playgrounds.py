@@ -20,7 +20,7 @@ if args.compact and not args.ipad_host:
     parser.error("--compact needs --ipad-host")
 p = args.output.resolve()
 p.mkdir(exist_ok=True, parents=True)
-name = "Garry's PAD Local.swiftpm" if args.ipad_host else "GarrysPAD-0.2.3-Sources.swiftpm"
+name = "Garry's PAD Local.swiftpm" if args.ipad_host else "GarrysPAD-0.2.4-Sources.swiftpm"
 dest = p/name
 if dest.exists() or (p/(name+".zip")).exists():
     raise SystemExit("Pick a new destination for this build")
@@ -33,8 +33,8 @@ let app: Product = .iOSApplication(
     name: "GarrysPAD",
     targets: ["AppModule"],
     bundleIdentifier: "org.example.GarrysPAD.SwiftIVP",
-    displayVersion: "0.2.3",
-    bundleVersion: "203",
+    displayVersion: "0.2.4",
+    bundleVersion: "204",
     appIcon: .asset("AppIcon"),
     accentColor: .presetColor(.blue),
     supportedDeviceFamilies: [.pad],
@@ -48,10 +48,16 @@ let app: Product = .executable(name: "GarrysPAD", targets: ["AppModule"])
 
 """
 man=(v/'Package.swift').read_text(encoding="utf-8")
-first=man.split('var targets: [Target] = platformImageDecodeTargets + [')[1].split('    .executableTarget(')[0]
-first=first.replace('dependencies: engineDependencies,','dependencies: ["GModLua"],')
-apple=man.split('targets.insert(\n    contentsOf: [')[1].split('        .testTarget(')[0]
-libraries = indent(first.rstrip(), '    ')+indent(dedent(apple.rstrip()),'        ')
+def target_block(name):
+    # Reuse the library definitions from the public dependency. The generated
+    # offline app has the same target order and no portable image decoder.
+    start = f"    // BEGIN {name} libraries\n"
+    end = f"    // END {name} libraries"
+    assert man.count(start) == man.count(end) == 1
+    body = man.split(start,1)[1].split(end,1)[0]
+    return indent(body.replace("dependencies: engineDependencies,", 'dependencies: ["GModLua"],'), "    ")
+
+libraries = "\n" + target_block("shared") + target_block("Apple")
 manifest=app+'''let package = Package(
     name: "GarrysPAD",
     platforms: [.iOS(.v16)],
@@ -104,8 +110,8 @@ let package = Package(
         .iOSApplication(
             name: "Garry’s PAD Local",
             targets: ["AppModule"],
-            displayVersion: "0.2.3",
-            bundleVersion: "203",
+            displayVersion: "0.2.4",
+            bundleVersion: "204",
             appIcon: .asset("AppIcon"),
             accentColor: .presetColor(.blue),
             supportedDeviceFamilies: [
@@ -154,10 +160,11 @@ if args.compact:
     sys.path.insert(0, str(v / "Tools/LowMemoryPlaygrounds"))
     from prepare import settings
     manifest = settings(manifest, "Compact")
-    # The standalone app never needs the prebuilt bridge or unpacked NAVs.
+    # The packed meshes are the only navigation resources in this app.
     manifest = "\n".join(line for line in manifest.split("\n")
-                         if "exclude: [\"Ready" not in line)
-    assert "ReadyNavigation.zip" in manifest and "ReadyRoot" not in manifest
+                         if 'exclude: ["Resources/Maps/gm_construct.nav"' not in line)
+    assert "ReadyNavigation.zip" in manifest and "binaryTarget" not in manifest
+    assert "PADRuntime" not in manifest and "gm_construct.nav" not in manifest
 assert manifest.count('.target(')==6 and '.binaryTarget(' not in manifest and 'PADIVP' not in manifest
 files['Package.swift']=manifest.encode()+b'\n'
 dirs=['GModEngine','GModLua','GModGameSession','GModApp','GModMetal','GModGameAssets']
@@ -172,8 +179,7 @@ if untracked:
     raise SystemExit(f"Swift files missing from the package index: {sorted(untracked)}")
 assert "Sources/GModEngine/SourceSwiftIVPArticulation.swift" in paths
 for rel in paths:
-    if args.compact and (Path(rel).name in ("ReadyRoot.swift", "ReadyResources.swift")
-                          or rel.endswith(".nav")):
+    if args.compact and rel.endswith(".nav"):
         continue
     f=v/rel
     assert f.is_file(),rel
@@ -206,7 +212,7 @@ assert len(graph['targets'])==7 and not graph['dependencies']
 assert {a['name'] for a in graph['targets']}==set(dirs+['AppModule'])
 assert not [a for a in graph['targets'] if a['type'] not in ('regular','executable')]
 (p/'swiftpm-graph.json').write_bytes(raw)
-z=p/("GarrysPAD-0.2.3-Compact.swiftpm.zip" if args.compact else name+".zip")
+z=p/("GarrysPAD-0.2.4-Compact.swiftpm.zip" if args.compact else name+".zip")
 with zipfile.ZipFile(z,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=5) as output:
     if args.ipad_host:
         folders = ["", "Resources/", "Sources/", "Notices/", "Assets.xcassets/"]

@@ -2,8 +2,8 @@
 set -euo pipefail
 manifest="$(cd "$(dirname "$0")/../ReadyURL" && pwd)/manifest.py"
 python3 "$manifest" check
-trap 'python3 "$manifest" ready' EXIT
-python3 "$manifest" source
+trap 'python3 "$manifest" public' EXIT
+python3 "$manifest" developer
 sdk="$1"
 dir="$2"
 case "$sdk" in
