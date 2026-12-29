@@ -35,7 +35,7 @@ jobs:
         run: python3 Tools/ReadyURL/consumer.py iphoneos
   simulator:
     if: github.ref_type != 'tag'
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
