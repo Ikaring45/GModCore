@@ -4,6 +4,7 @@ SwiftPM and Xcode usually pass -package-name. An iPad Playgrounds build can
 omit it, so repeat type checking outside both drivers. Reuse the built modules
 and real resource accessors for Bundle.module.
 """
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -24,8 +25,14 @@ def main():
     if variant == "Debug":
         command.extend(["-D", "DEBUG"])
     modules = ("GModLua", "GModGameAssets", "GModEngine", "GModGameSession", "GModMetal", "GModApp")
+    # Use the developer build's actual SwiftPM inputs. Recursing into every
+    # subdirectory also picks up the mutually exclusive Quick URL entry point.
+    package = json.loads(subprocess.check_output(
+        ["swift", "package", "describe", "--type", "json"], cwd=root))
+    targets = {target["name"]: target for target in package["targets"]}
     for name in modules:
-        files = sorted((root / "Sources" / name).rglob("*.swift"))
+        target = targets[name]
+        files = sorted(root / target["path"] / f for f in target["sources"] if f.endswith(".swift"))
         if not files:
             raise SystemExit(f"No Swift sources found for {name}")
         if name in {"GModGameAssets", "GModEngine", "GModApp"}:
