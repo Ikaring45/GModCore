@@ -490,6 +490,19 @@ public actor GModPlayableSessionLane {
     }
 
     @discardableResult
+    public func requestWeaponSlot(
+        _ slot: Int,
+        expectedGeneration: UInt64? = nil
+    ) throws -> String? {
+        dedicatedExecutor.preconditionIsCurrentWorker()
+        guard let session else {
+            throw GModPlayableSessionLaneError.notStarted
+        }
+        try validate(expectedGeneration: expectedGeneration)
+        return try session.requestWeaponSlot(slot)
+    }
+
+    @discardableResult
     public func requestNextWeapon(
         expectedGeneration: UInt64? = nil
     ) throws -> String? {

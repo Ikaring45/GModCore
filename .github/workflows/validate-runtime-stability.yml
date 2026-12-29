@@ -6,6 +6,9 @@ on:
     paths:
       - "Package.swift"
       - "Sources/**"
+      # Opaque link inputs are exercised by validate-ready-url and validate-quick.
+      - "!Sources/GModApp/Quick/iphoneos/Quick.o"
+      - "!Sources/GModApp/Quick/iphonesimulator/Quick.o"
       - "Tests/GModEngineTests/**"
       - ".github/workflows/validate-runtime-stability.yml"
   pull_request:
@@ -42,4 +45,4 @@ jobs:
           # sessions require PNG decoding and are covered by the Apple job.
           # Stock notification skin icons also need the native image decoder.
           # The image-free overlay tests still prove bounded Think/layout work.
-          swift test --jobs 2 --filter 'SourceVTFTests|ReadyAssetLookupTests|GModContentPackGameFileSystemTests/testSessionReusesOnlyAnUnchangedMountedBase|GModContentPackGameFileSystemTests/testPackedClientLayerKeepsManifestCaseAndNeedsNoBundledMaps|SourceWorldWalkTests|SourceToneMapTests|SourceSwiftIVPTests/testNativePairOverridesUseOneBoundedFrictionCoefficient|SourceSwiftIVPTests/testSourceMassMutationMinimumAndRedundantMotionEnable|LuaStateHostCallTests|GMLuaVGUIRegistryTests/testOptionalPanelReadsAvoidDebugCallsAndPreserveWrappedDiagnosticHistory|GMLuaVGUIRegistryTests/testWheelBubblesThroughChildrenUntilHandledWithoutChangingHover|GMLuaLanguageTests|GMLuaNotificationVGUIFrameTests/testOverlayFrameDoesNotLayoutOrThinkLargeWorldPanelTree|GMLuaNotificationVGUIFrameTests/testVisiblePanelAnimationAndThinkAdvanceOnLiveVGUIFrames'
+          swift test --jobs 2 --filter 'SourceOwnedWeaponSelectorCatalogTests|GModPlayableWeaponSelectorIntegrationTests/testLaneCatalogQueuesNextAndOrderedDrainUpdatesBothRealms|GMLuaSandboxButtonTests|SourceVTFTests|ReadyAssetLookupTests|GModContentPackGameFileSystemTests/testSessionReusesOnlyAnUnchangedMountedBase|GModContentPackGameFileSystemTests/testPackedClientLayerKeepsManifestCaseAndNeedsNoBundledMaps|SourceWorldWalkTests|SourceToneMapTests|SourceSwiftIVPTests/testNativePairOverridesUseOneBoundedFrictionCoefficient|SourceSwiftIVPTests/testSourceMassMutationMinimumAndRedundantMotionEnable|LuaStateHostCallTests|GMLuaVGUIRegistryTests/testOptionalPanelReadsAvoidDebugCallsAndPreserveWrappedDiagnosticHistory|GMLuaVGUIRegistryTests/testWheelBubblesThroughChildrenUntilHandledWithoutChangingHover|GMLuaLanguageTests|GMLuaNotificationVGUIFrameTests/testOverlayFrameDoesNotLayoutOrThinkLargeWorldPanelTree|GMLuaNotificationVGUIFrameTests/testVisiblePanelAnimationAndThinkAdvanceOnLiveVGUIFrames'

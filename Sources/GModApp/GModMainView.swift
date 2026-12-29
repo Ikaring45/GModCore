@@ -709,8 +709,9 @@ public struct GModMainView: View {
         }
         .preferredColorScheme(.dark)
         .background {
-            if scenePhase == .active && !presentation.showsHomeMenu && game.isReady {
-                GModHardwareInputBridge(game: game, mouseEnabled: inputVideoSettings.mouseEnabled)
+            if scenePhase == .active && game.isReady && !keyboardBlocked {
+                GModHardwareInputBridge(game: game, mouseEnabled: inputVideoSettings.mouseEnabled,
+                                        escape: handleGameEscape)
             }
         }
         .onChange(of: inputVideoSettings.sandbox) { [old = inputVideoSettings.sandbox] _ in
@@ -1433,6 +1434,25 @@ public struct GModMainView: View {
         dermaMenu.guiHost.update(gameUIVisible: visible.gameUI, consoleVisible: visible.console,
                                  cursorVisible: visible.gameUI)
         if let request = pendingGUIURL, !ownsGUIRequest(request) { pendingGUIURL = nil }
+    }
+
+    private var keyboardBlocked: Bool {
+        if pendingGUIURL != nil || game.studioError != nil || showingQuitUnavailable ||
+            showingContentChangeConfirmation || isChoosingContentPack || showsContentLibrary ||
+            showsAddonSettings || activeHomeUtility != nil { return true }
+        if presentation.showsHomeMenu { return presentation.pausedSession == nil }
+        return chromePolicy.showsConsole && showConsole
+    }
+
+    private func handleGameEscape() {
+        guard scenePhase == .active, game.isReady, !keyboardBlocked else { return }
+        if presentation.showsHomeMenu {
+            handlePresentationEvent(.homeMenuAction(.hideGameUI))
+        } else if game.acceptsMenuInput {
+            if game.activeClientMenu == .spawn { game.setSpawnMenuOpen(false) }
+            else if game.activeClientMenu == .context { game.setContextMenuOpen(false) }
+            else if game.acceptsWorldInput { handlePresentationEvent(.pauseRequested(game.continuitySnapshot)) }
+        }
     }
 
     private func ownsGUIRequest(_ request: GModGUIRequest) -> Bool {
@@ -2408,7 +2428,7 @@ private struct GModConstructionControls: View {
         private func set(_ pressed: Bool) {
             guard sent != pressed, !pressed || game.acceptsWorldInput else { return }
             sent = pressed
-            game.executeActiveConsoleCommandLine("pad_key \(code) \(pressed ? 1 : 0)")
+            game.setDeviceKey(code, pressed: pressed, keyboard: false)
         }
 
         var body: some View {

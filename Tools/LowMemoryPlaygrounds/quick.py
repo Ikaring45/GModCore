@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO / "Tools/ReadyURL"))
 from client import PACK, package
-from starter import BASE_HASH, ROOT, CACHE
+from starter import BASE_HASH, BUILD, CACHE, ROOT, VERSION, sha
 
 BUNDLES = ["GModCore_" + n + ".bundle" for n in ("GModApp", "GModGameAssets", "GModEngine")]
 LINK = '''.unsafeFlags(["-L./Libraries"]),
@@ -43,8 +43,23 @@ public struct ContentView: View {
 """
 
 
-def make_document(src, temp, template):
-    assert hashlib.sha256(template.read_bytes()).hexdigest() == BASE_HASH
+def check_library(lib, sdk):
+    # Publish exactly the same build as the URL package for this platform.
+    pins = json.loads((REPO / "Tools/ReadyURL/library-hashes.json").read_bytes())
+    if sdk not in ("iphoneos", "iphonesimulator"):
+        raise ValueError(f"Unknown Quick SDK: {sdk}")
+    archive = lib.read_bytes()
+    if not archive.startswith(b"!<arch>\n") or b"_GarrysPADQuickRoot" not in archive:
+        raise ValueError(f"Invalid Quick library for {sdk}")
+    installed = REPO / "Sources/GModApp/Quick" / sdk / "Quick.o"
+    if sha(archive) != pins[sdk] or archive != installed.read_bytes():
+        raise ValueError(f"Quick library differs from the pinned {sdk} URL runtime for {VERSION}")
+    print("Verified Quick and URL library", sdk, pins[sdk])
+
+
+def make_document(src, temp, template, sdk):
+    check_library(src / "libGarrysPAD.a", sdk)
+    assert sha(template.read_bytes()) == BASE_HASH
     dest = temp / "GarrysPAD-Quick.swiftpm"
     dest.mkdir()
     with ZipFile(template) as host:
@@ -62,8 +77,6 @@ def make_document(src, temp, template):
     (dest / "Libraries").mkdir()
     lib = dest / "Libraries/libGarrysPAD.a"
     shutil.copyfile(src / lib.name, lib)
-    with lib.open("rb") as f:
-        assert f.read(8) == b"!<arch>\n"
     shutil.copytree(REPO / "Notices/Source", dest / "Notices/Source")
     # Keep the module bundle names emitted by Xcode. The two maps are
     # already required by GarrysPADContentPack.requiredPlayablePaths.
@@ -77,14 +90,22 @@ def make_document(src, temp, template):
     for name in ["ReadyNavigation.zip", "GModClientContentManifest.json", "GModGameAssetManifest.json",
                  "GModSourceMaterialAllowlist.json"]:
         assert (data / name).read_bytes() == (PACK.parent / name).read_bytes()
-    assert len(list(data.rglob("*.ain"))) == 2
-    assert (dest / "Resources" / BUNDLES[0] / "GModFonts.manifest.json").is_file()
-    assert (dest / "Resources" / BUNDLES[2] / "Lua51Tests").is_dir()
+    for graph in ("gm_construct.ain", "gm_flatgrass.ain"):
+        assert (data / "graphs" / graph).read_bytes() == (PACK.parent / "Maps/graphs" / graph).read_bytes()
+    # The app target processes its resources into a flat bundle. The engine
+    # target copies its resource tree with relative paths intact.
+    for index, module in [(0, "GModApp"), (2, "GModEngine")]:
+        resources = REPO / "Sources" / module / "Resources"
+        bundle = dest / "Resources" / BUNDLES[index]
+        for original in resources.rglob("*"):
+            if original.is_file():
+                rel = original.name if index == 0 else original.relative_to(resources)
+                assert (bundle / rel).read_bytes() == original.read_bytes(), rel
 
     text = text[:text.index("    dependencies: [")]
     text = text.replace("Garry’s PAD", "Garry’s PAD Quick")
-    text = text.replace('displayVersion: "1.0"', 'displayVersion: "0.2.5"')
-    text = text.replace('bundleVersion: "1"', 'bundleVersion: "205"')
+    text = text.replace('displayVersion: "1.0"', f'displayVersion: "{VERSION}"')
+    text = text.replace('bundleVersion: "1"', f'bundleVersion: "{BUILD}"')
     resources = ",\n                ".join(f'.copy("Resources/{name}")' for name in BUNDLES)
     text += f'''    targets: [
         .executableTarget(
@@ -129,15 +150,15 @@ def make_document(src, temp, template):
     product["name"] = graph["name"]
     for item in product["settings"]:
         if "displayVersion" in item:
-            item["displayVersion"] = ["0.2.5"]
+            item["displayVersion"] = [VERSION]
         if "bundleVersion" in item:
-            item["bundleVersion"] = ["205"]
+            item["bundleVersion"] = [BUILD]
     cache["manifestHash"] = hashlib.sha256(manifest).digest()
     cache["manifestData"] = json.dumps(model, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     assert b"PADRuntime" not in cache["manifestData"] and b"github.com" not in cache["manifestData"]
     (dest / CACHE[len(ROOT):]).write_bytes(plistlib.dumps(metadata, fmt=plistlib.FMT_BINARY, sort_keys=False))
     assert len(list(dest.rglob("*.swift"))) == 3
-    archive = temp / "GarrysPAD-0.2.5-Quick.swiftpm.zip"
+    archive = temp / f"GarrysPAD-{VERSION}-Quick.swiftpm.zip"
     with ZipFile(archive, "x", ZIP_DEFLATED, compresslevel=6) as z:
         for f in sorted(dest.rglob("*")):
             if f.is_file():
@@ -148,6 +169,15 @@ def make_document(src, temp, template):
                 z.writestr(item, f.read_bytes(), compress_type=ZIP_DEFLATED, compresslevel=6)
     with ZipFile(archive) as z:
         assert z.testzip() is None
+        root = dest.name + "/"
+        saved = z.read(root + "Package.swift")
+        cached = plistlib.loads(z.read(root + CACHE[len(ROOT):]))["CachedManifest"]
+        assert saved == manifest and cached["manifestHash"] == hashlib.sha256(saved).digest()
+        saved_model = json.loads(cached["manifestData"])
+        assert saved_model["targets"] == [target] and saved_model["targetMap"] == {target["name"]: target}
+        for setting, value in (("displayVersion", VERSION), ("bundleVersion", BUILD)):
+            assert f'{setting}: "{value}"'.encode() in saved
+            assert {setting: [value]} in saved_model["products"][0]["settings"]
         z.extractall(temp / "verify")
         print("Verified", len(z.namelist()), "files, 1 Swift target, 2 Swift sources, no package dependencies")
     print(archive.name, archive.stat().st_size, hashlib.sha256(archive.read_bytes()).hexdigest())
@@ -188,7 +218,6 @@ let package = Package(name: "GModCore", platforms: [.iOS(.v16)],
 
 if __name__ == "__main__":
     temp, template, sdk = Path(sys.argv[1]).resolve(), Path(sys.argv[2]), sys.argv[3]
-    app, cli = make_document(temp / "Quick", temp, template)
-    if sdk in ("iphoneos", "iphonesimulator"):
-        host_probe(app, temp, sdk)
-        (app / "Package.swift").write_bytes(cli.encode())
+    app, cli = make_document(temp / "Quick", temp, template, sdk)
+    host_probe(app, temp, sdk)
+    (app / "Package.swift").write_bytes(cli.encode())

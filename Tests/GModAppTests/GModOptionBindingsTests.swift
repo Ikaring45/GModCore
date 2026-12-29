@@ -56,6 +56,67 @@ final class GModOptionBindingsTests: XCTestCase {
         XCTAssertNil(GModOptionBindings.name(usage: -1))
     }
 
+    func testPhysicalEdgesSuppressAutoRepeatAndCommandShortcuts() {
+        var edges = GModKeyboardEdges()
+        XCTAssertTrue(edges.admit(20, pressed: true)) // Q
+        XCTAssertFalse(edges.admit(20, pressed: true))
+        XCTAssertTrue(edges.admit(20, pressed: false))
+        for command in [227, 231] {
+            XCTAssertFalse(edges.admit(command, pressed: true))
+            XCTAssertFalse(edges.admit(6, pressed: true)) // Cmd+C
+            XCTAssertTrue(edges.admit(command, pressed: false))
+            XCTAssertFalse(edges.admit(6, pressed: true))
+            XCTAssertTrue(edges.admit(6, pressed: false))
+        }
+        XCTAssertTrue(edges.admit(6, pressed: true))
+    }
+
+    func testLookAndAttackWithoutMouseAndExistingKeyOverrides() {
+        let bindings = GModOptionBindings()
+        var hardware = GModHeldHardwareInput()
+        for code in [79, 82, 13, 14, 16, 23] { // right, up, J, K, M, T
+            hardware.keys[code] = GModOptionBindings.name(usage: code).flatMap { bindings.action(for: $0) }
+        }
+        XCTAssertEqual(hardware.lookDelta(seconds: 0), .zero)
+        XCTAssertEqual(hardware.lookDelta(seconds: 0.5), SIMD2<Float>(-70, -50))
+        XCTAssertEqual(hardware.buttons, [.attack, .attack2])
+        XCTAssertEqual(hardware.reach, 1)
+        XCTAssertTrue(hardware.rotating)
+        hardware.keys[80] = .lookLeft
+        hardware.keys[81] = .lookDown
+        hardware.keys[17] = .nearer
+        XCTAssertEqual(hardware.lookDelta(seconds: 1), .zero)
+        XCTAssertEqual(hardware.reach, 0)
+        hardware.primary = true
+        hardware.keys[13] = nil
+        hardware.keys[14] = nil
+        XCTAssertEqual(hardware.buttons, [.attack])
+        hardware.primary = false
+        XCTAssertTrue(hardware.buttons.isEmpty)
+        let existing = GModOptionBindings(saved: ["forward": "↑", "left": "J"])
+        XCTAssertEqual(existing[.forward], "↑")
+        XCTAssertEqual(existing[.lookUp], "W")
+        XCTAssertEqual(existing[.left], "J")
+        XCTAssertEqual(existing[.fire], "A")
+        XCTAssertEqual(GModOptionBindings(saved: existing.mapping), existing)
+    }
+
+    func testWeaponRowIsDistinctFromDeviceKeypadAndSharedTouchOwnership() {
+        XCTAssertEqual((30...39).compactMap { GModOptionBindings.weaponSlot(usage: $0) }, Array(0...9))
+        XCTAssertNil(GModOptionBindings.weaponSlot(usage: 89))
+        XCTAssertNil(GModOptionBindings.deviceKey(usage: 30))
+        XCTAssertEqual((84...99).compactMap { GModOptionBindings.deviceKey(usage: $0) },
+                       [47, 48, 49, 50, 51, 38, 39, 40, 41, 42, 43, 44, 45, 46, 37, 52])
+        var owners = GModDeviceKeyOwners()
+        XCTAssertTrue(owners.change(38, pressed: true, keyboard: true))
+        XCTAssertFalse(owners.change(38, pressed: true, keyboard: false))
+        XCTAssertFalse(owners.change(38, pressed: false, keyboard: true))
+        XCTAssertTrue(owners.keyboardKeys.isEmpty)
+        XCTAssertEqual(owners.pressed, [38])
+        XCTAssertTrue(owners.change(38, pressed: false, keyboard: false))
+        XCTAssertFalse(owners.change(38, pressed: false, keyboard: false))
+    }
+
     func testGameOptionDeltaOnlyWritesChangedKeys() {
         var value = GModSandboxOptions()
         XCTAssertEqual(value.commands(changedFrom: value), [])

@@ -16,6 +16,9 @@ on:
       - "Apps/GarrysPAD/**"
       - "Package.swift"
       - "Sources/**"
+      # Opaque link inputs are exercised by validate-ready-url and validate-quick.
+      - "!Sources/GModApp/Quick/iphoneos/Quick.o"
+      - "!Sources/GModApp/Quick/iphonesimulator/Quick.o"
       - "Tests/**"
       - "Tools/iPadValidation/**"
       - ".github/workflows/validate-ipados.yml"
@@ -534,6 +537,9 @@ jobs:
             -only-testing:GModAppTests/GModLoadingPageTests \
             -only-testing:GModAppTests/GModTouchInputTests \
             -only-testing:GModAppTests/GModOptionBindingsTests \
+            -only-testing:GModEngineTests/SourceOwnedWeaponSelectorCatalogTests \
+            -only-testing:GModEngineTests/GModPlayableWeaponSelectorIntegrationTests/testLaneCatalogQueuesNextAndOrderedDrainUpdatesBothRealms \
+            -only-testing:GModEngineTests/GMLuaSandboxButtonTests \
             -only-testing:GModAppTests/GModMenuAudioTests \
             -only-testing:GModEngineTests/GModOptionsRuntimeTests \
             -only-testing:GModEngineTests/LuaStateHostCallTests/testPanelLookupAndCoroutinesKeepSeparateDebugStacks \

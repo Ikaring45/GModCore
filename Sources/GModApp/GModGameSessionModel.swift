@@ -504,6 +504,7 @@ final class GModGameSessionModel: ObservableObject {
     private var jumpPressed = false
     private var heldActionButtons: SourceInputButtons = []
     private var hardwareInput = GModHeldHardwareInput()
+    private var deviceKeys = GModDeviceKeyOwners()
     private var allActionButtons: SourceInputButtons {
         heldActionButtons.union(hardwareInput.buttons)
     }
@@ -977,18 +978,38 @@ final class GModGameSessionModel: ObservableObject {
         for command in commands { executeActiveConsoleCommandLine(command) }
     }
 
+    func setDeviceKey(_ code: Int, pressed: Bool, keyboard: Bool) {
+        guard !pressed || acceptsWorldInput,
+              deviceKeys.change(code, pressed: pressed, keyboard: keyboard) else { return }
+        executeActiveConsoleCommandLine("pad_key \(code) \(pressed ? 1 : 0)")
+    }
+
     func releaseHardwareInput() {
+        for code in deviceKeys.keyboardKeys {
+            setDeviceKey(code, pressed: false, keyboard: true)
+        }
         guard hardwareInput != GModHeldHardwareInput() else { return }
         hardwareInput = GModHeldHardwareInput()
         publishMovementInput()
     }
 
     func hardwareKey(_ usage: Int, pressed: Bool) {
+        if let code = GModOptionBindings.deviceKey(usage: usage) {
+            if !pressed || acceptsMenuShortcuts {
+                setDeviceKey(code, pressed: pressed, keyboard: true)
+            }
+            return
+        }
         if !pressed {
             if hardwareInput.keys.removeValue(forKey: usage) != nil { publishMovementInput() }
             return
         }
-        guard acceptsMenuShortcuts, hardwareInput.keys[usage] == nil,
+        guard acceptsMenuShortcuts else { return }
+        if let slot = GModOptionBindings.weaponSlot(usage: usage) {
+            if acceptsWorldInput { requestWeapon(.slot(slot)) }
+            return
+        }
+        guard hardwareInput.keys[usage] == nil,
               let key = GModOptionBindings.name(usage: usage),
               let action = inputVideoSettings.bindings.action(for: key) else { return }
         if action == .spawn { toggleSpawnMenu(); return }
@@ -997,6 +1018,11 @@ final class GModGameSessionModel: ObservableObject {
         hardwareInput.keys[usage] = action
         switch action {
         case .flashlight: executeActiveConsoleCommandLine("impulse 100")
+        case .physgun: equipPhysgun()
+        case .drop: dropActiveWeapon()
+        case .altFire:
+            if holdingPhysgunProp, allActionButtons.contains(.attack) { physgunInput.requestFreeze() }
+            publishMovementInput()
         case .previous: selectPreviousWeapon()
         case .next: selectNextWeapon()
         case .undo: undoLastAction()
@@ -1110,7 +1136,7 @@ final class GModGameSessionModel: ObservableObject {
         physgunInput.adjust(distance: distance, pitch: pitch, yaw: yaw, roll: roll)
     }
 
-    private enum WeaponRequest { case previous, next, physgun }
+    private enum WeaponRequest { case previous, next, physgun, slot(Int) }
 
     private func requestWeapon(_ request: WeaponRequest) {
         guard acceptsWorldInput,
@@ -1124,6 +1150,8 @@ final class GModGameSessionModel: ObservableObject {
             do {
                 let selected: String?
                 switch request {
+                case let .slot(slot):
+                    selected = try await lane.requestWeaponSlot(slot, expectedGeneration: requestedLaneGeneration)
                 case .physgun:
                     selected = try await lane.requestWeaponSelection(
                         className: SourceCanonicalPhysgunWeaponDefinition.className,
@@ -1143,7 +1171,7 @@ final class GModGameSessionModel: ObservableObject {
                 }
                 if selected == nil {
                     appendLog(
-                        "[CLIENT][WEAPON] No active owned weapon to cycle"
+                        "[CLIENT][WEAPON] No matching owned weapon"
                     )
                 }
             } catch {
@@ -1820,6 +1848,38 @@ final class GModGameSessionModel: ObservableObject {
         pointerMoveCoalescedCount += submission.coalescedMoveCount
     }
 
+    /// Apply held keys to this tick's angles without discarding button pulses
+    /// already captured by the input mailbox. Paused/menu time never accrues.
+    private func keyboardMovement(_ batch: GModGameFrameBatch) -> GModPlayableMovementInput {
+        let input = batch.movementInput
+        guard batch.fixedTickCount > 0, !hardwareInput.keys.isEmpty, acceptsWorldInput else { return input }
+        let seconds = Float(batch.fixedTickCount) * SourceGlobalVars.intervalPerTick
+        let delta = hardwareInput.lookDelta(seconds: seconds)
+        if holdingPhysgunProp && allActionButtons.contains(.attack) {
+            let distance = hardwareInput.reach * 240 * seconds
+            if hardwareInput.rotating {
+                adjustPhysgun(distance: distance, pitch: delta.y, yaw: delta.x)
+                return input
+            }
+            if distance != 0 { adjustPhysgun(distance: distance) }
+        }
+        guard delta != .zero else { return input }
+        if cameraView != nil && allActionButtons.contains(.attack2) {
+            cameraMouseDelta += delta
+            return input
+        }
+        let scale = cameraView?.sensitivity ?? 1
+        guard touchLookFrameState.adjust(deltaX: delta.x * scale, deltaY: delta.y * scale,
+                                        sensitivity: 1, invertY: false) else { return input }
+        cameraFrameMailbox.markDirty()
+        publishMovementInput()
+        return .init(viewAngles: touchLookFrameState.inputAngles,
+                     forwardMove: input.forwardMove, sideMove: input.sideMove, upMove: input.upMove,
+                     buttons: input.buttons, normalizedAxes: input.normalizedAxes,
+                     usesSourceCommandScale: input.usesSourceCommandScale,
+                     physgunManipulation: input.physgunManipulation)
+    }
+
     private func consumeFrame(_ batch: GModGameFrameBatch) async {
         guard isReady, !isInputSuspended,
               !inputSuspensionInFlight, !isClientMenuTransitioning,
@@ -1834,9 +1894,10 @@ final class GModGameSessionModel: ObservableObject {
         do {
             // Sample only on a simulation tick. Host frames without a tick
             // must not consume touches, and a catch-up batch consumes once.
+            let keyedInput = keyboardMovement(batch)
             let delta = batch.fixedTickCount > 0 ? cameraMouseDelta : .zero
             if batch.fixedTickCount > 0 { cameraMouseDelta = .zero }
-            let movement = physgunInput.consume(batch.movementInput, ticks: batch.fixedTickCount)
+            let movement = physgunInput.consume(keyedInput, ticks: batch.fixedTickCount)
             let report = try await lane.runHostFrame(
                 fixedTickCount: batch.fixedTickCount,
                 // Keep this false until the strict Sandbox VGUI slice can
@@ -3070,6 +3131,10 @@ final class GModGameSessionModel: ObservableObject {
     }
 
     private func clearHeldWorldInput() {
+        for code in deviceKeys.pressed {
+            executeActiveConsoleCommandLine("pad_key \(code) 0")
+        }
+        deviceKeys = GModDeviceKeyOwners()
         forwardAxis = 0
         sideAxis = 0
         jumpPressed = false

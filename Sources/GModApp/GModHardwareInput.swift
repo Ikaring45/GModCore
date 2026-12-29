@@ -5,6 +5,37 @@ import GModEngine
 import GameController
 #endif
 
+/// Menu transitions clear movement but keep physical edges until key-up.
+/// This prevents repeat events from toggling a menu or firing a second command.
+struct GModKeyboardEdges: Sendable {
+    private var down: Set<Int> = []
+
+    mutating func admit(_ usage: Int, pressed: Bool) -> Bool {
+        if !pressed { return down.remove(usage) != nil }
+        guard down.insert(usage).inserted else { return false }
+        // Leave both Command keys and their shortcuts to iPadOS.
+        return !down.contains(227) && !down.contains(231)
+    }
+}
+
+/// Share a single press edge between the touch keypad and the external keypad.
+struct GModDeviceKeyOwners: Sendable {
+    private var physical: Set<Int> = []
+    private var touch: Set<Int> = []
+    var pressed: Set<Int> { physical.union(touch) }
+    var keyboardKeys: Set<Int> { physical }
+
+    mutating func change(_ code: Int, pressed value: Bool, keyboard: Bool) -> Bool {
+        let before = pressed.contains(code)
+        if keyboard {
+            if value { physical.insert(code) } else { physical.remove(code) }
+        } else {
+            if value { touch.insert(code) } else { touch.remove(code) }
+        }
+        return before != pressed.contains(code)
+    }
+}
+
 /// Keys and touch buttons have separate owners. Releasing a keyboard key
 /// must not cancel a touch still holding the same action (or vice versa).
 struct GModHeldHardwareInput: Equatable, Sendable {
@@ -17,14 +48,25 @@ struct GModHeldHardwareInput: Equatable, Sendable {
     var forward: Float { (down(.forward) ? 1 : 0) - (down(.back) ? 1 : 0) }
     var side: Float { (down(.right) ? 1 : 0) - (down(.left) ? 1 : 0) }
     var jump: Bool { down(.jump) }
+    // Source yaw increases to the left. Pitch increases downwards.
+    // Sample by simulation time, independent of OS key repeat and display FPS.
+    func lookDelta(seconds: Float) -> SIMD2<Float> {
+        let x: Float = (down(.lookLeft) ? 1 : 0) - (down(.lookRight) ? 1 : 0)
+        let y: Float = (down(.lookDown) ? 1 : 0) - (down(.lookUp) ? 1 : 0)
+        return SIMD2(x * 140, y * 100) * seconds
+    }
+
+    var rotating: Bool { down(.rotate) }
+    var reach: Float { (down(.farther) ? 1 : 0) - (down(.nearer) ? 1 : 0) }
+
     var buttons: SourceInputButtons {
         var result: SourceInputButtons = []
         if down(.duck) { result.insert(.duck) }
         if down(.speed) { result.insert(.speed) }
         if down(.reload) { result.insert(.reload) }
         if down(.use) { result.insert(.use) }
-        if primary { result.insert(.attack) }
-        if secondary { result.insert(.attack2) }
+        if primary || down(.fire) { result.insert(.attack) }
+        if secondary || down(.altFire) { result.insert(.attack2) }
         return result
     }
 }
@@ -38,9 +80,13 @@ private final class GModPeripheralConnection: ObservableObject {
     private var mouse: GCMouseInput?
     private weak var game: GModGameSessionModel?
     private var epoch: UInt64 = 0
+    private var edges = GModKeyboardEdges()
+    private var onEscape: (@MainActor () -> Void)?
 
     func detach() {
         epoch &+= 1
+        edges = GModKeyboardEdges()
+        onEscape = nil
         keyboard?.keyChangedHandler = nil
         mouse?.mouseMovedHandler = nil
         mouse?.leftButton.pressedChangedHandler = nil
@@ -51,15 +97,19 @@ private final class GModPeripheralConnection: ObservableObject {
         game = nil
     }
 
-    func connect(_ target: GModGameSessionModel, mouseEnabled: Bool) {
+    func connect(_ target: GModGameSessionModel, mouseEnabled: Bool,
+                 escape: @escaping @MainActor () -> Void) {
         detach()
         game = target
+        onEscape = escape
         let token = epoch
         keyboard = GCKeyboard.coalesced?.keyboardInput
         keyboard?.keyChangedHandler = { [weak self] _, _, key, pressed in
             let usage = Int(key.rawValue)
             Task { @MainActor [weak self] in
                 guard let self, self.epoch == token else { return }
+                guard self.edges.admit(usage, pressed: pressed) else { return }
+                if usage == 41 && pressed { self.onEscape?(); return }
                 self.game?.hardwareKey(usage, pressed: pressed)
             }
         }
@@ -93,6 +143,7 @@ private final class GModPeripheralConnection: ObservableObject {
 struct GModHardwareInputBridge: View {
     let game: GModGameSessionModel
     let mouseEnabled: Bool
+    let escape: @MainActor () -> Void
     #if canImport(GameController)
     @StateObject private var connection = GModPeripheralConnection()
 
@@ -109,9 +160,9 @@ struct GModHardwareInputBridge: View {
     var body: some View {
         #if canImport(GameController)
         Color.clear
-            .onAppear { connection.connect(game, mouseEnabled: mouseEnabled) }
-            .onReceive(deviceChanges) { _ in connection.connect(game, mouseEnabled: mouseEnabled) }
-            .onChange(of: mouseEnabled) { connection.connect(game, mouseEnabled: $0) }
+            .onAppear { connection.connect(game, mouseEnabled: mouseEnabled, escape: escape) }
+            .onReceive(deviceChanges) { _ in connection.connect(game, mouseEnabled: mouseEnabled, escape: escape) }
+            .onChange(of: mouseEnabled) { connection.connect(game, mouseEnabled: $0, escape: escape) }
             .onDisappear { connection.detach() }
             .allowsHitTesting(false)
         #else

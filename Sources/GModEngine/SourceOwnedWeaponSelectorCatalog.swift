@@ -59,6 +59,20 @@ public struct SourceOwnedWeaponSelectorCatalog: Equatable, Sendable {
         adjacentWeaponClassName(offset: -1)
     }
 
+    /// Number keys address zero-based slots. Enter at the first owned weapon,
+    /// or advance inside the active slot and wrap in catalog order.
+    public func weaponClassName(inSlot slot: Int) -> String? {
+        guard (0...9).contains(slot) else { return nil }
+        var first: String?
+        var takeNext = false
+        for entry in entries where entry.metadata.slot == slot {
+            if takeNext { return entry.className }
+            if first == nil { first = entry.className }
+            takeNext = entry.weaponIdentity == activeWeaponIdentity
+        }
+        return first
+    }
+
     private func adjacentWeaponClassName(offset: Int) -> String? {
         guard !entries.isEmpty,
               let activeWeaponIdentity,

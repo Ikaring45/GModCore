@@ -144,6 +144,24 @@ final class GModPlayableWeaponSelectorIntegrationTests: XCTestCase {
                 expectedGeneration: started.generation
             )
             XCTAssertEqual(exactCatalog.activeEntry?.className, "gmod_tool")
+            let emptySlot = try await lane.requestWeaponSlot(9, expectedGeneration: started.generation)
+            XCTAssertNil(emptySlot)
+            // Both SWEPs occupy slot 5. Cycle through the actual CLIENT use
+            // command and the SERVER replication drain, including wraparound.
+            for expected in ["gmod_camera", "gmod_tool"] {
+                let selected = try await lane.requestWeaponSlot(5, expectedGeneration: started.generation)
+                XCTAssertEqual(selected, expected)
+                let frame = try await lane.runHostFrame(
+                    fixedTickCount: 1,
+                    renderClientFrame: false,
+                    expectedGeneration: started.generation
+                )
+                XCTAssertEqual(frame.actionFailures, [])
+                let catalog = try await lane.clientOwnedWeaponSelectorCatalog(
+                    expectedGeneration: started.generation
+                )
+                XCTAssertEqual(catalog.activeEntry?.className, expected)
+            }
             _ = try await lane.close(expectedGeneration: started.generation)
         } catch {
             _ = try? await lane.close()

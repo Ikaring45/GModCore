@@ -42,10 +42,14 @@ final class SourceOwnedWeaponSelectorCatalogTests: XCTestCase {
         ))
         XCTAssertEqual(initial.nextWeaponClassName(), "gmod_tool")
         XCTAssertEqual(initial.previousWeaponClassName(), "gmod_tool")
+        XCTAssertEqual(initial.weaponClassName(inSlot: 1), "weapon_357")
+        XCTAssertEqual(initial.weaponClassName(inSlot: 5), "gmod_tool")
         try runtime.execute("weapons.weapon_357 = { Slot = 7, SlotPos = 2, PrintName = 'Override' }")
         let overridden = try catalog()
         XCTAssertEqual(overridden.entries.map(\.className), ["gmod_tool", "weapon_357"])
         XCTAssertEqual(overridden.activeEntry?.metadata.printName, "Override")
+        XCTAssertNil(overridden.weaponClassName(inSlot: 1))
+        XCTAssertEqual(overridden.weaponClassName(inSlot: 7), "weapon_357")
         try runtime.execute("weapons.weapon_357.Slot = false")
         XCTAssertThrowsError(try catalog()) { error in
             XCTAssertEqual(error as? SourceOwnedWeaponSelectorCatalogError, .invalidMetadata(
@@ -114,6 +118,19 @@ final class SourceOwnedWeaponSelectorCatalogTests: XCTestCase {
         XCTAssertEqual(catalog.entries.map(\.isActive), [false, false, true, false])
         XCTAssertEqual(catalog.nextWeaponClassName(), "weapon_z")
         XCTAssertEqual(catalog.previousWeaponClassName(), "weapon_c")
+        XCTAssertEqual(catalog.weaponClassName(inSlot: 0), "weapon_b")
+        XCTAssertEqual(catalog.weaponClassName(inSlot: 1), "weapon_z")
+        XCTAssertNil(catalog.weaponClassName(inSlot: 2))
+        XCTAssertNil(catalog.weaponClassName(inSlot: -1))
+        XCTAssertNil(catalog.weaponClassName(inSlot: 10))
+        let lastInSlot = try runtime.ownedWeaponSelectorCatalog(
+            playerSnapshot: snapshot(
+                identity: player.identity, kind: .player, className: "player",
+                inventory: .init(weapons: inventory.weapons, activeWeapon: weaponZ)
+            ),
+            weaponSnapshots: weapons
+        )
+        XCTAssertEqual(lastInSlot.weaponClassName(inSlot: 1), "weapon_c")
     }
 
     func testCyclesAtBothEndsAndDoesNotGuessWithoutActiveIdentity() throws {
@@ -170,6 +187,7 @@ final class SourceOwnedWeaponSelectorCatalogTests: XCTestCase {
         XCTAssertNil(noActive.activeEntry)
         XCTAssertNil(noActive.nextWeaponClassName())
         XCTAssertNil(noActive.previousWeaponClassName())
+        XCTAssertEqual(noActive.weaponClassName(inSlot: 1), "last")
     }
 
     func testRejectsDuplicateAndStaleFullHandleInputs() throws {

@@ -1,7 +1,7 @@
 name: Build Quick static Swift library
 on:
   push:
-    branches: ["codex/ipad-validation-0.2.5"]
+    branches: ["codex/ipad-validation-0.2.7-build"]
     paths:
       - "Package.swift"
       - "Sources/**"

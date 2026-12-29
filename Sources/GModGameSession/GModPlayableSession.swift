@@ -624,6 +624,14 @@ public final class GModPlayableSession {
         )
     }
 
+    /// Select from the replicated inventory, leaving empty slots untouched.
+    @discardableResult
+    public func requestWeaponSlot(_ slot: Int) throws -> String? {
+        let catalog = try clientOwnedWeaponSelectorCatalog()
+        guard let className = catalog.weaponClassName(inSlot: slot) else { return nil }
+        return try requestWeaponSelection(className: className, catalog: catalog)
+    }
+
     /// Queues the next selector class relative to the exact active EHANDLE.
     /// Nil means the catalog had no active identity; no starting item is
     /// inferred and no console request is queued.
