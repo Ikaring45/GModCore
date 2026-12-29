@@ -11,13 +11,11 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 URL = "https://github.com/Ikaring45/GModCore"
+HASHES = json.loads(Path(__file__).with_name("library-hashes.json").read_bytes())
 EXPECTED = {
-    "GModGameAssets": [],
-    "GModLua": ["GModGameAssets"],
-    "GModEngine": ["GModLua"],
-    "GModGameSession": ["GModEngine", "GModGameAssets", "GModLua"],
-    "GModMetal": ["GModGameSession", "GModEngine"],
-    "GModApp": ["GModEngine", "GModLua", "GModMetal", "GModGameAssets", "GModGameSession"],
+    "GModGameAssets": "Quick/Resources.swift",
+    "GModEngine": "Quick/Resources.swift",
+    "GModApp": "Quick/QuickRoot.swift",
 }
 
 
@@ -44,13 +42,13 @@ def prepare(host, revision, version=None):
     return project
 
 
-def check_graph(checkout):
+def check_graph(checkout, sdk):
     graph = json.loads(run("swift", "package", "describe", "--type", "json", cwd=checkout))
     manifest = json.loads(run("swift", "package", "dump-package", cwd=checkout))
-    check_apple_targets(checkout, graph, manifest)
+    check_apple_targets(checkout, graph, manifest, sdk)
 
 
-def check_apple_targets(checkout, graph, manifest):
+def check_apple_targets(checkout, graph, manifest, sdk):
     assert not graph["dependencies"]
     assert [(p["name"], p["targets"]) for p in graph["products"]] == [("GModApp", ["GModApp"])]
     assert {t["name"] for t in manifest["targets"]} == set(EXPECTED)
@@ -59,19 +57,32 @@ def check_apple_targets(checkout, graph, manifest):
         assert forbidden not in json.dumps(manifest), forbidden
     targets = {t["name"]: t for t in graph["targets"]}
     assert set(targets) == set(EXPECTED)
-    count = 0
-    for name, deps in EXPECTED.items():
+    for name, source in EXPECTED.items():
         target = targets[name]
         assert target["module_type"] == "SwiftTarget", name
-        assert sorted(target.get("target_dependencies", [])) == sorted(deps), name
-        files = sorted(target["sources"])
-        assert files and all(f.endswith(".swift") for f in files)
-        assert all(f not in ("ReadyRoot.swift", "ReadyResources.swift") for f in files)
-        assert files == sorted(p.name for p in (checkout / "Sources" / name).glob("*.swift")), name
-        count += len(files)
-    assert "GModMainView.swift" in targets["GModApp"]["sources"]
-    assert not (checkout / "Binaries/PADRuntime.xcframework").exists()
-    print(f"Verified {len(targets)} Swift-only libraries and {count} source files with no external targets", flush=True)
+        deps = ["GModEngine", "GModGameAssets"] if name == "GModApp" else []
+        assert sorted(target.get("target_dependencies", [])) == deps, name
+        assert [Path(f).as_posix() for f in target["sources"]] == [source], name
+    link = f"GModCore_GModApp.bundle/{sdk}/Quick.o"
+    assert link in json.dumps(manifest)
+    for platform, digest in HASHES.items():
+        library = checkout / "Sources/GModApp/Quick" / platform / "Quick.o"
+        assert hashlib.sha256(library.read_bytes()).hexdigest() == digest
+    print(f"Verified three Swift inputs, zero binary targets and {link}", flush=True)
+
+
+def simulator_project(checkout, temp):
+    # The simulator and iPad are both arm64 but use different Apple ABIs.
+    # Change only the SDK selector in an isolated copy of the resolved revision.
+    local = temp / "simulator"
+    for rel in ("Apps/GarrysPAD", "Sources", "Tools/ReadyURL"):
+        shutil.copytree(checkout / rel, local / rel)
+    shutil.copyfile(checkout / "Package.swift", local / "Package.swift")
+    subprocess.run([sys.executable, "Tools/ReadyURL/manifest.py", "simulator"], check=True, cwd=local)
+    assert (local / "Package.swift").read_text() == (checkout / "Package.swift").read_text().replace(
+        'let quickPlatform = "iphoneos"', 'let quickPlatform = "iphonesimulator"')
+    check_graph(local, "iphonesimulator")
+    return local / "Apps/GarrysPAD/GarrysPAD.xcodeproj"
 
 
 def check_resources(app):
@@ -119,7 +130,12 @@ def main(sdk):
     checkout, = [p for p in (packages / "checkouts").iterdir() if p.name.lower() == "gmodcore"]
     assert run("git", "rev-parse", "HEAD", cwd=checkout) == rev
     print("Resolved", URL, rev, flush=True)
-    check_graph(checkout)
+    check_graph(checkout, "iphoneos")
+    if sdk == "iphonesimulator":
+        project = simulator_project(checkout, temp)
+        host = project.parent
+        args[args.index("-project") + 1] = str(project)
+        print("Simulator build uses the resolved sources with the arm64 simulator library", flush=True)
     options = ["ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "IPHONEOS_DEPLOYMENT_TARGET=16.0",
                "-disableAutomaticPackageResolution"]
     if sdk == "iphoneos":
@@ -140,6 +156,9 @@ def main(sdk):
     app = derived / "Build" / "Products" / f"{config}-{sdk}" / "GarrysPAD.app"
     assert run("xcrun", "lipo", "-archs", app / "GarrysPAD") == "arm64"
     check_resources(app)
+    assert (app / "GarrysPAD").stat().st_size > 10_000_000
+    assert not any(path.name == "GModLua.swiftmodule" for path in app.parent.iterdir())
+    print("Linked Quick executable bytes:", (app / "GarrysPAD").stat().st_size)
     # Compile the actual default Playgrounds view as a separate client, with
     # no -package-name argument or custom Swift settings from the Xcode host.
     if sdk == "iphoneos":

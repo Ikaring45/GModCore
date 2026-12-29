@@ -2,11 +2,12 @@ name: Validate GModApp from the public Git URL
 on:
   workflow_dispatch:
   push:
-    branches: ["codex/ipad-validation-0.2.5"]
-    tags: ["0.2.5"]
+    branches: ["codex/ipad-validation-0.2.6"]
+    tags: ["0.2.6"]
     paths:
       - "Package.swift"
       - "Sources/**/*.swift"
+      - "Sources/GModApp/Quick/**"
       - "Tools/ReadyURL/**"
       - ".github/workflows/validate-ready-url.yml"
 permissions:
@@ -34,7 +35,7 @@ jobs:
         run: python3 Tools/ReadyURL/consumer.py iphoneos
   simulator:
     if: github.ref_type != 'tag'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4

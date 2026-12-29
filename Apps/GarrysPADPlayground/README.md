@@ -1,32 +1,19 @@
 # Garry's PAD in Swift Playgrounds
 
-## Swift Playgrounds on iPad · [0.2.5](https://github.com/Ikaring45/GModCore/releases/tag/0.2.5)
+## Swift Playgrounds on iPad · [0.2.6](https://github.com/Ikaring45/GModCore/releases/tag/0.2.6)
 
-If the editor opens but **Run** takes too long or Playgrounds closes, start with **Quick**. The small URL starter downloads and compiles 345 game source files on the iPad. Quick links a precompiled copy of the same game and builds only two Swift files.
+**Already using the URL package?** Update **GModCore** to **0.2.6** and keep **GModApp** selected. If your view already calls `GModMainView()`, press **Run**. The package now includes the precompiled Quick runtime. No separate library download or file import is needed.
 
-| iPadOS 26 app | What happens when you press Run |
-| --- | --- |
-| [**Quick**](https://github.com/Ikaring45/GModCore/releases/download/0.2.5/GarrysPAD-0.2.5-Quick.swiftpm.zip) | One app target links the included arm64 library. No Git download. Try this first. |
-| [**Compact**](https://github.com/Ikaring45/GModCore/releases/download/0.2.5/GarrysPAD-0.2.5-Compact.swiftpm.zip) | Compiles all six Swift modules with fewer concurrent compiler jobs. Works offline. Choose this if the local library cannot be linked. |
-| [**URL starter**](https://github.com/Ikaring45/GModCore/releases/download/0.2.5/GarrysPAD-0.2.5-Playgrounds.swiftpm.zip) | Downloads the package from GitHub. Choose this for Swift package updates. The first build still needs substantial time and memory. |
+### Add the package to a new App
 
-### Open a downloaded app
-
-1. In Files, save **one app ZIP** to **On My iPad**. Tap it once and wait for extraction to finish. Keep your old app and any saves.
-2. Open the extracted `.swiftpm` document in Swift Playgrounds. For Quick, look for **GarrysPAD-Quick**. Tap **Run**. All three documents already include the view. Do not add another package or replace any files.
-3. At **Choose ZIP from Files**, select the same **Playable** or **CompleteBase** game content ZIP you used before. Keep it compressed and outside the app. Quick and Compact load both map BSPs from this ZIP. Their navigation meshes, fonts, Lua files and visual resources are included.
-
-Quick uses local static linking. If you see `library 'GarrysPAD' not found`, an unsupported linker setting, or an undefined `GarrysPADQuickRoot` symbol, open **Compact** as a separate app. The SDK builds and iPad Simulator tests cannot confirm the behavior of the Swift Playgrounds editor on a physical iPad.
-
-### Use the package in your own App
+1. Tap **+ → Swift Package** and paste this URL.
 
 ~~~text
 https://github.com/Ikaring45/GModCore
 ~~~
 
-In an existing URL project, update **GModCore** to **0.2.5** and select **GModApp**. The public package remains Swift-only. Updating an existing URL project still compiles the full game. To use the precompiled game, open the **Quick** document instead.
-
-For a new App, tap **+ → Swift Package**, paste the URL, select **0.2.5** and enable **GModApp**. Keep `MyApp.swift`. Replace the entire default `ContentView.swift` with the following code. If the existing view already matches it, keep that file.
+2. Select **0.2.6** and add **GModApp**. Keep `MyApp.swift` unchanged.
+3. Replace the entire default `ContentView.swift` with the following code. Keep only one copy of the view.
 
 ```swift
 import SwiftUI
@@ -37,18 +24,24 @@ struct ContentView: View {
 }
 ```
 
-[Download ContentView.swift](https://github.com/Ikaring45/GModCore/releases/download/0.2.5/ContentView.swift) · [Apple’s package instructions](https://developer.apple.com/documentation/swift-playgrounds/add-a-swift-package)
+4. Tap **Run**. At **Choose ZIP from Files**, select your existing **Playable** or **CompleteBase** game content ZIP. Keep it compressed. The content pack comes from your own installation.
 
-### If setup stops
+[Download ContentView.swift](https://github.com/Ikaring45/GModCore/releases/download/0.2.6/ContentView.swift) · [Apple’s package instructions](https://developer.apple.com/documentation/swift-playgrounds/add-a-swift-package)
+
+### Start with the view already installed
+
+[Download the 0.2.6 URL starter](https://github.com/Ikaring45/GModCore/releases/download/0.2.6/GarrysPAD-0.2.6-Playgrounds.swiftpm.zip). Save it under **On My iPad**, tap the ZIP once in Files and open the extracted `.swiftpm` in Swift Playgrounds. It already has the package, app and view. Keep your original project and saves.
+
+### What to expect on the first run
+
+Git still downloads the repository and Playgrounds must copy resources and link the app. The package compiles three small Swift files plus generated resource accessors. The six game modules are precompiled. The first download may take longer than a later build. The Apple SDK and simulator checks do not measure build time or memory in the iPad editor.
 
 | Symptom | What to try |
 | --- | --- |
-| Swift logo before the editor opens | Wait for the download and extraction to finish, then open the document under **On My iPad**. |
-| The editor opens but Run takes too long or exits | Open **Quick** from the link above. A smaller URL starter still builds the full game locally. |
-| `PACKAGE-TARGET:PADRuntime` or `Could not decode ContextModel parameter` | The URL project may still be pinned to an older version. Remove only the old package reference and add **0.2.5**. |
-| Git repeatedly fails to fetch | Open **Quick** or **Compact**. Both include their dependencies. |
-| `No such module 'GModApp'` | In a URL project, verify the selected product. For Quick, restore its original view from the app ZIP. |
-| A duplicate `ContentView` error | Keep one view and one `@main` app. |
+| `PACKAGE-TARGET:PADRuntime` or `Could not decode ContextModel parameter` | Confirm the resolved version is **0.2.6**. If the old reference is stuck, remove only the package and add it again. |
+| `Quick.o` missing or `GarrysPADQuickRoot` undefined | The editor may handle library search paths differently. Try the standalone [0.2.5 Quick app](https://github.com/Ikaring45/GModCore/releases/download/0.2.5/GarrysPAD-0.2.5-Quick.swiftpm.zip) or the [source-only 0.2.5 Compact app](https://github.com/Ikaring45/GModCore/releases/download/0.2.5/GarrysPAD-0.2.5-Compact.swiftpm.zip). Open either as its own document. |
+| `No such module 'GModApp'` | Select **GModApp** in the package’s products. |
+| Run stops or the editor closes | Record the first error, iPad model, iPadOS and Playgrounds versions. A simulator test cannot establish how the editor links on your device. |
 
 ## Playing the game
 

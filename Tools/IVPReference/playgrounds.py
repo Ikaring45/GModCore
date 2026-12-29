@@ -58,6 +58,7 @@ def target_block(name):
     body = man.split(start,1)[1].split(end,1)[0]
     body = body.replace(".copy(clientResource)", '.copy("Resources/ClientContent.zip")')
     body = body.replace(', unusedClientResource]', ']')
+    body = body.replace('        exclude: ["Quick"],\n', "").replace('"Quick", "Resources/Maps', '"Resources/Maps')
     return indent(body.replace("dependencies: engineDependencies,", 'dependencies: ["GModLua"],'), "    ")
 
 libraries = "\n" + target_block("shared") + target_block("Apple")
@@ -194,6 +195,8 @@ if untracked:
     raise SystemExit(f"Swift files missing from the package index: {sorted(untracked)}")
 assert "Sources/GModEngine/SourceSwiftIVPArticulation.swift" in paths
 for rel in paths:
+    if "/Quick/" in rel:
+        continue
     if rel.startswith("Sources/GModGameAssets/Resources/ClientContent/"):
         continue
     if args.compact and rel.endswith((".nav", ".bsp")):
