@@ -1,8 +1,8 @@
-name: Rebuild Ready libraries for iPadOS
+name: Cross-compile the arm64 Ready simulator library
 on:
   workflow_dispatch:
   push:
-    branches: ["codex/ipad-validation-0.2.3"]
+    branches: ["codex/ipad-validation-0.2.3-sim"]
     paths: [".github/workflows/rebuild-ready.yml"]
 permissions:
   contents: read
@@ -12,10 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - sdk: iphoneos
-            host: macos-15-intel
           - sdk: iphonesimulator
-            host: macos-15
+            host: macos-15-intel
     runs-on: ${{ matrix.host }}
     timeout-minutes: 55
     env:
