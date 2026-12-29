@@ -4,17 +4,11 @@ This is the thin App Playground host. The game runtime remains the `GModApp`
 library product in this repository; the large user-owned game content stays in
 one local ZIP and is never committed to GitHub.
 
-## Open the app on iPad
+## Use the public URL on iPad
 
-Download the [app with Swift sources](https://github.com/Ikaring45/GModCore/releases/download/0.1.86/GarrysPAD-0.1.86-Sources.swiftpm.zip) for use without a Git fetch, or the [small app linked to GModCore 0.1.86](https://github.com/Ikaring45/GModCore/releases/download/0.1.86/GarrysPAD-0.1.86-Playgrounds.swiftpm.zip). In Files, unzip the app archive and open the .swiftpm bundle in Swift Playgrounds. Both apps use your existing, separate `GarrysPAD_Content_Playable.zip`. Follow steps 4 and 5 below.
-
-## Set up an existing app with a content ZIP
-
-1. In Swift Playgrounds, create a new **App** named `GarrysPAD`.
-2. Add the Swift package `https://github.com/Ikaring45/GModCore.git` and enable its
-   `GModApp` product. Select release `0.1.86`; see the root README for known
-   device issues and the release's validation boundary.
-3. Replace the generated `ContentView.swift` with the file beside this README.
+1. Open an existing app playground or create an **App**. Skip the standalone Ready and Compact projects, which already embed the runtime.
+2. Update GModCore to **0.2.2**. If it is missing, use **+ → Swift Package**, enter `https://github.com/Ikaring45/GModCore`, choose **0.2.2**, and enable **GModApp**.
+3. If the app already calls `GModMainView()`, keep it. Otherwise replace the default view with [ContentView.swift](ContentView.swift). The [optional starter](https://github.com/Ikaring45/GModCore/releases/download/0.2.2/GarrysPAD-0.2.2-Playgrounds.swiftpm.zip) includes this step and the dependency for iPadOS 26.
 4. Keep `GarrysPAD_Content_Playable.zip` in **Files** or **iCloud Drive**. Do
    not add the multi-gigabyte ZIP to the App Playground's Resources.
 5. Run the app, tap **Choose ZIP from Files**, and select the ZIP. Do not unzip

@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: ["codex/ipad-validation-0.2.2"]
+    tags: ["0.2.2"]
     paths:
       - "Package.swift"
       - "Binaries/PADRuntime.xcframework/**"
@@ -11,6 +12,8 @@ on:
       - ".github/workflows/validate-ready-url.yml"
 permissions:
   contents: read
+env:
+  READY_EXACT_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
 jobs:
   device:
     runs-on: macos-15-intel
@@ -21,3 +24,13 @@ jobs:
           persist-credentials: false
       - name: Build a clean consumer for iPadOS arm64
         run: python3 Tools/ReadyURL/consumer.py iphoneos
+  simulator:
+    if: github.ref_type != 'tag'
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install and exercise the URL consumer on the iPad Simulator
+        run: python3 Tools/ReadyURL/consumer.py iphonesimulator

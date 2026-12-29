@@ -12,7 +12,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 URL = "https://github.com/Ikaring45/GModCore"
-LIB_HASH = "6ba2c683775b2d8941de02ae6e81b8a3e179fbe7f7a6a11ae334464cc4e73c14"
+LIB_HASHES = json.loads(Path(__file__).with_name("library-hashes.json").read_bytes())
 EXPECTED = {
     "GModGameAssets": ["ReadyResources.swift"],
     "GModEngine": ["ReadyResources.swift"],
@@ -47,12 +47,13 @@ def prepare(host, revision, version=None):
 def check_graph(checkout, sdk):
     binary = checkout / "Binaries/PADRuntime.xcframework"
     info = plistlib.loads((binary / "Info.plist").read_bytes())
+    assert set(LIB_HASHES) == {"ios-arm64", "ios-arm64-simulator"}
+    assert {lib["LibraryIdentifier"] for lib in info["AvailableLibraries"]} == set(LIB_HASHES)
     for lib in info["AvailableLibraries"]:
         assert lib["SupportedPlatform"] == "ios"
         assert lib["SupportedArchitectures"] == ["arm64"]
         library = binary / lib["LibraryIdentifier"] / lib["LibraryPath"]
-        if not lib.get("SupportedPlatformVariant"):
-            assert hashlib.sha256(library.read_bytes()).hexdigest() == LIB_HASH
+        assert hashlib.sha256(library.read_bytes()).hexdigest() == LIB_HASHES[lib["LibraryIdentifier"]]
         assert (library.parent / "Headers/module.modulemap").is_file()
     variant = "simulator" if sdk == "iphonesimulator" else None
     assert any(lib.get("SupportedPlatformVariant") == variant for lib in info["AvailableLibraries"])
@@ -122,6 +123,18 @@ def main(sdk):
     app = derived / "Build" / "Products" / f"{config}-{sdk}" / "GarrysPAD.app"
     assert run("xcrun", "lipo", "-archs", app / "GarrysPAD") == "arm64"
     check_resources(app)
+    # Compile the actual default Playgrounds view as a separate client, with
+    # no -package-name argument or custom Swift settings from the Xcode host.
+    if sdk == "iphoneos":
+        headers = checkout / "Binaries/PADRuntime.xcframework/ios-arm64/Headers"
+        subprocess.run([
+            "xcrun", "swiftc", "-typecheck", "-parse-as-library", "-swift-version", "5",
+            "-module-name", "AppModule", "-target", "arm64-apple-ios16.0",
+            "-sdk", run("xcrun", "--sdk", sdk, "--show-sdk-path"),
+            "-I", str(app.parent), "-I", str(headers),
+            str(checkout / "Apps/GarrysPADPlayground/ContentView.swift")
+        ], check=True)
+        print("Playgrounds ContentView type-checked without -package-name")
 
 
 if __name__ == "__main__":
