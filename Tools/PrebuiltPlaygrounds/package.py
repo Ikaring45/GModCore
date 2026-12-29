@@ -52,7 +52,7 @@ def framework(temp, dest, sdks):
         assert (leaf / lib["LibraryPath"]).read_bytes() == (temp / sdk / "libPADRuntime.a").read_bytes()
 
 
-def package(temp):
+def package(temp, sdk):
     app = temp / "Garry's PAD Ready.swiftpm"
     app.mkdir()
     for file in ("MyApp.swift", "ContentView.swift", "Package.swift.template"):
@@ -61,9 +61,9 @@ def package(temp):
     shutil.copytree(icons, app / icons.name)
     shutil.copytree(REPO / "Notices/Source", app / "Notices/Source")
     for bundle in BUNDLES:
-        shutil.copytree(temp / DEVICE / bundle, app / "Resources" / bundle)
+        shutil.copytree(temp / sdk / bundle, app / "Resources" / bundle)
     check_resources(app / "Resources")
-    framework(temp, app / XC, [DEVICE])
+    framework(temp, app / XC, [sdk])
     assert len(list(app.rglob("*.swift"))) == 3  # Two host files and Package.swift.
     archive = temp / "GarrysPAD-0.2.0-Ready.swiftpm.zip"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
@@ -84,10 +84,7 @@ def probe(temp, app, sdk):
     root = temp / ("probe-" + sdk)
     project = root / "Apps/GarrysPAD"
     shutil.copytree(REPO / "Apps/GarrysPAD", project)
-    if sdk == DEVICE:
-        shutil.copytree(app / XC, root / XC)
-    else:
-        framework(temp, root / XC, [SIM])
+    shutil.copytree(app / XC, root / XC)
     (root / "Host").mkdir()
     shutil.copyfile(app / "ContentView.swift", root / "Host/ContentView.swift")
     (project / "App/GarrysPADApp.swift").write_text(
@@ -117,7 +114,7 @@ let package = Package(
                                          "B10000000000000000000002" in line):
             for n, name in enumerate(BUNDLES, 1):
                 result.append(line.replace("Assets.xcassets", name)
-                              .replace("folder.assetcatalog", "wrapper.plug-in")
+                              .replace("folder.assetcatalog", "wrapper.cfbundle")
                               .replace("A10000000000000000000003", f"AA{n:022d}")
                               .replace("B10000000000000000000002", f"BB{n:022d}"))
     pbx.write_text("\n".join(result) + "\n")
@@ -128,6 +125,6 @@ let package = Package(
 
 if __name__ == "__main__":
     temp = Path(sys.argv[1]).resolve()
-    app = package(temp)
-    for sdk in (DEVICE, SIM):
-        probe(temp, app, sdk)
+    sdk = sys.argv[2]
+    assert sdk in (DEVICE, SIM)
+    probe(temp, package(temp, sdk), sdk)

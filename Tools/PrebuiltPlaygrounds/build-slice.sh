@@ -30,8 +30,9 @@ for mod in GModApp GModGameAssets GModGameSession GModLua GModEngine GModMetal; 
 done
 xcrun libtool -static -o "$out/libPADRuntime.a" "${objects[@]}"
 xcrun strip -S "$out/libPADRuntime.a"
-xcrun lipo -verify_arch arm64 "$out/libPADRuntime.a"
+xcrun lipo "$out/libPADRuntime.a" -verify_arch arm64
 xcrun ar -t "$out/libPADRuntime.a"
+cp -R "$products/GarrysPAD.app"/GModCore_*.bundle "$out/"
 if [[ "$sdk" == iphoneos ]]; then
     # Keep the standard Xcode app as a separate unsigned development artifact.
     mkdir -p "$dir/Payload"

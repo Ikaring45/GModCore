@@ -29,22 +29,6 @@ jobs:
           test "$(uname -m)" = arm64
           xcodebuild -version
           bash Tools/PrebuiltPlaygrounds/build-slice.sh "${{ matrix.sdk }}" "$RUNNER_TEMP/build"
-      - name: Stage runtime
-        run: |
-          cd "$RUNNER_TEMP/build"
-          mkdir -p "stage/${{ matrix.sdk }}"
-          cp "${{ matrix.sdk }}/libPADRuntime.a" "stage/${{ matrix.sdk }}/"
-          if [[ "${{ matrix.sdk }}" == iphoneos ]]; then
-            cp -R Payload/GarrysPAD.app/GModCore_*.bundle stage/iphoneos/
-          fi
-          (cd stage && zip -q -r ../slice.zip "${{ matrix.sdk }}")
-      - uses: actions/upload-artifact@v4
-        with:
-          name: runtime-${{ matrix.sdk }}
-          path: ${{ runner.temp }}/build/slice.zip
-          if-no-files-found: error
-          retention-days: 2
-          compression-level: 0
       - uses: actions/upload-artifact@v4
         if: matrix.sdk == 'iphoneos'
         with:
@@ -53,33 +37,15 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
-
-  document:
-    name: Assemble and test the binary consumer
-    runs-on: macos-15
-    needs: slice
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: runtime-*
-          path: ${{ runner.temp }}/slices
-      - name: Build offline iPad document
-        run: |
-          mkdir -p "$RUNNER_TEMP/ready"
-          for sdk in iphoneos iphonesimulator; do
-            unzip -q "$RUNNER_TEMP/slices/runtime-$sdk/slice.zip" -d "$RUNNER_TEMP/ready"
-          done
-          python3 Tools/PrebuiltPlaygrounds/package.py "$RUNNER_TEMP/ready"
-      - name: Link device host and run iPad Simulator UI tests
-        run: bash Tools/PrebuiltPlaygrounds/validate.sh "$RUNNER_TEMP/ready"
+      - name: Package local XCFramework and all resources
+        run: python3 Tools/PrebuiltPlaygrounds/package.py "$RUNNER_TEMP/build" "${{ matrix.sdk }}"
+      - name: Check consumer link or launch on an iPad Simulator
+        run: bash Tools/PrebuiltPlaygrounds/validate.sh "$RUNNER_TEMP/build" "${{ matrix.sdk }}"
       - uses: actions/upload-artifact@v4
+        if: matrix.sdk == 'iphoneos'
         with:
           name: Ready-Playgrounds
-          path: ${{ runner.temp }}/ready/GarrysPAD-0.2.0-Ready.swiftpm.zip
+          path: ${{ runner.temp }}/build/GarrysPAD-0.2.0-Ready.swiftpm.zip
           if-no-files-found: error
           retention-days: 14
           compression-level: 0

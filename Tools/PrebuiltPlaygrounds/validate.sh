@@ -2,7 +2,7 @@
 set -euo pipefail
 temp="$1"
 project="Apps/GarrysPAD/GarrysPAD.xcodeproj"
-(
+if [[ "$2" == iphoneos ]]; then
   cd "$temp/probe-iphoneos"
   xcodebuild build -quiet -project "$project" -scheme GarrysPAD \
     -configuration Release -destination 'generic/platform=iOS' \
@@ -13,7 +13,8 @@ project="Apps/GarrysPAD/GarrysPAD.xcodeproj"
   test -f "$app/GModCore_GModGameAssets.bundle/GModGameAssetManifest.json"
   test -f "$app/GModCore_GModApp.bundle/GModFonts.manifest.json"
   test -d "$app/GModCore_GModEngine.bundle/Lua51Tests"
-)
+  exit 0
+fi
 cd "$temp/probe-iphonesimulator"
 udid="$(xcrun simctl list devices available -j | python3 -c '
 import json, sys
