@@ -17,8 +17,10 @@ jobs:
         include:
           - sdk: iphoneos
             host: macos-26-intel
+          # The library build only links. Xcode targets arm64 explicitly.
+          # Simulator launch still runs on an Apple Silicon host.
           - sdk: iphonesimulator
-            host: macos-26
+            host: macos-26-intel
     runs-on: ${{ matrix.host }}
     timeout-minutes: 60
     env:
