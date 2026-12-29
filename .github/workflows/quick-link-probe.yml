@@ -1,0 +1,31 @@
+name: Quick URL link check
+on:
+  push:
+    branches: ["codex/ipad-validation-0.2.6-link"]
+permissions:
+  contents: read
+jobs:
+  link:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check Apple object lookup in a Swift package product
+        run: |
+          set -eu
+          xcodebuild -version
+          curl -fLsS --retry 3 -o "$RUNNER_TEMP/Quick.zip" https://github.com/Ikaring45/GModCore/releases/download/0.2.5/GarrysPAD-0.2.5-Quick.swiftpm.zip
+          echo "2fd0b6a816494cdf0340428c0059fd5f665c1b30855b8e725191a0d36ccecaef  $RUNNER_TEMP/Quick.zip" | shasum -a 256 -c -
+          mkdir -p Probe/Objects
+          unzip -p "$RUNNER_TEMP/Quick.zip" '*/Libraries/libGarrysPAD.a' > Probe/Objects/Quick.o
+          cp Probe/Probe.swift.in Package.swift
+          swift package describe
+          xcodebuild build -project Apps/GarrysPAD/GarrysPAD.xcodeproj -scheme GarrysPAD -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/der" ARCHS=arm64 CODE_SIGNING_ALLOWED=NO > "$RUNNER_TEMP/build.log" 2>&1 || {
+            tail -65 "$RUNNER_TEMP/build.log"
+            find "$RUNNER_TEMP/der/Build/Products" -name Quick.o
+            exit 1
+          }
+          grep -F -- '-lGModCore' "$RUNNER_TEMP/build.log" | cut -c 1-180
+          ls -l "$RUNNER_TEMP/der/Build/Products/Release-iphoneos/GarrysPAD.app/GarrysPAD"
