@@ -1,0 +1,43 @@
+// swift-tools-version: 5.9
+
+import PackageDescription
+import AppleProductTypes
+
+let package = Package(
+    name: "Garry’s PAD Ready",
+    platforms: [.iOS("26.0")],
+    products: [
+        .iOSApplication(
+            name: "Garry’s PAD Ready",
+            targets: ["AppModule"],
+            displayVersion: "0.2.0",
+            bundleVersion: "200",
+            appIcon: .asset("AppIcon"),
+            accentColor: .presetColor(.blue),
+            supportedDeviceFamilies: [.pad, .phone],
+            supportedInterfaceOrientations: [
+                .portrait, .landscapeRight, .landscapeLeft,
+                .portraitUpsideDown(.when(deviceFamilies: [.pad]))
+            ]
+        )
+    ],
+    targets: [
+        .executableTarget(
+            name: "AppModule",
+            dependencies: ["PADRuntime"],
+            path: ".",
+            exclude: ["Frameworks", "Notices"],
+            resources: [
+                .copy("Resources/GModCore_GModApp.bundle"),
+                .copy("Resources/GModCore_GModGameAssets.bundle"),
+                .copy("Resources/GModCore_GModEngine.bundle")
+            ],
+            linkerSettings: [
+                .linkedLibrary("sqlite3"), .linkedFramework("CoreFoundation"),
+                .linkedFramework("CoreGraphics"), .linkedFramework("CoreText"),
+                .linkedFramework("ImageIO")
+            ]
+        ),
+        .binaryTarget(name: "PADRuntime", path: "Frameworks/PADRuntime.xcframework")
+    ]
+)

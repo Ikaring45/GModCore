@@ -1,0 +1,40 @@
+#!/bin/bash
+set -euo pipefail
+sdk="$1"
+dir="$2"
+case "$sdk" in
+    iphoneos) target=arm64-apple-ios16.0; dest="generic/platform=iOS" ;;
+    iphonesimulator) target=arm64-apple-ios16.0-simulator; dest="generic/platform=iOS Simulator" ;;
+    *) exit 2 ;;
+esac
+derived="$dir/derived-$sdk"
+products="$derived/Build/Products/Release-$sdk"
+here="$(cd "$(dirname "$0")" && pwd)"
+mkdir -p "$dir/$sdk"
+xcodebuild build -quiet -project Apps/GarrysPAD/GarrysPAD.xcodeproj \
+  -scheme GarrysPAD -configuration Release -destination "$dest" \
+  -derivedDataPath "$derived" ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+  IPHONEOS_DEPLOYMENT_TARGET=16.0 CODE_SIGNING_ALLOWED=NO \
+  CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM="" COPY_PHASE_STRIP=NO \
+  SWIFT_STRICT_CONCURRENCY=complete
+
+# Reuse the six optimized, relocatable module objects from the actual app link.
+out="$dir/$sdk"
+swiftc -O -parse-as-library -emit-object -module-name PADAdapter \
+    -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" -target "$target" \
+    -I "$products" "$here/Adapter.swift" -o "$out/Adapter.o"
+objects=("$out/Adapter.o")
+for mod in GModApp GModGameAssets GModGameSession GModLua GModEngine GModMetal; do
+    test -s "$products/$mod.o"
+    objects+=("$products/$mod.o")
+done
+xcrun libtool -static -o "$out/libPADRuntime.a" "${objects[@]}"
+xcrun strip -S "$out/libPADRuntime.a"
+xcrun lipo -verify_arch arm64 "$out/libPADRuntime.a"
+xcrun ar -t "$out/libPADRuntime.a"
+if [[ "$sdk" == iphoneos ]]; then
+    # Keep the standard Xcode app as a separate unsigned development artifact.
+    mkdir -p "$dir/Payload"
+    ditto "$products/GarrysPAD.app" "$dir/Payload/GarrysPAD.app"
+    (cd "$dir" && zip -q -r GarrysPAD-0.2.0-Unsigned.ipa Payload)
+fi
