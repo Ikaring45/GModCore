@@ -53,6 +53,7 @@ jobs:
           name: Quick-${{ matrix.sdk }}
           path: ${{ runner.temp }}/quick-build
       - name: Assemble a single Swift app target with local resources
+        id: assemble
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/quick-build"
@@ -60,12 +61,11 @@ jobs:
           curl -fsSL --retry 3 -o "$dir/template.zip" \
             https://github.com/Ikaring45/GModCore/releases/download/0.2.0/GarrysPAD-0.2.0-Playgrounds.swiftpm.zip
           python3 -B Tools/LowMemoryPlaygrounds/quick.py "$dir" "$dir/template.zip" "$SDK"
-          swiftc -frontend -parse -target "$TRIPLE" "$dir/GarrysPAD-Quick.swiftpm/Package.swift"
+          swiftc -frontend -parse -target "$TRIPLE" -sdk "$(xcrun --sdk "$SDK" --show-sdk-path)" "$dir/GarrysPAD-Quick.swiftpm/Package.swift"
       - name: Measure a clean app build with only the two Swift files
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/quick-build/verify/GarrysPAD-Quick.swiftpm"
-          export SDKROOT="$(xcrun --sdk "$SDK" --show-sdk-path)"
           /usr/bin/time -l swift build --scratch-path "$RUNNER_TEMP/quick-link" \
             --triple "$TRIPLE" --sdk "$(xcrun --sdk "$SDK" --show-sdk-path)" \
             --product Quick -c debug --jobs 8
@@ -77,12 +77,13 @@ jobs:
           xcrun nm "$exe" > "$RUNNER_TEMP/quick-symbols"
           grep -F _GarrysPADQuickRoot "$RUNNER_TEMP/quick-symbols"
       - name: Verify the Xcode client and run the simulator launch test
+        if: ${{ !cancelled() && steps.assemble.outcome == 'success' }}
         run: |
           set -eo pipefail
           bash Tools/PrebuiltPlaygrounds/validate.sh "$RUNNER_TEMP/quick-build" "$SDK" \
             2>&1 | tee "$RUNNER_TEMP/quick-log" | tail -70
       - uses: actions/upload-artifact@v4
-        if: matrix.sdk == 'iphoneos'
+        if: ${{ success() && matrix.sdk == 'iphoneos' }}
         with:
           name: Quick-Playgrounds
           path: ${{ runner.temp }}/quick-build/*.swiftpm.zip
