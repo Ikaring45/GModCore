@@ -2,6 +2,92 @@ import XCTest
 import GModLua
 
 final class LuaAutomaticGarbageCollectionTests: XCTestCase {
+    func testWeakKeyDeathPreservesPendingUserdata() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        try state.execute("""
+            collectgarbage('stop')
+            local calls=0
+            local weak=setmetatable({}, {__mode="k"})
+            do
+                local u=newproxy(true)
+                getmetatable(u).__gc=function() calls=calls+1 end
+                weak[{}]=u
+            end
+            collectgarbage('collect')
+            collectgarbage('collect')
+            assert(next(weak)==nil)
+            assert(calls==1,"lost __gc after weak key died, calls="..calls)
+            collectgarbage("collect")
+            assert(calls==1,"lost __gc after weak key died, calls="..calls)
+            """)
+    }
+
+    func testUnlinkedUserdataSurvivesUntilNextFinalizerPass() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        try state.execute("""
+            collectgarbage("stop")
+            local called=""
+            kept=newproxy(true)
+            getmetatable(kept).__gc=function() called=called.."B" end
+            do
+                local u=newproxy(true)
+                getmetatable(u).__gc=function() called=called.."A" kept=nil end
+            end
+            collectgarbage("collect")
+            collectgarbage("collect")
+            assert(called=="AB","expected AB, got "..called)
+            collectgarbage("collect")
+            assert(called=="AB","expected AB, got "..called)
+            """)
+    }
+
+    func testLastReferenceRemovedDuringIncrementalMark() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        try state.execute("""
+            collectgarbage("stop")
+            local called=""
+            local weak=setmetatable({},{__mode="v"})
+            source={a=newproxy(true)}
+            getmetatable(source.a).__gc=function() called=called.."A" end
+            pad={}
+            for i=1,2048 do pad[i]={i} end
+            for i=1,64 do assert(not collectgarbage("step",1)) end
+            source.a=nil
+            weak.lost={}
+            while not collectgarbage("step",1) do end
+            collectgarbage("collect")
+            assert(called=="A","lost after partial mark, got "..called)
+            collectgarbage("collect")
+            assert(called=="A","lost after partial mark, got "..called)
+            """)
+    }
+
+    func testDeletedWeakKeysDoNotInvalidateFinalization() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        try state.execute("""
+            collectgarbage("stop")
+            local called=""
+            local weak=setmetatable({},{__mode="v"})
+            weak.t="old"
+            weak.t=nil
+            source={a=newproxy(true)}
+            getmetatable(source.a).__gc=function() called=called.."A" end
+            pad={}
+            for i=1,2048 do pad[i]={i} end
+            for i=1,64 do assert(not collectgarbage("step",1)) end
+            source.a=nil
+            while not collectgarbage("step",1) do end
+            collectgarbage("collect")
+            assert(called=="A","lost due to tombstone, got "..called)
+            collectgarbage("collect")
+            assert(called=="A","lost due to tombstone, got "..called)
+            """)
+    }
+
     func testUnstartedCoroutineRetainsDebugHookUpvalues() throws {
         let state = LuaState(output: { _ in })
         defer { _ = state.close() }
@@ -16,6 +102,28 @@ final class LuaAutomaticGarbageCollectionTests: XCTestCase {
             local ok, message = coroutine.resume(co)
             assert(ok, tostring(message))
             assert(ran)
+            """)
+    }
+
+    func testClosureTablesAreSlicedAndReboundUpvaluesAreRescanned() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        try state.execute("""
+            collectgarbage("stop")
+            do
+                local captured = {}
+                for i=1,4096 do captured[i]={index=i} end
+                access = function() return captured end
+                replace = function(t) captured=t end
+            end
+            for i=1,10 do assert(not collectgarbage("step",1)) end
+            replace({ fresh = { value = 91 } })
+            local steps=0
+            repeat
+                steps=steps+1
+                assert(steps < 5000)
+            until collectgarbage("step",1)
+            assert(steps > 32 and access().fresh.value == 91)
             """)
     }
 

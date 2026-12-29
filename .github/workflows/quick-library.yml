@@ -16,9 +16,9 @@ jobs:
       matrix:
         include:
           - sdk: iphoneos
-            host: macos-15-intel
+            host: macos-26-intel
           - sdk: iphonesimulator
-            host: macos-15
+            host: macos-26
     runs-on: ${{ matrix.host }}
     timeout-minutes: 60
     env:

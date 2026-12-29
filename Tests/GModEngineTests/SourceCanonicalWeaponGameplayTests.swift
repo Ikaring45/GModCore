@@ -222,6 +222,13 @@ final class SourceCanonicalWeaponGameplayTests: XCTestCase {
             """,
             sourceName: "=(canonical Player DropWeapon)"
         )
+        // The addon-provided pose and impulse must be visible immediately.
+        // After the next tick the weapon is already in free flight.
+        let initialDrop = try XCTUnwrap(session.sourceAdapter.canonicalEntitySnapshots.first {
+            $0.className == "weapon_vertical_b"
+        })
+        XCTAssertEqual(initialDrop.transform.origin, SourceVector3(100, 200, 300))
+        XCTAssertEqual(initialDrop.motion.linearVelocity, SourceVector3(4, 5, 6))
         let afterDrop = try runWeaponTick(
             harness,
             player: player.identity,
@@ -234,8 +241,12 @@ final class SourceCanonicalWeaponGameplayTests: XCTestCase {
                 $0.className == "weapon_vertical_b"
             }
         )
-        XCTAssertEqual(droppedServer.transform.origin, SourceVector3(100, 200, 300))
-        XCTAssertEqual(droppedServer.motion.linearVelocity, SourceVector3(4, 5, 6))
+        let dt = SourceGlobalVars.intervalPerTick
+        let delta = SourceVector3(0, 0, -SourceMovementParameters().gravity * dt)
+        let velocity = initialDrop.motion.linearVelocity
+        XCTAssertEqual(droppedServer.identity, initialDrop.identity)
+        XCTAssertEqual(droppedServer.transform.origin, initialDrop.transform.origin + (velocity + delta * 0.5) * dt)
+        XCTAssertEqual(droppedServer.motion.linearVelocity, velocity + delta)
         let serverPlayerAfterDrop = try canonicalPlayer(in: session)
         XCTAssertNil(serverPlayerAfterDrop.weaponInventory.weapon(
             className: "weapon_vertical_b"

@@ -341,20 +341,37 @@ final class LuaGarbageCollector {
         var frontier: [LuaValue] = []
         var cursor = 0
         var slot = 0
+        var pendingEnvironments: [LuaEnvironment] = []
+        var queuedEnvironments = Set<ObjectIdentifier>()
         let maximumTables: Int
 
         init(state: LuaState, count: Int) {
             // A script that grows its graph on every step cannot starve sweep.
             maximumTables = max(1, count)
-            for root in state.garbageCollectionRoots().values {
-                if case .table = root { enqueue(root) }
+            let roots = state.garbageCollectionRoots()
+            for environment in roots.environments { schedule(environment) }
+            for root in roots.values {
+                switch root {
+                case .table: enqueue(root)
+                case let .luaFunction(f): schedule(f.closure)
+                default: break
+                }
             }
+        }
+
+        // Use local slots and upvalues to discover more table work. Never
+        // mark a mutable environment as complete before the final root scan.
+        func schedule(_ environment: LuaEnvironment) {
+            guard queuedEnvironments.count < maximumTables,
+                  queuedEnvironments.insert(ObjectIdentifier(environment)).inserted else { return }
+            pendingEnvironments.append(environment)
         }
 
         func enqueue(_ value: LuaValue) {
             guard let id = value.collectableObjectIdentifier else { return }
             guard !visited.contains(id) else { return }
             guard case let .table(table) = value, visited.count < maximumTables else {
+                if case let .luaFunction(function) = value { schedule(function.closure) }
                 frontier.append(value)
                 return
             }
@@ -367,7 +384,16 @@ final class LuaGarbageCollector {
 
         func advance(budget: Int) -> Bool {
             var remaining = budget
-            while cursor < scans.count && remaining > 0 {
+            while remaining > 0 {
+                if let environment = pendingEnvironments.popLast() {
+                    let refs = environment.gcReferences()
+                    if let parent = refs.parent { schedule(parent) }
+                    enqueue(.table(refs.globalTable))
+                    for value in refs.values { enqueue(value) }
+                    remaining -= max(1, refs.values.count)
+                    continue
+                }
+                guard cursor < scans.count else { break }
                 let scan = scans[cursor]
                 let table = scan.table
                 if !scan.changed {
@@ -386,7 +412,7 @@ final class LuaGarbageCollector {
                 cursor += 1
                 slot = 0
             }
-            return cursor == scans.count
+            return cursor == scans.count && pendingEnvironments.isEmpty
         }
 
         func commit(into marks: inout Marks) {
@@ -549,12 +575,10 @@ final class LuaGarbageCollector {
         let potentialIDs = Set(potentialFinalizers.map(\.0))
         var weakEntriesRemoved = false
         for table in tables.values {
-            let revision = table.gcRevision
-            table.gcSweepWeakEntries(
+            if table.gcSweepWeakEntries(
                 marked: initialMarks.objects,
                 preservingFinalizingKeys: potentialIDs
-            )
-            if revision != table.gcRevision { weakEntriesRemoved = true }
+            ) { weakEntriesRemoved = true }
         }
         if potentialFinalizers.isEmpty && !weakEntriesRemoved && bornDuringCollection.isEmpty {
             sweep(retaining: initialMarks.objects, retainedEnvironments: initialMarks.environments)
@@ -603,33 +627,36 @@ final class LuaGarbageCollector {
         // Unresurrected finalized userdata and their strong dependencies remain
         // intact until the next cycle. This is what makes weak finalized keys
         // observable during __gc but gone after a second collection.
-        var graceMarks = Marks()
+        var retained = reachableMarks
         for identifier in newlyFinalized where !reachableMarks.objects.contains(identifier) {
             if let userdata = userdatas[identifier] {
-                mark(values: [.userdata(userdata)], environments: [], marks: &graceMarks)
+                mark(values: [.userdata(userdata)], environments: [], marks: &retained)
             }
         }
 
-        var retainedObjects = reachableMarks.objects
-        retainedObjects.formUnion(graceMarks.objects)
-        var retainedEnvironments = reachableMarks.environments
-        retainedEnvironments.formUnion(graceMarks.environments)
+        // A weak key can disappear, or a finalizer can drop the last strong
+        // reference to another userdata after the finalization queue was built.
+        // Preserve its metatable, callback and captured upvalues for the next
+        // cycle. Running it here would violate the queue's ordering guarantee.
+        for (id, userdata) in userdatas where !finalizedUserdata.contains(id)
+            && !retained.objects.contains(id) {
+            guard let metatable = userdata.metatable,
+                  !metatable.rawValue(forString: "__gc").isNilValue else { continue }
+            mark(values: [.userdata(userdata)], environments: [], marks: &retained)
+        }
 
         // Objects allocated by a finalizer are not part of the cycle that is
         // already being swept. Keep their graph until the next collection so a
         // newproxy(o) created inside __gc can itself be finalized later.
-        var newbornMarks = Marks()
         let newbornValues = bornDuringCollection.compactMap(value(for:))
-        mark(values: newbornValues, environments: [], marks: &newbornMarks)
-        retainedObjects.formUnion(newbornMarks.objects)
-        retainedEnvironments.formUnion(newbornMarks.environments)
+        mark(values: newbornValues, environments: [], marks: &retained)
 
         let graceKeys = Set(newlyFinalized.filter { !reachableMarks.objects.contains($0) })
         for table in tables.values {
             table.gcSweepWeakEntries(marked: reachableMarks.objects, preservingFinalizingKeys: graceKeys)
         }
 
-        sweep(retaining: retainedObjects, retainedEnvironments: retainedEnvironments)
+        sweep(retaining: retained.objects, retainedEnvironments: retained.environments)
         finalizerGrace = graceKeys
         finishCycle(previousCount: previousCount, finalizers: newlyFinalized.count,
                     stringDebt: collectedStringAllocationDebt)

@@ -16,7 +16,7 @@ env:
   PLAYGROUNDS_EXACT_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
 jobs:
   device:
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
@@ -35,7 +35,7 @@ jobs:
         run: python3 Tools/ReadyURL/consumer.py iphoneos
   simulator:
     if: github.ref_type != 'tag'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4

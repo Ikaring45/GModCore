@@ -266,6 +266,9 @@ public final class LuaTable: @unchecked Sendable {
     }
 
     private func removeEntry(for key: LuaTableKey) {
+        // A deleted key kept for next() is already absent. Revisiting it
+        // during a weak sweep must not invalidate a previously marked table.
+        guard storage[key] != nil || originalKeys[key] != nil else { return }
         gcRevision &+= 1
         if case let .number(n) = key, n >= 1, n <= Double(densePrefix),
            let index = Int(exactly: n) {
@@ -342,31 +345,37 @@ public final class LuaTable: @unchecked Sendable {
     /// Clears dead weak entries after a mark phase. Userdata queued for __gc
     /// remain as weak keys for one cycle, matching Lua 5.1 finalization order;
     /// weak values are always cleared before finalizers run.
+    /// A second mark is needed only when deleting a weak entry also
+    /// disconnects a strong collectable key or value.
+    @discardableResult
     func gcSweepWeakEntries(
         marked: Set<ObjectIdentifier>,
         preservingFinalizingKeys: Set<ObjectIdentifier>
-    ) {
+    ) -> Bool {
         let mode = weakMode
-        guard mode.contains("k") || mode.contains("v") else { return }
+        let weakKeys = mode.contains("k"), weakValues = mode.contains("v")
+        guard weakKeys || weakValues else { return false }
+        var cutStrongEdge = false
         for key in keyOrder {
-            guard let original = originalKeys[key]?.value,
-                  let value = storage[key]?.value else {
-                removeEntry(for: key)
+            guard let stored = storage[key] else { continue }
+            guard let original = originalKeys[key]?.value, let value = stored.value else {
+                // ARC might already have cleared one side. Be conservative.
+                if !weakKeys || !weakValues { cutStrongEdge = true }
+                removeEntry(for:key)
                 continue
             }
-            if mode.contains("k"),
-               let identifier = original.collectableObjectIdentifier,
-               !marked.contains(identifier),
-               !preservingFinalizingKeys.contains(identifier) {
-                removeEntry(for: key)
+            if weakKeys, let id = original.collectableObjectIdentifier,
+               !marked.contains(id), !preservingFinalizingKeys.contains(id) {
+                if !weakValues && value.collectableObjectIdentifier != nil { cutStrongEdge = true }
+                removeEntry(for:key)
                 continue
             }
-            if mode.contains("v"),
-               let identifier = value.collectableObjectIdentifier,
-               !marked.contains(identifier) {
-                removeEntry(for: key)
+            if weakValues, let id = value.collectableObjectIdentifier, !marked.contains(id) {
+                if !weakKeys && original.collectableObjectIdentifier != nil { cutStrongEdge = true }
+                removeEntry(for:key)
             }
         }
+        return cutStrongEdge
     }
 
     private func cleanupDeadWeakEntriesIfNeeded() {

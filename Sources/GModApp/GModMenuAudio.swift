@@ -671,11 +671,11 @@ final class GModMenuAudioController: NSObject, AVAudioPlayerDelegate {
 
     init(
         resolver: @escaping Resolver,
-        settingsStore: GModMenuAudioSettingsStore = .shared,
+        settingsStore: GModMenuAudioSettingsStore? = nil,
         diagnostic: @escaping Diagnostic
     ) {
         self.resolver = resolver
-        self.settingsStore = settingsStore
+        self.settingsStore = settingsStore ?? .shared
         self.diagnostic = diagnostic
         super.init()
         configureAudioSession(context: "initialization")
@@ -705,7 +705,7 @@ final class GModMenuAudioController: NSObject, AVAudioPlayerDelegate {
         })
         observers.append(center.addObserver(
             forName: GModMenuAudioSettingsStore.didChangeNotification,
-            object: settingsStore,
+            object: self.settingsStore,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in

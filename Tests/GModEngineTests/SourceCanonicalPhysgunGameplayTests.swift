@@ -206,537 +206,554 @@ final class SourceCanonicalPhysgunGameplayTests: XCTestCase {
         )
         dynamic.candidates = [try candidate(for: first)]
 
-        let pickup = try session.runFixedTick(
-            movementInput: .init(buttons: [.attack])
-        )
-        XCTAssertNil(pickup.physgunGameplay.freeBeamEnd)
-        XCTAssertEqual(pickup.weaponGameplay.failures, [])
-        XCTAssertEqual(pickup.physgunGameplay.failures, [])
-        XCTAssertEqual(pickup.physgunGameplay.events.map(\.kind), [.pickup])
-        let pickupEvent = try XCTUnwrap(pickup.physgunGameplay.events.first)
-        XCTAssertEqual(pickupEvent.player, player.identity)
-        XCTAssertEqual(pickupEvent.weapon, weapon.identity)
-        XCTAssertEqual(pickupEvent.entity, first.entity.identity)
-        XCTAssertEqual(pickupEvent.bodyID, first.body.bodyID)
-        let pickupHold = try XCTUnwrap(
-            session.currentPlayerPhysgunHold
-        )
-        try session.clientRuntime.execute(
-            "assert(PHYSGUN_CLIENT_DRAW_CALLS == 0)",
-            sourceName: "=(physgun display stays on render boundary)"
-        )
-        _ = try session.runClientFrame()
-        let pickupDisplaySnapshot = session.latestClientPhysgunDisplay
-        let pickupDisplay = try XCTUnwrap(
-            pickupDisplaySnapshot.items.first
-        )
-        let pickupDisplaySequence = try XCTUnwrap(
-            pickupDisplaySnapshot.transportSequence
-        )
-        XCTAssertEqual(pickupDisplaySnapshot.failures, [])
-        XCTAssertEqual(pickupDisplaySnapshot.items.count, 1)
-        XCTAssertEqual(pickupDisplay.player, player.identity)
-        XCTAssertEqual(pickupDisplay.weapon, weapon.identity)
-        XCTAssertEqual(pickupDisplay.entity, first.entity.identity)
-        XCTAssertEqual(pickupDisplay.bodyID, first.body.bodyID)
-        XCTAssertEqual(pickupDisplay.localHitPosition, pickupHold.localGrabPoint)
-        XCTAssertFalse(pickupDisplay.drawsDefaultEffects)
-        _ = try session.runClientFrame()
-        XCTAssertEqual(
-            session.latestClientPhysgunDisplay.transportSequence,
-            pickupDisplaySequence,
-            "rendering again must not invent a transport delivery"
-        )
-        try session.clientRuntime.execute(
-            "assert(PHYSGUN_CLIENT_DRAW_CALLS == 2)",
-            sourceName: "=(physgun display repeats per render frame)"
-        )
-        XCTAssertEqual(
-            dynamic.lastRequest?.mask,
-            SourceMasks.shot.union(.grate)
-        )
-        XCTAssertEqual(
-            Set(dynamic.lastRequest?.excludedEntityHandles ?? []),
-            Set([player.identity.handle, weapon.identity.handle])
-        )
+        let yawTwenty = SourceQAngle(pitch: 0, yaw: 20, roll: 0)
 
-        let beforeMove = try XCTUnwrap(
-            session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
-        )
-        let heldBeforeManipulation = pickupHold
-        let rotationDelta = SourceQAngle(pitch: 5, yaw: 15, roll: -2)
-        let moved = try session.runFixedTick(
-            movementInput: .init(
-                viewAngles: SourceQAngle(pitch: 0, yaw: 1, roll: 0),
-                buttons: [.attack],
-                physgunManipulation: .init(
-                    distanceDeltaSourceUnits: 1,
-                    rotationDelta: rotationDelta
+        // Keep the many fixed-tick reports out of the same Swift stack frame.
+        func verifyCaptureAndMovement() throws {
+            let pickup = try session.runFixedTick(
+                movementInput: .init(buttons: [.attack])
+            )
+            XCTAssertNil(pickup.physgunGameplay.freeBeamEnd)
+            XCTAssertEqual(pickup.weaponGameplay.failures, [])
+            XCTAssertEqual(pickup.physgunGameplay.failures, [])
+            XCTAssertEqual(pickup.physgunGameplay.events.map(\.kind), [.pickup])
+            let pickupEvent = try XCTUnwrap(pickup.physgunGameplay.events.first)
+            XCTAssertEqual(pickupEvent.player, player.identity)
+            XCTAssertEqual(pickupEvent.weapon, weapon.identity)
+            XCTAssertEqual(pickupEvent.entity, first.entity.identity)
+            XCTAssertEqual(pickupEvent.bodyID, first.body.bodyID)
+            let pickupHold = try XCTUnwrap(
+                session.currentPlayerPhysgunHold
+            )
+            try session.clientRuntime.execute(
+                "assert(PHYSGUN_CLIENT_DRAW_CALLS == 0)",
+                sourceName: "=(physgun display stays on render boundary)"
+            )
+            _ = try session.runClientFrame()
+            let pickupDisplaySnapshot = session.latestClientPhysgunDisplay
+            let pickupDisplay = try XCTUnwrap(
+                pickupDisplaySnapshot.items.first
+            )
+            let pickupDisplaySequence = try XCTUnwrap(
+                pickupDisplaySnapshot.transportSequence
+            )
+            XCTAssertEqual(pickupDisplaySnapshot.failures, [])
+            XCTAssertEqual(pickupDisplaySnapshot.items.count, 1)
+            XCTAssertEqual(pickupDisplay.player, player.identity)
+            XCTAssertEqual(pickupDisplay.weapon, weapon.identity)
+            XCTAssertEqual(pickupDisplay.entity, first.entity.identity)
+            XCTAssertEqual(pickupDisplay.bodyID, first.body.bodyID)
+            XCTAssertEqual(pickupDisplay.localHitPosition, pickupHold.localGrabPoint)
+            XCTAssertFalse(pickupDisplay.drawsDefaultEffects)
+            _ = try session.runClientFrame()
+            XCTAssertEqual(
+                session.latestClientPhysgunDisplay.transportSequence,
+                pickupDisplaySequence,
+                "rendering again must not invent a transport delivery"
+            )
+            try session.clientRuntime.execute(
+                "assert(PHYSGUN_CLIENT_DRAW_CALLS == 2)",
+                sourceName: "=(physgun display repeats per render frame)"
+            )
+            XCTAssertEqual(
+                dynamic.lastRequest?.mask,
+                SourceMasks.shot.union(.grate)
+            )
+            XCTAssertEqual(
+                Set(dynamic.lastRequest?.excludedEntityHandles ?? []),
+                Set([player.identity.handle, weapon.identity.handle])
+            )
+
+            let beforeMove = try XCTUnwrap(
+                session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
+            )
+            let heldBeforeManipulation = pickupHold
+            let rotationDelta = SourceQAngle(pitch: 5, yaw: 15, roll: -2)
+            let moved = try session.runFixedTick(
+                movementInput: .init(
+                    viewAngles: SourceQAngle(pitch: 0, yaw: 1, roll: 0),
+                    buttons: [.attack],
+                    physgunManipulation: .init(
+                        distanceDeltaSourceUnits: 1,
+                        rotationDelta: rotationDelta
+                    )
                 )
             )
-        )
-        XCTAssertEqual(moved.physgunGameplay.failures, [])
-        XCTAssertEqual(
-            moved.physgunGameplay.events.map(\.kind),
-            [.distanceChanged, .rotated, .move]
-        )
-        let heldAfterManipulation = try XCTUnwrap(
-            session.currentPlayerPhysgunHold
-        )
-        XCTAssertEqual(
-            heldAfterManipulation.grabDistance,
-            heldBeforeManipulation.grabDistance + 1,
-            accuracy: 0.001
-        )
-        XCTAssertEqual(
-            heldAfterManipulation.targetAngles,
-            rotationDelta
-        )
-        _ = try session.runClientFrame()
-        let movedDisplay = session.latestClientPhysgunDisplay
-        XCTAssertEqual(movedDisplay.items.count, 1)
-        XCTAssertEqual(movedDisplay.failures, [])
-        XCTAssertGreaterThan(
-            try XCTUnwrap(movedDisplay.transportSequence),
-            pickupDisplaySequence
-        )
-        let afterMove = try XCTUnwrap(
-            session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
-        )
-        XCTAssertNotEqual(afterMove.transform.origin, beforeMove.transform.origin)
-        let actualBasis = afterMove.transform.angles.sourceBasis
-        let targetBasis = heldAfterManipulation.targetAngles.sourceBasis
-        for (actual, expected) in [(actualBasis.forward, targetBasis.forward),
-                                  (actualBasis.right, targetBasis.right), (actualBasis.up, targetBasis.up)] {
-            XCTAssertLessThan((actual - expected).length, 0.001,
-                "Physgun axis/twist velocity must rotate toward the actual target orientation, not permuted Euler axes")
+            XCTAssertEqual(moved.physgunGameplay.failures, [])
+            XCTAssertEqual(
+                moved.physgunGameplay.events.map(\.kind),
+                [.distanceChanged, .rotated, .move]
+            )
+            let heldAfterManipulation = try XCTUnwrap(
+                session.currentPlayerPhysgunHold
+            )
+            XCTAssertEqual(
+                heldAfterManipulation.grabDistance,
+                heldBeforeManipulation.grabDistance + 1,
+                accuracy: 0.001
+            )
+            XCTAssertEqual(
+                heldAfterManipulation.targetAngles,
+                rotationDelta
+            )
+            _ = try session.runClientFrame()
+            let movedDisplay = session.latestClientPhysgunDisplay
+            XCTAssertEqual(movedDisplay.items.count, 1)
+            XCTAssertEqual(movedDisplay.failures, [])
+            XCTAssertGreaterThan(
+                try XCTUnwrap(movedDisplay.transportSequence),
+                pickupDisplaySequence
+            )
+            let afterMove = try XCTUnwrap(
+                session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
+            )
+            XCTAssertNotEqual(afterMove.transform.origin, beforeMove.transform.origin)
+            let actualBasis = afterMove.transform.angles.sourceBasis
+            let targetBasis = heldAfterManipulation.targetAngles.sourceBasis
+            for (actual, expected) in [(actualBasis.forward, targetBasis.forward),
+                                      (actualBasis.right, targetBasis.right), (actualBasis.up, targetBasis.up)] {
+                XCTAssertLessThan((actual - expected).length, 0.001,
+                    "Physgun axis/twist velocity must rotate toward the actual target orientation, not permuted Euler axes")
+            }
+            let playerAfterMove = try canonicalPlayer(in: session)
+            let targetGrabPoint = playerAfterMove.transform.origin +
+                playerAfterMove.viewOffset +
+                playerAfterMove.transform.angles.sourceBasis.forward *
+                    heldAfterManipulation.grabDistance
+            // This controller queues velocity; ordinary gravity still runs in
+            // the same semi-implicit solver tick. It does not teleport the prop
+            // or silently disable gravity while held.
+            let gravityVelocityDelta = SourceDeterministicPhysicsEnvironment
+                .sourceDefaultGravity * SourcePhysicsContract.fixedTimeStepSeconds
+            let expectedGrabPoint = targetGrabPoint + gravityVelocityDelta *
+                SourcePhysicsContract.fixedTimeStepSeconds
+            XCTAssertGreaterThan(heldAfterManipulation.localGrabPoint.length, 1)
+            XCTAssertLessThan(
+                (afterMove.transform.transformPointFromLocal(
+                    heldAfterManipulation.localGrabPoint
+                ) - expectedGrabPoint).length,
+                0.002,
+                "A simultaneous translation/rotation must keep the off-center grab at its target"
+            )
+
+            let speedLimitedMove = try session.runFixedTick(
+                movementInput: .init(
+                    viewAngles: SourceQAngle(pitch: 0, yaw: 20, roll: 0),
+                    buttons: [.attack],
+                    physgunManipulation: .init(distanceDeltaSourceUnits: 32)
+                )
+            )
+            XCTAssertEqual(speedLimitedMove.physgunGameplay.failures, [])
+            let speedLimitedBody = try XCTUnwrap(
+                session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
+            )
+            XCTAssertEqual(
+                (speedLimitedBody.linearVelocity - gravityVelocityDelta).length,
+                SourceCanonicalPhysgunGameplayController.maximumLinearSpeed,
+                accuracy: 0.001,
+                "A distant target must remain speed limited rather than teleporting"
+            )
         }
-        let playerAfterMove = try canonicalPlayer(in: session)
-        let targetGrabPoint = playerAfterMove.transform.origin +
-            playerAfterMove.viewOffset +
-            playerAfterMove.transform.angles.sourceBasis.forward *
-                heldAfterManipulation.grabDistance
-        // This controller queues velocity; ordinary gravity still runs in
-        // the same semi-implicit solver tick. It does not teleport the prop
-        // or silently disable gravity while held.
-        let gravityVelocityDelta = SourceDeterministicPhysicsEnvironment
-            .sourceDefaultGravity * SourcePhysicsContract.fixedTimeStepSeconds
-        let expectedGrabPoint = targetGrabPoint + gravityVelocityDelta *
-            SourcePhysicsContract.fixedTimeStepSeconds
-        XCTAssertGreaterThan(heldAfterManipulation.localGrabPoint.length, 1)
-        XCTAssertLessThan(
-            (afterMove.transform.transformPointFromLocal(
-                heldAfterManipulation.localGrabPoint
-            ) - expectedGrabPoint).length,
-            0.002,
-            "A simultaneous translation/rotation must keep the off-center grab at its target"
-        )
+        try verifyCaptureAndMovement()
 
-        let speedLimitedMove = try session.runFixedTick(
-            movementInput: .init(
-                viewAngles: SourceQAngle(pitch: 0, yaw: 20, roll: 0),
-                buttons: [.attack],
-                physgunManipulation: .init(distanceDeltaSourceUnits: 32)
+        func verifyInterceptAndReacquisition() throws {
+            try verifyNearLimit(session)
+
+            try session.serverRuntime.execute(
+                """
+                hook.Add("OnPhysgunFreeze", "physgun_vertical_freeze_reject", function()
+                    return false
+                end)
+                """,
+                sourceName: "=(intercept physgun freeze)"
             )
-        )
-        XCTAssertEqual(speedLimitedMove.physgunGameplay.failures, [])
-        let speedLimitedBody = try XCTUnwrap(
-            session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
-        )
-        XCTAssertEqual(
-            (speedLimitedBody.linearVelocity - gravityVelocityDelta).length,
-            SourceCanonicalPhysgunGameplayController.maximumLinearSpeed,
-            accuracy: 0.001,
-            "A distant target must remain speed limited rather than teleporting"
-        )
-
-        try verifyNearLimit(session)
-
-        try session.serverRuntime.execute(
-            """
-            hook.Add("OnPhysgunFreeze", "physgun_vertical_freeze_reject", function()
-                return false
-            end)
-            """,
-            sourceName: "=(intercept physgun freeze)"
-        )
-        let interceptedFreeze = try session.runFixedTick(
-            movementInput: .init(
-                viewAngles: SourceQAngle(pitch: 0, yaw: 20, roll: 0),
-                buttons: [.attack, .attack2]
+            let interceptedFreeze = try session.runFixedTick(
+                movementInput: .init(
+                    viewAngles: SourceQAngle(pitch: 0, yaw: 20, roll: 0),
+                    buttons: [.attack, .attack2]
+                )
             )
-        )
-        XCTAssertEqual(interceptedFreeze.physgunGameplay.failures, [])
-        XCTAssertEqual(
-            interceptedFreeze.physgunGameplay.events.map(\.kind),
-            [.freezeIntercepted, .drop]
-        )
-        XCTAssertTrue(try XCTUnwrap(
-            session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
-        ).isMotionEnabled)
+            XCTAssertEqual(interceptedFreeze.physgunGameplay.failures, [])
+            XCTAssertEqual(
+                interceptedFreeze.physgunGameplay.events.map(\.kind),
+                [.freezeIntercepted, .drop]
+            )
+            XCTAssertTrue(try XCTUnwrap(
+                session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
+            ).isMotionEnabled)
 
-        // A rejected freeze releases the prop with its current velocity. Put
-        // the fixture back on the sight line through the authoritative FIFO
-        // so the next assertion measures pickup/unfreeze rather than a trace
-        // miss caused by that ordinary post-drop inertia.
-        let playerAfterIntercept = try canonicalPlayer(in: session)
-        let yawTwenty = SourceQAngle(pitch: 0, yaw: 20, roll: 0)
-        let resetOrigin = playerAfterIntercept.transform.origin +
-            playerAfterIntercept.viewOffset + yawTwenty.sourceBasis.forward * 48
-        for mutation in [
-            SourcePhysicsBodyMutation.setPosition(resetOrigin, teleport: true),
-            .setLinearVelocity(.zero),
-            .setAngularVelocity(.zero),
-        ] {
+            // A rejected freeze releases the prop with its current velocity. Put
+            // the fixture back on the sight line through the authoritative FIFO
+            // so the next assertion measures pickup/unfreeze rather than a trace
+            // miss caused by that ordinary post-drop inertia.
+            let playerAfterIntercept = try canonicalPlayer(in: session)
+            let resetOrigin = playerAfterIntercept.transform.origin +
+                playerAfterIntercept.viewOffset + yawTwenty.sourceBasis.forward * 48
+            for mutation in [
+                SourcePhysicsBodyMutation.setPosition(resetOrigin, teleport: true),
+                .setLinearVelocity(.zero),
+                .setAngularVelocity(.zero),
+            ] {
+                try session.sourceAdapter.enqueueCanonicalPhysicsObjectMutation(
+                    SourcePhysicsBodyMutationCommand(
+                        bodyID: first.body.bodyID,
+                        mutation: mutation
+                    )
+                )
+            }
+            _ = try session.runFixedTick(
+                movementInput: .init(
+                    viewAngles: yawTwenty
+                )
+            )
+            try session.serverRuntime.execute(
+                "hook.Remove('OnPhysgunFreeze', 'physgun_vertical_freeze_reject')",
+                sourceName: "=(allow stock physgun freeze)"
+            )
+            let firstAfterIntercept = try XCTUnwrap(
+                session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
+            )
+            dynamic.candidates = [try candidate(
+                entity: try XCTUnwrap(
+                    session.sourceAdapter.canonicalSnapshot(for: first.entity.identity)
+                ),
+                body: firstAfterIntercept
+            )]
+            let repickupBeforeFreeze = try session.runFixedTick(
+                movementInput: .init(
+                    viewAngles: yawTwenty,
+                    buttons: [.attack]
+                )
+            )
+            XCTAssertEqual(repickupBeforeFreeze.physgunGameplay.failures, [])
+            XCTAssertEqual(repickupBeforeFreeze.physgunGameplay.events.map(\.kind), [.pickup])
+        }
+        try verifyInterceptAndReacquisition()
+
+        func verifyFreezeAndReload() throws {
+            let freeze = try session.runFixedTick(
+                movementInput: .init(
+                    viewAngles: yawTwenty,
+                    buttons: [.attack, .attack2]
+                )
+            )
+            XCTAssertEqual(freeze.physgunGameplay.failures, [])
+            XCTAssertEqual(freeze.physgunGameplay.events.map(\.kind), [.freeze, .drop])
+            let frozenBody = try XCTUnwrap(
+                session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
+            )
+            XCTAssertEqual(frozenBody.motionType, .dynamicBody)
+            XCTAssertFalse(frozenBody.isMotionEnabled)
+
+            dynamic.candidates = [try candidate(
+                entity: try XCTUnwrap(
+                    session.sourceAdapter.canonicalSnapshot(for: first.entity.identity)
+                ),
+                body: frozenBody
+            )]
+            try session.serverRuntime.execute(
+                """
+                hook.Add("OnPhysgunReload", "physgun_vertical_reload_reject", function()
+                    return false
+                end)
+                """,
+                sourceName: "=(intercept physgun reload)"
+            )
+            let interceptedReload = try session.runFixedTick(
+                movementInput: .init(
+                    viewAngles: yawTwenty,
+                    buttons: [.reload]
+                )
+            )
+            XCTAssertEqual(interceptedReload.physgunGameplay.failures, [])
+            XCTAssertEqual(interceptedReload.physgunGameplay.events, [])
+            XCTAssertFalse(try XCTUnwrap(
+                session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
+            ).isMotionEnabled)
+
+            _ = try session.runFixedTick(
+                movementInput: .init(viewAngles: yawTwenty)
+            )
+            try session.serverRuntime.execute(
+                """
+                hook.Remove("OnPhysgunReload", "physgun_vertical_reload_reject")
+                hook.Add("CanPlayerUnfreeze", "physgun_vertical_unfreeze_reject", function()
+                    return false
+                end)
+                """,
+                sourceName: "=(reject targeted physgun unfreeze)"
+            )
+            let rejectedUnfreeze = try session.runFixedTick(
+                movementInput: .init(
+                    viewAngles: yawTwenty,
+                    buttons: [.reload]
+                )
+            )
+            XCTAssertEqual(rejectedUnfreeze.physgunGameplay.failures, [])
+            XCTAssertEqual(
+                rejectedUnfreeze.physgunGameplay.events.map(\.kind),
+                [.unfreezeRejected]
+            )
+            XCTAssertFalse(try XCTUnwrap(
+                session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
+            ).isMotionEnabled)
+
+            _ = try session.runFixedTick(
+                movementInput: .init(viewAngles: yawTwenty)
+            )
+            try session.serverRuntime.execute(
+                "hook.Remove('CanPlayerUnfreeze', 'physgun_vertical_unfreeze_reject')",
+                sourceName: "=(allow targeted physgun unfreeze)"
+            )
+            let unfreeze = try session.runFixedTick(
+                movementInput: .init(
+                    viewAngles: yawTwenty,
+                    buttons: [.reload]
+                )
+            )
+            XCTAssertEqual(unfreeze.physgunGameplay.failures, [])
+            XCTAssertEqual(unfreeze.physgunGameplay.events.map(\.kind), [.unfreeze])
+            XCTAssertTrue(try XCTUnwrap(
+                session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
+            ).isMotionEnabled)
+        }
+        try verifyFreezeAndReload()
+
+        func verifyThrowAndRelease() throws {
+            // Re-freeze the already tracked fixture through the authoritative
+            // mutation queue so the existing pickup path still proves that taking
+            // hold of a frozen body enables motion on the next fixed tick.
             try session.sourceAdapter.enqueueCanonicalPhysicsObjectMutation(
                 SourcePhysicsBodyMutationCommand(
                     bodyID: first.body.bodyID,
-                    mutation: mutation
+                    mutation: .setMotionEnabled(false)
                 )
             )
-        }
-        _ = try session.runFixedTick(
-            movementInput: .init(
-                viewAngles: yawTwenty
+            _ = try session.runFixedTick(
+                movementInput: .init(viewAngles: yawTwenty)
             )
-        )
-        try session.serverRuntime.execute(
-            "hook.Remove('OnPhysgunFreeze', 'physgun_vertical_freeze_reject')",
-            sourceName: "=(allow stock physgun freeze)"
-        )
-        let firstAfterIntercept = try XCTUnwrap(
-            session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
-        )
-        dynamic.candidates = [try candidate(
-            entity: try XCTUnwrap(
-                session.sourceAdapter.canonicalSnapshot(for: first.entity.identity)
-            ),
-            body: firstAfterIntercept
-        )]
-        let repickupBeforeFreeze = try session.runFixedTick(
-            movementInput: .init(
-                viewAngles: yawTwenty,
-                buttons: [.attack]
+            try session.serverRuntime.execute(
+                """
+                PHYSGUN_ADDON_UNFREEZE = 0
+                local playerMeta = assert(FindMetaTable("Player"))
+                playerMeta.PhysgunUnfreeze = function(self)
+                    assert(self == Player(\(session.configuration.playerUserID)))
+                    PHYSGUN_ADDON_UNFREEZE = PHYSGUN_ADDON_UNFREEZE + 1
+                    return 77
+                end
+                """,
+                sourceName: "=(addon-owned physgun unfreeze override)"
             )
-        )
-        XCTAssertEqual(repickupBeforeFreeze.physgunGameplay.failures, [])
-        XCTAssertEqual(repickupBeforeFreeze.physgunGameplay.events.map(\.kind), [.pickup])
+            let addonReload = try session.runFixedTick(
+                movementInput: .init(
+                    viewAngles: yawTwenty,
+                    buttons: [.reload]
+                )
+            )
+            XCTAssertEqual(addonReload.physgunGameplay.failures, [])
+            XCTAssertEqual(addonReload.physgunGameplay.events, [])
+            XCTAssertFalse(try XCTUnwrap(
+                session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
+            ).isMotionEnabled)
+            try session.serverRuntime.execute(
+                "assert(PHYSGUN_ADDON_UNFREEZE == 1)",
+                sourceName: "=(addon physgun unfreeze override retained)"
+            )
+            dynamic.candidates = [try candidate(
+                entity: try XCTUnwrap(
+                    session.sourceAdapter.canonicalSnapshot(for: first.entity.identity)
+                ),
+                body: try XCTUnwrap(
+                    session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
+                )
+            )]
+            let pickupFrozen = try session.runFixedTick(
+                movementInput: .init(
+                    viewAngles: yawTwenty,
+                    buttons: [.attack]
+                )
+            )
+            XCTAssertEqual(pickupFrozen.physgunGameplay.failures, [])
+            XCTAssertEqual(pickupFrozen.physgunGameplay.events.map(\.kind), [.pickup])
+            XCTAssertTrue(try XCTUnwrap(
+                session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
+            ).isMotionEnabled)
 
-        let freeze = try session.runFixedTick(
-            movementInput: .init(
-                viewAngles: yawTwenty,
-                buttons: [.attack, .attack2]
+            let throwView = SourceQAngle(pitch: 0, yaw: 35, roll: 0)
+            let shadowThrow = try session.runFixedTick(
+                movementInput: .init(
+                    viewAngles: throwView,
+                    buttons: [.attack]
+                )
             )
-        )
-        XCTAssertEqual(freeze.physgunGameplay.failures, [])
-        XCTAssertEqual(freeze.physgunGameplay.events.map(\.kind), [.freeze, .drop])
-        let frozenBody = try XCTUnwrap(
-            session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
-        )
-        XCTAssertEqual(frozenBody.motionType, .dynamicBody)
-        XCTAssertFalse(frozenBody.isMotionEnabled)
-
-        dynamic.candidates = [try candidate(
-            entity: try XCTUnwrap(
-                session.sourceAdapter.canonicalSnapshot(for: first.entity.identity)
-            ),
-            body: frozenBody
-        )]
-        try session.serverRuntime.execute(
-            """
-            hook.Add("OnPhysgunReload", "physgun_vertical_reload_reject", function()
-                return false
-            end)
-            """,
-            sourceName: "=(intercept physgun reload)"
-        )
-        let interceptedReload = try session.runFixedTick(
-            movementInput: .init(
-                viewAngles: yawTwenty,
-                buttons: [.reload]
-            )
-        )
-        XCTAssertEqual(interceptedReload.physgunGameplay.failures, [])
-        XCTAssertEqual(interceptedReload.physgunGameplay.events, [])
-        XCTAssertFalse(try XCTUnwrap(
-            session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
-        ).isMotionEnabled)
-
-        _ = try session.runFixedTick(
-            movementInput: .init(viewAngles: yawTwenty)
-        )
-        try session.serverRuntime.execute(
-            """
-            hook.Remove("OnPhysgunReload", "physgun_vertical_reload_reject")
-            hook.Add("CanPlayerUnfreeze", "physgun_vertical_unfreeze_reject", function()
-                return false
-            end)
-            """,
-            sourceName: "=(reject targeted physgun unfreeze)"
-        )
-        let rejectedUnfreeze = try session.runFixedTick(
-            movementInput: .init(
-                viewAngles: yawTwenty,
-                buttons: [.reload]
-            )
-        )
-        XCTAssertEqual(rejectedUnfreeze.physgunGameplay.failures, [])
-        XCTAssertEqual(
-            rejectedUnfreeze.physgunGameplay.events.map(\.kind),
-            [.unfreezeRejected]
-        )
-        XCTAssertFalse(try XCTUnwrap(
-            session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
-        ).isMotionEnabled)
-
-        _ = try session.runFixedTick(
-            movementInput: .init(viewAngles: yawTwenty)
-        )
-        try session.serverRuntime.execute(
-            "hook.Remove('CanPlayerUnfreeze', 'physgun_vertical_unfreeze_reject')",
-            sourceName: "=(allow targeted physgun unfreeze)"
-        )
-        let unfreeze = try session.runFixedTick(
-            movementInput: .init(
-                viewAngles: yawTwenty,
-                buttons: [.reload]
-            )
-        )
-        XCTAssertEqual(unfreeze.physgunGameplay.failures, [])
-        XCTAssertEqual(unfreeze.physgunGameplay.events.map(\.kind), [.unfreeze])
-        XCTAssertTrue(try XCTUnwrap(
-            session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
-        ).isMotionEnabled)
-
-        // Re-freeze the already tracked fixture through the authoritative
-        // mutation queue so the existing pickup path still proves that taking
-        // hold of a frozen body enables motion on the next fixed tick.
-        try session.sourceAdapter.enqueueCanonicalPhysicsObjectMutation(
-            SourcePhysicsBodyMutationCommand(
-                bodyID: first.body.bodyID,
-                mutation: .setMotionEnabled(false)
-            )
-        )
-        _ = try session.runFixedTick(
-            movementInput: .init(viewAngles: yawTwenty)
-        )
-        try session.serverRuntime.execute(
-            """
-            PHYSGUN_ADDON_UNFREEZE = 0
-            local playerMeta = assert(FindMetaTable("Player"))
-            playerMeta.PhysgunUnfreeze = function(self)
-                assert(self == Player(\(session.configuration.playerUserID)))
-                PHYSGUN_ADDON_UNFREEZE = PHYSGUN_ADDON_UNFREEZE + 1
-                return 77
-            end
-            """,
-            sourceName: "=(addon-owned physgun unfreeze override)"
-        )
-        let addonReload = try session.runFixedTick(
-            movementInput: .init(
-                viewAngles: yawTwenty,
-                buttons: [.reload]
-            )
-        )
-        XCTAssertEqual(addonReload.physgunGameplay.failures, [])
-        XCTAssertEqual(addonReload.physgunGameplay.events, [])
-        XCTAssertFalse(try XCTUnwrap(
-            session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
-        ).isMotionEnabled)
-        try session.serverRuntime.execute(
-            "assert(PHYSGUN_ADDON_UNFREEZE == 1)",
-            sourceName: "=(addon physgun unfreeze override retained)"
-        )
-        dynamic.candidates = [try candidate(
-            entity: try XCTUnwrap(
-                session.sourceAdapter.canonicalSnapshot(for: first.entity.identity)
-            ),
-            body: try XCTUnwrap(
+            XCTAssertEqual(shadowThrow.physgunGameplay.failures, [])
+            XCTAssertEqual(shadowThrow.physgunGameplay.events.map(\.kind), [.move])
+            let heldBeforeThrowRelease = try XCTUnwrap(
                 session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
             )
-        )]
-        let pickupFrozen = try session.runFixedTick(
-            movementInput: .init(
-                viewAngles: yawTwenty,
-                buttons: [.attack]
-            )
-        )
-        XCTAssertEqual(pickupFrozen.physgunGameplay.failures, [])
-        XCTAssertEqual(pickupFrozen.physgunGameplay.events.map(\.kind), [.pickup])
-        XCTAssertTrue(try XCTUnwrap(
-            session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
-        ).isMotionEnabled)
+            XCTAssertGreaterThan(heldBeforeThrowRelease.linearVelocity.length, 1)
 
-        let throwView = SourceQAngle(pitch: 0, yaw: 35, roll: 0)
-        let shadowThrow = try session.runFixedTick(
-            movementInput: .init(
-                viewAngles: throwView,
-                buttons: [.attack]
+            let drop = try session.runFixedTick(
+                movementInput: .init(
+                    viewAngles: throwView
+                )
             )
-        )
-        XCTAssertEqual(shadowThrow.physgunGameplay.failures, [])
-        XCTAssertEqual(shadowThrow.physgunGameplay.events.map(\.kind), [.move])
-        let heldBeforeThrowRelease = try XCTUnwrap(
-            session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
-        )
-        XCTAssertGreaterThan(heldBeforeThrowRelease.linearVelocity.length, 1)
+            XCTAssertEqual(drop.physgunGameplay.failures, [])
+            XCTAssertEqual(drop.physgunGameplay.events.map(\.kind), [.drop])
+            _ = try session.runClientFrame()
+            XCTAssertEqual(session.latestClientPhysgunDisplay.items, [])
+            XCTAssertEqual(session.latestClientPhysgunDisplay.failures, [])
+            let droppedBody = try XCTUnwrap(
+                session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
+            )
+            XCTAssertEqual(droppedBody.motionType, .dynamicBody)
+            XCTAssertTrue(droppedBody.isMotionEnabled)
+            XCTAssertGreaterThan(
+                droppedBody.linearVelocity.length,
+                heldBeforeThrowRelease.linearVelocity.length * 0.5,
+                "release must preserve shadow velocity instead of zeroing the throw"
+            )
+        }
+        try verifyThrowAndRelease()
 
-        let drop = try session.runFixedTick(
-            movementInput: .init(
-                viewAngles: throwView
+        func verifyRemovalAndHookCounts() throws {
+            // The next test prop is spawned on the same deterministic sight-line
+            // fixture. Remove the completed first prop before creating it so this
+            // controller test does not depend on a prop-vs-prop material pair.
+            _ = try session.sourceAdapter.markCanonicalEntityForRemoval(
+                first.entity.identity
             )
-        )
-        XCTAssertEqual(drop.physgunGameplay.failures, [])
-        XCTAssertEqual(drop.physgunGameplay.events.map(\.kind), [.drop])
-        _ = try session.runClientFrame()
-        XCTAssertEqual(session.latestClientPhysgunDisplay.items, [])
-        XCTAssertEqual(session.latestClientPhysgunDisplay.failures, [])
-        let droppedBody = try XCTUnwrap(
-            session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
-        )
-        XCTAssertEqual(droppedBody.motionType, .dynamicBody)
-        XCTAssertTrue(droppedBody.isMotionEnabled)
-        XCTAssertGreaterThan(
-            droppedBody.linearVelocity.length,
-            heldBeforeThrowRelease.linearVelocity.length * 0.5,
-            "release must preserve shadow velocity instead of zeroing the throw"
-        )
+            _ = try session.runFixedTick(
+                movementInput: .init(viewAngles: yawTwenty)
+            )
+            XCTAssertNil(
+                session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
+            )
 
-        // The next test prop is spawned on the same deterministic sight-line
-        // fixture. Remove the completed first prop before creating it so this
-        // controller test does not depend on a prop-vs-prop material pair.
-        _ = try session.sourceAdapter.markCanonicalEntityForRemoval(
-            first.entity.identity
-        )
-        _ = try session.runFixedTick(
-            movementInput: .init(viewAngles: yawTwenty)
-        )
-        XCTAssertNil(
-            session.sourceAdapter.canonicalPhysicsObject(for: first.body.bodyID)
-        )
+            let secondPlayer = try canonicalPlayer(in: session)
+            let second = try createTarget(
+                in: session,
+                model: model,
+                viewAngles: secondPlayer.transform.angles
+            )
+            dynamic.candidates = [try candidate(for: second)]
+            try session.serverRuntime.execute(
+                """
+                hook.Add("PhysgunPickup", "physgun_vertical_reject", function(ply, ent)
+                    return false
+                end)
+                """,
+                sourceName: "=(reject physgun pickup)"
+            )
+            let rejected = try session.runFixedTick(
+                movementInput: .init(
+                    viewAngles: secondPlayer.transform.angles,
+                    buttons: [.attack]
+                )
+            )
+            XCTAssertEqual(rejected.physgunGameplay.failures, [])
+            XCTAssertEqual(rejected.physgunGameplay.events.map(\.kind), [.rejected])
+            let rejectedBody = try XCTUnwrap(
+                session.sourceAdapter.canonicalPhysicsObject(
+                    for: second.body.bodyID
+                )
+            )
+            XCTAssertEqual(rejectedBody.linearVelocity.x, second.body.linearVelocity.x)
+            XCTAssertEqual(rejectedBody.linearVelocity.y, second.body.linearVelocity.y)
+            XCTAssertLessThan(
+                rejectedBody.linearVelocity.z,
+                second.body.linearVelocity.z,
+                "the ordinary gravity step remains active after a rejected pickup"
+            )
 
-        let secondPlayer = try canonicalPlayer(in: session)
-        let second = try createTarget(
-            in: session,
-            model: model,
-            viewAngles: secondPlayer.transform.angles
-        )
-        dynamic.candidates = [try candidate(for: second)]
-        try session.serverRuntime.execute(
-            """
-            hook.Add("PhysgunPickup", "physgun_vertical_reject", function(ply, ent)
-                return false
-            end)
-            """,
-            sourceName: "=(reject physgun pickup)"
-        )
-        let rejected = try session.runFixedTick(
-            movementInput: .init(
-                viewAngles: secondPlayer.transform.angles,
-                buttons: [.attack]
+            _ = try session.runFixedTick(
+                movementInput: .init(viewAngles: secondPlayer.transform.angles)
             )
-        )
-        XCTAssertEqual(rejected.physgunGameplay.failures, [])
-        XCTAssertEqual(rejected.physgunGameplay.events.map(\.kind), [.rejected])
-        let rejectedBody = try XCTUnwrap(
-            session.sourceAdapter.canonicalPhysicsObject(
-                for: second.body.bodyID
+            try session.serverRuntime.execute(
+                "hook.Remove('PhysgunPickup', 'physgun_vertical_reject')",
+                sourceName: "=(allow physgun pickup again)"
             )
-        )
-        XCTAssertEqual(rejectedBody.linearVelocity.x, second.body.linearVelocity.x)
-        XCTAssertEqual(rejectedBody.linearVelocity.y, second.body.linearVelocity.y)
-        XCTAssertLessThan(
-            rejectedBody.linearVelocity.z,
-            second.body.linearVelocity.z,
-            "the ordinary gravity step remains active after a rejected pickup"
-        )
+            let secondCurrent = try XCTUnwrap(
+                session.sourceAdapter.canonicalPhysicsObject(for: second.body.bodyID)
+            )
+            dynamic.candidates = [try candidate(
+                entity: try XCTUnwrap(
+                    session.sourceAdapter.canonicalSnapshot(for: second.entity.identity)
+                ),
+                body: secondCurrent
+            )]
+            let reacquired = try session.runFixedTick(
+                movementInput: .init(
+                    viewAngles: secondPlayer.transform.angles,
+                    buttons: [.attack]
+                )
+            )
+            XCTAssertEqual(reacquired.physgunGameplay.events.map(\.kind), [.pickup])
 
-        _ = try session.runFixedTick(
-            movementInput: .init(viewAngles: secondPlayer.transform.angles)
-        )
-        try session.serverRuntime.execute(
-            "hook.Remove('PhysgunPickup', 'physgun_vertical_reject')",
-            sourceName: "=(allow physgun pickup again)"
-        )
-        let secondCurrent = try XCTUnwrap(
-            session.sourceAdapter.canonicalPhysicsObject(for: second.body.bodyID)
-        )
-        dynamic.candidates = [try candidate(
-            entity: try XCTUnwrap(
-                session.sourceAdapter.canonicalSnapshot(for: second.entity.identity)
-            ),
-            body: secondCurrent
-        )]
-        let reacquired = try session.runFixedTick(
-            movementInput: .init(
-                viewAngles: secondPlayer.transform.angles,
-                buttons: [.attack]
+            try session.serverRuntime.execute(
+                """
+                undo.Create("physgun-lifecycle")
+                undo.AddEntity(Entity(\(second.entity.identity.entryIndex)))
+                undo.SetPlayer(Player(\(session.configuration.playerUserID)))
+                assert(undo.Finish("Physgun lifecycle"))
+                """,
+                sourceName: "=(physgun lifecycle stock undo record)"
             )
-        )
-        XCTAssertEqual(reacquired.physgunGameplay.events.map(\.kind), [.pickup])
+            try session.clientRuntime.execute(
+                "RunConsoleCommand('undo')",
+                sourceName: "=(physgun lifecycle original CLIENT undo command)"
+            )
+            let undoAction = try session.runFixedTick(
+                movementInput: .init(
+                    viewAngles: secondPlayer.transform.angles,
+                    buttons: [.attack]
+                )
+            )
+            XCTAssertEqual(undoAction.actionFailures, [])
+            XCTAssertEqual(undoAction.physgunGameplay.failures, [])
+            XCTAssertEqual(undoAction.physgunGameplay.events.map(\.kind), [.move])
+            XCTAssertEqual(
+                session.sourceAdapter.canonicalSnapshot(
+                    for: second.entity.identity
+                )?.lifecycle,
+                .pendingRemoval
+            )
+            _ = try session.runClientFrame()
+            XCTAssertEqual(session.latestClientPhysgunDisplay.items, [])
+            XCTAssertEqual(session.latestClientPhysgunDisplay.failures, [])
+            let stale = try session.runFixedTick(
+                movementInput: .init(
+                    viewAngles: secondPlayer.transform.angles,
+                    buttons: [.attack]
+                )
+            )
+            XCTAssertEqual(stale.physgunGameplay.failures, [])
+            XCTAssertEqual(
+                stale.physgunGameplay.events.map(\.kind),
+                [.staleHoldCleared]
+            )
+            XCTAssertNil(
+                session.sourceAdapter.canonicalPhysicsObject(for: second.body.bodyID)
+            )
+            _ = try session.runClientFrame()
+            XCTAssertEqual(session.latestClientPhysgunDisplay.items, [])
+            XCTAssertEqual(session.latestClientPhysgunDisplay.failures, [])
+            XCTAssertTrue(
+                try XCTUnwrap(session.clientToolActionBridge.clientEventState)
+                    .physgunDisplayState.activeHolds.isEmpty
+            )
 
-        try session.serverRuntime.execute(
-            """
-            undo.Create("physgun-lifecycle")
-            undo.AddEntity(Entity(\(second.entity.identity.entryIndex)))
-            undo.SetPlayer(Player(\(session.configuration.playerUserID)))
-            assert(undo.Finish("Physgun lifecycle"))
-            """,
-            sourceName: "=(physgun lifecycle stock undo record)"
-        )
-        try session.clientRuntime.execute(
-            "RunConsoleCommand('undo')",
-            sourceName: "=(physgun lifecycle original CLIENT undo command)"
-        )
-        let undoAction = try session.runFixedTick(
-            movementInput: .init(
-                viewAngles: secondPlayer.transform.angles,
-                buttons: [.attack]
+            try session.serverRuntime.execute(
+                """
+                assert(PHYSGUN_PICKUPS == 4, "pickup hook count " .. tostring(PHYSGUN_PICKUPS))
+                assert(PHYSGUN_DROPS == 3, "drop hook count " .. tostring(PHYSGUN_DROPS))
+                assert(PHYSGUN_FREEZES == 1, "freeze hook count " .. tostring(PHYSGUN_FREEZES))
+                assert(PHYSGUN_UNFREEZES == 1, "unfreeze hook count " .. tostring(PHYSGUN_UNFREEZES))
+                """,
+                sourceName: "=(physgun hook counts)"
             )
-        )
-        XCTAssertEqual(undoAction.actionFailures, [])
-        XCTAssertEqual(undoAction.physgunGameplay.failures, [])
-        XCTAssertEqual(undoAction.physgunGameplay.events.map(\.kind), [.move])
-        XCTAssertEqual(
-            session.sourceAdapter.canonicalSnapshot(
-                for: second.entity.identity
-            )?.lifecycle,
-            .pendingRemoval
-        )
-        _ = try session.runClientFrame()
-        XCTAssertEqual(session.latestClientPhysgunDisplay.items, [])
-        XCTAssertEqual(session.latestClientPhysgunDisplay.failures, [])
-        let stale = try session.runFixedTick(
-            movementInput: .init(
-                viewAngles: secondPlayer.transform.angles,
-                buttons: [.attack]
-            )
-        )
-        XCTAssertEqual(stale.physgunGameplay.failures, [])
-        XCTAssertEqual(
-            stale.physgunGameplay.events.map(\.kind),
-            [.staleHoldCleared]
-        )
-        XCTAssertNil(
-            session.sourceAdapter.canonicalPhysicsObject(for: second.body.bodyID)
-        )
-        _ = try session.runClientFrame()
-        XCTAssertEqual(session.latestClientPhysgunDisplay.items, [])
-        XCTAssertEqual(session.latestClientPhysgunDisplay.failures, [])
-        XCTAssertTrue(
-            try XCTUnwrap(session.clientToolActionBridge.clientEventState)
-                .physgunDisplayState.activeHolds.isEmpty
-        )
-
-        try session.serverRuntime.execute(
-            """
-            assert(PHYSGUN_PICKUPS == 4, "pickup hook count " .. tostring(PHYSGUN_PICKUPS))
-            assert(PHYSGUN_DROPS == 3, "drop hook count " .. tostring(PHYSGUN_DROPS))
-            assert(PHYSGUN_FREEZES == 1, "freeze hook count " .. tostring(PHYSGUN_FREEZES))
-            assert(PHYSGUN_UNFREEZES == 1, "unfreeze hook count " .. tostring(PHYSGUN_UNFREEZES))
-            """,
-            sourceName: "=(physgun hook counts)"
-        )
+        }
+        try verifyRemovalAndHookCounts()
     }
 
     func testManipulationDeltaIsConsumedOnceAcrossCatchUpTicks() {
