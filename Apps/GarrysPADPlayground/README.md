@@ -1,10 +1,18 @@
 # Garry's PAD in Swift Playgrounds
 
-## Swift Playgrounds on iPad · [0.2.6](https://github.com/Ikaring45/GModCore/releases/tag/0.2.6)
+## Swift Playgrounds on iPad · [0.2.7](https://github.com/Ikaring45/GModCore/releases/tag/0.2.7)
 
-**Already using the URL package?** Update **GModCore** to **0.2.6** and keep **GModApp** selected. If your view already calls `GModMainView()`, press **Run**. The package now includes the precompiled Quick runtime. No separate library download or file import is needed.
+**[Download Quick](https://github.com/Ikaring45/GModCore/releases/download/0.2.7/GarrysPAD-0.2.7-Quick.swiftpm.zip)** to play without fetching a package from GitHub. **[Download the URL starter](https://github.com/Ikaring45/GModCore/releases/download/0.2.7/GarrysPAD-0.2.7-Playgrounds.swiftpm.zip)** if you want to update through Swift Package Manager. Both editions include the same precompiled game code for arm64 iPads. Both need a game content ZIP from your own installation.
 
-### Add the package to a new App
+**Upgrading the URL package?** Update **GModCore** to **0.2.7**, keep **GModApp** selected and press **Run**. If your view already calls `GModMainView()`, keep it. No extra framework or source files are needed.
+
+### Open a downloaded project
+
+1. Save one project ZIP under **On My iPad**. In Files, tap the ZIP once to extract it. Keep the previous document and saves until you have tested the new one.
+2. Open the extracted `.swiftpm` in Swift Playgrounds. Quick includes a local library and two Swift files. The URL starter fetches GModCore on first use.
+3. Tap **Run** and choose the **Playable** or **CompleteBase** content ZIP. Leave that ZIP compressed. Quick already has its own view. Adding the URL package or replacing its view would mix the two setups.
+
+### Add the URL package to a new App
 
 1. Tap **+ → Swift Package** and paste this URL.
 
@@ -12,7 +20,7 @@
 https://github.com/Ikaring45/GModCore
 ~~~
 
-2. Select **0.2.6** and add **GModApp**. Keep `MyApp.swift` unchanged.
+2. Select **0.2.7** and add **GModApp**. Keep `MyApp.swift` unchanged.
 3. Replace the entire default `ContentView.swift` with the following code. Keep only one copy of the view.
 
 ```swift
@@ -26,22 +34,38 @@ struct ContentView: View {
 
 4. Tap **Run**. At **Choose ZIP from Files**, select your existing **Playable** or **CompleteBase** game content ZIP. Keep it compressed. The content pack comes from your own installation.
 
-[Download ContentView.swift](https://github.com/Ikaring45/GModCore/releases/download/0.2.6/ContentView.swift) · [Apple’s package instructions](https://developer.apple.com/documentation/swift-playgrounds/add-a-swift-package)
-
-### Start with the view already installed
-
-[Download the 0.2.6 URL starter](https://github.com/Ikaring45/GModCore/releases/download/0.2.6/GarrysPAD-0.2.6-Playgrounds.swiftpm.zip). Save it under **On My iPad**, tap the ZIP once in Files and open the extracted `.swiftpm` in Swift Playgrounds. It already has the package, app and view. Keep your original project and saves.
+[Download ContentView.swift](https://github.com/Ikaring45/GModCore/releases/download/0.2.7/ContentView.swift) · [Apple’s package instructions](https://developer.apple.com/documentation/swift-playgrounds/add-a-swift-package)
 
 ### What to expect on the first run
 
-Git still downloads the repository and Playgrounds must copy resources and link the app. The package compiles three small Swift files plus generated resource accessors. The six game modules are precompiled. The first download may take longer than a later build. The Apple SDK and simulator checks do not measure build time or memory in the iPad editor.
+For a URL project, Git downloads the repository and Playgrounds must copy resources and link the app. The package compiles three small Swift files plus generated resource accessors. The six game modules are precompiled. The first download may take longer than a later build. The Apple SDK and simulator checks do not measure build time or memory in the iPad editor.
 
 | Symptom | What to try |
 | --- | --- |
-| `PACKAGE-TARGET:PADRuntime` or `Could not decode ContextModel parameter` | Confirm the resolved version is **0.2.6**. If the old reference is stuck, remove only the package and add it again. |
-| `Quick.o` missing or `GarrysPADQuickRoot` undefined | The editor may handle library search paths differently. Try the standalone [0.2.5 Quick app](https://github.com/Ikaring45/GModCore/releases/download/0.2.5/GarrysPAD-0.2.5-Quick.swiftpm.zip) or the [source-only 0.2.5 Compact app](https://github.com/Ikaring45/GModCore/releases/download/0.2.5/GarrysPAD-0.2.5-Compact.swiftpm.zip). Open either as its own document. |
+| `PACKAGE-TARGET:PADRuntime` or `Could not decode ContextModel parameter` | Confirm the resolved version is **0.2.7**. If the old reference is stuck, remove only the package and add it again. |
+| `Quick.o` missing or `GarrysPADQuickRoot` undefined | The editor may handle library search paths differently. Try the standalone [0.2.7 Quick app](https://github.com/Ikaring45/GModCore/releases/download/0.2.7/GarrysPAD-0.2.7-Quick.swiftpm.zip) or the older [source-only 0.2.5 Compact app](https://github.com/Ikaring45/GModCore/releases/download/0.2.5/GarrysPAD-0.2.5-Compact.swiftpm.zip). Open either as its own document. |
 | `No such module 'GModApp'` | Select **GModApp** in the package’s products. |
 | Run stops or the editor closes | Record the first error, iPad model, iPadOS and Playgrounds versions. A simulator test cannot establish how the editor links on your device. |
+
+### External keyboard
+
+Connect a keyboard to your iPad and start a map. Use **Options → Keyboard** to change the letter, arrow and modifier bindings. Existing assignments take priority, so check this tab if a default key does something else. You can combine the keyboard with touch or enable a mouse in **Options → Mouse**.
+
+| Default keys | Action |
+| --- | --- |
+| W A S D · Arrow keys | Move · Look around |
+| Space · Shift · Ctrl | Jump · Sprint · Crouch |
+| J · K · R | Primary attack · Secondary attack · Reload |
+| 1 through 9, then 0 | Select a weapon slot. Press again to cycle the weapons you own in that slot. |
+| U · X · G | Previous weapon · Next weapon · Drop weapon |
+| P · Hold J · Tap K while grabbing | Equip Physgun · Grab · Freeze |
+| N / M · T + arrows | Move a held object closer / farther · Rotate it |
+| E · F · V · Z | Use or enter a vehicle · Flashlight · Noclip · Undo |
+| Q · C | Toggle the spawn or context menu. Tap the screen to choose items. |
+| Esc | Close Q or C, pause the game, or resume from the pause screen |
+| Numeric keypad | Operate bound Sandbox devices independently of the weapon row |
+
+To test the Physgun, spawn a prop in Q, close Q, press **P**, aim with the arrows and hold **J**. Press **K** to freeze it. Aim at the frozen prop and press **R** to release it. The number row, keypad and Esc have fixed roles. Menu text fields take priority over game shortcuts.
 
 ## Playing the game
 
@@ -54,9 +78,7 @@ nested VPKs, and starts the paired Sandbox SERVER/CLIENT session. Home UI
 sounds also come from the nested GMod VPK. The on-screen left joystick moves,
 the right pad looks, **JUMP** jumps, **Q** opens the live Sandbox Spawnmenu,
 **C** requests the context-menu lifecycle, and Pause retains the current map
-and view for Resume Game. These are the intended controls, not a claim of
-stable device behavior: Q/C delay/reopening, glyph orientation, sound replay
-and other outstanding issues are listed in the [root README](../../README.md).
+and view for Resume Game. See the [compatibility notes](../../README.md#compatibility-and-diagnostics) for current limits.
 
 If the ZIP cannot be opened, the app reports the error and lets you choose a different pack.
 

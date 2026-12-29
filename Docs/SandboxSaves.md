@@ -5,7 +5,7 @@ Use **Q → Saves → Save game** or `gm_save`. Choose **Load** on a save for th
 ## What comes back
 
 - Player position, view, movement mode, health, armor and reserve ammunition.
-- In the gameplay preview after 0.2.6, the ordered weapon list, selected weapon and both magazines. A missing weapon needs a weapon definition in the mounted content. An empty inventory restores as empty. Older saves that lack the loadout field keep the current inventory.
+- Starting in 0.2.7, the ordered weapon list, selected weapon and both magazines. A missing weapon needs a weapon definition in the mounted content. An empty inventory restores as empty. Older saves that lack the loadout field keep the current inventory.
 - Physics props, appearance, frozen and gravity settings, supported constraints and world anchors.
 - Supported actors, including NPC health and squad settings, vehicle wheel and chassis state, and ragdoll body poses when their Studio data is available.
 

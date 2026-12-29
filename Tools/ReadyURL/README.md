@@ -11,7 +11,7 @@ The public Apple product is **GModApp**. It exports `GModMainView` through a typ
 
 ## Rebuild Quick
 
-Use the same game sources and resource paths for both SDKs. The 0.2.6 archives come from [the 0.2.5 Quick build](https://github.com/Ikaring45/GModCore/actions/runs/52479771714). On macOS with Xcode, start from a clean checkout.
+Use the same game sources and resource paths for both SDKs. The 0.2.7 archives come from [the Quick build for both editions](https://github.com/Ikaring45/GModCore/actions/runs/52541956686). On macOS with Xcode, start from a clean checkout.
 
 ~~~sh
 python3 Tools/ReadyURL/client.py
@@ -24,7 +24,7 @@ python3 Tools/ReadyURL/quick.py "$out/iphoneos/libPADRuntime.a" "$out/iphonesimu
 python3 Tools/ReadyURL/quick.py
 ~~~
 
-Commit both archives and the generated hash file together. Run `python3 Tools/ReadyURL/client.py --write` when the underlying client resources change.
+Commit both archives and the generated hash file together. The Quick workflow compares the app library byte for byte with the matching URL archive. Only the two output files may differ from the compiled source tree under Sources. Run `python3 Tools/ReadyURL/client.py --write` when the underlying client resources change.
 
 ## Verify a release
 

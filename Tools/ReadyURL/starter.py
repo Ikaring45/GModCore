@@ -55,7 +55,7 @@ def create(template, revision, dest):
         assert lock["pins"][0]["location"] == URL and len(lock["pins"]) == 1
         lock["pins"][0]["state"] = {"revision": revision, "version": VERSION}
         code = (REPO / "Apps/GarrysPADPlayground/ContentView.swift").read_text(encoding="utf8")
-        for document in ["README.md", "Apps/GarrysPADPlayground/README.md", "RELEASE_NOTES_0.2.6.md"]:
+        for document in ["README.md", "Apps/GarrysPADPlayground/README.md", f"RELEASE_NOTES_{VERSION}.md"]:
             assert f"```swift\n{code.strip()}\n```" in (REPO / document).read_text(encoding="utf8")
         changes = {
             ROOT + "ContentView.swift": code.encode(),

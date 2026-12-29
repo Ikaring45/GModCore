@@ -6,9 +6,12 @@ on:
         description: Successful Quick static Swift library run
         required: true
   push:
-    branches: ["codex/ipad-validation-0.2.5"]
+    branches: ["codex/ipad-validation-0.2.7"]
     paths:
       - "Tools/LowMemoryPlaygrounds/quick.py"
+      - "Tools/ReadyURL/starter.py"
+      - "Tools/ReadyURL/library-hashes.json"
+      - "Sources/GModApp/Quick/**"
       - ".github/workflows/validate-quick.yml"
 permissions:
   contents: read
@@ -23,14 +26,14 @@ jobs:
             host: macos-15-intel
             triple: arm64-apple-ios16.0
           - sdk: iphonesimulator
-            host: macos-15
+            host: macos-26
             triple: arm64-apple-ios16.0-simulator
     runs-on: ${{ matrix.host }}
     timeout-minutes: 55
     env:
       SDK: ${{ matrix.sdk }}
       TRIPLE: ${{ matrix.triple }}
-      LIBRARY_RUN: ${{ inputs.library_run || '52479771714' }}
+      LIBRARY_RUN: ${{ inputs.library_run || '52541956686' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,7 +47,9 @@ jobs:
           while [[ "$(gh run view "$LIBRARY_RUN" --json status --jq .status)" != completed ]]; do sleep 30; done
           test "$(gh run view "$LIBRARY_RUN" --json conclusion --jq .conclusion)" = success
           revision="$(gh run view "$LIBRARY_RUN" --json headSha --jq .headSha)"
-          git diff --exit-code "$revision" HEAD -- Package.swift Sources Tools/PrebuiltPlaygrounds
+          git diff --exit-code "$revision" HEAD -- Package.swift Sources Tools/PrebuiltPlaygrounds \
+            ':(exclude)Sources/GModApp/Quick/iphoneos/Quick.o' \
+            ':(exclude)Sources/GModApp/Quick/iphonesimulator/Quick.o'
           echo "Verified library source $revision"
       - uses: actions/download-artifact@v4
         with:
@@ -58,6 +63,7 @@ jobs:
           set -euo pipefail
           dir="$RUNNER_TEMP/quick-build"
           unzip -q "$dir/Quick.zip" -d "$dir/Quick"
+          cmp "$dir/Quick/libGarrysPAD.a" "Sources/GModApp/Quick/$SDK/Quick.o"
           curl -fsSL --retry 3 -o "$dir/template.zip" \
             https://github.com/Ikaring45/GModCore/releases/download/0.2.0/GarrysPAD-0.2.0-Playgrounds.swiftpm.zip
           python3 -B Tools/LowMemoryPlaygrounds/quick.py "$dir" "$dir/template.zip" "$SDK"
