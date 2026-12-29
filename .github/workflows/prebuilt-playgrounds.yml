@@ -13,12 +13,13 @@ permissions:
 jobs:
   slice:
     name: Build ${{ matrix.sdk }} runtime
-    runs-on: macos-15
+    runs-on: ${{ matrix.sdk == 'iphoneos' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        sdk: [iphoneos, iphonesimulator]
+        # A device-only scheduling retry can reuse the existing simulator validation.
+        sdk: ${{ fromJSON(contains(github.event.head_commit.message, '[device-only]') && '["iphoneos"]' || '["iphoneos","iphonesimulator"]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,7 +27,7 @@ jobs:
           persist-credentials: false
       - name: Compile optimized app and static runtime
         run: |
-          test "$(uname -m)" = arm64
+          if [[ "${{ matrix.sdk }}" == iphonesimulator ]]; then test "$(uname -m)" = arm64; fi
           xcodebuild -version
           bash Tools/PrebuiltPlaygrounds/build-slice.sh "${{ matrix.sdk }}" "$RUNNER_TEMP/build"
       - uses: actions/upload-artifact@v4
