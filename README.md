@@ -2,23 +2,55 @@
 
 Garry's PAD is an experimental Swift and Metal runtime for playing Sandbox on iPad with Lua scripts and assets from your own Garry's Mod installation. It runs local MENU, CLIENT, and SERVER scripts and reads Source content directly.
 
-## Use the Ready package in Swift Playgrounds on iPad
+## Swift Playgrounds on iPad · [0.2.3](https://github.com/Ikaring45/GModCore/releases/tag/0.2.3)
+
+Use **GModApp** from the public Swift package. Ready includes the precompiled arm64 runtime. You can skip the separate framework and app downloads.
 
 ```text
 https://github.com/Ikaring45/GModCore
 ```
 
-1. Open your existing **Garry's PAD** app playground. Update the existing GModCore dependency to **0.2.2**, or use **+ → Swift Package** to add the URL above. Enable **GModApp**. Add the package only once.
-2. If your app imports `GModApp` and displays `GModMainView()`, tap **Run**. A blank project needs [ContentView.swift](Apps/GarrysPADPlayground/ContentView.swift) once. Keep your existing `MyApp.swift`.
-3. In the game, choose your own **game content ZIP** in Files when prompted. Keep it compressed. You can reuse your previous Playable or CompleteBase pack.
+### Update an existing project
 
-The package includes the six precompiled runtime modules for arm64, fonts, Lua resources and map data. SwiftPM downloads the repository, links the library and builds three small Swift files plus generated resource accessors. The initial download and resource copying still take time. You do not need a separate Ready archive, IPA or framework download.
+1. Open your existing URL-based app playground. Select **GModCore** under Packages and choose **0.2.3**. Enable the **GModApp** product.
+2. The **0.2.2 starter** accepts only versions below 0.2.3. If the new version is unavailable, change the version rule. If you cannot edit it, remove only the GModCore package reference and add it again using the steps below. Keep the app, Swift files, saves and game ZIP.
+3. If your view already imports `GModApp` and displays `GModMainView()`, tap **Run**. You can keep your existing view and app icon.
 
-The [optional starter for iPadOS 26](https://github.com/Ikaring45/GModCore/releases/download/0.2.2/GarrysPAD-0.2.2-Playgrounds.swiftpm.zip) already includes the host view and package reference. Extract the starter once and open **Garry's PAD.swiftpm**. Keep it separate from older standalone Ready or Compact projects that include their own runtime.
+### Set up a new app or replace ContentView.swift
 
-Physical iPad testing in Swift Playgrounds is pending. If your version rejects binary targets, the [0.2.1 Compact project](https://github.com/Ikaring45/GModCore/releases/download/0.2.1/GarrysPAD-0.2.1-Compact.swiftpm.zip) compiles from source and uses more build resources.
+1. In Swift Playgrounds, create an **App**. Tap **+ → Swift Package**, paste the URL above and press Return. Choose **0.2.3**, enable **GModApp**, then tap **Add to Project**. Add the package only once.
+2. Open **ContentView.swift** in the code sidebar. Select all the existing text, including the example view, and replace it with the complete block below. Keep **MyApp.swift** unchanged. It already opens `ContentView()` inside `WindowGroup`.
 
-[0.2.2 release](https://github.com/Ikaring45/GModCore/releases/tag/0.2.2) · [Apple's package instructions](https://developer.apple.com/documentation/swift-playgrounds/add-a-swift-package) · [Earlier standalone downloads](https://github.com/Ikaring45/GModCore/releases/tag/0.2.1)
+```swift
+import SwiftUI
+import GModApp
+
+struct ContentView: View {
+    var body: some View { GModMainView() }
+}
+```
+
+3. Tap **Run**. At **Choose ZIP from Files**, select your own game content ZIP. Keep this ZIP compressed in Files or iCloud Drive. Leave it outside the app’s Resources. Existing Playable or CompleteBase packs can be reused.
+
+[Download ContentView.swift](https://github.com/Ikaring45/GModCore/releases/download/0.2.3/ContentView.swift) · [Apple’s package instructions](https://developer.apple.com/documentation/swift-playgrounds/add-a-swift-package)
+
+### If setup stops
+
+| What you see | What to do |
+| --- | --- |
+| `Could not decode ContextModel parameter` or a crash at `Package.swift:176` | Check that the selected version is **0.2.3**. The 0.2.2 manifest failed while reading the package context on iPad. Version 0.2.3 uses a static package definition. |
+| `not valid git repository` followed by repeated failures | Keep the original project. Try the URL in a fresh App with 0.2.3, or use the offline Compact project below. |
+| `No such module 'GModApp'` | Check that package resolution finished and **GModApp** is enabled. |
+| The default SwiftUI screen or a duplicate `ContentView` error | Replace the full contents of the original file. Keep a single `struct ContentView` and a single `@main` app. |
+
+### Optional iPadOS 26 projects
+
+- [URL starter](https://github.com/Ikaring45/GModCore/releases/download/0.2.3/GarrysPAD-0.2.3-Playgrounds.swiftpm.zip) includes the view and package reference. It opens at 0.2.3 and allows later 0.2.x updates.
+- [Compact source app](https://github.com/Ikaring45/GModCore/releases/download/0.2.3/GarrysPAD-0.2.3-Compact.swiftpm.zip) includes all six Swift modules. It needs no Git fetch or binary target. Compiling locally takes more time and memory.
+
+Extract **one app archive** in Files, then open its `.swiftpm` document. Keep the game content ZIP compressed. Standalone Ready and Compact apps already contain the runtime, so skip the package-add step in those apps.
+
+The URL version compiles three handwritten package files plus generated resource accessors and your host app. The first download and resource copy can still take time. We check the iOS build and simulator separately. Physical iPad performance and compatibility with the installed Swift Playgrounds version still need device testing.
 
 <p align="center">
   <a href="Docs/Screenshots/loading.jpg"><img src="Docs/Screenshots/loading.jpg" width="32%" alt="Loading gm_construct in Sandbox"></a>
@@ -47,7 +79,7 @@ Open **Q** to select a weapon or spawn a vehicle seat.
 
 ## Build your content pack on Windows
 
-Open PowerShell 7 in the repository root. Replace the paths with your Steam library and destination. Add `-PlanOnly` to preview the files before building.
+Download and extract the [0.2.3 source tree](https://github.com/Ikaring45/GModCore/archive/refs/tags/0.2.3.zip). Open PowerShell 7 in its root folder. Replace the paths with your Steam library and destination. Add `-PlanOnly` to preview the files before building.
 
 ~~~powershell
 pwsh -NoProfile -File .\Tools\ContentPack\New-GarrysPADContentPack.ps1 -GModInstallRoot 'D:\SteamLibrary\steamapps\common\GarrysMod' -OutputPath 'D:\GarrysPAD_Content_Playable.zip' -Profile Playable
@@ -72,13 +104,22 @@ Use the left stick to move and the right pad to aim. **Q** opens the spawn menu.
 | Paint and trails | Set options in Q. Paint with FIRE or ALT, or use RELOAD to clear a prop's decals. Attach a trail with FIRE and remove it with ALT. |
 | Take a picture | Select Camera. Hold ALT and drag vertically for zoom or horizontally for roll. RELOAD resets the view. FIRE saves a Metal frame as JPEG under `Documents/screenshots` without the SwiftUI touch controls. |
 
-[Duplication and local saves](Docs/SandboxSaves.md)
+[Duplication and local saves](https://github.com/Ikaring45/GModCore/blob/0.2.3/Docs/SandboxSaves.md)
 
 ### Add-ons and Workshop
 
 Open Add-ons to select local content and enable trusted scripts. Supported inputs include local Workshop folders and GMA archives. Reopen the map after changing the selection.
 
 The importer can fetch public files when Steam supplies a direct download URL. Review the source and items first. Collections are limited to 256 IDs, eight levels and 256 MiB of expanded selections. The OS can evict cached downloads. Some items require Steam client delivery, additional dependencies, or native modules. The optional author repositories for [Wiremod](https://github.com/wiremod/wire) and [PAC3](https://github.com/CapsAdmin/pac3) can differ from their Workshop releases.
+
+## Changes in 0.2.3
+
+- Removed the call that triggered the reported package-add crash in Swift Playgrounds. Package resolution needs no environment lookup or directory scan in `Package.swift`.
+- Corrected texture offsets for VTF data read from a slice. Reduced temporary pixel and palette allocations during texture decoding.
+- Reuse the mounted VPK indexes when the selected ZIP and its directory entries still match. Add-ons are rebuilt for each session.
+- Index bundled assets once and cache verified navigation data with an 8 MiB cost limit. Files from add-ons and Workshop stay outside the bundled index.
+
+[Release notes](https://github.com/Ikaring45/GModCore/releases/tag/0.2.3) · [All releases](https://github.com/Ikaring45/GModCore/releases)
 
 ## Compatibility and diagnostics
 
@@ -90,7 +131,7 @@ The importer can fetch public files when Steam supplies a direct download URL. R
 
 ## Development
 
-Apple builds default to the precompiled iOS package. For source builds and tests on a Mac, set `GMOD_BUILD_FROM_SOURCE=1` before running the Swift or Xcode command. Use a fresh build directory when switching modes. Windows and Linux use the source targets by default. See the [Ready build and validation instructions](Tools/ReadyURL/README.md).
+Use the [0.2.3 tag](https://github.com/Ikaring45/GModCore/tree/0.2.3) for the code described here. Apple builds default to Ready. To build from source on a Mac, run `python3 Tools/ReadyURL/manifest.py source` in a development checkout. Switch back with `python3 Tools/ReadyURL/manifest.py ready` before committing. Windows and Linux select the source targets automatically. See the [Ready build and validation instructions](https://github.com/Ikaring45/GModCore/blob/0.2.3/Tools/ReadyURL/README.md).
 
 | Module | Role |
 | --- | --- |
@@ -110,9 +151,9 @@ swift run GModLuaConformance --eval 'print(table.getn({10, 20, 30}))'
 swift run GModLuaConformance --trace-file .\path\to\test.lua
 ~~~
 
-See the [iPadOS workflow](.github/workflows/validate-ipados.yml), [Xcode host](Apps/GarrysPAD/README.md) and [validation runs](https://github.com/Ikaring45/GModCore/actions). The Xcode host requires a development team and signing for device installation.
+See the [iPadOS workflow](https://github.com/Ikaring45/GModCore/blob/0.2.3/.github/workflows/validate-ipados.yml), [Xcode host](https://github.com/Ikaring45/GModCore/blob/0.2.3/Apps/GarrysPAD/README.md) and [validation runs](https://github.com/Ikaring45/GModCore/actions). The Xcode host requires a development team and signing for device installation.
 
-[Boot sequence](GMOD_BOOT_SEQUENCE.md) · [GameUI resources](GAMEUI_PARITY_2026-10-16.md) · [Lua conformance](LUA51_CONFORMANCE_STATUS.md) · [GLua analysis](Docs/GLuaAnalysis/01_BOOTSTRAP_MODULES.md) · [Local test corpus](Tests/GModCorpus/README.md)
+[Boot sequence](https://github.com/Ikaring45/GModCore/blob/0.2.3/GMOD_BOOT_SEQUENCE.md) · [GameUI resources](https://github.com/Ikaring45/GModCore/blob/0.2.3/GAMEUI_PARITY_2026-10-16.md) · [VGUI stability](https://github.com/Ikaring45/GModCore/blob/0.2.3/VGUI_RUNTIME_STABILITY_20261017.md) · [Lua conformance](https://github.com/Ikaring45/GModCore/blob/0.2.3/LUA51_CONFORMANCE_STATUS.md) · [GLua analysis](https://github.com/Ikaring45/GModCore/blob/0.2.3/Docs/GLuaAnalysis/01_BOOTSTRAP_MODULES.md) · [Local test corpus](https://github.com/Ikaring45/GModCore/blob/0.2.3/Tests/GModCorpus/README.md)
 
 ## Rights
 
