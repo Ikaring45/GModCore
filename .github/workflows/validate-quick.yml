@@ -1,0 +1,97 @@
+name: Link and exercise the one-target Quick app
+on:
+  workflow_dispatch:
+    inputs:
+      library_run:
+        description: Successful Quick static Swift library run
+        required: true
+  push:
+    branches: ["codex/ipad-validation-0.2.5"]
+    paths:
+      - "Tools/LowMemoryPlaygrounds/quick.py"
+      - ".github/workflows/validate-quick.yml"
+permissions:
+  contents: read
+  actions: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sdk: iphoneos
+            host: macos-15-intel
+            triple: arm64-apple-ios16.0
+          - sdk: iphonesimulator
+            host: macos-15
+            triple: arm64-apple-ios16.0-simulator
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 55
+    env:
+      SDK: ${{ matrix.sdk }}
+      TRIPLE: ${{ matrix.triple }}
+      LIBRARY_RUN: ${{ inputs.library_run || '52479771714' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Match the compiled library to this runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          while [[ "$(gh run view "$LIBRARY_RUN" --json status --jq .status)" != completed ]]; do sleep 30; done
+          test "$(gh run view "$LIBRARY_RUN" --json conclusion --jq .conclusion)" = success
+          revision="$(gh run view "$LIBRARY_RUN" --json headSha --jq .headSha)"
+          git diff --exit-code "$revision" HEAD -- Package.swift Sources Tools/PrebuiltPlaygrounds
+          echo "Verified library source $revision"
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.LIBRARY_RUN }}
+          name: Quick-${{ matrix.sdk }}
+          path: ${{ runner.temp }}/quick-build
+      - name: Assemble a single Swift app target with local resources
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/quick-build"
+          unzip -q "$dir/Quick.zip" -d "$dir/Quick"
+          curl -fsSL --retry 3 -o "$dir/template.zip" \
+            https://github.com/Ikaring45/GModCore/releases/download/0.2.0/GarrysPAD-0.2.0-Playgrounds.swiftpm.zip
+          python3 -B Tools/LowMemoryPlaygrounds/quick.py "$dir" "$dir/template.zip" "$SDK"
+          swiftc -frontend -parse -target "$TRIPLE" "$dir/GarrysPAD-Quick.swiftpm/Package.swift"
+      - name: Measure a clean app build with only the two Swift files
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/quick-build/verify/GarrysPAD-Quick.swiftpm"
+          /usr/bin/time -l swift build --scratch-path "$RUNNER_TEMP/quick-link" \
+            --triple "$TRIPLE" --sdk "$(xcrun --sdk "$SDK" --show-sdk-path)" \
+            --product Quick -c debug --jobs 8
+          find "$RUNNER_TEMP/quick-link" -type f -name Quick -size +1000k | grep '/Quick
+      - name: Verify the Xcode client and run the simulator launch test
+        run: |
+          set -eo pipefail
+          bash Tools/PrebuiltPlaygrounds/validate.sh "$RUNNER_TEMP/quick-build" "$SDK" \
+            2>&1 | tee "$RUNNER_TEMP/quick-log" | tail -70
+      - uses: actions/upload-artifact@v4
+        if: matrix.sdk == 'iphoneos'
+        with:
+          name: Quick-Playgrounds
+          path: ${{ runner.temp }}/quick-build/*.swiftpm.zip
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - name: Verify the Xcode client and run the simulator launch test
+        run: |
+          set -eo pipefail
+          bash Tools/PrebuiltPlaygrounds/validate.sh "$RUNNER_TEMP/quick-build" "$SDK" \
+            2>&1 | tee "$RUNNER_TEMP/quick-log" | tail -70
+      - uses: actions/upload-artifact@v4
+        if: matrix.sdk == 'iphoneos'
+        with:
+          name: Quick-Playgrounds
+          path: ${{ runner.temp }}/quick-build/*.swiftpm.zip
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
