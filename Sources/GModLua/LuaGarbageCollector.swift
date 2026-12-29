@@ -232,12 +232,7 @@ final class LuaGarbageCollector {
             finalizedUserdata.insert(identifier)
             finalizedCount += 1
             do {
-                _ = try state.callValue(
-                    finalizer,
-                    arguments: [.userdata(userdata)],
-                    callName: "__gc",
-                    callNameWhat: "metamethod"
-                )
+                try invokeFinalizer(finalizer, for: userdata, in: state)
             } catch {
                 errors.append(state.errorValue(error).printable)
             }
@@ -256,6 +251,25 @@ final class LuaGarbageCollector {
         isCollecting = false
         isClosing = false
         return report
+    }
+
+    private func invokeFinalizer(_ function: LuaValue, for userdata: LuaUserdata, in state: LuaState) throws {
+        // Both callers snapshot candidates and keep isCollecting set, so
+        // nested GC cannot sweep. A finalizer may resume a coroutine whose
+        // worker needs this lock to publish results before resume returns.
+        // The collecting worker itself cannot yield and leave this
+        // transaction open while its resumer continues.
+        let owner = LuaThread.current
+        let previous = owner?.isInvokingFinalizer ?? false
+        owner?.isInvokingFinalizer = true
+        lock.unlock()
+        defer {
+            lock.lock()
+            owner?.isInvokingFinalizer = previous
+        }
+        _ = try state.callValue(
+            function, arguments: [.userdata(userdata)], callName: "__gc", callNameWhat: "metamethod"
+        )
     }
 
     private func closeFinalizerCandidates() -> [(ObjectIdentifier, LuaUserdata, LuaValue, UInt64)] {
@@ -322,7 +336,7 @@ final class LuaGarbageCollector {
     /// assigned to their Lua environment and are visible to root enumeration.
     func safePoint() throws {
         lock.lock()
-        let shouldStep = running && !isCollecting &&
+        let shouldStep = running && !isCollecting && !retiringWorkers &&
             automaticCollectionPressureBytes >= collectionThresholdBytes && state != nil
         lock.unlock()
         if shouldStep { _ = try step(32) }
@@ -337,7 +351,7 @@ final class LuaGarbageCollector {
         // LUA_GCCOLLECT runs a complete cycle and leaves the threshold active
         // again even when LUA_GCSTOP preceded it. The official gc.lua and
         // locals.lua suites rely on collectgarbage() restoring automatic GC.
-        guard !isCollecting else { return 0 }
+        guard !isCollecting && !retiringWorkers && closeReport == nil else { return 0 }
         running = true
         partialMark = nil
         start = DispatchTime.now().uptimeNanoseconds
@@ -452,7 +466,7 @@ final class LuaGarbageCollector {
         lock.lock()
         var start: UInt64?
         defer { unlockAndRetireThreads(since: start) }
-        guard let state, !isCollecting, closeReport == nil else { return true }
+        guard let state, !isCollecting, !retiringWorkers, closeReport == nil else { return true }
         start = DispatchTime.now().uptimeNanoseconds
         let slots = saturatingMultiply(max(1, sizeKilobytes), 16)
         let budget = max(1, saturatingMultiply(slots, max(1, stepMultiplier)) / 200)
@@ -634,7 +648,7 @@ final class LuaGarbageCollector {
             finalizedUserdata.insert(identifier)
             newlyFinalized.insert(identifier)
             do {
-                _ = try state.callValue(finalizer, arguments: [.userdata(userdata)], callName: "__gc", callNameWhat: "metamethod")
+                try invokeFinalizer(finalizer, for: userdata, in: state)
             } catch {
                 if firstFinalizerError == nil { firstFinalizerError = error }
             }

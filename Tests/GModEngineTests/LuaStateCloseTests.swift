@@ -78,6 +78,61 @@ final class LuaStateCloseTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(state.garbageCollectionMetrics.lastPauseNanoseconds, 5_000_000)
     }
 
+    func testFinalizerCanResumeAnotherWorkerDuringCollectionAndClose() throws {
+        let state = LuaState(output: { _ in })
+        var events: [String] = []
+        state.register("record") { values in
+            events.append(values[0].printable)
+            return []
+        }
+        state.register("nestedClose") { [unowned state] _ in
+            [.boolean(!state.close().errorMessages.isEmpty)]
+        }
+        try state.execute("""
+            local function create(label)
+                local co = coroutine.create(function()
+                    coroutine.yield()
+                    collectgarbage("collect")
+                    collectgarbage("step", 1)
+                    assert(nestedClose())
+                    return label
+                end)
+                assert(coroutine.resume(co))
+                local p = newproxy(true)
+                getmetatable(p).__gc = function()
+                    local ok, value = coroutine.resume(co)
+                    assert(ok)
+                    record(value)
+                end
+                return p
+            end
+            create("collect")
+            collectgarbage("collect")
+            held = create("close")
+            """)
+        XCTAssertEqual(events, ["collect"])
+        XCTAssertTrue(state.close().errorMessages.isEmpty)
+        XCTAssertEqual(events, ["collect", "close"])
+    }
+
+    func testCollectingWorkerCannotYieldOutOfFinalizer() throws {
+        let state = LuaState(output: { _ in })
+        try state.execute("""
+            local co = coroutine.create(function()
+                do
+                    local p = newproxy(true)
+                    getmetatable(p).__gc = function() coroutine.yield("escaped") end
+                end
+                local ok = pcall(collectgarbage, "collect")
+                return ok
+            end)
+            local ok, result = coroutine.resume(co)
+            assert(ok and result == false and coroutine.status(co) == "dead")
+            collectgarbage("collect")
+            """)
+        XCTAssertTrue(state.close().errorMessages.isEmpty)
+    }
+
     func testCloseFinalizesReachableUserdataInReverseOrderAndIsIdempotent() throws {
         let state = LuaState(output: { _ in })
         var events: [String] = []

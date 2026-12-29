@@ -37,6 +37,8 @@ public final class LuaThread: @unchecked Sendable {
     private var hasResumeArguments = false
     private var worker: Thread?
     private var workerExited = false
+    // Only accessed by this worker. A resumed child has its own flag.
+    var isInvokingFinalizer = false
     private var callStack: LuaCallStackBox?
     private var resumerStack: LuaCallStackBox?
     private var resumerThread: LuaThread?
@@ -160,6 +162,9 @@ public final class LuaThread: @unchecked Sendable {
 
     /// Called by coroutine.yield from the coroutine worker thread.
     func yield(_ values: [LuaValue]) throws -> [LuaValue] {
+        guard !isInvokingFinalizer else {
+            throw LuaError.runtime("attempt to yield across metamethod/C-call boundary")
+        }
         condition.lock()
         guard !finished else {
             condition.unlock()
