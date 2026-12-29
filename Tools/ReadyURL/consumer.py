@@ -126,12 +126,13 @@ def main(sdk):
     # Compile the actual default Playgrounds view as a separate client, with
     # no -package-name argument or custom Swift settings from the Xcode host.
     if sdk == "iphoneos":
-        headers = checkout / "Binaries/PADRuntime.xcframework/ios-arm64/Headers"
+        # Xcode has already staged PADRuntime under Products/include.
+        assert (app.parent / "include/module.modulemap").is_file()
         subprocess.run([
             "xcrun", "swiftc", "-typecheck", "-parse-as-library", "-swift-version", "5",
             "-module-name", "AppModule", "-target", "arm64-apple-ios16.0",
             "-sdk", run("xcrun", "--sdk", sdk, "--show-sdk-path"),
-            "-I", str(app.parent), "-I", str(headers),
+            "-I", str(app.parent),
             str(checkout / "Apps/GarrysPADPlayground/ContentView.swift")
         ], check=True)
         print("Playgrounds ContentView type-checked without -package-name")
