@@ -79,7 +79,12 @@ public extension SourceDeterministicPhysicsEnvironment {
             return a.entityIdentity == b.entityIdentity ? a.solidIndex < b.solidIndex :
                 a.entityIdentity.handle < b.entityIdentity.handle
         }
-        let segments = ivp.rigs.flatMap { excludingVehicle ? $0.figure : $0.segments }
+        // Studio bodies have private physics handles. Match the canonical
+        // vehicle at the rig level and leave other cars and figures solid.
+        let segments = ivp.rigs.flatMap { rig in
+            let ownChassis = entity != nil && rig.carEntity == entity
+            return excludingVehicle || ownChassis ? rig.figure : rig.segments
+        }
         for body in sorted + segments.map({ $0.body }) where body.isCollisionEnabled && body.bodyID.entityIdentity != entity {
             let group = ivp.group(of: body.bodyID)
             guard flashlight ? Self.flashlightHits(group: group) : SourceNativeRuntime.shouldCollide(8,group) else { continue }
