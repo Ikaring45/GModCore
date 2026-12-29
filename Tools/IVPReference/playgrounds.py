@@ -4,6 +4,7 @@ from textwrap import dedent, indent
 import argparse
 import hashlib
 import json
+import plistlib
 import shutil
 import sys
 import subprocess
@@ -74,8 +75,8 @@ manifest=app+'''let package = Package(
 files = {}
 icons = ["Contents.json", "AppIcon.appiconset/Contents.json", "AppIcon.appiconset/AppIcon.png"]
 if args.ipad_host:
-    # Use only the root entry points and app icon. Keep the previous
-    # workspace, cached manifest and remote lock file out of this build.
+    # Import only the app, icon and presentation from the iPad document.
+    # Never carry over its URL dependency, lock file or old target graph.
     if not args.ipad_host.is_file() or not zipfile.is_zipfile(args.ipad_host):
         raise SystemExit("--ipad-host expects an iPad app ZIP")
     with zipfile.ZipFile(args.ipad_host) as host:
@@ -90,6 +91,17 @@ if args.ipad_host:
             if entry.file_size > 16 * 1024 * 1024:
                 raise SystemExit(f"Unexpected iPad host file size: {path}")
             files[path] = host.read(entry)
+        if args.compact:
+            # Use the known iPadOS 26 template for the cache format. Other
+            # user hosts can still build without an editor cache.
+            from_template = hashlib.sha256(args.ipad_host.read_bytes()).hexdigest() == (
+                "cb1f7f156dece1af2ca30e2cb3fb0ed7ff4b2ba94640cdf42a716a9e4c70091d")
+            if from_template:
+                editor = ".swiftpm/playgrounds/"
+                for leaf in ("Workspace.plist", "DocumentThumbnail.plist", "DocumentThumbnail.png"):
+                    files[editor + leaf] = host.read(roots[0] + editor + leaf)
+                cache_path = editor + "CachedManifest.plist"
+                template = plistlib.loads(host.read(roots[0] + cache_path))
     if b"import GModApp" not in files["ContentView.swift"] or b"@main" not in files["MyApp.swift"]:
         raise SystemExit("Expected the Garry's PAD iPad host")
     files["ContentView.swift"] = (v/"Apps/GarrysPADPlayground/ContentView.swift").read_bytes()
@@ -212,6 +224,41 @@ assert len(graph['targets'])==7 and not graph['dependencies']
 assert {a['name'] for a in graph['targets']}==set(dirs+['AppModule'])
 assert not [a for a in graph['targets'] if a['type'] not in ('regular','executable')]
 (p/'swiftpm-graph.json').write_bytes(raw)
+if args.compact and from_template:
+    # Rebuild the editor model from SwiftPM's actual offline target graph.
+    # The command-line executable substitute has no Apple product settings.
+    # Keep those from the matching host, with this app's name and version.
+    cache = template["CachedManifest"]
+    model = json.loads(cache["manifestData"])
+    assert model["platforms"] == graph["platforms"]
+    assert model["toolsVersion"] == graph["toolsVersion"]
+    model["displayName"] = graph["name"]
+    product, = model["products"]
+    product["name"] = graph["name"]
+    for entry in product["settings"]:
+        for key in ("displayVersion", "bundleVersion"):
+            if key in entry:
+                entry[key] = [manifest.split(key + ': "', 1)[1].split('"', 1)[0]]
+    model["dependencies"] = []
+    targets = graph["targets"]
+    for target in targets:
+        # Normalize Windows resource paths to iPad paths.
+        for resource in target["resources"]:
+            resource["path"] = resource["path"].replace("\\", "/")
+        for dep in target["dependencies"]:
+            assert dep["byName"][0] in dirs
+    model["targets"] = targets
+    model["targetMap"] = {target["name"]: target for target in targets}
+    cache["manifestData"] = json.dumps(model, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    cache["manifestHash"] = hashlib.sha256(files["Package.swift"]).digest()
+    assert b"github.com" not in cache["manifestData"] and b"PADRuntime" not in cache["manifestData"]
+    files[cache_path] = plistlib.dumps(template, fmt=plistlib.FMT_BINARY, sort_keys=False)
+    (dest/cache_path).write_bytes(files[cache_path])
+    restored = plistlib.loads((dest/cache_path).read_bytes())["CachedManifest"]
+    assert restored["manifestHash"] == hashlib.sha256((dest/"Package.swift").read_bytes()).digest()
+    assert json.loads(restored["manifestData"]) == model
+    assert not (dest/"Package.resolved").exists()
+
 z=p/("GarrysPAD-0.2.4-Compact.swiftpm.zip" if args.compact else name+".zip")
 with zipfile.ZipFile(z,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=5) as output:
     if args.ipad_host:

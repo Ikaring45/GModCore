@@ -26,13 +26,16 @@ struct ContentView: View {
 
 The URL package now compiles all six Swift libraries on the device. The dependency order reduces overlap between modules, but the first build can take more time and memory. The package uses standard SwiftPM settings and no binary targets, Clang targets or external dependencies on Apple platforms. The 0.2.3 texture decoding and lookup optimizations are retained.
 
-## Optional files for iPadOS 26
+## App documents for iPadOS 26
 
-- **Playgrounds.swiftpm.zip** includes the URL and the view, ready to build.
-- **Compact.swiftpm.zip** contains the Swift sources and resources locally. Try this if the Git fetch fails or Playgrounds runs out of memory. Compact requests fewer compiler jobs. Skip the package-add step in this project.
-- **ContentView.swift** matches the snippet above. **SHA256SUMS.txt** covers all three files.
+- [GarrysPAD-Compact.swiftpm](https://github.com/Ikaring45/GModCore/tree/main/Playgrounds/0.2.4/GarrysPAD-Compact.swiftpm) includes the six Swift libraries and their resources. It requests fewer compiler jobs, works without a Git fetch and has no external dependencies. **Do not add GModCore to this document.**
+- [GarrysPAD-URL.swiftpm](https://github.com/Ikaring45/GModCore/tree/main/Playgrounds/0.2.4/GarrysPAD-URL.swiftpm) is the smaller starter. It uses the iPad app template with the view and package reference included. Its lock file selects 0.2.4 and allows updates within 0.2.x.
 
-Extract just the chosen app archive in Files. Open the resulting `.swiftpm` document and leave the game content ZIP compressed.
+These links show the **unpacked folders** on GitHub. To open one from an existing checkout or a synced drive, copy the complete `.swiftpm` document to **On My iPad** in Files. Keep its hidden `.swiftpm/playgrounds` folder. Open the document in Swift Playgrounds and tap **Run**. If you only have Safari, follow the package URL steps above in a new App.
+
+If **Garry’s PAD Local** stays on the Swift logo before the editor appears, let the entire document finish downloading first. The new Compact document includes the iPad workspace and a manifest cache rebuilt for the local targets. It contains about 2,600 files. If it still stalls, keep the original and try the small URL starter or a new App with the package URL. The first build still compiles the full game. Keep the separate game content ZIP compressed.
+
+**ContentView.swift** matches the code above. **SHA256SUMS.txt** covers that file and both project folders in the repository.
 
 The automated checks exercise the Git dependency in a separate Xcode project, the iPadOS arm64 SDK build, the iPad Simulator launch, the content picker and Settings. A physical iPad running Swift Playgrounds is still needed to confirm build memory and gameplay.
 
