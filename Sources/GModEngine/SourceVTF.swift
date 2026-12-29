@@ -290,6 +290,9 @@ public struct SourceVTFFile: Sendable, Equatable {
                 actual: data.count
             )
         }
+        // A Data slice retains its parent indices. VTF offsets are always
+        // relative to the first byte of this file, including resource chunks.
+        let data = data.startIndex == 0 ? data : Data(data)
         let reader = SourceVTFByteReader(data: data)
         try reader.require(end: 16, context: "base header")
         let signature = Array(data.prefix(4))
@@ -709,7 +712,13 @@ public struct SourceVTFFile: Sendable, Equatable {
         let pixels: [UInt8]
         switch imageFormat {
         case .rgba8888:
-            pixels = try Self.decodeLinear(resource, order: .rgba)
+            // The validated, detached subresource is already RGBA8. Preserve
+            // the exact mip/frame selection without two more pixel buffers.
+            return SourceVTFDecodedImage(
+                width: resource.width,
+                height: resource.height,
+                rgbaBytes: resource.data
+            )
         case .bgra8888:
             pixels = try Self.decodeLinear(resource, order: .bgra)
         case .abgr8888:
@@ -759,7 +768,6 @@ public struct SourceVTFFile: Sendable, Equatable {
     }
 
     private enum LinearOrder {
-        case rgba
         case bgra
         case abgr
         case argb
@@ -801,11 +809,6 @@ public struct SourceVTFFile: Sendable, Equatable {
             let input = pixelIndex * order.bytesPerPixel
             let outputOffset = pixelIndex * 4
             switch order {
-            case .rgba:
-                output[outputOffset] = resource.data[input]
-                output[outputOffset + 1] = resource.data[input + 1]
-                output[outputOffset + 2] = resource.data[input + 2]
-                output[outputOffset + 3] = resource.data[input + 3]
             case .bgra:
                 output[outputOffset] = resource.data[input + 2]
                 output[outputOffset + 1] = resource.data[input + 1]
@@ -1076,10 +1079,9 @@ public struct SourceVTFFile: Sendable, Equatable {
                         let alpha4 = UInt8(
                             (explicitAlpha >> UInt64(localIndex * 4)) & 0x0F
                         )
-                        var color = palette[colorIndex]
                         // Replication is the exact 4-bit UNORM-to-8-bit map.
-                        color.alpha = (alpha4 << 4) | alpha4
-                        write(color, x: x, y: y, width: resource.width, output: &output)
+                        write(palette[colorIndex], alpha: (alpha4 << 4) | alpha4,
+                              at: y * resource.width + x, output: &output)
                     }
                 }
             }
@@ -1131,9 +1133,8 @@ public struct SourceVTFFile: Sendable, Equatable {
                         let localIndex = localY * 4 + localX
                         let colorIndex = Int((colorIndices >> UInt32(localIndex * 2)) & 0x03)
                         let alphaIndex = Int((alphaIndices >> UInt64(localIndex * 3)) & 0x07)
-                        var color = palette[colorIndex]
-                        color.alpha = alphaPalette[alphaIndex]
-                        write(color, x: x, y: y, width: resource.width, output: &output)
+                        write(palette[colorIndex], alpha: alphaPalette[alphaIndex],
+                              at: y * resource.width + x, output: &output)
                     }
                 }
             }
@@ -1142,7 +1143,7 @@ public struct SourceVTFFile: Sendable, Equatable {
     }
 
     private struct BCScalarBlock {
-        let palette: [UInt8]
+        let palette: SIMD8<UInt8>
         let indices: UInt64
 
         func value(at localIndex: Int) -> UInt8 {
@@ -1219,9 +1220,7 @@ public struct SourceVTFFile: Sendable, Equatable {
                                 blue: 0,
                                 alpha: 255
                             ),
-                            x: x,
-                            y: y,
-                            width: resource.width,
+                            at: y * resource.width + x,
                             output: &output
                         )
                     }
@@ -1236,29 +1235,36 @@ public struct SourceVTFFile: Sendable, Equatable {
         var green: UInt8
         var blue: UInt8
         var alpha: UInt8
+
+        var packed: UInt32 {
+            UInt32(red) | (UInt32(green) << 8)
+                | (UInt32(blue) << 16) | (UInt32(alpha) << 24)
+        }
     }
 
+    // Each 4x4 BC block has exactly four colors and, for BC3/4/5,
+    // eight scalar values. Keep the lookup tables inline in the block loop.
     private static func colorPalette(
         color0: UInt16,
         color1: UInt16,
         allowsTransparency: Bool
-    ) -> [RGBA] {
+    ) -> SIMD4<UInt32> {
         let first = decodeRGB565(color0)
         let second = decodeRGB565(color1)
         if allowsTransparency && color0 <= color1 {
-            return [
-                first,
-                second,
-                interpolate(first, second, firstWeight: 1, secondWeight: 1, divisor: 2),
-                RGBA(red: 0, green: 0, blue: 0, alpha: 0)
-            ]
+            return SIMD4(
+                first.packed,
+                second.packed,
+                interpolate(first, second, firstWeight: 1, secondWeight: 1, divisor: 2).packed,
+                0
+            )
         }
-        return [
-            first,
-            second,
-            interpolate(first, second, firstWeight: 2, secondWeight: 1, divisor: 3),
-            interpolate(first, second, firstWeight: 1, secondWeight: 2, divisor: 3)
-        ]
+        return SIMD4(
+            first.packed,
+            second.packed,
+            interpolate(first, second, firstWeight: 2, secondWeight: 1, divisor: 3).packed,
+            interpolate(first, second, firstWeight: 1, secondWeight: 2, divisor: 3).packed
+        )
     }
 
     private static func decodeRGB565(_ value: UInt16) -> RGBA {
@@ -1300,14 +1306,14 @@ public struct SourceVTFFile: Sendable, Equatable {
         )
     }
 
-    private static func dxt5AlphaPalette(alpha0: UInt8, alpha1: UInt8) -> [UInt8] {
+    private static func dxt5AlphaPalette(alpha0: UInt8, alpha1: UInt8) -> SIMD8<UInt8> {
         func blend(_ firstWeight: UInt16, _ secondWeight: UInt16, divisor: UInt16) -> UInt8 {
             let weighted = firstWeight * UInt16(alpha0) + secondWeight * UInt16(alpha1)
             return UInt8((weighted + divisor / 2) / divisor)
         }
 
         if alpha0 > alpha1 {
-            return [
+            return SIMD8(
                 alpha0,
                 alpha1,
                 blend(6, 1, divisor: 7),
@@ -1316,9 +1322,9 @@ public struct SourceVTFFile: Sendable, Equatable {
                 blend(3, 4, divisor: 7),
                 blend(2, 5, divisor: 7),
                 blend(1, 6, divisor: 7)
-            ]
+            )
         }
-        return [
+        return SIMD8(
             alpha0,
             alpha1,
             blend(4, 1, divisor: 5),
@@ -1327,11 +1333,11 @@ public struct SourceVTFFile: Sendable, Equatable {
             blend(1, 4, divisor: 5),
             0,
             255
-        ]
+        )
     }
 
     private static func writeColorBlock(
-        palette: [RGBA],
+        palette: SIMD4<UInt32>,
         indices: UInt32,
         blockX: Int,
         blockY: Int,
@@ -1346,23 +1352,22 @@ public struct SourceVTFFile: Sendable, Equatable {
                 guard x < width, y < height else { continue }
                 let localIndex = localY * 4 + localX
                 let paletteIndex = Int((indices >> UInt32(localIndex * 2)) & 0x03)
-                write(palette[paletteIndex], x: x, y: y, width: width, output: &output)
+                write(palette[paletteIndex], at: y * width + x, output: &output)
             }
         }
     }
 
     private static func write(
-        _ color: RGBA,
-        x: Int,
-        y: Int,
-        width: Int,
+        _ packed: UInt32,
+        alpha: UInt8? = nil,
+        at pixelIndex: Int,
         output: inout [UInt8]
     ) {
-        let offset = (y * width + x) * 4
-        output[offset] = color.red
-        output[offset + 1] = color.green
-        output[offset + 2] = color.blue
-        output[offset + 3] = color.alpha
+        let offset = pixelIndex * 4
+        output[offset] = UInt8(truncatingIfNeeded: packed)
+        output[offset + 1] = UInt8(truncatingIfNeeded: packed >> 8)
+        output[offset + 2] = UInt8(truncatingIfNeeded: packed >> 16)
+        output[offset + 3] = alpha ?? UInt8(packed >> 24)
     }
 
     private static func write(_ color: RGBA, at pixelIndex: Int, output: inout [UInt8]) {

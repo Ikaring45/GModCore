@@ -847,6 +847,7 @@ public final class GModPlayableSession {
         progress: @escaping GModPlayableSessionLoadingProgressHandler = { _ in },
         worldWalkCollisionProvider:
             (any SourceWorldWalkCollisionProvider)?,
+        mountedContent: GModContentPackAssetSource? = nil,
         canonicalModelValidator: SourceCanonicalModelValidator? = nil,
         canonicalModelCollisionPropertyResolverForTesting:
             SourceCanonicalModelCollisionPropertyResolver? = nil,
@@ -908,8 +909,10 @@ public final class GModPlayableSession {
         let loadedContentPackAssetSource: GModContentPackAssetSource?
         let loadedContentPackGameFileSystem: GModContentPackGameFileSystem?
         if let contentPackURL = configuration.contentPackURL {
-            let pack = try GarrysPADContentPack(url: contentPackURL)
-            let base = try GModContentPackAssetSource(pack: pack)
+            let base = try GModContentPackAssetSource.sessionBase(
+                for: contentPackURL, mounted: mountedContent
+            )
+            let pack = base.pack
             let packFiles = try GModContentPackGameFileSystem(source: base)
             loadedContentPackGameFileSystem = packFiles
             if configuration.loadAddons {

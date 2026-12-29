@@ -2,6 +2,51 @@ import XCTest
 import GModEngine
 
 final class SourceVTFTests: XCTestCase {
+    func testSlicedVTFUsesFileRelativeOffsetsForThumbnailAndAnimatedFrames() throws {
+        let thumbnail = [UInt8](repeating: 0x3C, count: 8)
+        let texture = makeVTF(
+            minor: 2, width: 2, height: 1, frames: 2, mipCount: 2,
+            format: .rgba8888, imageData: Array(0..<24),
+            lowResolutionFormat: .dxt1, lowResolutionWidth: 4, lowResolutionHeight: 4,
+            lowResolutionData: thumbnail
+        )
+        var archive = Data(repeating: 0xA5, count: 37)
+        archive.append(texture)
+        archive.append(contentsOf: [255, 255])
+        let slice = archive[37..<(37 + texture.count)]
+        XCTAssertEqual(slice.startIndex, 37)
+        let file = try SourceVTFFile(data: slice)
+        XCTAssertEqual(file.lowResolutionData(), Data(thumbnail))
+        XCTAssertEqual(try file.subresource(mipLevel: 0, frame: 1).fileRange, 104..<112)
+        XCTAssertEqual(try file.decodeRGBA8(mipLevel: 1, frame: 1).rgbaBytes, Data(4..<8))
+        XCTAssertEqual(try file.decodeRGBA8(frame: 1).rgbaBytes, Data(16..<24))
+        XCTAssertThrowsError(try SourceVTFFile(data: slice.dropLast()))
+    }
+
+    func testDXT5SwitchesPaletteBranchesAcrossAdjacentBlocks() throws {
+        // Exercise every alpha index twice in each of the two endpoint modes.
+        var indices: UInt64 = 0
+        for i in 0..<16 { indices |= UInt64(i % 8) << (3 * i) }
+        var selectors: [UInt8] = []
+        appendSixByteLittleEndian(indices, to: &selectors)
+        let red: [UInt8] = [0, 248, 0, 0, 0, 0, 0, 0]
+        let green: [UInt8] = [0, 0, 224, 7, 255, 255, 255, 255]
+        let left = [UInt8(70), 0] + selectors + red
+        let right = [UInt8(0), 50] + selectors + green
+        let file = try SourceVTFFile(data: makeVTF(
+            minor: 5, width: 8, height: 4, format: .dxt5, imageData: left + right
+        ))
+        let image = try file.decodeRGBA8()
+        let a: [UInt8] = [70, 0, 60, 50, 40, 30, 20, 10]
+        let b: [UInt8] = [0, 50, 10, 20, 30, 40, 0, 255]
+        for i in 0..<16 {
+            XCTAssertEqual(image.pixel(x: i % 4, y: i / 4),
+                           SourceVTFColorRGBA8(red: 255, green: 0, blue: 0, alpha: a[i % 8]))
+            XCTAssertEqual(image.pixel(x: 4 + i % 4, y: i / 4),
+                           SourceVTFColorRGBA8(red: 0, green: 170, blue: 0, alpha: b[i % 8]))
+        }
+    }
+
     func testV71UsesOfficial64ByteHeaderAndImplicitUnitDepth() throws {
         let lowResolution = [UInt8](repeating: 0x3C, count: 8)
         let file = try SourceVTFFile(
@@ -283,6 +328,15 @@ final class SourceVTFTests: XCTestCase {
             try bc5.decodeRGBA8().pixel(x: 1, y: 0),
             SourceVTFColorRGBA8(red: 0, green: 255, blue: 0, alpha: 255)
         )
+    }
+
+    func testDXT1KeepsInterpolatedAndTransparentTexelsInAnEdgeBlock() throws {
+        // Index 2 averages black and white. Index 3 selects transparent black.
+        let file = try SourceVTFFile(data: makeVTF(
+            minor: 5, width: 2, height: 1, format: .dxt1,
+            imageData: [0, 0, 255, 255, 0x0E, 0, 0, 0]
+        ))
+        XCTAssertEqual(try file.decodeRGBA8().rgbaBytes, Data([128, 128, 128, 255, 0, 0, 0, 0]))
     }
 
     func testDXT1Decodes565PaletteAndTwoBitIndices() throws {

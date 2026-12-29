@@ -253,11 +253,19 @@ public enum GModGameAssets {
         // URL package Xcode copies the BSPs and graph folder individually.
         if let url = try? resourceURL(relativePath: relativePath) { return url }
         if kind == .nav {
-            let data = try navigationData(for: map)
+            let data = try packedNavigation.data(for: map)
             let directory = FileManager.default.temporaryDirectory
                 .appendingPathComponent("GModCore-Navigation", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let file = directory.appendingPathComponent("\(map.rawValue).nav")
+            // A temporary URL may be evicted or changed between calls. Only reuse
+            // it when the bytes still match the verified, immutable bundle entry.
+            if let info = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+               info.isRegularFile == true, info.fileSize == data.count,
+               let existing = try? Data(contentsOf: file, options: .mappedIfSafe),
+               existing == data {
+                return file
+            }
             try data.write(to: file, options: .atomic)
             return file
         }
@@ -268,16 +276,50 @@ public enum GModGameAssets {
     // files in a Release consumer can cause Xcode to run strip on game data.
     // The stored archive preserves the exact bytes. Only the URL API needs a
     // temporary file; gameplay reads a single bounded entry directly.
-    private static func navigationData(for map: GModBundledMap) throws -> Data {
+    private static let navigationArchive = Result {
+        try GarrysPADContentPack(
+            url: resourceURL(relativePath: "ReadyNavigation.zip"),
+            requirePlayableContent: false
+        )
+    }
+
+    // Keep the two current meshes (7.2 MiB combined) evictable under memory
+    // pressure. Serialize misses so simultaneous loads share one CRC/SHA pass.
+    private final class NavigationCache: @unchecked Sendable {
+        private final class Entry {
+            let bytes: Data
+            init(_ bytes: Data) { self.bytes = bytes }
+        }
+
+        private let cache = NSCache<NSString, Entry>()
+        private let lock = NSLock()
+
+        init() {
+            cache.totalCostLimit = 8 * 1024 * 1024
+        }
+
+        func data(for map: GModBundledMap) throws -> Data {
+            let key = map.rawValue as NSString
+            lock.lock()
+            defer { lock.unlock() }
+            if let entry = cache.object(forKey: key) { return entry.bytes }
+            let bytes = try GModGameAssets.loadNavigationData(for: map)
+            if bytes.count <= cache.totalCostLimit {
+                cache.setObject(Entry(bytes), forKey: key, cost: bytes.count)
+            }
+            return bytes
+        }
+    }
+
+    private static let packedNavigation = NavigationCache()
+
+    private static func loadNavigationData(for map: GModBundledMap) throws -> Data {
         let path = "maps/\(map.rawValue).nav"
         guard let item = try manifest().assets.first(where: { $0.logicalPath == path }),
               (1...32 * 1024 * 1024).contains(item.byteCount) else {
             throw GModGameAssetError.invalidManifest(path)
         }
-        let archive = try GarrysPADContentPack(
-            url: resourceURL(relativePath: "ReadyNavigation.zip"),
-            requirePlayableContent: false
-        )
+        let archive = try navigationArchive.get()
         let bytes = try archive.data(for: path, maximumByteCount: UInt64(item.byteCount))
         var hash = GModContentSHA256()
         hash.update(bytes)
@@ -293,7 +335,7 @@ public enum GModGameAssets {
         mappedIfSafe: Bool = true
     ) throws -> Data {
         if kind == .nav, (try? resourceURL(relativePath: "Maps/\(map.rawValue).nav")) == nil {
-            return try navigationData(for: map)
+            return try packedNavigation.data(for: map)
         }
         let assetURL = try url(for: map, kind: kind)
         if kind == .bsp {
@@ -314,7 +356,13 @@ public enum GModGameAssets {
         )
     }
 
+    private static let cachedManifest = Result { try loadManifest() }
+
     public static func manifest() throws -> GModBundledGameAssetManifest {
+        try cachedManifest.get()
+    }
+
+    private static func loadManifest() throws -> GModBundledGameAssetManifest {
         let url = try resourceURL(relativePath: "GModGameAssetManifest.json")
         do {
             let decoded = try JSONDecoder().decode(
@@ -338,12 +386,29 @@ public enum GModGameAssets {
     /// It is suitable for a host-directory VFS mount on Apple platforms and
     /// deliberately excludes Workshop, cache, downloads, and addons.
     public static func clientContentRootURL() throws -> URL {
+        try cachedClientRoot.get()
+    }
+
+    private static let cachedClientRoot = Result {
         try resourceDirectoryURL(relativePath: "ClientContent")
     }
+
+    // Only the read-only app resources participate. Files, addons and Workshop
+    // mounts can change at runtime and must never be cached in this index.
+    private struct ClientIndex: Sendable {
+        let manifest: GModBundledClientContentManifest
+        let paths: [String: String]
+    }
+
+    private static let cachedClientIndex = Result { try loadClientIndex() }
 
     public static func clientContentManifest() throws
         -> GModBundledClientContentManifest
     {
+        try cachedClientIndex.get().manifest
+    }
+
+    private static func loadClientIndex() throws -> ClientIndex {
         let url = try resourceURL(relativePath: "GModClientContentManifest.json")
         do {
             let decoded = try JSONDecoder().decode(
@@ -367,36 +432,18 @@ public enum GModGameAssets {
                     "client-content fileCount does not match its entries"
                 )
             }
-            let paths = decoded.files.map(\.logicalPath)
-            guard Set(paths).count == paths.count else {
-                throw GModGameAssetError.invalidManifest(
-                    "client-content logical paths are not unique"
-                )
-            }
-            guard Set(paths.map { $0.lowercased() }).count == paths.count else {
-                throw GModGameAssetError.invalidManifest(
-                    "client-content paths collide under Source case folding"
-                )
-            }
+            var paths = [String: String](minimumCapacity: decoded.fileCount)
             var byteCount = 0
             for file in decoded.files {
-                guard file.logicalPath == (try normalizedClientContentPath(
-                    file.logicalPath,
-                    sourceMaterialPaths: sourceMaterialPaths
-                )) else {
+                let folded = file.logicalPath.lowercased()
+                guard paths.updateValue(file.logicalPath, forKey: folded) == nil else {
                     throw GModGameAssetError.invalidManifest(
-                        "non-canonical client-content path: \(file.logicalPath)"
+                        "client-content paths collide under Source case folding"
                     )
                 }
-                guard isAuthorizedClientContentPath(
-                    file.logicalPath,
-                    sourceMaterialPaths: sourceMaterialPaths
-                ) else {
-                    throw GModGameAssetError.invalidManifest(
-                        "client-content path is outside the authorized bundle scope: " +
-                            file.logicalPath
-                    )
-                }
+                try validateClientContentPath(
+                    file.logicalPath, folded: folded, sourceMaterialPaths: sourceMaterialPaths
+                )
                 guard file.byteCount >= 0 else {
                     throw GModGameAssetError.invalidManifest(
                         "negative client-content byte count: \(file.logicalPath)"
@@ -438,7 +485,7 @@ public enum GModGameAssets {
                     "client-content Source materials do not exactly match the allowlist"
                 )
             }
-            return decoded
+            return ClientIndex(manifest: decoded, paths: paths)
         } catch let error as GModGameAssetError {
             throw error
         } catch {
@@ -449,41 +496,23 @@ public enum GModGameAssets {
     /// Resolves one manifest-style logical path without allowing traversal out
     /// of the immutable resource root.
     public static func clientContentURL(for logicalPath: String) throws -> URL {
-        let sourceMaterialPaths = try sourceMaterialPaths()
-        let normalized = try normalizedClientContentPath(
-            logicalPath,
-            sourceMaterialPaths: sourceMaterialPaths
-        )
-        let components = normalized.split(separator: "/", omittingEmptySubsequences: false)
-
-        let root = try clientContentRootURL()
-        var candidate = root
-        for componentValue in components {
-            let component = String(componentValue)
-            let children = (try? FileManager.default.contentsOfDirectory(
-                at: candidate,
-                includingPropertiesForKeys: nil,
-                options: [.skipsSubdirectoryDescendants]
-            )) ?? []
-            if let exact = children.first(where: { $0.lastPathComponent == component }) {
-                candidate = exact
-            } else if let folded = children
-                .filter({
-                    $0.lastPathComponent.caseInsensitiveCompare(component) == .orderedSame
-                })
-                .sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
-                .first {
-                candidate = folded
-            } else {
-                candidate.appendPathComponent(component, isDirectory: false)
-            }
+        // The index contains only canonical paths checked during manifest load.
+        // Resolve every component case-insensitively, including the Source root.
+        let folded = logicalPath.lowercased()
+        let index = try cachedClientIndex.get()
+        guard let path = index.paths[folded] else {
+            try validateClientContentPath(
+                logicalPath, folded: folded, sourceMaterialPaths: sourceMaterialPaths()
+            )
+            throw GModGameAssetError.missingResource("ClientContent/\(logicalPath)")
         }
+        let candidate = try clientContentRootURL().appendingPathComponent(path, isDirectory: false)
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(
             atPath: candidate.path,
             isDirectory: &isDirectory
         ), !isDirectory.boolValue else {
-            throw GModGameAssetError.missingResource("ClientContent/\(normalized)")
+            throw GModGameAssetError.missingResource("ClientContent/\(logicalPath)")
         }
         return candidate
     }
@@ -535,43 +564,27 @@ public enum GModGameAssets {
         throw GModGameAssetError.missingResource(relativePath)
     }
 
-    private static func normalizedClientContentPath(
+    private static func validateClientContentPath(
         _ logicalPath: String,
+        folded: String,
         sourceMaterialPaths: Set<String>
-    ) throws -> String {
+    ) throws {
         guard !logicalPath.isEmpty,
-              logicalPath == logicalPath.replacingOccurrences(of: "\\", with: "/"),
+              !logicalPath.contains("\\"),
               !logicalPath.contains(":"),
+              !logicalPath.contains("\0"),
               !logicalPath.hasPrefix("/") else {
             throw GModGameAssetError.invalidContentPath(logicalPath)
         }
-        let components = logicalPath.split(
-            separator: "/",
-            omittingEmptySubsequences: false
-        )
-        guard !components.isEmpty,
-              components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
+        let components = logicalPath.split(separator: "/", omittingEmptySubsequences: false)
+        guard components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
+              folded.hasPrefix("lua/") ||
+                folded.hasPrefix("gamemodes/base/") ||
+                folded.hasPrefix("gamemodes/sandbox/") ||
+                (folded.hasPrefix("materials/") && folded.hasSuffix(".png")) ||
+                sourceMaterialPaths.contains(folded) else {
             throw GModGameAssetError.invalidContentPath(logicalPath)
         }
-        let normalized = components.map(String.init).joined(separator: "/")
-        guard isAuthorizedClientContentPath(
-            normalized,
-            sourceMaterialPaths: sourceMaterialPaths
-        ) else {
-            throw GModGameAssetError.invalidContentPath(logicalPath)
-        }
-        return normalized
-    }
-
-    private static func isAuthorizedClientContentPath(
-        _ path: String,
-        sourceMaterialPaths: Set<String>
-    ) -> Bool {
-        path.hasPrefix("lua/") ||
-            path.hasPrefix("gamemodes/base/") ||
-            path.hasPrefix("gamemodes/sandbox/") ||
-            (path.hasPrefix("materials/") && path.lowercased().hasSuffix(".png")) ||
-            sourceMaterialPaths.contains(path.lowercased())
     }
 
     private static func normalizedSourceMaterialPath(

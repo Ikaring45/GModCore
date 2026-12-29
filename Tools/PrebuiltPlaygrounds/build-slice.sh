@@ -1,6 +1,9 @@
 #!/bin/bash
 set -euo pipefail
-export GMOD_BUILD_FROM_SOURCE=1
+manifest="$(cd "$(dirname "$0")/../ReadyURL" && pwd)/manifest.py"
+python3 "$manifest" check
+trap 'python3 "$manifest" ready' EXIT
+python3 "$manifest" source
 sdk="$1"
 dir="$2"
 case "$sdk" in
@@ -33,6 +36,7 @@ xcrun libtool -static -o "$out/libPADRuntime.a" "${objects[@]}"
 xcrun strip -S "$out/libPADRuntime.a"
 xcrun lipo "$out/libPADRuntime.a" -verify_arch arm64
 xcrun ar -t "$out/libPADRuntime.a"
+if [[ "${READY_LIBRARY_ONLY:-0}" == 1 ]]; then exit 0; fi
 cp -R "$products/GarrysPAD.app"/GModCore_*.bundle "$out/"
 if [[ "$sdk" == iphoneos ]]; then
     # Keep the standard Xcode app as a separate unsigned development artifact.

@@ -30,7 +30,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GMOD_BUILD_FROM_SOURCE: "1"
   APP_PROJECT: Apps/GarrysPAD/GarrysPAD.xcodeproj
   APP_SCHEME: GarrysPAD
   APP_BUNDLE_ID: org.example.GarrysPAD
@@ -46,6 +45,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           lfs: true
+
+      - name: Check the public manifest and select the source build
+        run: |
+          python3 Tools/ReadyURL/manifest.py check
+          python3 Tools/ReadyURL/manifest.py source
 
       - name: Verify bundled map LFS payloads
         run: |
@@ -533,6 +537,9 @@ jobs:
             -only-testing:GModAppTests/GModMenuAudioTests \
             -only-testing:GModEngineTests/GModOptionsRuntimeTests \
             -only-testing:GModEngineTests/LuaStateHostCallTests/testPanelLookupAndCoroutinesKeepSeparateDebugStacks \
+            -only-testing:GModEngineTests/SourceVTFTests \
+            -only-testing:GModEngineTests/ReadyAssetLookupTests \
+            -only-testing:GModEngineTests/GModContentPackGameFileSystemTests/testSessionReusesOnlyAnUnchangedMountedBase \
             -only-testing:GModEngineTests/SourceBrushHierarchyTests \
             -only-testing:GModEngineTests/SourceSkyPaintTests \
             -only-testing:GModEngineTests/GModWorldSky3DVisibilityTests \
@@ -681,6 +688,10 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
           compression-level: 6
+
+      - name: Restore the public manifest
+        if: always()
+        run: python3 Tools/ReadyURL/manifest.py ready
 
       - name: Confirm validation did not modify tracked sources
         if: ${{ always() && steps.package_tests.outputs.exit_code != '' }}

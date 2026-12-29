@@ -2,7 +2,7 @@ name: Rebuild Ready libraries for iPadOS
 on:
   workflow_dispatch:
   push:
-    branches: ["codex/ipad-validation-0.2.2"]
+    branches: ["codex/ipad-validation-0.2.3"]
     paths: [".github/workflows/rebuild-ready.yml"]
 permissions:
   contents: read
@@ -19,7 +19,7 @@ jobs:
     runs-on: ${{ matrix.host }}
     timeout-minutes: 55
     env:
-      GMOD_BUILD_FROM_SOURCE: "1"
+      READY_LIBRARY_ONLY: "1"
       SDK: ${{ matrix.sdk }}
     steps:
       - uses: actions/checkout@v4

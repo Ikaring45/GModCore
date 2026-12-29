@@ -328,7 +328,11 @@ public final class GMLuaVPKArchive: @unchecked Sendable {
                 offset: payloadOffset,
                 count: Int(entry.length)
             )
-            result.append(payload)
+            if result.isEmpty {
+                result = payload
+            } else {
+                result.append(payload)
+            }
         }
 
         guard Self.crc32(result) == entry.crc32 else {

@@ -24,6 +24,22 @@ public final class GModContentPackAssetSource: @unchecked Sendable {
         self.addonMounts = addonMounts
     }
 
+    /// A new map must recheck the selected ZIP, but the Home screen already
+    /// owns its expensive read-only VPK indexes. Match the full central
+    /// directory, including offsets, lengths and CRCs, before sharing them.
+    /// Add-on layers are rebuilt for each session and never used as a base.
+    static func sessionBase(
+        for url: URL, mounted: GModContentPackAssetSource?
+    ) throws -> GModContentPackAssetSource {
+        let current = try GarrysPADContentPack(url: url)
+        if let mounted, mounted.addonMounts == nil,
+           mounted.pack.archiveURL == current.archiveURL,
+           mounted.pack.entries == current.entries {
+            return mounted
+        }
+        return try GModContentPackAssetSource(pack: current)
+    }
+
     public init(pack: GarrysPADContentPack) throws {
         self.pack = pack
         self.addonMounts = nil
@@ -84,8 +100,8 @@ public final class GModContentPackAssetSource: @unchecked Sendable {
         }
         for root in ["garrysmod", "platform", "sourceengine"] {
             let candidate = "\(root)/\(normalized)"
-            if pack.contains(candidate) {
-                let byteCount = try pack.byteCount(for: candidate) ?? 0
+            if let entry = try? pack.entry(for: candidate) {
+                let byteCount = entry.uncompressedByteCount
                 guard byteCount <= maximumByteCount else {
                     throw GModContentPackAssetSourceError.assetTooLarge(
                         path: candidate,
@@ -99,21 +115,23 @@ public final class GModContentPackAssetSource: @unchecked Sendable {
                 )
             }
         }
-        let useIcons = normalized.lowercased().hasPrefix("materials/spawnicons/")
-            && normalized.lowercased().hasSuffix(".png")
-        let sources = useIcons ? archives + [spawnIconArchive].compactMap { $0 } : archives
-        for archive in sources {
-            if let byteCount = try archive.byteCount(for: normalized) {
-                guard byteCount <= maximumByteCount else {
-                    throw GModContentPackAssetSourceError.assetTooLarge(
-                        path: normalized,
-                        byteCount: byteCount,
-                        maximum: maximumByteCount
-                    )
-                }
+        let vpkPath = LuaString(normalized)
+        func read(_ archive: GMLuaVPKArchive) throws -> Data? {
+            guard let size = try archive.byteCount(for: vpkPath) else { return nil }
+            guard size <= maximumByteCount else {
+                throw GModContentPackAssetSourceError.assetTooLarge(
+                    path: normalized, byteCount: size, maximum: maximumByteCount
+                )
             }
-            if let data = try archive.data(for: LuaString(normalized)) {
-                return data
+            return try archive.data(for: vpkPath)
+        }
+        for archive in archives {
+            if let data = try read(archive) { return data }
+        }
+        if let spawnIconArchive {
+            let key = normalized.lowercased()
+            if key.hasPrefix("materials/spawnicons/") && key.hasSuffix(".png") {
+                return try read(spawnIconArchive)
             }
         }
         return nil

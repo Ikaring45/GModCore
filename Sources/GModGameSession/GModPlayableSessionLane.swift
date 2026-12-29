@@ -299,6 +299,7 @@ public actor GModPlayableSessionLane {
     @discardableResult
     public func start(
         configuration: GModPlayableSessionConfiguration = .init(),
+        mountedContent: GModContentPackAssetSource? = nil,
         logger: @escaping @Sendable (
             _ realm: GMLuaRealm,
             _ message: String
@@ -322,6 +323,7 @@ public actor GModPlayableSessionLane {
             logger: logger,
             progress: progress,
             worldWalkCollisionProvider: worldWalkCollisionProvider,
+            mountedContent: mountedContent,
             canonicalModelValidator: canonicalModelValidatorForTesting,
             canonicalPropPhysicsAssetResolverForTesting:
                 canonicalPropPhysicsAssetResolverForTesting,

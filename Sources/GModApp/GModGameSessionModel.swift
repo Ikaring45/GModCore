@@ -760,6 +760,7 @@ final class GModGameSessionModel: ObservableObject {
                             for: .applicationSupportDirectory, in: .userDomainMask
                         ).first?.appendingPathComponent("GarrysPAD/LocalSandbox", isDirectory: true)
                     ),
+                    mountedContent: runtimeFactory.mountedContentPack(),
                     logger: { [weak self] realm, message in
                         // Emit on the Lua worker before the MainActor hop so
                         // a stalled UI or teardown cannot discard crash clues.

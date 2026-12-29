@@ -95,11 +95,10 @@ private final class GModMountedContentSource: @unchecked Sendable {
         )
     }
 
-    func mountedArchiveURL() -> URL? {
+    func mountedBase() -> GModContentPackAssetSource? {
         lock.lock()
-        let url = source?.pack.archiveURL
-        lock.unlock()
-        return url
+        defer { lock.unlock() }
+        return source
     }
 
     @discardableResult
@@ -333,8 +332,12 @@ public final class GModAppRuntimeFactory: @unchecked Sendable {
         )
     }
 
+    func mountedContentPack() -> GModContentPackAssetSource? {
+        Self.processMountedContentSource.mountedBase()
+    }
+
     func mountedContentPackURLForTesting() -> URL? {
-        Self.processMountedContentSource.mountedArchiveURL()
+        mountedContentPack()?.pack.archiveURL
     }
 
     public func makePlayableSession(

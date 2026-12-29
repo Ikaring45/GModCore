@@ -363,6 +363,34 @@ final class GModContentPackGameFileSystemTests: XCTestCase {
         }
     }
 
+    func testSessionReusesOnlyAnUnchangedMountedBase() throws {
+        let first = try makeContentPackFixture()
+        defer { try? FileManager.default.removeItem(at: first.directory) }
+        let replacement = try makeContentPackFixture(gameFiles: [
+            "garrysmod/materials/new.txt": Data("new pack".utf8)
+        ])
+        defer { try? FileManager.default.removeItem(at: replacement.directory) }
+        let original = try GModContentPackAssetSource.sessionBase(for: first.archive, mounted: nil)
+        let same = try GModContentPackAssetSource.sessionBase(for: first.archive, mounted: original)
+        XCTAssertTrue(same === original)
+        XCTAssertTrue(try XCTUnwrap(same.archives.first) === original.archives.first)
+        XCTAssertEqual(try same.data(for: "materials/vpk_priority.txt"), Data("garrysmod-vpk".utf8))
+        XCTAssertThrowsError(try same.data(for: "materials/vpk_priority.txt", maximumByteCount: 2))
+        XCTAssertEqual(try same.data(for: "materials/precedence.txt"), Data("content".utf8))
+        XCTAssertThrowsError(try same.data(for: "materials/precedence.txt", maximumByteCount: 2))
+        XCTAssertNil(try same.data(for: "materials/missing.vtf"))
+
+        let otherURL = first.directory.appendingPathComponent("other.zip")
+        try FileManager.default.copyItem(at: first.archive, to: otherURL)
+        XCTAssertFalse(try GModContentPackAssetSource.sessionBase(for: otherURL, mounted: original) === original)
+        try Data(contentsOf: replacement.archive).write(to: first.archive, options: .atomic)
+        let fresh = try GModContentPackAssetSource.sessionBase(for: first.archive, mounted: original)
+        XCTAssertFalse(fresh === original)
+        XCTAssertEqual(try fresh.data(for: "materials/new.txt"), Data("new pack".utf8))
+        try Data("invalid".utf8).write(to: first.archive, options: .atomic)
+        XCTAssertThrowsError(try GModContentPackAssetSource.sessionBase(for: first.archive, mounted: fresh))
+    }
+
     private func makeContentPackFixture(
         gameFiles: [String: Data] = [:]
     ) throws
