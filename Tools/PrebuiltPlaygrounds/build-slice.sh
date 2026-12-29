@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+export GMOD_BUILD_FROM_SOURCE=1
 sdk="$1"
 dir="$2"
 case "$sdk" in

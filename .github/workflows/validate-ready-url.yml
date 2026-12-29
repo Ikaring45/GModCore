@@ -1,0 +1,23 @@
+name: Validate GModApp from the public Git URL
+on:
+  workflow_dispatch:
+  push:
+    branches: ["codex/ipad-validation-0.2.2"]
+    paths:
+      - "Package.swift"
+      - "Binaries/PADRuntime.xcframework/**"
+      - "Sources/**/Ready*.swift"
+      - "Tools/ReadyURL/**"
+      - ".github/workflows/validate-ready-url.yml"
+permissions:
+  contents: read
+jobs:
+  device:
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build a clean consumer for iPadOS arm64
+        run: python3 Tools/ReadyURL/consumer.py iphoneos

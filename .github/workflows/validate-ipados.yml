@@ -30,6 +30,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  GMOD_BUILD_FROM_SOURCE: "1"
   APP_PROJECT: Apps/GarrysPAD/GarrysPAD.xcodeproj
   APP_SCHEME: GarrysPAD
   APP_BUNDLE_ID: org.example.GarrysPAD
