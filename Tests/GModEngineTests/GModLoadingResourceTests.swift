@@ -22,6 +22,9 @@ final class GModLoadingResourceTests: XCTestCase {
             throw XCTSkip("Requires the mounted playable ZIP")
         }
         let pack = try GarrysPADContentPack(url: URL(fileURLWithPath: path))
+        let expected = try MountedGameUISchemeFixture.load(pack)
+        let frameBorder = GMLuaSurfaceColor(red: 40, green: 40, blue: 40, alpha: expected.frameBorderAlpha)
+        let buttonBorder = GMLuaSurfaceColor(red: 80, green: 80, blue: 80, alpha: expected.buttonBorderAlpha)
         let source = try GModContentPackAssetSource(pack: pack)
         func data(_ path: String) throws -> Data { try XCTUnwrap(source.data(for: path)) }
         let symbols: Set<String> = ["WIN32", "WINDOWS"]
@@ -46,19 +49,19 @@ final class GModLoadingResourceTests: XCTestCase {
             var progress: GMLuaPanelRect?
             var status = false
             var segments = 0
-            var horizontalButtonLines: [GMLuaPanelRect] = []
-            var transparentFrameLines = 0
+            var buttonLines: [GMLuaPanelRect] = []
+            var frameLines: [GMLuaPanelRect] = []
             for command in frame.commands {
                 switch command {
                 case let .rectangle(rect, color, _):
-                    if rect.height == 1, color.red == 80, color.alpha == 50 {
-                        horizontalButtonLines.append(rect)
+                    if color == buttonBorder { buttonLines.append(rect) }
+                    if color == frameBorder { frameLines.append(rect) }
+                    if rect.height == floor(24 * scale), color == .init(red: 0, green: 0, blue: 0, alpha: 128) {
+                        progress = rect
                     }
-                    if rect.height == 1, rect.width == floor(400 * scale), color.red == 40, color.alpha == 0 {
-                        transparentFrameLines += 1
+                    if rect.width == floor(8 * scale), color == .init(red: 255, green: 255, blue: 255, alpha: 255) {
+                        segments += 1
                     }
-                    if rect.height == floor(24 * scale), color.alpha == 128 { progress = rect }
-                    if rect.width == floor(8 * scale), color.red == 255, color.alpha == 255 { segments += 1 }
                 case let .text(value, _, font, _, clip):
                     if value.utf8String == "キャンセル" { button = clip }
                     if value.utf8String == "マップを読み込み中" {
@@ -71,11 +74,27 @@ final class GModLoadingResourceTests: XCTestCase {
             XCTAssertTrue(status)
             let cancel = try XCTUnwrap(button)
             let bar = try XCTUnwrap(progress)
-            // SourceScheme explicitly suppresses the upper and lower frame
-            // lines, but supplies a visible one-pixel border to the button.
-            XCTAssertEqual(transparentFrameLines, 2)
-            XCTAssertEqual(horizontalButtonLines.map(\.y).sorted(), [cancel.y, cancel.y + cancel.height - 1])
-            XCTAssertTrue(horizontalButtonLines.allSatisfy { $0.x == cancel.x && $0.width == cancel.width })
+            // LoadingDialogGMod.res anchors a 400 x 75 frame at r10, r10.
+            // FrameBorder and RaisedBorder both specify four single-pixel edges at offset 0.
+            func checkEdges(_ lines: [GMLuaPanelRect], around box: GMLuaPanelRect) {
+                XCTAssertEqual(lines.count, 4)
+                for x in [box.x, box.x + box.width - 1] {
+                    XCTAssertTrue(lines.contains(.init(x: x, y: box.y, width: 1, height: box.height)))
+                }
+                for y in [box.y, box.y + box.height - 1] {
+                    XCTAssertTrue(lines.contains(.init(x: box.x, y: y, width: box.width, height: 1)))
+                }
+            }
+            let margin = floor(10 * scale)
+            let dialog = GMLuaPanelRect(x: Double(width) - margin - floor(400 * scale),
+                                        y: Double(height) - margin - floor(75 * scale),
+                                        width: floor(400 * scale), height: floor(75 * scale))
+            checkEdges(frameLines, around: dialog)
+            checkEdges(buttonLines, around: cancel)
+            XCTAssertEqual(cancel.y, dialog.y + floor(41 * scale))
+            XCTAssertEqual(cancel.height, floor(24 * scale))
+            XCTAssertEqual(bar.x, dialog.x + floor(10 * scale))
+            XCTAssertEqual(bar.y, cancel.y)
             XCTAssertGreaterThanOrEqual(bar.x, 0)
             XCTAssertLessThan(bar.x + bar.width, cancel.x)
             XCTAssertGreaterThanOrEqual(cancel.width, floor(16 * scale) * 5 + floor(4 * scale) * 2)

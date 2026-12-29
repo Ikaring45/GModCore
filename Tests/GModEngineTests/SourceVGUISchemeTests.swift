@@ -3,6 +3,40 @@ import XCTest
 import GModEngine
 import GModGameAssets
 
+/// Authored WIN32 colors from the two owned garrysmod/resource/SourceScheme.res
+/// files. Identify the fixture by ZIP metadata, independently of the parser.
+struct MountedGameUISchemeFixture {
+    let frame: GMLuaPanelColorSnapshot
+    let armedButton: GMLuaPanelColorSnapshot
+    let button: GMLuaSurfaceColor
+    let label: GMLuaSurfaceColor
+    let knobAlpha: Double
+    let frameBorderAlpha: Double
+    let buttonBorderAlpha: Double
+
+    static func load(_ pack: GarrysPADContentPack) throws -> Self {
+        let entry = try XCTUnwrap(pack.entry(for: "garrysmod/resource/SourceScheme.res"))
+        switch entry.crc32 {
+        case 0x22ff9c66: // GarrysPAD_Content_Playable
+            return Self(frame: .init(red: 64, green: 68, blue: 77, alpha: 255),
+                        armedButton: .init(red: 122, green: 131, blue: 143, alpha: 255),
+                        button: .init(red: 80, green: 88, blue: 102, alpha: 200),
+                        label: .init(red: 218, green: 219, blue: 221, alpha: 255),
+                        knobAlpha: 100, frameBorderAlpha: 0, buttonBorderAlpha: 50)
+        case 0xab010520: // GarrysPAD_Content_Playable_20261228
+            return Self(frame: .init(red: 108, green: 111, blue: 114, alpha: 250),
+                        armedButton: .init(red: 240, green: 240, blue: 240, alpha: 255),
+                        button: .init(red: 227, green: 227, blue: 227, alpha: 255),
+                        label: .init(red: 221, green: 221, blue: 221, alpha: 255),
+                        knobAlpha: 255, frameBorderAlpha: 255, buttonBorderAlpha: 255)
+        default:
+            throw NSError(domain: "MountedGameUISchemeFixture", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Unknown SourceScheme.res CRC32: \(String(entry.crc32, radix: 16))"
+            ])
+        }
+    }
+}
+
 final class SourceVGUISchemeTests: XCTestCase {
     func testSourceCheckButtonUsesAuthoredColorsMarlettLayersAndSingleClickRegion() throws {
         let scheme = try SourceVGUIScheme(source: """
@@ -201,10 +235,12 @@ final class SourceVGUISchemeTests: XCTestCase {
         let schemeData = try pack.data(for: "garrysmod/resource/SourceScheme.res", maximumByteCount: 1_024 * 1_024)
         let scheme = try SourceVGUIScheme(source: String(decoding: schemeData, as: UTF8.self),
             activeSymbols: ["WIN32", "WINDOWS"])
-        XCTAssertEqual(try scheme.color("Frame.BgColor"), .init(red: 64, green: 68, blue: 77, alpha: 255))
-        XCTAssertEqual(try scheme.color("Button.ArmedBgColor"), .init(red: 122, green: 131, blue: 143, alpha: 255))
+        let expected = try MountedGameUISchemeFixture.load(pack)
+        XCTAssertEqual(try scheme.color("Frame.BgColor"), expected.frame)
+        XCTAssertEqual(try scheme.color("Button.ArmedBgColor"), expected.armedButton)
         XCTAssertEqual(try scheme.color("Slider.TrackColor"), .init(red: 184, green: 184, blue: 184, alpha: 229))
-        XCTAssertEqual(try scheme.flatBorderColor("FrameBorder"), .init(red: 40, green: 40, blue: 40, alpha: 0))
+        XCTAssertEqual(try scheme.flatBorderColor("FrameBorder"),
+                       .init(red: 40, green: 40, blue: 40, alpha: expected.frameBorderAlpha))
         let files = try GMLuaHostDirectoryFileSystem(rootURL: GModGameAssets.clientContentRootURL(), writable: false)
         let catalog = try GMLuaEngineConVarCatalog(descriptors: [.init(name: "fps_max", defaultValue: "60")])
         let session = GMLuaMenuSession(fileSystem: files, engineConVarCatalog: catalog, logger: { _ in })
@@ -216,21 +252,15 @@ final class SourceVGUISchemeTests: XCTestCase {
         try instance.layout(viewportWidth: 1_024, viewportHeight: 768)
         try instance.setText("Starting Lua...", control: "InfoLabel")
         try instance.setProgress(0.5, control: "Progress")
-        func capturedColor(_ key: String) throws -> GMLuaSurfaceColor {
-            let c = try scheme.color(key)
-            return .init(red: c.red, green: c.green, blue: c.blue, alpha: c.alpha)
-        }
-        let normalButton = try capturedColor("Button.BgColor")
-        let label = try capturedColor("Label.TextColor")
         let frame = try session.renderFrame(viewportWidth: 1_024, viewportHeight: 768)
         XCTAssertTrue(frame.commands.contains {
             if case let .rectangle(rect, color, _) = $0 {
-                return rect.width == 66 && rect.height == 24 && color == normalButton
+                return rect.width == 66 && rect.height == 24 && color == expected.button
             }; return false
         })
         XCTAssertTrue(frame.commands.contains {
             if case let .text(text, _, font, color, _) = $0 {
-                return text.utf8String == "Starting Lua..." && color == label &&
+                return text.utf8String == "Starting Lua..." && color == expected.label &&
                     font.font.utf8String == "Tahoma" && font.size == 16 && font.name.utf8String.hasPrefix("GarrysPAD.GameUI.")
             }; return false
         })
@@ -248,8 +278,8 @@ final class SourceVGUISchemeTests: XCTestCase {
         let slider = try session.loadResource(sliderResource, scheme: scheme) { _ in }
         try slider.layout(viewportWidth: 1_024, viewportHeight: 768)
         let sliderFrame = try session.renderFrame(viewportWidth: 1_024, viewportHeight: 768)
-        let track = try capturedColor("Slider.TrackColor")
-        let knob = try capturedColor("Slider.NobColor")
+        let track = GMLuaSurfaceColor(red: 184, green: 184, blue: 184, alpha: 229)
+        let knob = GMLuaSurfaceColor(red: 220, green: 220, blue: 220, alpha: expected.knobAlpha)
         XCTAssertTrue(sliderFrame.commands.contains {
             if case let .rectangle(rect, color, _) = $0 { return rect.width == 192 && rect.height == 4 && color == track }; return false
         })
@@ -278,7 +308,7 @@ final class SourceVGUISchemeTests: XCTestCase {
         let check = try session.loadResource(checkResource, scheme: scheme) { _ in }
         try check.layout(viewportWidth: 1_024, viewportHeight: 768)
         let checkFrame = try session.renderFrame(viewportWidth: 1_024, viewportHeight: 768)
-        let background = try capturedColor("CheckButton.BgColor")
+        let background = GMLuaSurfaceColor(red: 255, green: 255, blue: 255, alpha: 255)
         XCTAssertTrue(checkFrame.commands.contains {
             if case let .text(text, _, font, color, _) = $0 {
                 return text.utf8String == "g" && font.font.utf8String == "Marlett" && font.symbol &&
@@ -301,7 +331,7 @@ final class SourceVGUISchemeTests: XCTestCase {
         try window.layout(viewportWidth: 1_024, viewportHeight: 768)
         try window.requestFocus(control: "Root")
         let windowFrame = try session.renderFrame(viewportWidth: 1_024, viewportHeight: 768)
-        let titleColor = try capturedColor("FrameTitleBar.TextColor")
+        let titleColor = GMLuaSurfaceColor(red: 255, green: 255, blue: 255, alpha: 204)
         XCTAssertTrue(windowFrame.commands.contains {
             if case let .text(text, position, font, color, _) = $0 {
                 return text.utf8String == "Source Frame" && position.x == 316 && position.y == 59 &&

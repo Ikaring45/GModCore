@@ -182,13 +182,30 @@ final class GarrysPADContentManifestTests: XCTestCase {
         let root = try XCTUnwrap(
             pack.entry(for: GarrysPADContentPack.rootManifestPath)
         )
-        XCTAssertEqual(root.compressionMethod, 8)
+        // Keep the original diagnostic selector. Identify the two reference
+        // packs by the root entry, independently of the user's local filename.
+        let expected: (
+            fileCount: Int, payloadBytes: UInt64, manifestBytes: UInt64,
+            encodedManifestBytes: UInt64, menuBytes: UInt64, coreBytes: UInt64
+        )
+        switch root.compressionMethod {
+        case 8: // Legacy Playable, only the manifest is DEFLATE-compressed.
+            expected = (2_641, 4_875_469_640, 517_993, 130_987, 7_165, 84_182_794)
+        case 0: // 2026-12-28 Playable, every entry is stored.
+            expected = (2_301, 4_885_045_915, 443_090, 443_090, 7_029, 84_182_658)
+        default:
+            return XCTFail("Unexpected Playable manifest method \(root.compressionMethod)")
+        }
+        XCTAssertEqual(root.uncompressedByteCount, expected.manifestBytes)
+        XCTAssertEqual(root.compressedByteCount, expected.encodedManifestBytes)
+        XCTAssertEqual(pack.entries.count, expected.fileCount + 1)
         let manifest = try GarrysPADContentManifestValidator.loadAndValidateIndex(
             from: pack
         )
-        XCTAssertEqual(manifest.fileCount, 2_641)
-        XCTAssertEqual(manifest.byteCount, 4_875_469_640)
+        XCTAssertEqual(manifest.fileCount, expected.fileCount)
+        XCTAssertEqual(manifest.byteCount, expected.payloadBytes)
         XCTAssertEqual(manifest.profile, "Playable")
+        XCTAssertEqual(try pack.byteCount(for: "garrysmod/html/menu.html"), expected.menuBytes)
         let corePaths = Set([
             "garrysmod/maps/gm_construct.bsp",
             "garrysmod/maps/gm_flatgrass.bsp",
@@ -204,7 +221,7 @@ final class GarrysPADContentManifestTests: XCTestCase {
             progress: { finalProgress = $0 }
         )
         XCTAssertEqual(finalProgress?.completedFileCount, corePaths.count)
-        XCTAssertEqual(finalProgress?.completedByteCount, 84_182_794)
+        XCTAssertEqual(finalProgress?.completedByteCount, expected.coreBytes)
         XCTAssertEqual(
             finalProgress?.completedByteCount,
             finalProgress?.totalByteCount

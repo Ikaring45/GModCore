@@ -54,6 +54,11 @@ final class SourceCanonicalWeaponPickupIntegrationTests: XCTestCase {
             """,
             sourceName: "=(canonical pickup drop exact weapon)"
         )
+        // DropWeapon publishes the exact caller-supplied state immediately.
+        let released = try weapon(className: "gmod_tool", in: session)
+        XCTAssertEqual(released.identity, held.identity)
+        XCTAssertEqual(released.transform.origin, SourceVector3(96, 32, 48))
+        XCTAssertEqual(released.motion.linearVelocity, SourceVector3(8, 4, 2))
         _ = try session.runFixedTick()
 
         let dropped = try weapon(className: "gmod_tool", in: session)
@@ -61,8 +66,11 @@ final class SourceCanonicalWeaponPickupIntegrationTests: XCTestCase {
         XCTAssertEqual(dropped.weaponRuntime.clip1, 17)
         XCTAssertEqual(dropped.weaponRuntime.nextPrimaryFire, 9.5)
         XCTAssertEqual(dropped.weaponRuntime.floatNetworkVariables, [42.25])
-        XCTAssertEqual(dropped.transform.origin, SourceVector3(96, 32, 48))
-        XCTAssertEqual(dropped.motion.linearVelocity, SourceVector3(8, 4, 2))
+        // After 15 ms at 800 units/s², the same unowned entity is in flight.
+        XCTAssertEqual(dropped.transform.origin.x, 96.12, accuracy: 0.0001)
+        XCTAssertEqual(dropped.transform.origin.y, 32.06, accuracy: 0.0001)
+        XCTAssertEqual(dropped.transform.origin.z, 47.94, accuracy: 0.0001)
+        XCTAssertEqual(dropped.motion.linearVelocity, SourceVector3(8, 4, -10))
         let droppedScene = try XCTUnwrap(
             session.clientDynamicEntityRenderScene(ifChangedFrom: nil)
         )
