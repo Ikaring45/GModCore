@@ -488,6 +488,13 @@ extension SourceSwiftDynamics {
                 }
             }
         }
+        // Keep the solver's SI velocities between controllers sharing a
+        // dynamic endpoint. An isolated rope only sees the integration step.
+        var linked = Set<ID>(), shared = Set<ID>()
+        for link in links {
+            if bodies[link.a]?.isDynamic == true, !linked.insert(link.a).inserted { shared.insert(link.a) }
+            if bodies[link.b]?.isDynamic == true, !linked.insert(link.b).inserted { shared.insert(link.b) }
+        }
         func last(_ c: Link) -> Int { max(position[c.a] ?? -1, position[c.b] ?? -1) }
         for c in links.sorted(by:{ last($0) < last($1) }) {
             if let state = fixed[c.id] {
@@ -508,7 +515,8 @@ extension SourceSwiftDynamics {
                 }
                 joints[c.id] = state
             } else if let state = length[c.id] {
-                try run(c.a,c.b,preserveSI:!state.creation.hasBreakLimit) { a,b in
+                let sharedEndpoint = shared.contains(c.a) || shared.contains(c.b)
+                try run(c.a,c.b,preserveSI:sharedEndpoint && !state.creation.hasBreakLimit) { a,b in
                     if Self.rope(&a,&b,state.creation,dt:dt) { broken.append(c.id) }
                 }
             }
