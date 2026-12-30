@@ -38,6 +38,8 @@ public final class SourceCanonicalConstraintGraph: @unchecked Sendable {
     private let lock = NSLock()
     private var nextIdentifier: UInt64 = 1
     private var recordsByIdentifier: [UInt64: SourceCanonicalConstraintRecord] = [:]
+    // The SERVER device bridge owns the Lua-only actuator bindings for this graph.
+    weak var sandboxDevices: GMLuaSandboxDevices?
 
     public init() {}
 

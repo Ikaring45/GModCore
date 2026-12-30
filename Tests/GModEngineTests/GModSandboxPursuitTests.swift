@@ -506,7 +506,41 @@ final class GModSandboxPursuitTests: XCTestCase {
             actorDecision(e)
             actorDecision(e)
             assert(e.SandboxJump and e.SandboxJump.fast,"running leap")
+            e:SetSchedule(SCHED_NPC_FREEZE)
+            actorDecision(e)
+            assert(not e.SandboxJump and e:IsCurrentSchedule(SCHED_NPC_FREEZE),"late leap damage")
             e:Remove()
+            local mine=actorSpawn("npc_rollermine",Vector(150,0,16),SF_ROLLERMINE_FRIENDLY)
+            local citizen=actorSpawn("npc_citizen",Vector(250,0,16))
+            assert(mine:Disposition(actorPlayer)==D_LI and citizen:Disposition(mine)==D_HT)
+            mine.NPCName="npc_rollermine_hacked"
+            assert(citizen:Disposition(mine)==D_LI)
+            mine:Remove()
+            citizen:Remove()
+            """)
+        try step(2)
+        try run("""
+            local e=actorSpawn("npc_poisonzombie",Vector(340,0,16))
+            local p=actorPlayer
+            local hp=p:Health()
+            actorDecision(e)
+            assert(e.SandboxNest==3 and e.SandboxNextThrow>CurTime(),"nest initial delay")
+            e.SandboxNextThrow=0
+            local hull=util.TraceHull
+            util.TraceHull=function(t) return {Hit=true,HitWorld=true,HitPos=t.start} end
+            actorDecision(e)
+            util.TraceHull=hull
+            assert(e.SandboxNest==3 and #ents.FindByClass("npc_headcrab_black")==0,"blocked launch")
+            e:SetAngles(Angle(0,180,0))
+            actorDecision(e)
+            local crab=ents.FindByClass("npc_headcrab_black")[1]
+            assert(IsValid(crab) and crab.SandboxJump and crab.SandboxJump.thrown,"physical throw")
+            assert(crab:GetPos().z>p:GetPos().z+32 and p:Health()==hp,"dropped or instant damage")
+            assert(e.SandboxNest==2 and e.SandboxNextThrow>=CurTime()+4 and e.SandboxNextThrow<=CurTime()+10)
+            actorDecision(e)
+            assert(e.SandboxNest==2,"throw cooldown")
+            e:Remove()
+            crab:Remove()
             """)
     }
 

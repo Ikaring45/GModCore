@@ -279,6 +279,113 @@ final class GModMountedDeviceTests: XCTestCase {
             assert(string.lower(t.ent:GetPhysicsObject():GetMaterial())=="metal")
             assert(t.ent.BoneMods[0].physprops.Material=="metal")
             assert(IsValid(t.m.slider) and IsValid(t.independent))
+            assert(constraint.RemoveConstraints(t.ent,"Slider"))
+            """)
+        for _ in 0..<2 { try tick() }
+        try check("""
+            local t=dupeGuide
+            assert(not IsValid(t.independent) and IsValid(t.m.slider))
+            t.replacement=constraint.Slider(t.ent,game.GetWorld(),0,0,Vector(),t.m.LPos2,1,"cable/cable2")
+            assert(IsValid(t.replacement))
+            t.mguide,t.mcontroller=t.m.slider,t.m.controller
+            assert(constraint.RemoveConstraints(t.ent,"Muscle"))
+            local copy=duplicator.Copy(t.ent)
+            local count=0
+            for _,edge in pairs(copy.Constraints) do
+                count=count+1
+                assert(edge.Type=="Slider","stale actuator edge after removal")
+            end
+            assert(count==1)
+            """)
+        for _ in 0..<3 { try tick() }
+        try check("""
+            local t=dupeGuide
+            assert(IsValid(t.replacement) and not IsValid(t.mguide) and not IsValid(t.mcontroller))
+            """)
+    }
+
+    func testActuatorPasteRollbackAndHydraulicSaveCompatibility() throws {
+        guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
+            throw XCTSkip("Requires the mounted playable ZIP")
+        }
+        let session = try GModPlayableSession(configuration: .init(
+            map: .flatgrass, contentPackURL: URL(fileURLWithPath: path)), logger: { _, _ in })
+        defer { _ = try? session.close() }
+        func tick() throws {
+            let frame = try session.runFixedTick(movementInput: .init(viewAngles: .init(pitch: 25)))
+            XCTAssertEqual(frame.actionFailures, [])
+        }
+        func check(_ code: String) throws {
+            do { try session.serverRuntime.execute(code, sourceName: "=(actuator paste rollback)") }
+            catch { XCTFail(GMLuaRuntime.describe(error)); throw error }
+        }
+        try tick()
+        try session.executeClientConsoleCommandLine("gm_spawn models/props_junk/wood_crate001a.mdl 0")
+        for _ in 0..<4 { try tick() }
+        try check("""
+            local p,a,b=player.GetAll()[1],assert(ents.FindByClass("prop_physics")[1]),game.GetWorld()
+            local tip=a:GetPos()+Vector(100,0,0)
+            local h=assert(constraint.Hydraulic(p,a,b,0,0,Vector(),tip,130,70,2,40,1,37,"cable/cable2",false))
+            local m=assert(constraint.Muscle(p,a,b,0,0,Vector(),tip,80,120,2,38,1,3,10,true,"cable/cable2"))
+            duplicator.SetLocalPos(a:GetPos())
+            local data=util.JSONToTable(assert(util.TableToJSON(duplicator.Copy(a))))
+            local hyd,mus=data.Constraints[h.ConstraintID],data.Constraints[m.ConstraintID]
+            assert(hyd.Length1==130 and hyd.Length2==70 and hyd.fwd_speed==37)
+            assert(hyd.lengthMin==130 and hyd.lengthMax==70 and hyd.speed==37)
+            retryDupe={p=p,a=a,h=h,m=m,hyd=hyd,mus=mus,data=data}
+            """)
+        let before = session.sourceAdapter.canonicalEntitySnapshots.map(\.identity)
+        try check("""
+            local t=retryDupe
+            local world=game.GetWorld()
+            local function worldLinks()
+                local n=0
+                for _,v in pairs(world.Constraints or {}) do n=n+1 end
+                return n
+            end
+            local n=worldLinks()
+            local remove=numpad.Remove
+            local released=0
+            numpad.Remove=function(id) released=released+1 return remove(id) end
+            t.mus.period=0
+            duplicator.SetLocalPos(t.a:GetPos()+Vector(0,250,0))
+            local ok=pcall(duplicator.Paste,t.p,t.data.Entities,t.data.Constraints)
+            numpad.Remove=remove
+            assert(not ok and released==2,"failed paste leaked keypad bindings")
+            assert(worldLinks()==n,"failed paste leaked a world constraint")
+            assert(IsValid(t.h.slider) and IsValid(t.m.slider))
+            t.mus.period=3
+            """)
+        XCTAssertEqual(session.sourceAdapter.canonicalEntitySnapshots.map(\.identity), before)
+        try check("""
+            local t=retryDupe
+            local function paste(offset)
+                duplicator.SetLocalPos(t.a:GetPos()+Vector(0,offset,0))
+                local props,links=duplicator.Paste(t.p,t.data.Entities,t.data.Constraints)
+                local a=props[t.a:EntIndex()]
+                local h,m=links[t.h.ConstraintID],links[t.m.ConstraintID]
+                assert(h.Ent1==a and h.controller.min_length==70 and h.controller.max_length==130)
+                assert(h.fwd_speed==37 and h.bwd_speed==37 and not h.toggle)
+                assert(IsValid(h.slider) and IsValid(m.slider))
+                local count=0
+                for _,edge in pairs(duplicator.Copy(a).Constraints) do
+                    assert(edge.Type=="Hydraulic" or edge.Type=="Muscle")
+                    count=count+1
+                end
+                assert(count==2,"stale edge on reusing a rolled-back handle")
+                return h
+            end
+            t.hyd.Length1,t.hyd.Length2,t.hyd.fwd_speed=nil,nil,nil
+            t.legacy=paste(250)
+            t.hyd.Length1,t.hyd.Length2,t.hyd.fwd_speed=130,70,37
+            t.hyd.lengthMin,t.hyd.lengthMax,t.hyd.speed=nil,nil,nil
+            t.stock=paste(500)
+            duplicator.SetLocalPos(Vector())
+            """)
+        for _ in 0..<3 { try tick() }
+        try check("""
+            local t=retryDupe
+            assert(IsValid(t.stock.slider) and IsValid(t.legacy.slider) and IsValid(t.h.slider))
             """)
     }
 

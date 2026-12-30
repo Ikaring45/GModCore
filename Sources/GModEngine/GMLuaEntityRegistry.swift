@@ -48,7 +48,6 @@ private final class GMLuaEntityValue: @unchecked Sendable {
     // Target names belong to this exact realm-local EHANDLE generation.
     // They are independent of the mutable Entity:GetTable() and Player:Nick().
     var targetName = ""
-    var spawnFlags: UInt32 = 0
     var inputButtons: SourceInputButtons = []
     var previousInputButtons: SourceInputButtons = []
     var luaTable: LuaTable? = LuaTable()
@@ -1160,15 +1159,9 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
         payload.targetName = name
     }
 
-    func setSpawnFlags(_ arguments: [LuaValue]) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let payload = try Self.descriptor(arguments.first, method: "SetKeyValue"),
-              let current = values[payload.index],
-              GMLuaTypeSystem.typedObject(from: current)?.payload as? GMLuaEntityValue === payload else {
-            throw LuaError.runtime("Entity:SetKeyValue invalid Entity")
-        }
-        payload.spawnFlags = try Self.inputButtonMask(arguments, index: 2, function: "SetKeyValue")
+    private func spawnFlags(for value: LuaValue?, method: String) throws -> UInt32 {
+        guard try Self.descriptor(value, method: method) != nil, let value else { return 0 }
+        return canonicalSnapshot(for: value)?.spawnFlags ?? 0
     }
 
     private enum SpatialQuery {
@@ -1238,20 +1231,25 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
                      name: LuaString? = nil, spatial: SpatialQuery? = nil, bots: Bool? = nil) -> [LuaValue] {
         lock.lock()
         defer { lock.unlock() }
-        return values.keys.sorted().compactMap { index in
+        var matches: [LuaValue] = []
+        for index in values.keys.sorted() {
             guard let value = values[index],
                   let object = GMLuaTypeSystem.typedObject(from: value), object.isValid,
-                  let entity = object.payload as? GMLuaEntityValue else { return nil }
-            if let kind, entity.kind != kind { return nil }
-            if let classQuery, !Self.classMatches(entity.className, query: classQuery) { return nil }
-            if let name, entity.targetName.isEmpty || !Self.classMatches(entity.targetName, query: name) { return nil }
+                  let entity = object.payload as? GMLuaEntityValue else { continue }
+            if let kind, entity.kind != kind { continue }
+            if let classQuery, !Self.classMatches(entity.className, query: classQuery) { continue }
+            if let name, entity.targetName.isEmpty || !Self.classMatches(entity.targetName, query: name) { continue }
             if let spatial {
                 guard let snapshot = entity.canonicalSnapshot ?? clientProps?.snapshot(generation: entity.generation),
-                      spatial.matches(snapshot) else { return nil }
+                      spatial.matches(snapshot) else { continue }
             }
-            if let bots, (entity.canonicalSnapshot?.combat.isBot ?? false) != bots { return nil }
-            return value
+            if let bots, (entity.canonicalSnapshot?.combat.isBot ?? false) != bots { continue }
+            matches.append(value)
+            // FindAlongRay caps the hits, not the number of candidates tested.
+            // https://wiki.facepunch.com/gmod/ents.FindAlongRay
+            if case .ray? = spatial, matches.count == 1_024 { break }
         }
+        return matches
     }
 
     public static func install(
@@ -1384,7 +1382,7 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
                   let buttons = registry.playerInputButtonState(for: receiver) else {
                 return [.boolean(false)]
             }
-            let mask = try inputButtonMask(
+            let mask = try integerBitMask(
                 arguments,
                 index: 1,
                 function: "Player:KeyDown"
@@ -1415,7 +1413,7 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
                       let buttons = registry.playerInputButtonState(
                         for: receiver
                       ) else { return [.boolean(false)] }
-                let mask = try inputButtonMask(
+                let mask = try integerBitMask(
                     arguments,
                     index: 1,
                     function: "Player:\(name)"
@@ -1483,13 +1481,13 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
             [.string(LuaString(try descriptor(arguments.first, method: "GetName")?.targetName ?? ""))]
         }
         try state.setRawTableValue(getName, for: .string("GetName"), in: entityMetatable)
-        let getFlags = entityNativeFunction("Entity:GetSpawnFlags") { arguments in
-            let flags = try descriptor(arguments.first, method: "GetSpawnFlags")?.spawnFlags ?? 0
+        let getFlags = entityNativeFunction("Entity:GetSpawnFlags") { [weak registry] arguments in
+            let flags = try registry?.spawnFlags(for: arguments.first, method: "GetSpawnFlags") ?? 0
             return [.number(Double(Int32(bitPattern: flags)))]
         }
-        let hasFlags = entityNativeFunction("Entity:HasSpawnFlags") { arguments in
-            let flags = try descriptor(arguments.first, method: "HasSpawnFlags")?.spawnFlags ?? 0
-            let mask = try inputButtonMask(arguments, index: 1, function: "HasSpawnFlags")
+        let hasFlags = entityNativeFunction("Entity:HasSpawnFlags") { [weak registry] arguments in
+            let flags = try registry?.spawnFlags(for: arguments.first, method: "HasSpawnFlags") ?? 0
+            let mask = try integerBitMask(arguments, index: 1, function: "HasSpawnFlags")
             return [.boolean(flags & mask != 0)]
         }
         try state.setRawTableValue(getFlags, for: .string("GetSpawnFlags"), in: entityMetatable)
@@ -1668,7 +1666,9 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
                           case let .number(cosine) = args[3], (-1.0...1.0).contains(cosine) else {
                         throw LuaError.runtime("ents.FindInCone requires a direction, nonnegative range and cosine")
                     }
-                    query = .cone(first, axis / length, Float(radius), Float(cosine))
+                    // GLua pads the box by one unit before angular filtering.
+                    // https://wiki.facepunch.com/gmod/ents.FindInCone
+                    query = .cone(first, axis / length, Float(radius) + 1, Float(cosine))
                 } else if method == "FindAlongRay" {
                     func extent(_ index: Int) throws -> SourceVector3 {
                         guard args.indices.contains(index) else { return .zero }
@@ -1742,7 +1742,7 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
         return payload
     }
 
-    private static func inputButtonMask(
+    static func integerBitMask(
         _ arguments: [LuaValue],
         index: Int,
         function: String

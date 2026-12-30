@@ -1812,8 +1812,12 @@ public enum SourceCanonicalEntityGLuaBridge {
                 function: "Entity:SetKeyValue"
             )
             if key.caseInsensitiveCompare("spawnflags") == .orderedSame {
-                _ = try requiredHost("Entity:SetKeyValue")
-                try registryBox.value?.setSpawnFlags(arguments)
+                let host = try requiredHost("Entity:SetKeyValue")
+                let flags = try GMLuaEntityRegistry.integerBitMask(arguments, index: 2, function: "SetKeyValue")
+                guard flags != snapshot.spawnFlags else { return [] }
+                _ = try host.updateCanonicalEntity(snapshot.identity) { candidate in
+                    candidate.spawnFlags = flags
+                }
                 return []
             }
             if key.caseInsensitiveCompare("targetname") == .orderedSame {

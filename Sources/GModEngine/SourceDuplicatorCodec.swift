@@ -32,11 +32,23 @@ struct SourceDuplicatorCodec {
                           "xfric","yfric","zfric","onlyrotation","nocollide"],
         "Elastic": ["LPos1","LPos2","constant","damping","rdamping","material","width","stretchonly","color"],
         "Winch": ["LPos1","LPos2","width","fwd_bind","bwd_bind","fwd_speed","bwd_speed","material","toggle","color"],
-        "Hydraulic": ["LPos1","LPos2","lengthMin","lengthMax","width","key","fixed","speed","material","toggle","color"],
+        "Hydraulic": ["LPos1","LPos2","Length1","Length2","width","key","fixed","fwd_speed","material","toggle","color"],
         "Muscle": ["LPos1","LPos2","Length1","Length2","width","key","fixed","period","amplitude","starton","material","color"],
         "Motor": ["LPos1","LPos2","friction","torque","forcetime","nocollide","toggle","pl","forcelimit",
                   "numpadkey_fwd","numpadkey_bwd","direction","LocalAxis"]
     ]
+
+    // Stock constraint.lua registers these names. Older PAD saves used
+    // the factory's argument names instead of the stored constraint fields.
+    private static let hydraulicAliases = ["Length1":"lengthMin", "Length2":"lengthMax", "fwd_speed":"speed"]
+
+    private func parameter(_ field: String, type: String, in table: LuaTable) throws -> LuaValue {
+        let value = try get(table, field)
+        if case .nilValue = value, type == "Hydraulic", let alias = Self.hydraulicAliases[field] {
+            return try get(table, alias)
+        }
+        return value
+    }
 
     func get(_ table: LuaTable, _ key: String) throws -> LuaValue {
         try state.rawTableValue(for: .string(LuaString(key)), in: table)
@@ -189,9 +201,12 @@ struct SourceDuplicatorCodec {
                 try set(t, "Ent1", .number(Double(a.entryIndex)))
                 try set(t, "Ent2", .number(Double(b.entryIndex)))
                 for key in ["Bone1","Bone2"] + params where key != "pl" {
-                    let value = try get(src, key)
+                    let value = try parameter(key, type: type, in: src)
                     try set(t, key, position(key, value, first: a.entryIndex, second: b.entryIndex,
                                              anchor: copy.anchor, copying: true))
+                    if type == "Hydraulic", let alias = Self.hydraulicAliases[key] {
+                        try set(t, alias, value)
+                    }
                 }
             } else {
                 try set(t, "UnsupportedType", .string(LuaString(item.kind.rawValue)))
@@ -283,7 +298,8 @@ struct SourceDuplicatorCodec {
             }
             var args = try [get(t,"Bone1"),get(t,"Bone2")]
             for field in params {
-                let param = try position(field, get(t,field), first: a, second: b, anchor: anchor, copying: false)
+                let value = try parameter(field, type: type, in: t)
+                let param = try position(field, value, first: a, second: b, anchor: anchor, copying: false)
                 args.append(field == "pl" ? player : param)
             }
             jobs.append((id,type,a,b,args))
@@ -331,9 +347,30 @@ struct SourceDuplicatorCodec {
                     try state.setRawTableValue(helper, for: .number(Double(id)), in: helpers)
                 }
             } catch {
+                // Mounted factories also allocate point controllers, invisible
+                // guide sliders and visual ropes, even before returning. The
+                // adapter's projection is in creation order, unlike EntIndex.
+                if let adapter = host as? GMLuaSourceRuntimeAdapter, let last = created.last {
+                    let snapshots = adapter.canonicalEntitySnapshots
+                    if let tail = snapshots.lastIndex(where: { $0.identity == last.pasted.identity }) {
+                        restored = snapshots.dropFirst(tail + 1).filter { $0.kind == .physicsConstraint }.map(\.identity)
+                    }
+                }
+                // World survives the paste. Remove only the newly appended
+                // references before rolling back their exact EHANDLEs.
+                if let world = registry.luaTable(for: registry.entity(at: 0)),
+                   case let .table(links) = try get(world, "Constraints") {
+                    let failed = Set(restored)
+                    for (key, helper) in try state.rawTablePairs(in: links) {
+                        if let identity = registry.canonicalIdentity(for: helper), failed.contains(identity) {
+                            try state.setRawTableValue(.nilValue, for: key, in: links)
+                        }
+                    }
+                }
                 for h in restored.reversed() {
+                    try bridge.coordinator.sandboxDevices?.discardUnpublishedHelper(h)
                     bridge.stores?.detach(h)
-                    _ = try? host.rollbackUnpublishedCanonicalEntity(h)
+                    _ = try host.rollbackUnpublishedCanonicalEntity(h)
                 }
                 throw error
             }

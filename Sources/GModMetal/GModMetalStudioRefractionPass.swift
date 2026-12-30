@@ -62,6 +62,26 @@ struct GModMetalStudioRefractionPass: Sendable, Equatable {
     let viewport, modulation: SIMD4<Float>
     let options, sampleRect: SIMD4<Float>
 
+    init(cloak: SourceStudioCloak, effects: SourceStudioEffects, hasNormal: Bool,
+         eye: SIMD3<Float>, time: Float, foreground: Bool, region: GModMetalStudioRegion) {
+        let normal = cloak.bumpScroll.map { GModMetalWorldUVTransform(scroll:$0,time:time) }
+            ?? GModMetalSurfaceSourceMaterialResolver.makeUVTransform(cloak.bumpTransform,scale:1)
+            ?? .identity
+        let uv = GModMetalStudioRig.Coordinates(effects,time:time)
+        primary0 = .init(normal.row0,region.origin.x)
+        primary1 = .init(normal.row1,region.origin.y)
+        secondary0 = uv.base0
+        secondary1 = uv.base1
+        eyeSaturation = .init(eye,cloak.factor)
+        tintAmount = .init(cloak.tint,cloak.amount)
+        viewport = .init(1/region.extent.x,1/region.extent.y,foreground ? 1 : 0,0)
+        options = .init(cloak.standalone ? 20 : 21,cloak.usesBump && hasNormal ? 2 : 0,0,0)
+        sampleRect = region.sampleRect
+        environmentContrast = .zero
+        flowTime = .zero
+        modulation = .init(repeating:1)
+    }
+
     init(effect: GModMetalStudioRefract, surface: GModMetalStudioSurface,
          resident: UInt32, eye: SIMD3<Float>, time: Float,
          width: Int, height: Int, foreground: Bool, color: SIMD4<Float>, reflection: Bool = false) {

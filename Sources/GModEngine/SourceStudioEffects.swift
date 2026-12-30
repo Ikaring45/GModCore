@@ -126,8 +126,45 @@ public enum SourceStudioModulation: Int, Equatable, Sendable {
     case doubleMultiply = 2
 }
 
+/// Standalone Cloak and the optional second pass use different tints and normals.
+public struct SourceStudioCloak: Sendable, Equatable {
+    public let standalone, usesBump: Bool
+    public let factor, amount: Float
+    public let tint: SIMD3<Float>
+    public let bumpTransform: SourceVMTMatrix?
+    public let bumpScroll: GMLuaSourceTextureScroll?
+
+    public var hidden: Bool { factor >= 1 }
+    public var needsFrameCopy: Bool { factor > 0 && !hidden }
+    // Even the grazing-angle diffuse weight vanishes below this smoothstep edge.
+    public var drawsBase: Bool { 1 - 1.35 * factor > 0.4 }
+
+    fileprivate static func isStandalone(_ name: String) -> Bool {
+        ["cloak","cloak_dx90"].contains(name.lowercased())
+    }
+
+    init?(shader: String, enabled: Bool, factor: Float, amount: Float,
+          color: SourceVector3, document: SourceVMTDocument?) {
+        let name = shader.lowercased()
+        let direct = Self.isStandalone(name)
+        let generic = name == "vertexlitgeneric" || name == "vertexlitgeneric_dx9"
+        guard direct || (enabled && (generic || ["unlittwotexture","unlittwotexture_dx9",
+              "modulate","modulate_dx9","eyerefract","eyerefract_dx9"].contains(name))) else { return nil }
+        standalone = direct
+        usesBump = direct || generic
+        self.factor = min(1,max(0,factor))
+        self.amount = amount
+        tint = direct ? .init(repeating:1) : .init(color.x,color.y,color.z)
+        bumpTransform = try? document?.matrix(named:"$bumptransform")
+        bumpScroll = document.flatMap {
+            GMLuaSourceTextureScroll.bindings(in:$0).last { $0.targetVariable == "$bumptransform" }
+        }
+    }
+}
+
 /// Constant and texture inputs for the DX9 generic and skin shader branches.
 public struct SourceStudioEffects: Sendable, Equatable {
+    public let cloak: SourceStudioCloak?
     public let pbr: SourcePBRMaterial?
     public let eye: SourceStudioEye?
     public let teeth: SourceStudioTeeth?
@@ -192,6 +229,10 @@ public struct SourceStudioEffects: Sendable, Equatable {
         default: teeth = nil
         }
         let one = SourceVector3(1,1,1)
+        let cloakEffect = SourceStudioCloak(shader:shader, enabled:flag("$cloakpassenabled"),
+            factor:number("$cloakfactor"), amount:number("$refractamount",SourceStudioCloak.isStandalone(shader) ? 2 : 0.1),
+            color:vector("$cloakcolortint",one), document:document)
+        cloak = cloakEffect
         let threshold = number("$alphatestreference")
         alphaTest = flag("$alphatest") ? (threshold > 0 ? min(1,threshold) : 0.5) : nil
         opacity = min(1,max(0,number("$alpha",1)))
@@ -199,7 +240,8 @@ public struct SourceStudioEffects: Sendable, Equatable {
         modulationBlend = modulates ? (flag("$mod2x") ? .doubleMultiply : .multiply) : nil
         writesModulationDepth = modulates && flag("$writez")
         additive = !modulates && flag("$additive")
-        noShadow = modulates || additive || flag("$noshadow") || flag("$nodraw") || opacity <= 0
+        noShadow = modulates || additive || flag("$noshadow") || flag("$nodraw") || opacity <= 0 ||
+            cloakEffect?.drawsBase == false
         twoTexture = Self.isTwoTexture(shader)
         let warp = ["vortwarp","vortwarp_dx9"].contains(shader.lowercased())
         warpParameter = warp ? min(1,max(0,number("$warpparam"))) : nil
@@ -299,6 +341,10 @@ public struct SourceStudioMaterialBindings: Sendable {
             return SourceVector3(x,y,z) / (token.hasPrefix("{") ? 255 : 1)
         }
         let pbr = SourcePBRMaterial(document)
+        if SourceStudioCloak.isStandalone(document.shader) {
+            vars["$bumpmap"] = map("$normalmap") ?? map("$bumpmap")
+            vars["$phong"] = "1"
+        }
         if let pbr {
             // Keep generic/Skin flags in a Patch from reserving alpha or
             // overwriting the PBR texture slots. All maps use base UVs.

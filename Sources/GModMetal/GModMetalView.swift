@@ -3582,20 +3582,21 @@ public struct GModMetalView:
             // Skip the depth store and HDR blit on water when no model qualifies.
             let needsRefraction = worldPair != nil && (
                 activeDynamicEntityScene?.resources.contains {
-                    $0.drawRanges.contains { $0.studioSurface?.refract != nil }
+                    $0.drawRanges.contains { $0.studioSurface?.refract != nil || $0.studioSurface?.effects.cloak?.needsFrameCopy == true }
                 } == true || activeDynamics.studio.contains { pose in
-                    pose.model.materials.contains { $0.projection != nil }
+                    pose.model.materials.contains { $0.projection != nil || $0.effects.cloak?.needsFrameCopy == true }
                 }
             )
             if !needsRefraction { refractionSnapshot = nil }
             let replayOnWater = needsRefraction && (waterFrameCopies ||
                 activeDynamicEntityScene?.resources.contains { resource in
                     GModMetalStudioView.eligibleOnWater(resource.drawRanges.lazy.map {
-                        $0.studioSurface?.refract?.requestsFrameCopy
+                        $0.studioSurface?.effects.cloak?.needsFrameCopy == true ? true : $0.studioSurface?.refract?.requestsFrameCopy
                     })
                 } == true || activeDynamics.studio.contains { pose in
                     GModMetalStudioView.eligibleOnWater(pose.model.materials.lazy.map { material in
-                        material.projection.map { GModMetalStudioRefract.needsFrameCopy($0.document) }
+                        material.effects.cloak?.needsFrameCopy == true ? true :
+                            material.projection.map { GModMetalStudioRefract.needsFrameCopy($0.document) }
                     })
                 })
             func needsReplay(_ view: GModMetalStudioView) -> Bool {
@@ -5876,6 +5877,7 @@ public struct GModMetalView:
                         litColor: range.studioSurface?.halfLambert == true
                     )
                     encoder.setFragmentBytes(&appearance, length: MemoryLayout<DynamicEntityAppearanceUniforms>.stride, index: 2)
+                    if range.studioSurface?.effects.cloak?.hidden == true { continue }
                     if range.studioSurface?.refract != nil {
                         if let linearScene, drawStudioRefraction(range,background:StudioInput(linearScene),
                             foreground:true,blend:blend,eye:.zero,color:SIMD4(multiplier,1),
@@ -5889,11 +5891,11 @@ public struct GModMetalView:
                     }
                     encoder.setRenderPipelineState(dynamicEntityPipelines?.foregroundModulate.state(
                         range.studioSurface?.effects.modulationBlend, fallback: pipeline) ?? pipeline)
-                    guard bindStudioSurface(range, fallback: baseTexture, firstPerson: true,
+                    guard let resident = bindStudioSurface(range, fallback: baseTexture, firstPerson: true,
                                             eye: .zero, modulation: multiplier, alpha: 1,
                                             playerColor: hands ? scene.playerColor : nil,
                                             weaponColor: hands ? nil : scene.weaponColor, device: device,
-                                            encoder: encoder) != nil else { continue }
+                                            encoder: encoder) else { continue }
                     let sampler = samplerStateForWorldTexture(
                         for: GModMetalWorldSamplerConfiguration(
                             bitmap: bitmap,
@@ -5902,6 +5904,16 @@ public struct GModMetalView:
                         device: device
                     )
                     encoder.setFragmentSamplerState(sampler, index: 0)
+                    if let effects = range.studioSurface?.effects, let cloak = effects.cloak, cloak.needsFrameCopy,
+                       let linearScene, let shaders = viewRefraction {
+                        drawCloak(cloak,effects:effects,hasNormal:resident & 2 != 0,eye:.zero,
+                            base:baseTexture,background:StudioInput(linearScene),foreground:true,shaders:shaders,
+                            depth:depthState,normalDepth:blend == .opaque ? depthState : (waterDepthState ?? depthState),
+                            encoder:encoder,indices:geometry.indexBuffer,first:range.firstIndex,count:range.indexCount)
+                        encoder.setRenderPipelineState(pipeline)
+                        drawnRanges += 1
+                        continue
+                    }
                     let writeZ = range.studioSurface?.effects.writesModulationDepth == true
                     if writeZ { encoder.setDepthStencilState(depthState) }
                     encoder.drawIndexedPrimitives(
@@ -7055,14 +7067,16 @@ public struct GModMetalView:
                 for pose in poses {
                     let model = pose.model
                     func visible(_ m: SourceStudioRig.Material) -> Bool {
-                        m.translucent == blended && (m.projection != nil) == (refractionSource != nil)
+                        let copy = m.projection != nil || m.effects.cloak?.needsFrameCopy == true
+                        return m.effects.cloak?.hidden != true && m.translucent == blended && copy == (refractionSource != nil)
                     }
                     guard model.materials.contains(where:visible) else { continue }
                     let key = ObjectIdentifier(model)
                     if rigMeshes[key] == nil { rigMeshes[key] = RigResource(device: device, model: model) }
                     guard let resource = rigMeshes[key] else { continue }
                     if (excludeCopies || refractionSource?.excludesFrameCopies == true) &&
-                        resource.textures.contains(where: { $0.projection?.effect.requestsFrameCopy == true }) { continue }
+                        (resource.textures.contains(where: { $0.projection?.effect.requestsFrameCopy == true }) ||
+                         model.materials.contains(where: { $0.effects.cloak?.needsFrameCopy == true })) { continue }
                     encoder.setVertexBuffer(resource.vertices, offset: 0, index: 0)
                     guard bindRig(pose, encoder: encoder) else { continue }
                     for (i,m) in model.materials.enumerated() where visible(m) {
@@ -7105,6 +7119,13 @@ public struct GModMetalView:
                         var params = StudioParameters(m, eye: eye, time:time)
                         encoder.setFragmentBytes(&a, length: MemoryLayout<DynamicEntityAppearanceUniforms>.stride, index: 2)
                         encoder.setFragmentBytes(&params, length: MemoryLayout<StudioParameters>.stride, index: 3)
+                        if let cloak = m.effects.cloak, let refractionSource, let shaders = rigRefraction {
+                            drawCloak(cloak,effects:m.effects,hasNormal:m.bump != nil,eye:eye,
+                                base:t.base.frame(at:time),background:refractionSource,foreground:false,shaders:shaders,
+                                depth:opaque,normalDepth:blended ? translucent : opaque,encoder:encoder,
+                                indices:resource.indices,first:m.firstIndex,count:m.count)
+                            continue
+                        }
                         let writeZ = m.effects.writesModulationDepth
                         if writeZ { encoder.setDepthStencilState(opaque) }
                         encoder.drawIndexedPrimitives(type: .triangle, indexCount: m.count, indexType: .uint32,
@@ -7128,6 +7149,34 @@ public struct GModMetalView:
                 }
             }
             encoder.setDepthStencilState(opaque)
+        }
+
+        /// Draw the lit model against the destination only after the view has
+        /// been copied. The cloak then refracts the scene behind that model.
+        private func drawCloak(_ cloak: SourceStudioCloak, effects: SourceStudioEffects,
+                               hasNormal: Bool, eye: SIMD3<Float>, base: MTLTexture,
+                               background: StudioInput, foreground: Bool, shaders: RefractionPipelines,
+                               depth: MTLDepthStencilState, normalDepth: MTLDepthStencilState,
+                               encoder: MTLRenderCommandEncoder, indices: MTLBuffer, first: Int, count: Int) {
+            func draw() {
+                encoder.drawIndexedPrimitives(type:.triangle,indexCount:count,indexType:.uint32,
+                    indexBuffer:indices,indexBufferOffset:first * MemoryLayout<UInt32>.stride)
+            }
+            if cloak.drawsBase {
+                encoder.setDepthStencilState(normalDepth)
+                draw()
+            }
+            var constants = GModMetalStudioRefractionPass(cloak:cloak,effects:effects,hasNormal:hasNormal,
+                eye:eye,time:activeWorldScene?.sourceFixedTime ?? 0,foreground:foreground,
+                region:background.region(for:background.background))
+            encoder.setRenderPipelineState(shaders.alpha)
+            // Reuse the base depth only if the first draw actually wrote it.
+            encoder.setDepthStencilState(cloak.drawsBase && normalDepth === depth ? (shaders.equal ?? depth) : depth)
+            encoder.setFragmentBytes(&constants,length:MemoryLayout<GModMetalStudioRefractionPass>.stride,index:4)
+            encoder.setFragmentTexture(background.background,index:0)
+            encoder.setFragmentTexture(base,index:2)
+            draw()
+            encoder.setDepthStencilState(normalDepth)
         }
 
         /// The main HDR target is still attached for writing. Only read
@@ -7267,6 +7316,8 @@ public struct GModMetalView:
             var uniforms = result.uniforms
             encoder.setVertexBytes(&uniforms,length:MemoryLayout<WorldUniforms>.stride,index:1)
             encoder.setFragmentBytes(&uniforms,length:MemoryLayout<WorldUniforms>.stride,index:1)
+            // Cloak can replay the normal lit shader before its own overlay.
+            bindFlashlight(encoder,enabled:true)
             if !activeDynamics.studio.isEmpty {
                 drawDynamics(device:color.device,pipelines:pipelines,eye:result.eye,opaque:opaque,
                              translucent:translucent,encoder:encoder,refractionSource:input)
@@ -7376,7 +7427,8 @@ public struct GModMetalView:
                     }
 
                     if (excludeCopies || refractionSource?.excludesFrameCopies == true) &&
-                        resource.drawRanges.contains(where: { $0.studioSurface?.refract?.requestsFrameCopy == true }) { continue }
+                        resource.drawRanges.contains(where: { $0.studioSurface?.refract?.requestsFrameCopy == true ||
+                            $0.studioSurface?.effects.cloak?.needsFrameCopy == true }) { continue }
                     guard resource.drawRanges.contains(where: {
                         item.fragmentMode == .constantColor ? item.blendMode == blendMode :
                             $0.blendMode(for: item.blendMode) == blendMode
@@ -7440,7 +7492,10 @@ public struct GModMetalView:
                     var drewInstance = false
                     for range in resource.drawRanges {
                         if item.fragmentMode == .material, range.blendMode(for: item.blendMode) != blendMode { continue }
-                        let refractive = item.fragmentMode == .material && range.studioSurface?.refract != nil
+                        let cloak = item.fragmentMode == .material ? range.studioSurface?.effects.cloak : nil
+                        if cloak?.hidden == true { continue }
+                        let refractive = item.fragmentMode == .material &&
+                            (range.studioSurface?.refract != nil || cloak?.needsFrameCopy == true)
                         if refractive != (refractionSource != nil) { continue }
                         bindPropWarp(range,&transformUniforms,encoder)
                         var drawsChecker = item.fragmentMode == .material
@@ -7454,7 +7509,7 @@ public struct GModMetalView:
                             if let cached = cachedDynamicEntityTextures[key],
                                cached.bitmap == bitmap {
                                 let baseTexture = cached.frame(at:activeWorldScene?.sourceFixedTime ?? 0)
-                                if let refractionSource {
+                                if let refractionSource, range.studioSurface?.refract != nil {
                                     if drawStudioRefraction(range,background:refractionSource,
                                         foreground:false,blend:blendMode,eye:eye,color:appearanceUniforms.displayRGBAndAlpha,
                                         probe:instance.reflection,base:baseTexture,device:device,encoder:encoder,
@@ -7484,11 +7539,21 @@ public struct GModMetalView:
                                     ambient: instance.ambient, litColor: range.studioSurface?.halfLambert == true
                                 )
                                 encoder.setFragmentBytes(&appearance, length: MemoryLayout<DynamicEntityAppearanceUniforms>.stride, index: 2)
-                                guard bindStudioSurface(
+                                guard let resident = bindStudioSurface(
                                     range, fallback: baseTexture, firstPerson: false, objectProbe: instance.reflection,
                                     eye: eye, modulation: .init(repeating: 1),
                                     alpha: appearance.displayRGBAndAlpha.w, actor: instance.vortFade, device: device, encoder: encoder
-                                ) != nil else { continue }
+                                ) else { continue }
+                                if let cloak, let effects = range.studioSurface?.effects,
+                                   let refractionSource, let shaders = modelRefraction {
+                                    drawCloak(cloak,effects:effects,hasNormal:resident & 2 != 0,eye:eye,
+                                        base:baseTexture,background:refractionSource,foreground:false,shaders:shaders,
+                                        depth:opaqueDepthState,normalDepth:blendMode == .opaque ? opaqueDepthState : translucentDepthState,
+                                        encoder:encoder,indices:geometry.indexBuffer,first:range.firstIndex,count:range.indexCount)
+                                    rangeDrawCount += 1
+                                    drewInstance = true
+                                    continue
+                                }
                                 drawsChecker = false
                             }
                         }
@@ -7526,8 +7591,11 @@ public struct GModMetalView:
                     if refractionSource == nil && drewInstance && blendMode == .opaque, let shadowPipelines,
                        bindShadows(encoder,excluding:propLayers[instance.identity.handle.rawValue]) {
                         encoder.setRenderPipelineState(shadowPipelines.propReceiver)
-                        if resource.drawRanges.contains(where: { $0.studioSurface?.effects.warpParameter != nil }) {
-                            for range in resource.drawRanges where range.blendMode(for:item.blendMode) == .opaque {
+                        if resource.drawRanges.contains(where: { $0.studioSurface?.effects.warpParameter != nil ||
+                            $0.studioSurface?.effects.cloak != nil }) {
+                            for range in resource.drawRanges where range.blendMode(for:item.blendMode) == .opaque &&
+                                range.studioSurface?.effects.cloak?.hidden != true &&
+                                range.studioSurface?.effects.cloak?.needsFrameCopy != true {
                                 bindPropWarp(range,&transformUniforms,encoder)
                                 encoder.drawIndexedPrimitives(type:.triangle,indexCount:range.indexCount,indexType:.uint32,
                                     indexBuffer:geometry.indexBuffer,indexBufferOffset:range.firstIndex * MemoryLayout<UInt32>.stride)
@@ -9702,6 +9770,25 @@ public struct GModMetalView:
             return uv-travel;
         }
 
+        inline void padPBRMaterialTerms(thread PADPBRPixel &p, bool hasMRAO, float3 mrao,
+                                        bool hasSpecular, float3 specular) {
+            // The default dev VTF can be absent from a mount or still waiting
+            // for upload. White implies fully rough metal and loses all baked
+            // diffuse light. Use an unoccluded dielectric until it is resident.
+            if (!hasMRAO) mrao = float3(0,1,1);
+            p.rough = mrao.g;
+            p.ao = mrao.b;
+            p.metal = hasSpecular ? 0.0f : mrao.r;
+            p.f0 = hasSpecular ? specular : mix(float3(0.04f),p.albedo,p.metal);
+        }
+
+        inline float3 padPBRLightmapNormal(float3 localNormal, float3 normal, float3 dx, float3 dy) {
+            // pbr_ps30 corrects the tangent-space Y only for the three baked
+            // lightmap lobes. The reflection and direct light keep the original.
+            if (dot(dy,cross(normal,dx)) > 0.0f) localNormal.y = -localNormal.y;
+            return localNormal;
+        }
+
         inline PADPBRPixel padPBRRead(WorldVertexOutput input, float2 uv, float3 eye,
             float3 tint, float2 height, bool hasNormal, float3 maps,
             texture2d<float> albedo, texture2d<float> normals, texture2d<float> packedMap,
@@ -9725,14 +9812,11 @@ public struct GModMetalView:
             float4 base = albedo.sample(baseFilter,uv);
             p.albedo = base.rgb*tint;
             p.alpha = base.a;
-            float3 mrao = maps.x > 0.5f ? packedMap.sample(packedFilter,uv).rgb : float3(1);
-            p.rough = mrao.g;
-            p.ao = mrao.b;
+            bool hasMRAO = maps.x > 0.5f, hasSpecular = maps.z > 0.5f;
+            float3 mrao = hasMRAO ? packedMap.sample(packedFilter,uv).rgb : float3(0);
+            float3 f0 = hasSpecular ? specular.sample(specFilter,uv).rgb : float3(0);
+            padPBRMaterialTerms(p,hasMRAO,mrao,hasSpecular,f0);
             p.emission = maps.y > 0.5f ? glow.sample(glowFilter,uv).rgb : float3(0);
-            // A supplied F0 map selects the specular workflow, ignoring metalness.
-            p.metal = maps.z > 0.5f ? 0.0f : mrao.r;
-            p.f0 = maps.z > 0.5f ? specular.sample(specFilter,uv).rgb
-                                : mix(float3(0.04f),p.albedo,p.metal);
             return p;
         }
 
@@ -9743,6 +9827,17 @@ public struct GModMetalView:
             return v.x*v.x*probe.sample(probeFilter,float3(side.x,0,0),level(12.0f)).rgb
                  + v.y*v.y*probe.sample(probeFilter,float3(0,side.y,0),level(12.0f)).rgb
                  + v.z*v.z*probe.sample(probeFilter,float3(0,0,side.z),level(12.0f)).rgb;
+        }
+
+        inline float3 padPBRAmbient(PADPBRPixel p, float nv, float3 ambient, float3 high, float3 reflectedAmbient) {
+            // Integrated GGX environment BRDF approximation.
+            float4 coeff = float4(1,0.0425f,1.04f,-0.04f) +
+                           p.rough * float4(-1,-0.0275f,-0.572f,0.022f);
+            float curve = min(coeff.x*coeff.x,exp2(-9.28f*nv))*coeff.x+coeff.y;
+            float2 ab = coeff.zw + float2(-1.04f,1.04f)*curve;
+            float3 spec = mix(high,reflectedAmbient,p.rough*p.rough) * (p.f0*ab.x+ab.y);
+            float3 kd = (1.0f-padPBRFresnel(p.f0,nv))*(1.0f-p.metal);
+            return (ambient*p.albedo*kd + spec)*p.ao + p.emission;
         }
 
         inline float3 padPBRLighting(PADPBRPixel p, float3 position, bool world, bool baked,
@@ -9761,14 +9856,7 @@ public struct GModMetalView:
                     reflectedAmbient = padPBRProbeAmbient(r,probe);
                 }
             }
-            // Integrated GGX environment BRDF approximation.
-            float4 coeff = float4(1,0.0425f,1.04f,-0.04f) +
-                           p.rough * float4(-1,-0.0275f,-0.572f,0.022f);
-            float curve = min(coeff.x*coeff.x,exp2(-9.28f*nv))*coeff.x+coeff.y;
-            float2 ab = coeff.zw + float2(-1.04f,1.04f)*curve;
-            float3 spec = mix(high,reflectedAmbient,p.rough*p.rough) * (p.f0*ab.x+ab.y);
-            float3 kd = (1.0f-padPBRFresnel(p.f0,nv))*(1.0f-p.metal);
-            float3 color = (ambient*p.albedo*kd + spec)*p.ao + p.emission;
+            float3 color = padPBRAmbient(p,nv,ambient,high,reflectedAmbient);
             if (!baked && uniforms.lightDirection.w > 0.5f)
                 color += padPBRDirect(p,padStudioUnit(uniforms.lightDirection.xyz))*uniforms.directLinearRGB.xyz;
             for (int i=0;i<4;++i) {
@@ -10213,6 +10301,10 @@ public struct GModMetalView:
                     terrain.envParams.xy,terrain.bump.x>0.5f,terrain.outlineColor.xyz,
                     baseTexture,bumpMap,bumpMap2,baseTexture2,detailTexture,
                     baseSampler,normalSampler,normalSampler2,baseSampler2,detailSampler);
+                #ifdef PAD_SOURCE_COMMON
+                float3 lightmapNormal = padPBRLightmapNormal(p.localNormal,input.normal,
+                    dfdx(input.worldPosition),dfdy(input.worldPosition));
+                #endif
                 float opacity = padWorldOpacity(p.alpha,terrain);
                 if (opacity < terrain.flags.z) discard_fragment();
                 float4 lm = lightmapTexture.sample(lightmapSampler,input.lightmapUV);
@@ -10223,7 +10315,7 @@ public struct GModMetalView:
                     float3 a = lightmapTexture.sample(lightmapSampler,input.lightmapUV+offset,level(0.0f)).rgb;
                     float3 b = lightmapTexture.sample(lightmapSampler,input.lightmapUV+offset*2.0f,level(0.0f)).rgb;
                     float3 c = lightmapTexture.sample(lightmapSampler,input.lightmapUV+offset*3.0f,level(0.0f)).rgb;
-                    ambient = PADBumpedLight(p.localNormal,false,a,b,c,float3(1),false);
+                    ambient = PADBumpedLight(lightmapNormal,false,a,b,c,float3(1),false);
                 }
                 #endif
                 float3 color = padPBRLighting(p,input.worldPosition,true,true,ambient,float3(0),
@@ -10901,6 +10993,35 @@ public struct GModMetalView:
             return color;
         }
 
+        // Both Cloak variants and Aftershock sample the projected scene
+        // through the same bounded footprint. Standalone Cloak uses seven taps.
+        inline float3 padProjectedBlur(texture2d<float> background, float2 center, float4 rect,
+                                       float radius, bool seven) {
+            constexpr float2 taps[] = {
+                float2(-0.0876f,0.9703f), float2(0.4802f,0.5651f),
+                float2(0.1851f,0.1580f), float2(-0.2616f,-0.0617f),
+                float2(-0.5477f,-0.6603f), float2(-0.5325f,0.0711f),
+                float2(-0.0751f,-0.8954f), float2(0.6384f,0.4054f)
+            };
+            float3 rgb = padRefractTap(background,center,rect).rgb;
+            uint count = seven ? 6u : 8u;
+            for (uint i=0; i<count; ++i)
+                rgb += padRefractTap(background,center+taps[i]*radius,rect).rgb;
+            return rgb / float(count+1u);
+        }
+
+        inline float4 padCloakComposite(float3 scene, float3 tint, float fresnel, float factor, bool standalone) {
+            float mask = 1.0f - smoothstep(0.4f,0.425f,mix(1.0f,fresnel-1.35f,factor));
+            if (standalone) {
+                float tintWeight = smoothstep(0.4f,0.425f,mix(1.0f,fresnel-1.1f,factor));
+                scene *= mix(float3(1),tint,0.7f*tintWeight);
+            } else {
+                scene *= mix(fresnel*0.4f+0.8f,1.0f,factor*factor);
+                scene *= mix(tint,float3(1),saturate((factor-0.75f)*4.0f));
+            }
+            return float4(scene,mask);
+        }
+
         fragment float4 padStudioRefractFragmentMain(
             WorldVertexOutput input [[stage_in]],
             constant WorldUniforms &uniforms [[buffer(1)]],
@@ -10925,6 +11046,29 @@ public struct GModMetalView:
             bool foreground = fx.viewport.z > 0.5f;
             float2 projected = (input.position.xy - float2(fx.primary0.w,fx.primary1.w)) * fx.viewport.xy;
             float2 st = padStudioUV(input.uv,fx.primary0,fx.primary1);
+            if (mode == 20u || mode == 21u) {
+                bool standalone = mode == 20u;
+                float factor = saturate(fx.eyeSaturation.w);
+                float3 n = padStudioUnit(input.normal);
+                float3 warped = n;
+                if ((maps & 2u) != 0u) {
+                    float3 local = normalMap.sample(repeatMap,st).xyz*2.0f-1.0f;
+                    float3 world = local.x*input.studioTangent + local.y*input.studioBinormal + local.z*n;
+                    if (dot(world,world) > 1.0e-10f) warped = normalize(world);
+                }
+                float3 eye = padStudioUnit(fx.eyeSaturation.xyz-input.worldPosition);
+                float fresnel = 1.0f - saturate(dot(standalone ? warped : n,eye));
+                float2 offset = (uniforms.viewProjection*float4(warped,0.0f)).xy;
+                float2 center = projected + offset*(fx.tintAmount.w*(1.0f-factor));
+                float3 scene = padProjectedBlur(background,center,fx.sampleRect,0.05f*(1.0f-factor),standalone);
+                float3 tint = fx.tintAmount.rgb;
+                if (standalone) {
+                    float2 uv = padStudioUV(input.uv,fx.secondary0,fx.secondary1);
+                    tint = secondary.sample(repeatMap,uv).rgb;
+                }
+                float4 color = padCloakComposite(scene,tint,fresnel,factor,standalone);
+                return foreground ? gmodWorldOutput(color.rgb,color.a) : color;
+            }
             if (mode == 7u || mode == 8u) {
                 // Refract_ps11 / Core_ps11 use texbem. Normal-map alpha
                 // changes the blend only, never the displacement matrix.
@@ -10986,17 +11130,8 @@ public struct GModMetalView:
                 float2 shift = (uniforms.viewProjection * float4(normal,0.0f)).xy;
                 float2 center = projected + shift * (fx.tintAmount.w*mask);
                 float blur = fx.flowTime.w*mask;
-                constexpr float2 taps[] = {
-                    float2(-0.0876f,0.9703f), float2(0.4802f,0.5651f),
-                    float2(0.1851f,0.1580f), float2(-0.2616f,-0.0617f),
-                    float2(-0.5477f,-0.6603f), float2(-0.5325f,0.0711f),
-                    float2(-0.0751f,-0.8954f), float2(0.6384f,0.4054f)
-                };
-                float3 rgb = padRefractTap(background,center,fx.sampleRect).rgb;
-                for (uint i=0; i<8; ++i) {
-                    rgb += padRefractTap(background,center+taps[i]*blur,fx.sampleRect).rgb;
-                }
-                rgb *= mix(float3(1.0f),fx.tintAmount.rgb,mask) / 9.0f;
+                float3 rgb = padProjectedBlur(background,center,fx.sampleRect,blur,false);
+                rgb *= mix(float3(1.0f),fx.tintAmount.rgb,mask);
                 rgb *= 1.0f + fx.environmentContrast.rgb * (rim*rim*rim);
                 return foreground ? gmodWorldOutput(rgb,mask) : float4(rgb,mask);
             }

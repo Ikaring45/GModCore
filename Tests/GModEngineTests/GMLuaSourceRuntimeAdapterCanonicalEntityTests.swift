@@ -3,6 +3,78 @@ import XCTest
 import GModLua
 
 final class GMLuaSourceRuntimeAdapterCanonicalEntityTests: XCTestCase {
+    func testSpawnFlagsReplicateThroughJournalResyncAndSlotReuse() throws {
+        let transport = GMLuaNetTransport()
+        let server = makeRuntime(.server, transport: transport)
+        let client = makeRuntime(.client, transport: transport)
+        let adapter = try GMLuaSourceRuntimeAdapter(serverRuntime: server)
+        defer { try? adapter.close(); _ = client.close(); _ = server.close() }
+        try installNoopHooks(in: server)
+        try adapter.installCanonicalEntityLuaBridge()
+        let first = try adapter.createCanonicalEntity(kind: .propPhysics, at: 24)
+        let registry = try XCTUnwrap(client.entityRegistry)
+        let serverRegistry = try XCTUnwrap(server.entityRegistry)
+        let initial = SourceEntityReplicationConnectionGeneration(rawValue: 1)
+        let reconnected = SourceEntityReplicationConnectionGeneration(rawValue: 2)
+        func deliver(_ generation: SourceEntityReplicationConnectionGeneration,
+                     _ sequence: UInt64, _ payload: SourceEntityReplicationPayload) throws {
+            let result = try registry.applyEntityReplicationPacket(.init(
+                connectionGeneration: generation, sequence: sequence, payload: payload
+            ))
+            guard case .applied = result else { return XCTFail("Rejected packet: \(result)") }
+        }
+
+        try server.execute("""
+            local e = Entity(24)
+            assert(e:GetSpawnFlags() == 0)
+            e:SetKeyValue("SpawnFlags", "2147483656")
+            assert(e:GetSpawnFlags() == -2147483640 and e:HasSpawnFlags(8))
+            """)
+        XCTAssertEqual(adapter.canonicalSnapshot(for: first.identity)?.spawnFlags, 0x8000_0008)
+        XCTAssertTrue(try registry.beginEntityReplication(generation: initial))
+        try deliver(initial, 1, .snapshot(serverRegistry.canonicalEntitySnapshots))
+        _ = try adapter.discardPendingCanonicalEntityOperations()
+        try client.execute("""
+            saved = Entity(24)
+            assert(saved:GetSpawnFlags() == -2147483640)
+            assert(saved:HasSpawnFlags(2147483648) and saved:HasSpawnFlags(8))
+            """)
+
+        try server.execute("""
+            local e = Entity(24)
+            e:SetKeyValue("spawnflags", -2147483640)
+            assert(not pcall(e.SetKeyValue, e, "spawnflags", 1.5))
+            assert(e:GetSpawnFlags() == -2147483640)
+            e:SetKeyValue("spawnflags", 4)
+            """)
+        XCTAssertEqual(adapter.pendingCanonicalEntityOperationCount, 1)
+        try client.execute("assert(saved:GetSpawnFlags() == -2147483640)")
+        try adapter.publishPendingCanonicalEntityOperations { operations in
+            try deliver(initial, 2, .delta(operations))
+            return operations.count
+        }
+        try client.execute("assert(saved:GetSpawnFlags() == 4 and not saved:HasSpawnFlags(8))")
+
+        let oldProjection = registry.entity(at: 24)
+        XCTAssertTrue(try registry.beginEntityReplication(generation: reconnected))
+        try deliver(reconnected, 1, .snapshot(serverRegistry.canonicalEntitySnapshots))
+        XCTAssertFalse(try XCTUnwrap(GMLuaTypeSystem.typedObject(from: oldProjection)).isValid)
+        let resynced = registry.entity(at: 24)
+        try client.execute("assert(Entity(24):GetSpawnFlags() == 4)")
+
+        _ = try adapter.markCanonicalEntityForRemoval(first.identity)
+        _ = try adapter.runServerFixedTick()
+        let replacement = try adapter.createCanonicalEntity(kind: .propPhysics, at: 24)
+        XCTAssertNotEqual(first.identity, replacement.identity)
+        try adapter.publishPendingCanonicalEntityOperations { operations in
+            try deliver(reconnected, 2, .delta(operations))
+            return operations.count
+        }
+        XCTAssertFalse(try XCTUnwrap(GMLuaTypeSystem.typedObject(from: resynced)).isValid)
+        XCTAssertEqual(registry.canonicalSnapshot(at: 24), replacement)
+        try client.execute("assert(Entity(24):GetSpawnFlags() == 0 and not Entity(24):HasSpawnFlags(4))")
+    }
+
     func testCanonicalWorldPlayerAndPropUseKernelHandleAndServerOnlyProjection() throws {
         let transport = GMLuaNetTransport()
         let server = makeRuntime(.server, transport: transport)

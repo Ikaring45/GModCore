@@ -110,6 +110,19 @@ enum MetalPipelineSmoke {
                 p.f0 = base;
                 pixels[18] = float4(padPBRDirect(p,z),padPBRFresnel(p.f0,0.0f).z);
                 pixels[19] = float4(padLayerAlbedo(base,layer,5),padLayerAlbedo(base,layer,4).r);
+                // Simulate a missing dev/pbr_mraotexture with a white fallback
+                // bound. A baked brush without a probe must still show albedo.
+                padPBRMaterialTerms(p,false,float3(1),false,float3(0));
+                pixels[20] = float4(padPBRAmbient(p,1.0f,float3(1),float3(0),float3(0)),p.metal);
+                padPBRMaterialTerms(p,true,float3(1,0.25f,0.75f),false,float3(0));
+                pixels[21] = float4(p.metal,p.rough,p.ao,p.f0.z);
+                padPBRMaterialTerms(p,true,float3(1,0.5f,0.25f),true,float3(0.125f));
+                pixels[22] = float4(p.metal,p.rough,p.ao,p.f0.z);
+                pixels[23] = float4(padPBRLightmapNormal(base,z,x,y),
+                                    padPBRLightmapNormal(base,z,x,-y).y);
+                pixels[24] = padCloakComposite(float3(1),base,0.0f,0.25f,true);
+                pixels[25] = padCloakComposite(float3(1),base,1.0f,0.25f,false);
+                pixels[26] = padCloakComposite(float3(1),base,0.5f,0.875f,false);
             }
             """
             let library = try device.makeLibrary(source: shaderSource + "\n" + probeVertex, options: nil)
@@ -547,7 +560,11 @@ enum MetalPipelineSmoke {
             .init(-0.0625,-0.03125,0.56875,0.5), .init(0.36875,0.5,0.5,0),
             .init(0.375,0,75.5,100), .init(0.3,0.5,0.7,1), .init(1,5,2,3),
             .init(0.2431831,0.4831831,0.8431831,0), .init(0.0198944,0.0397887,0.0696303,1),
-            .init(0.4,0.4,0.35,0.2)
+            .init(0.4,0.4,0.35,0.2),
+            .init(0.24,0.48,0.84,0), .init(1,0.25,0.75,0.875),
+            .init(0,0.5,0.25,0.125), .init(0.25,-0.5,0.875,0.5),
+            .init(0.475,0.65,0.9125,0.5), .init(0.296875,0.59375,1.0390625,0),
+            .init(0.625,0.75,0.9375,1)
         ]
         let kernel = try function(named:"probeWorldMath",in:library)
         let pipeline = try device.makeComputePipelineState(function:kernel)
@@ -611,7 +628,7 @@ enum MetalPipelineSmoke {
         guard let target = device.makeTexture(descriptor:targetDesc) else { throw SmokeError.studioRefraction }
         func sample(_ mode: Float, _ maps: Float, blur: Float = 0, skinned: Bool = false,
                     cutoff: Float = 0, origin: Float = 0, width: Float = 16, named: Bool = false,
-                    waterAlpha: Bool? = nil) throws -> Int {
+                    waterAlpha: Bool? = nil, cloakFactor: Float = 1, readAlpha: Bool = false) throws -> Int {
             let pass = MTLRenderPassDescriptor()
             pass.colorAttachments[0].texture = target
             pass.colorAttachments[0].loadAction = .clear
@@ -652,7 +669,7 @@ enum MetalPipelineSmoke {
             let rect = named ? SIMD4<Float>(0,0,1,1) : SIMD4<Float>(origin/16,0,width/16,1)
             let flow = mode == 6 ? SIMD4<Float>(0,0,1,1) : SIMD4<Float>(-0.3,-0.1,0,0)
             let fx: [SIMD4<Float>] = [
-                .init(1,1,1,0.125),.init(env,env,env,0),.init(-12139,5600,-2688,1),flow,
+                .init(1,1,1,0.125),.init(env,env,env,0),.init(-12139,5600,-2688,cloakFactor),flow,
                 .init(1,0,0,origin),.init(0,1,0,0),.init(1,0,0,cutoff),.init(0,1,0,waterAlpha == true ? 1 : 0),
                 .init(1/width,1,0,0),.init(repeating:1),.init(mode,maps,0,blur),rect
             ]
@@ -673,7 +690,7 @@ enum MetalPipelineSmoke {
             bytes.withUnsafeMutableBytes {
                 target.getBytes($0.baseAddress!,bytesPerRow:64,from:MTLRegionMake2D(0,0,16,1),mipmapLevel:0)
             }
-            return Int(bytes[waterAlpha == nil ? 32 : 35])
+            return Int(bytes[waterAlpha == nil && !readAlpha ? 32 : 35])
         }
         let tests: [(Float,Float,Float,Int)] = [
             (0,0,0,128), (0,2,0,160), (0,6,0,151), (0,34,1,80),
@@ -683,6 +700,16 @@ enum MetalPipelineSmoke {
         for (mode,maps,blur,expected) in tests {
             let red = try sample(mode,maps,blur:blur)
             guard abs(red-expected) <= 2 else { throw SmokeError.studioRefraction }
+        }
+        // Screen-space stripe readback through both cloak kernels, including
+        // the posed rig vertex path and the transition midpoint at N.V = 1.
+        let directCloak = try sample(20,0,skinned:true,cloakFactor:0.5)
+        let cloakMask = try sample(21,0,cloakFactor:0.25,readAlpha:true)
+        let blendedCloak = try sample(21,0,cloakFactor:0.5)
+        let warpedCloak = try sample(21,2,cloakFactor:0.5)
+        guard abs(directCloak-127) <= 2, abs(cloakMask-128) <= 2,
+              abs(blendedCloak-109) <= 2, abs(warpedCloak-118) <= 2 else {
+            throw SmokeError.studioRefraction
         }
         // DX80 uses the DuDv read even when a half-alpha normal is bound.
         let legacy = try sample(7,10,cutoff:0.25)

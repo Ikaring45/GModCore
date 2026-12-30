@@ -712,6 +712,8 @@ public struct SourceCanonicalEntityState: Equatable, Sendable {
     /// on the canonical full EHANDLE so `GM:PhysgunPickup` and duplicator Lua
     /// never fall back to a realm-local flag or inherit a reused slot's value.
     public var isPersistent: Bool
+    /// Source spawnflags preserve all 32 bits across SERVER and CLIENT projections.
+    public var spawnFlags: UInt32
     /// Source color32 modulation, render mode, and RenderFX. RenderFX is
     /// retained as authored state even when a renderer does not yet animate
     /// that effect.
@@ -788,6 +790,7 @@ public struct SourceCanonicalEntityState: Equatable, Sendable {
         isNotSolid: Bool = false,
         isNoDraw: Bool = false,
         isPersistent: Bool = false,
+        spawnFlags: UInt32 = 0,
         renderState: SourceEntityRenderState = .init(),
         materialOverride: SourceEntityMaterialOverride? = nil,
         solidType: SourceEntitySolidType = .none,
@@ -820,6 +823,7 @@ public struct SourceCanonicalEntityState: Equatable, Sendable {
         self.isNotSolid = isNotSolid
         self.isNoDraw = isNoDraw
         self.isPersistent = isPersistent
+        self.spawnFlags = spawnFlags
         self.renderState = renderState
         self.materialOverride = materialOverride
         self.solidType = solidType
@@ -972,6 +976,7 @@ public struct SourceCanonicalEntitySnapshot: Equatable, Sendable {
     public let isNotSolid: Bool
     public let isNoDraw: Bool
     public let isPersistent: Bool
+    public let spawnFlags: UInt32
     public let renderState: SourceEntityRenderState
     public let materialOverride: SourceEntityMaterialOverride?
     public let solidType: SourceEntitySolidType
@@ -1011,6 +1016,7 @@ public struct SourceCanonicalEntitySnapshot: Equatable, Sendable {
         isNotSolid: Bool = false,
         isNoDraw: Bool = false,
         isPersistent: Bool = false,
+        spawnFlags: UInt32 = 0,
         renderState: SourceEntityRenderState = .init(),
         materialOverride: SourceEntityMaterialOverride? = nil,
         solidType: SourceEntitySolidType,
@@ -1049,6 +1055,7 @@ public struct SourceCanonicalEntitySnapshot: Equatable, Sendable {
         self.isNotSolid = isNotSolid
         self.isNoDraw = isNoDraw
         self.isPersistent = isPersistent
+        self.spawnFlags = spawnFlags
         self.renderState = renderState
         self.materialOverride = materialOverride
         self.solidType = solidType
@@ -1332,6 +1339,7 @@ public final class SourceCanonicalEntity: SourceEntity {
             isNotSolid: state.isNotSolid,
             isNoDraw: state.isNoDraw,
             isPersistent: state.isPersistent,
+            spawnFlags: state.spawnFlags,
             renderState: state.renderState,
             materialOverride: state.materialOverride,
             solidType: state.solidType,

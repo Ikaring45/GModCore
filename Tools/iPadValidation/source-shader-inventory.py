@@ -10,6 +10,7 @@ import zipfile
 # Family matches identify where to review the implementation. A branch name
 # match cannot establish pixel parity or the state of every static combo.
 families = [
+    ("^cloak(?!_blended_pass_dx8)", "drawCloak,padCloakComposite,padStudioRefractFragmentMain"),
     ("^pbr_", "padPBRRead,padPBRLighting,padPBRDirect"),
     ("^cloud(_dx9|_[pv]s20|[.])", "padLayerAlbedo,padCloudColor"),
     ("^shatteredglass(?!_dx[78])", "gmodSampleTerrainBase,padWorldProbe"),

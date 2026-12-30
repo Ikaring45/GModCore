@@ -319,6 +319,9 @@ public final class SourceCanonicalDuplicatorCoordinator:
     private weak var host: (any SourceCanonicalDuplicatorHost)?
     private let constraintSource:
         (any SourceCanonicalDuplicatorConstraintSource)?
+    var sandboxDevices: GMLuaSandboxDevices? {
+        (constraintSource as? SourceCanonicalConstraintGraph)?.sandboxDevices
+    }
     private let lock = NSLock()
     private var nextUndoToken: UInt64 = 1
     private var undoEntitiesByToken: [

@@ -56,6 +56,53 @@ final class GMLuaFindByClassTests: XCTestCase {
         try runtime.execute("assert(#ents.FindByName('*') == 0 and Entity(20):GetName() == '')")
     }
 
+    func testConePadsOnlyItsSearchBoxByOneUnit() throws {
+        let runtime = GMLuaRuntime(realm: .server, logger: { _ in })
+        defer { _ = runtime.close() }
+        let registry = try XCTUnwrap(runtime.entityRegistry)
+        try registry.applyAuthoritativeSnapshot(.init(
+            identity: .init(handle: .init(entryIndex: 20, serialNumber: 1)),
+            kind: .propPhysics, className: "prop_physics",
+            transform: .init(origin: .init(100.5, 0, 0)), motion: .init(), model: nil,
+            solidType: .vPhysics, moveType: .vPhysics, lifecycle: .active,
+            isNetworkable: true, revision: 1))
+        try runtime.execute("""
+            local dir=Vector(1,0,0)
+            assert(ents.FindInCone(Vector(),dir,100,1)[1]==Entity(20))
+            assert(ents.FindInCone(Vector(),dir,99.5,1)[1]==Entity(20))
+            assert(#ents.FindInCone(Vector(),dir,99.25,1)==0)
+            assert(#ents.FindInCone(Vector(),-dir,100,0)==0)
+            assert(#ents.FindInSphere(Vector(),100)==0)
+            """)
+    }
+
+    func testRayCapsHitsAfterFilteringAndLeavesOtherQueriesUncapped() throws {
+        let runtime = GMLuaRuntime(realm: .client, logger: { _ in })
+        defer { _ = runtime.close() }
+        let registry = try XCTUnwrap(runtime.entityRegistry)
+        let generation = SourceEntityReplicationConnectionGeneration(rawValue: 1)
+        XCTAssertTrue(try registry.beginEntityReplication(generation: generation))
+        // Install a single batch. The first entity misses and the remaining
+        // 1025 are on the ray, including one beyond the returned hit limit.
+        var snapshots: [SourceCanonicalEntitySnapshot] = []
+        for index in 1...1026 {
+            snapshots.append(.init(
+                identity: .init(handle: .init(entryIndex: index, serialNumber: 1)),
+                kind: .propPhysics, className: "prop_physics",
+                transform: .init(origin: .init(Float(index), index == 1 ? 10 : 0, 0)),
+                motion: .init(), model: nil, solidType: .vPhysics, moveType: .vPhysics,
+                lifecycle: .active, isNetworkable: true, revision: 1))
+        }
+        let result = try registry.applyEntityReplicationPacket(.init(
+            connectionGeneration: generation, sequence: 1, payload: .snapshot(snapshots)))
+        guard case .applied = result else { return XCTFail("Rejected entity snapshot") }
+        try runtime.execute("""
+            local hits=ents.FindAlongRay(Vector(),Vector(1100,0,0))
+            assert(#hits==1024 and hits[1]==Entity(2) and hits[1024]==Entity(1025))
+            assert(hits[1025]==nil and #ents.FindByClass("prop_physics")==1026)
+            """)
+    }
+
     func testPlayerHumanBotAndDuckedSpatialBounds() throws {
         let runtime = GMLuaRuntime(realm: .server, logger: { _ in })
         defer { _ = runtime.close() }

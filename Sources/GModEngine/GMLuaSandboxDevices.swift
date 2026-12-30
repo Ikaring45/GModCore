@@ -79,13 +79,41 @@ public final class GMLuaSandboxDevices {
                     relativeDamping: scalar(5), stretchOnly: args[6].isTruthy, dt: scalar(7))
                 if impulse == .zero { return [] }
                 return [try GMLuaGameplayUtilities.lua(impulse, types)]
-            }, debugName: "Sandbox.SpringImpulse"))
+            }, debugName: "Sandbox.SpringImpulse")),
+            .nativeFunction(LuaNativeFunctionBox({ [weak self] args in
+                guard let self, let registry = self.runtime.entityRegistry, let helper = args.first,
+                      let id = registry.canonicalIdentity(for: helper), self.springs[id] != nil else { return [] }
+                // A failed fixed guide leaves the as-yet unbound controller and
+                // spring at the end of the unpublished journal. Do not schedule
+                // a deferred removal in the middle of a paste transaction.
+                if args.count > 1, let controller = registry.canonicalIdentity(for: args[1]),
+                   let rollback = self.host as? any SourceCanonicalUnpublishedEntityRollbackHost {
+                    _ = try rollback.rollbackUnpublishedCanonicalEntity(controller)
+                    _ = try rollback.rollbackUnpublishedCanonicalEntity(id)
+                }
+                self.detachSpring(id)
+                return []
+            }, debugName: "Sandbox.RetireSpring"))
         ])
+        graph.sandboxDevices = self
         runtime.state.registerGarbageCollectionRootProvider { [callbacks] in callbacks }
     }
 
+    private func detachSpring(_ id: SourceCanonicalEntityIdentity) {
+        if let record = springs.removeValue(forKey: id) {
+            _ = graph.remove(identifier: record.identifier)
+        }
+    }
+
+    func discardUnpublishedHelper(_ id: SourceCanonicalEntityIdentity) throws {
+        guard callbacks.count == 3, let registry = runtime.entityRegistry,
+              registry.canonicalIdentity(at: id.entryIndex) == id else { return }
+        _ = try runtime.state.call(callbacks[2], arguments: [registry.entity(at: id.entryIndex)])
+        detachSpring(id)
+    }
+
     public func key(_ code: Int, down: Bool, player: SourceCanonicalEntityIdentity) throws {
-        guard callbacks.count == 2, (0...255).contains(code),
+        guard callbacks.count == 3, (0...255).contains(code),
               let registry = runtime.entityRegistry,
               registry.canonicalIdentity(at: player.entryIndex) == player else { return }
         _ = try runtime.state.call(callbacks[1], arguments: [
@@ -99,16 +127,15 @@ public final class GMLuaSandboxDevices {
         visibleCables.removeAll(keepingCapacity: true)
         lines.removeAll(keepingCapacity: true)
         lights.removeAll(keepingCapacity: true)
-        guard callbacks.count == 2, let registry = runtime.entityRegistry,
+        guard callbacks.count == 3, let registry = runtime.entityRegistry,
               registry.canonicalIdentity(at: player.entryIndex) == player else { return }
         _ = try runtime.state.call(callbacks[0], arguments: [
             registry.entity(at: player.entryIndex), .number(Double(SourceGlobalVars.intervalPerTick)),
             .boolean(use)
         ])
         for id in cables.keys where !visibleCables.contains(id) { cables.removeValue(forKey: id) }
-        for (identity, record) in springs where host?.canonicalSnapshot(for: identity)?.lifecycle != .active {
-            _ = graph.remove(identifier: record.identifier)
-            springs.removeValue(forKey: identity)
+        for identity in springs.keys where host?.canonicalSnapshot(for: identity)?.lifecycle != .active {
+            detachSpring(identity)
         }
     }
 
@@ -233,7 +260,7 @@ public final class GMLuaSandboxDevices {
     }
 
     private static let source = #"""
-    return function(springEntity,draw,springImpulse)
+    return function(springEntity,draw,springImpulse,retireSpring)
         local toolClasses = {
             gmod_balloon = true, gmod_thruster = true, gmod_button = true,
             gmod_light = "models/maxofs2d/light_tubular.mdl",
@@ -613,7 +640,7 @@ public final class GMLuaSandboxDevices {
         end
         local function stop(c)
             if valid(c.slider) then c.slider:Remove() end
-            if valid(c) then c:Remove() end
+            if valid(c) then c:Remove() retireSpring(c) end
         end
         local function release(c,record)
             if valid(record.slider) then record.slider:Remove() end
@@ -626,6 +653,15 @@ public final class GMLuaSandboxDevices {
                 end
             end
             for _,key in pairs(record.keys) do numpad.Remove(key) end
+        end
+        local function discard(c)
+            -- Children and endpoints are being undone in reverse allocation
+            -- order by the host. Only release Lua-owned state here.
+            local record=springs[c] or motors[c]
+            if record then
+                for _,key in pairs(record.keys) do numpad.Remove(key) end
+            end
+            springs[c]=nil motors[c]=nil ropes[c]=nil
         end
         local function onKey(c,p,key,dir)
             if not valid(p) or type(key)~="number" or key<=0 then return end
@@ -702,7 +738,11 @@ public final class GMLuaSandboxDevices {
             end
             if flag(fields.fixed) then
                 local slider=constraint.Slider(a,b,i,j,l1,l2,0)
-                if not valid(slider) then stop(c) return false end
+                if not valid(slider) then
+                    discard(c)
+                    retireSpring(c,controller)
+                    return false
+                end
                 c.slider=slider
                 springs[c].slider=slider
                 slider.Type=nil
@@ -930,7 +970,7 @@ public final class GMLuaSandboxDevices {
         local function key(p,code,down)
             output(p,code,nil,down)
         end
-        return step,key
+        return step,key,discard
     end
     """#
 }

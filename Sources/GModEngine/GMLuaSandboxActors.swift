@@ -181,6 +181,11 @@ return function(create,sequence,navigate)
         if rule then return rule.disposition,rule.priority end
         local otherSide=teamof(target)
         if side==0 or otherSide==0 then return D_NU,0 end
+        -- The friendly flag changes whom the mine attacks. Resistance NPCs
+        -- still see a Combine mine until it has actually been hacked.
+        if side==1 and not s:IsPlayer() and target:GetClass()=="npc_rollermine"
+            and target:HasSpawnFlags(SF_ROLLERMINE_FRIENDLY)
+            and not string.find(target.NPCName or "","hacked") then return D_HT,0 end
         return side==otherSide and D_LI or D_HT,0
     end
     local function disposition(s,target)
@@ -347,12 +352,19 @@ return function(create,sequence,navigate)
         if self:IsNPC() then
             local class=self:GetClass()
             if class=="npc_combine_s" then self.SandboxGrenadeCheck=CurTime()+1 end
+            if class=="npc_poisonzombie" then
+                local count=math.floor(tonumber(self.SandboxKeys.crabcount) or 0)
+                self.SandboxNest=count>0 and math.min(count,3) or 3
+                if self.SetBodygroup then
+                    for i=1,3 do self:SetBodygroup(i+1,i<=self.SandboxNest and 1 or 0) end
+                end
+            end
             if class=="npc_rollermine" or class=="npc_manhack" then
                 -- The welder uses the traced position and creates its joint
                 -- immediately. Queue this body before the constraint.
                 local phys=self:GetPhysicsObject()
                 if IsValid(phys) then phys:Wake() end
-            elseif not self.SandboxFlying then drop(self) end
+            elseif not self.SandboxFlying and not self.SandboxThrown then drop(self) end
         end
         instance[self]=true
     end
@@ -457,6 +469,7 @@ return function(create,sequence,navigate)
             s.SandboxFear=nil
             s.SandboxVisualTime=nil
             s.SandboxFirstVisual=nil
+            s.SandboxNextThrow=nil
             s.SandboxVisualPos=nil
             s.SandboxReacquired=nil
             s.SandboxVolley=nil
@@ -551,6 +564,7 @@ return function(create,sequence,navigate)
             stop(s)
             s.SandboxSchedule=nil
             s.SandboxScheduleGoal=nil
+            s.SandboxJump=nil
             s.SandboxRoute=nil
             s.SandboxDecision=0
             s.SandboxMelee=nil
@@ -1114,26 +1128,65 @@ return function(create,sequence,navigate)
 
     -- CBaseHeadcrab::JumpAttack commits to one takeoff velocity. During
     -- flight, test the actual swept movement for contact, never home in.
-    local function jump(e,pos,dest,enemy,now,fast)
+    local function jump(e,pos,dest,enemy,now,fast,thrown)
         local body=e:GetPhysicsObject()
         if not IsValid(body) or not body:IsMotionEnabled() then return end
-        local ground=util.TraceLine({start=pos+Vector(0,0,5),endpos=pos-Vector(0,0,12),mask=MASK_NPCSOLID,filter=e})
-        if not ground.Hit or ground.StartSolid or ground.HitNormal.z<0.7 then return end
+        if not thrown then
+            local ground=util.TraceLine({start=pos+Vector(0,0,5),endpos=pos-Vector(0,0,12),mask=MASK_NPCSOLID,filter=e})
+            if not ground.Hit or ground.StartSolid or ground.HitNormal.z<0.7 then return end
+        end
         local delta=dest+Vector(0,0,fast and 36 or (enemy:IsPlayer() and 64 or 44))-pos
         local gravity=skill("sv_gravity",600)
-        local height=math.Clamp(delta.z,16,120)
+        local height=math.Clamp(delta.z,16,thrown and 400 or 120)
         local extra=not fast and height<32 and 8 or 0
         local speed=math.sqrt(2*gravity*(height+extra))
         local duration=speed/gravity+math.sqrt(2*extra/gravity)
         local velocity=Vector(delta.x/duration,delta.y/duration,speed)
-        local maximum=fast and 1000 or 650
+        local maximum=(fast or thrown) and 1000 or 650
         if velocity:Length()>maximum then velocity=velocity:GetNormalized()*maximum end
         local tr=util.TraceHull({start=pos+Vector(0,0,8),endpos=pos+Vector(0,0,8)+velocity*0.08,
             mins=Vector(-7,-7,-5),maxs=Vector(7,7,5),mask=MASK_NPCSOLID,filter=e})
         if tr.Hit or tr.StartSolid then return end
-        e.SandboxJump={last=pos+Vector(0,0,8),untilTime=now+duration+0.8,fast=fast}
+        e.SandboxJump={last=pos+Vector(0,0,8),untilTime=now+duration+0.8,fast=fast,thrown=thrown}
         e.SandboxAttack=now+(fast and 2 or 1.2)
         body:SetVelocity(velocity)
+    end
+    -- CNPC_PoisonZombie::RangeAttack2Conditions and CBaseHeadcrab::ThrowAt.
+    -- Only debit a nest slot after a real mobile actor clears the launch hull.
+    local function throwCrab(e,enemy,pos,dest,dist,now)
+        if (e.SandboxNest or 0)==0 then return false end
+        if not e.SandboxNextThrow then e.SandboxNextThrow=now+math.random(1,2) end
+        if dist<250 or dist>800 or now<e.SandboxNextThrow or now<(e.SandboxAttack or 0) then return false end
+        local delta=dest-pos
+        if delta:GetNormalized():Dot(e:GetForward())<0.6 then return false end
+        local eye=pos+Vector(0,0,60)
+        local start=eye+Vector(delta.x,delta.y,0):GetNormalized()*42
+        local launch=util.TraceHull({start=eye,endpos=start,mins=Vector(-10,-10,-7),
+            maxs=Vector(10,10,7),mask=MASK_NPCSOLID,filter=e})
+        if launch.Hit or launch.StartSolid then return false end
+        e.SandboxNextThrow=now+0.5
+        local crab=ents.Create("npc_headcrab_black")
+        if not IsValid(crab) then return false end
+        local ok,why=pcall(function()
+            crab.SandboxThrown=true
+            crab:SetPos(start)
+            crab:SetAngles(e:GetAngles())
+            crab:Spawn()
+            crab:Activate()
+            crab:UpdateEnemyMemory(enemy,dest)
+            jump(crab,start,dest,enemy,now,false,true)
+        end)
+        if not ok or not crab.SandboxJump then
+            if IsValid(crab) then crab:Remove() end
+            if not ok then error(why) end
+            return false
+        end
+        e.SandboxNest=e.SandboxNest-1
+        e.SandboxNextThrow=now+math.random(4,10)
+        e.SandboxAttack=now+1
+        if e.SetBodygroup then e:SetBodygroup(e.SandboxNest+2,0) end
+        stop(e)
+        return true
     end
     local function airborne(e,now)
         local flight=e.SandboxJump
@@ -1575,6 +1628,7 @@ return function(create,sequence,navigate)
             return
         end
         local action
+        if c=="npc_poisonzombie" and target and throwCrab(e,target,pos,dest,dist,now) then return end
         if c=="npc_antlionguard" and target and now>=(e.SandboxNextCharge or 0)
             and now>=(e.SandboxAttack or 0) and beginCharge(e,target,pos,dest,now) then charge(e,now) return end
         if c=="npc_fastzombie" and target and dist>=200 and dist<=300 and math.abs(dest.z-pos.z)<=128

@@ -55,6 +55,74 @@ final class GModMetalStudioSurfaceTests: XCTestCase {
         ).attachingStudioSurfaces(from: reader, budget: &budget)
     }
 
+    func testCloakSkipsCopiesAtEndpointsAndStopsDrawingTheBaseAtGrazingCutoff() throws {
+        func effects(_ value: String) -> SourceStudioEffects {
+            .init(shader:"VertexLitGeneric",flags:["$cloakpassenabled":"1","$cloakfactor":value])
+        }
+        XCTAssertNil(SourceStudioEffects(flags:["$cloakfactor":"0.5"]).cloak)
+        XCTAssertNil(SourceStudioEffects(shader:"PBR",flags:["$cloakpassenabled":"1","$cloakfactor":"0.5"]).cloak)
+        let clear = try XCTUnwrap(effects("-1").cloak)
+        XCTAssertTrue(clear.drawsBase)
+        XCTAssertFalse(clear.needsFrameCopy)
+        let partial = try XCTUnwrap(effects("0.44").cloak)
+        XCTAssertTrue(partial.needsFrameCopy)
+        XCTAssertTrue(partial.drawsBase)
+        XCTAssertEqual(partial.amount,0.1)
+        let fullMask = try XCTUnwrap(effects("0.45").cloak)
+        XCTAssertTrue(fullMask.needsFrameCopy)
+        XCTAssertFalse(fullMask.drawsBase)
+        let hidden = effects("2")
+        XCTAssertTrue(try XCTUnwrap(hidden.cloak).hidden)
+        XCTAssertFalse(try XCTUnwrap(hidden.cloak).needsFrameCopy)
+        XCTAssertTrue(hidden.noShadow)
+    }
+
+    func testCloakNormalFrameAndBlendedTintReachRefractionPass() throws {
+        let data: [String:Data] = [
+            "materials/models/hide.vmt":Data(#"""
+                Cloak_DX90 {
+                    "$basetexture" "models/base" "$normalmap" "models/normal" "$bumpframe" "1"
+                    "$cloakfactor" ".3" "$refractamount" ".25"
+                    Proxies { TextureScroll { textureScrollVar "$bumptransform" textureScrollRate ".125" } }
+                }
+                """#.utf8),
+            "materials/models/partial.vmt":Data(#"""
+                VertexLitGeneric {
+                    "$basetexture" "models/base" "$cloakpassenabled" "1"
+                    "$cloakfactor" ".6" "$cloakcolortint" "{255 0 51}"
+                }
+                """#.utf8),
+            "materials/models/base.vtf":texture(10),
+            "materials/models/normal.vtf":sequence([20,40])
+        ]
+        let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount:4096)
+        let region = GModMetalStudioRegion(origin:.init(8,4),extent:.init(16,8),snapshotSize:.init(64,32))
+        func constants(_ surface: GModMetalStudioSurface, resident: Bool) throws -> GModMetalStudioRefractionPass {
+            let effects = surface.effects
+            return .init(cloak:try XCTUnwrap(effects.cloak),effects:effects,hasNormal:resident,
+                eye:.init(1,2,3),time:2,foreground:false,region:region)
+        }
+        let range = try resource(reader,candidate:"materials/models/hide.vmt",budget:&budget).drawRanges[0]
+        let surface = try XCTUnwrap(range.studioSurface)
+        let normal = try XCTUnwrap(surface.maps.first { $0.slot == .normal })
+        XCTAssertEqual(normal.bitmap.premultipliedRGBA8.first,40)
+        XCTAssertFalse(normal.isSRGB)
+        let active = try constants(surface,resident:true)
+        XCTAssertEqual(active.eyeSaturation,.init(1,2,3,0.3))
+        XCTAssertEqual(active.tintAmount,.init(1,1,1,0.25))
+        XCTAssertEqual(active.primary0,.init(1,0,0.25,8))
+        XCTAssertEqual(active.sampleRect,.init(0.125,0.125,0.25,0.25))
+        XCTAssertEqual(active.options,.init(20,2,0,0))
+        XCTAssertEqual(try constants(surface,resident:false).options.y,0)
+        let blend = try resource(reader,candidate:"materials/models/partial.vmt",budget:&budget).drawRanges[0]
+        let pass = try constants(XCTUnwrap(blend.studioSurface),resident:false)
+        XCTAssertEqual(pass.options,.init(21,0,0,0))
+        XCTAssertEqual(pass.tintAmount,.init(1,0,0.2,0.1))
+        XCTAssertEqual(pass.eyeSaturation.w,0.6)
+        XCTAssertEqual(MemoryLayout<GModMetalStudioRefractionPass>.stride,192)
+    }
+
     func testPBRPatchBindsLinearMRAOAndSRGBEmissionAndSpecularOnlyWhenResident() throws {
         let data: [String:Data] = [
             "materials/models/metal.vmt":Data(#"""

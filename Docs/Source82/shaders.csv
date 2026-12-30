@@ -37,14 +37,14 @@ cable_dx8.cpp,Cable_DX8,,,unclassified
 cable_dx9.cpp,Cable_DX9,,,unclassified
 cable_ps2x.fxc,,CONVERT_TO_SRGB|PIXELFOGTYPE|WRITE_DEPTH_TO_DESTALPHA,,unclassified
 cable_vs20.fxc,,DOWATERFOG,,unclassified
-cloak.cpp,Cloak_DX90,,,unclassified
+cloak.cpp,Cloak_DX90,,"drawCloak,padCloakComposite,padStudioRefractFragmentMain",related path only
 cloak_blended_pass_dx8_helper.cpp,,,,unclassified
-cloak_blended_pass_helper.cpp,,,,unclassified
-cloak_blended_pass_ps2x.fxc,,BUMPMAP|CONVERT_TO_SRGB,,unclassified
-cloak_blended_pass_vs20.fxc,,BUMPMAP|COMPRESSED_VERTS|MORPHING|SKINNING,,unclassified
-cloak_dx9_helper.cpp,,,,unclassified
-cloak_ps2x.fxc,,CONVERT_TO_SRGB|LIGHTWARPTEXTURE|NUM_LIGHTS|PIXELFOGTYPE|WRITEWATERFOGTODESTALPHA,,unclassified
-cloak_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|MODEL|MORPHING|NUM_LIGHTS|SKINNING|USE_STATIC_CONTROL_FLOW,,unclassified
+cloak_blended_pass_helper.cpp,,,"drawCloak,padCloakComposite,padStudioRefractFragmentMain",related path only
+cloak_blended_pass_ps2x.fxc,,BUMPMAP|CONVERT_TO_SRGB,"drawCloak,padCloakComposite,padStudioRefractFragmentMain",related path only
+cloak_blended_pass_vs20.fxc,,BUMPMAP|COMPRESSED_VERTS|MORPHING|SKINNING,"drawCloak,padCloakComposite,padStudioRefractFragmentMain",related path only
+cloak_dx9_helper.cpp,,,"drawCloak,padCloakComposite,padStudioRefractFragmentMain",related path only
+cloak_ps2x.fxc,,CONVERT_TO_SRGB|LIGHTWARPTEXTURE|NUM_LIGHTS|PIXELFOGTYPE|WRITEWATERFOGTODESTALPHA,"drawCloak,padCloakComposite,padStudioRefractFragmentMain",related path only
+cloak_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|MODEL|MORPHING|NUM_LIGHTS|SKINNING|USE_STATIC_CONTROL_FLOW,"drawCloak,padCloakComposite,padStudioRefractFragmentMain",related path only
 cloud.cpp,Cloud,,"padLayerAlbedo,padCloudColor",related path only
 cloud_dx8.cpp,Cloud_dx8,,,unclassified
 cloud_dx9.cpp,Cloud_dx9,,"padLayerAlbedo,padCloudColor",related path only
