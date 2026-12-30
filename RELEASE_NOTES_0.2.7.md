@@ -102,6 +102,8 @@ To test the Physgun, spawn a prop in Q, close Q, press **P**, aim with the arrow
 
 ### Verification and limits
 
-[Quick library build](https://github.com/Ikaring45/GModCore/actions/runs/52688610872) · [Apple host and tests](https://github.com/Ikaring45/GModCore/actions/runs/52688610865) · [Guide and known issues](https://github.com/Ikaring45/GModCore/blob/0.2.7/README.md)
+[Quick libraries](https://github.com/Ikaring45/GModCore/actions/runs/52688610872) · [Quick app](https://github.com/Ikaring45/GModCore/actions/runs/52692372235) · [URL package](https://github.com/Ikaring45/GModCore/actions/runs/52692372144) · [iPadOS and Metal](https://github.com/Ikaring45/GModCore/actions/runs/52692372142) · [Linux](https://github.com/Ikaring45/GModCore/actions/runs/52692372198)
+
+[Setup guide and known issues](https://github.com/Ikaring45/GModCore/blob/0.2.7/README.md)
 
 GLua APIs, NPC schedules, shader combinations, vehicle physics and Workshop dependencies have partial coverage. Some Lua collection steps still run synchronously. Apple SDK builds and iPad Simulator launch checks do not establish physical iPad performance or hardware keyboard delivery in Swift Playgrounds. The paid game and personal content pack are separate. Keep your content pack private.
