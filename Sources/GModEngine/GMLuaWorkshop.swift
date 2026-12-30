@@ -138,7 +138,7 @@ enum GMLuaWorkshop {
         let ugc = LuaNativeFunctionBox({ [unowned state] args in
             let callback = try requireCallback(args,index:1)
             let id = itemID(args.first).map(String.init)
-            let file = id.flatMap { virtual?.addonMounts?.workshopFiles[$0] }
+            let file = id.flatMap { virtual?.addonMounts?.workshopData(id: $0) }
             let done = LuaNativeFunctionBox({ [unowned state] _ in
                 var path = LuaValue.nilValue
                 if let files, let id, let file {

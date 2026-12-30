@@ -56,6 +56,30 @@ final class GModOptionBindingsTests: XCTestCase {
         XCTAssertNil(GModOptionBindings.name(usage: -1))
     }
 
+    func testDisconnectCancelsOnlyPulsesWithoutATouchOwner() {
+        var hardware = GModHeldHardwareInput()
+        hardware.keys = [44: .jump, 8: .use, 21: .reload]
+        hardware.primary = true
+        hardware.secondary = true
+        XCTAssertEqual(hardware.exclusiveButtons(touch: [], jumpPressed: false),
+                       [.jump, .use, .reload, .attack, .attack2])
+        XCTAssertEqual(hardware.exclusiveButtons(touch: [.attack, .use], jumpPressed: true),
+                       [.reload, .attack2])
+    }
+
+    func testFreeCursorReleasesMouseAndKeepsIndependentTouchAndKeyboardOwners() {
+        var hardware = GModHeldHardwareInput()
+        hardware.keys = [26: .forward, 13: .fire]
+        hardware.primary = true
+        hardware.secondary = true
+        XCTAssertEqual(hardware.releaseMouse(touch: []), .attack2)
+        XCTAssertEqual(hardware.forward, 1)
+        XCTAssertEqual(hardware.buttons, .attack)
+        hardware.secondary = true
+        XCTAssertTrue(hardware.releaseMouse(touch: .attack2).isEmpty)
+        XCTAssertFalse(hardware.secondary)
+    }
+
     func testPhysicalEdgesSuppressAutoRepeatAndCommandShortcuts() {
         var edges = GModKeyboardEdges()
         XCTAssertTrue(edges.admit(20, pressed: true)) // Q

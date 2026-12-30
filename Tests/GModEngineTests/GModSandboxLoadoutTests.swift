@@ -4,6 +4,71 @@ import GModEngine
 @testable import GModGameSession
 
 final class GModSandboxLoadoutTests: XCTestCase {
+    func testLoadRestoresCrouchAndLadderInsteadOfPreviousMovement() throws {
+        let session = try GModPlayableSession(configuration: .init(map: .construct), logger: { _,_ in })
+        defer { _ = try? session.close() }
+        try session.runFixedTick()
+        let host = session.sourceAdapter
+        let player = try XCTUnwrap(host.canonicalEntitySnapshots.first { $0.kind == .player })
+        func setWalk(_ state: SourceWorldWalkState) throws {
+            _ = try host.updateCanonicalEntity(player.identity) { $0.applyPlayerWalkState(state) }
+        }
+        let standing = session.playerWalkState
+        var crouched = standing
+        crouched.isDucked = true
+        crouched.viewOffset.z = 28
+        crouched.isOnGround = true
+        try setWalk(crouched)
+        try session.serverRuntime.execute("CROUCH = gmsave.SaveMap()")
+
+        let facing = SourceQAngle(pitch: 0, yaw: 90)
+        try setWalk(.init(origin: .init(-2920, -1075, -95), viewAngles: facing))
+        try session.runFixedTick(movementInput: .init(viewAngles: facing, forwardMove: 200, buttons: .forward))
+        let climbing = session.playerWalkState
+        XCTAssertEqual(climbing.moveType, .ladder)
+        try session.serverRuntime.execute("LADDER = gmsave.SaveMap(); assert(gmsave.LoadMap(CROUCH))")
+        let restored = session.playerWalkState
+        XCTAssertTrue(restored.isDucked)
+        XCTAssertTrue(restored.isOnGround)
+        XCTAssertEqual(restored.viewOffset, crouched.viewOffset)
+        XCTAssertEqual(restored.moveType, .walk)
+        XCTAssertEqual(restored.ladderNormal, .zero)
+
+        var swimming = standing
+        swimming.jumpHeld = true
+        swimming.movement.waterJumpTime = 200
+        swimming.waterJumpVelocity = .init(0, 30, 0)
+        swimming.waterCurrentBaseVelocity = .init(5, 0, 0)
+        try setWalk(swimming)
+        try session.serverRuntime.execute("assert(gmsave.LoadMap(LADDER))")
+        let loaded = session.playerWalkState
+        XCTAssertEqual(loaded.ladderNormal, climbing.ladderNormal)
+        XCTAssertFalse(loaded.jumpHeld)
+        XCTAssertEqual(loaded.movement.waterJumpTime, 0)
+        XCTAssertEqual(loaded.waterJumpVelocity, .zero)
+        XCTAssertEqual(loaded.waterCurrentBaseVelocity, .zero)
+        try session.runFixedTick()
+        XCTAssertEqual(session.playerWalkState.moveType, .ladder)
+        try session.runFixedTick(movementInput: .init(forwardMove: 200, buttons: .forward))
+        XCTAssertGreaterThan(session.playerWalkState.origin.z, loaded.origin.z)
+
+        let beforeInvalid = session.playerWalkState
+        try session.serverRuntime.execute("""
+            local data = util.JSONToTable(LADDER, true)
+            data.Player.Stance.LadderNormal = Vector(0, 0, 0)
+            assert(not gmsave.LoadMap(util.TableToJSON(data)))
+            """)
+        XCTAssertEqual(session.playerWalkState, beforeInvalid)
+        try session.serverRuntime.execute("""
+            local data = util.JSONToTable(LADDER, true)
+            data.Player.Stance = nil
+            assert(gmsave.LoadMap(util.TableToJSON(data)))
+            """)
+        XCTAssertEqual(session.playerWalkState.moveType, .walk)
+        try session.runFixedTick(movementInput: .init(viewAngles: facing, forwardMove: 200, buttons: .forward))
+        XCTAssertEqual(session.playerWalkState.moveType, .ladder)
+    }
+
     func testRestoreEquippedWeaponMagazinesAndOrderAcrossStripDropAndReload() throws {
         guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
             throw XCTSkip("Requires a local playable ZIP")

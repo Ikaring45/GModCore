@@ -448,7 +448,7 @@ public final class SourceCanonicalPhysgunGameplayController {
 
         var events: [SourceCanonicalPhysgunEvent] = []
         var failures: [SourceCanonicalPhysgunFailure] = []
-        let activeWeapon = player.weaponInventory.activeWeapon.flatMap {
+        let activeWeapon = player.usableHandWeapon.flatMap {
             host.canonicalSnapshot(for: $0)
         }
 

@@ -379,13 +379,26 @@ public final class SourcePaintDecalStore {
     /// Resolve full EHANDLE generations after simulation. An undo, cleanup
     /// or index reuse must never move a retired mark onto a replacement prop.
     public func snapshots(entities: @autoclosure () -> [SourceCanonicalEntitySnapshot]) -> [SourcePaintDecalSnapshot] {
-        guard !marks.isEmpty else { return [] }
-        var live = [SourceCanonicalEntityIdentity: SourceCanonicalEntitySnapshot]()
+        var owners = [SourceCanonicalEntityIdentity: SourceCanonicalEntitySnapshot]()
         if marks.contains(where: { $0.entity != nil }) {
-            for entity in entities() where entity.kind == .propPhysics &&
-                (entity.lifecycle == .active || entity.lifecycle == .spawned) {
-                live[entity.identity] = entity
-            }
+            for entity in entities() where entity.kind == .propPhysics { owners[entity.identity] = entity }
+        }
+        return snapshots(resolving: { owners[$0] })
+    }
+
+    /// Resolve each marked prop once per frame. World-only marks need no entity reads.
+    public func snapshots(resolving resolve: (SourceCanonicalEntityIdentity) -> SourceCanonicalEntitySnapshot?)
+        -> [SourcePaintDecalSnapshot] {
+        guard !marks.isEmpty else { return [] }
+        var live = [SourceCanonicalEntityIdentity: (transform: SourceEntityTransform, isNoDraw: Bool)]()
+        var seen = Set<SourceCanonicalEntityIdentity>()
+        for mark in marks {
+            guard let id = mark.entity, seen.insert(id).inserted,
+                  let owner = resolve(id), owner.identity == id, owner.kind == .propPhysics,
+                  owner.lifecycle == .active || owner.lifecycle == .spawned else { continue }
+            live[id] = (owner.transform, owner.isNoDraw)
+        }
+        if live.count != seen.count {
             marks.removeAll { mark in mark.entity.map { live[$0] == nil } ?? false }
         }
         return marks.compactMap { mark in

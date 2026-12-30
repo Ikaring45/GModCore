@@ -2,6 +2,8 @@ import Foundation
 import GModEngine
 #if canImport(ImageIO)
 import ImageIO
+#elseif os(Windows) && canImport(WinSDK)
+import WinSDK
 #endif
 
 public enum GModMetalSurfacePNGResolverError: Error, Sendable, Equatable,
@@ -280,7 +282,7 @@ public final class GModMetalSurfacePNGResolver:
         guard Array(header[0..<8]) == signature else {
             // Four legacy game badges have PNG logical names and JPEG or GIF
             // bytes. Admit only these badges, under the usual memory budgets.
-            #if canImport(ImageIO)
+            #if canImport(ImageIO) || (os(Windows) && canImport(WinSDK))
             let isBadge: Bool
             switch resourceIdentifier.lowercased() {
             case "materials/games/16/ageofchivalry.png", "materials/games/16/left4dead2.png":
@@ -290,6 +292,7 @@ public final class GModMetalSurfacePNGResolver:
             default:
                 isBadge = false
             }
+            #if canImport(ImageIO)
             if isBadge,
                let source = CGImageSourceCreateWithData(encoded as CFData, nil),
                let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
@@ -297,6 +300,11 @@ public final class GModMetalSurfacePNGResolver:
                (info[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue == 16 {
                 return try validateDimensions(16, 16)
             }
+            #else
+            if isBadge, Self.hasBadgeDimensions(encoded) {
+                return try validateDimensions(16, 16)
+            }
+            #endif
             #endif
             throw GModMetalSurfacePNGResolverError.invalidPNGSignature
         }
@@ -310,6 +318,45 @@ public final class GModMetalSurfacePNGResolver:
         let rawHeight = Self.readBigEndianUInt32(header, at: 20)
         return try validateDimensions(rawWidth, rawHeight)
     }
+
+    #if os(Windows) && canImport(WinSDK) && !canImport(ImageIO)
+    /// WIC decodes the first frame. Check that frame's actual dimensions
+    /// before allocating pixels, even if a GIF's canvas reports 16 by 16.
+    private static func hasBadgeDimensions(_ data: Data) -> Bool {
+        // WIC reports frame dimensions independently of the logical screen.
+        if data.starts(with: "GIF".utf8),
+           !data.dropFirst(6).prefix(4).elementsEqual([16,0,16,0]) { return false }
+        guard let length = UINT(exactly: data.count) else { return false }
+        let apartment = CoInitializeEx(nil, DWORD(COINIT_MULTITHREADED.rawValue))
+        guard apartment >= 0 || apartment == HRESULT(bitPattern: 0x80010106) else { return false }
+        defer { if apartment >= 0 { CoUninitialize() } }
+
+        var clsid = CLSID_WICImagingFactory
+        var iid = IID_IWICImagingFactory
+        var object: UnsafeMutableRawPointer?
+        guard CoCreateInstance(&clsid, nil, DWORD(CLSCTX_INPROC_SERVER.rawValue), &iid, &object) >= 0,
+              let factory = object?.assumingMemoryBound(to: IWICImagingFactory.self) else { return false }
+        let api = factory.pointee.lpVtbl.pointee
+        defer { _ = api.Release(factory) }
+
+        let memory = data.withUnsafeBytes { bytes in
+            SHCreateMemStream(bytes.bindMemory(to: UInt8.self).baseAddress, length)
+        }
+        guard let stream = memory else { return false }
+        defer { _ = stream.pointee.lpVtbl.pointee.Release(stream) }
+        var source: UnsafeMutablePointer<IWICBitmapDecoder>?
+        guard api.CreateDecoderFromStream(factory, stream, nil, WICDecodeMetadataCacheOnDemand, &source) >= 0,
+              let decoder = source else { return false }
+        defer { _ = decoder.pointee.lpVtbl.pointee.Release(decoder) }
+        var first: UnsafeMutablePointer<IWICBitmapFrameDecode>?
+        guard decoder.pointee.lpVtbl.pointee.GetFrame(decoder, 0, &first) >= 0,
+              let frame = first else { return false }
+        defer { _ = frame.pointee.lpVtbl.pointee.Release(frame) }
+        var width: UINT = 0, height: UINT = 0
+        return frame.pointee.lpVtbl.pointee.GetSize(frame, &width, &height) >= 0 &&
+            width == 16 && height == 16
+    }
+    #endif
 
     private func validateDimensions(_ rawWidth: UInt32, _ rawHeight: UInt32) throws -> ValidatedHeader {
         guard rawWidth > 0, rawHeight > 0 else {

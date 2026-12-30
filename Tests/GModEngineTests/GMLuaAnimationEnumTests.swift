@@ -13,7 +13,7 @@ final class GMLuaAnimationEnumTests: XCTestCase {
         XCTAssertEqual(GMLuaAnimationEnums.playerAnimationEventConstants.count, 24)
         XCTAssertEqual(GMLuaAnimationEnums.gestureSlotConstants.count, 7)
         XCTAssertEqual(GMLuaAnimationEnums.relatedEngineConstants.count, 2)
-        XCTAssertEqual(GMLuaAnimationEnums.installedConstants.count, 247)
+        XCTAssertEqual(GMLuaAnimationEnums.installedConstants.count, 264)
 
         XCTAssertEqual(
             GMLuaAnimationEnums.activityConstantsRequiredByBundledGamemodes[
@@ -66,6 +66,8 @@ final class GMLuaAnimationEnumTests: XCTestCase {
             defer { _ = runtime.close() }
             try runtime.execute(
                 """
+                assert(ACT_VM_DRAW_DEPLOYED == 520 and ACT_VM_RELOAD_EMPTY == 523)
+                assert(ACT_VM_DRAW == 172 and ACT_VM_HOLSTER == 173)
                 assert(ACT_MP_STAND_IDLE == 990)
                 assert(ACT_HL2MP_IDLE == 1777)
                 assert(PLAYERANIMEVENT_CANCEL_RELOAD == 23)

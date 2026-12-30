@@ -4,6 +4,29 @@ import GModEngine
 import GModLua
 
 final class GMLuaResourceHandleTests: XCTestCase {
+    func testServerCollectsLocalAddonResourcesWithoutTransferringFiles() throws {
+        let server = GMLuaRuntime(realm: .server, logger: { _ in })
+        defer { _ = server.close() }
+        let registry = try XCTUnwrap(server.resourceRegistry)
+        try server.execute("""
+            resource.AddWorkshop("123456")
+            resource.AddWorkshop(123456)
+            resource.AddWorkshop("0")
+            resource.AddWorkshop("https://example.invalid")
+            resource.AddFile("materials/one.vmt")
+            resource.AddSingleFile("materials/one.vmt")
+            resource.AddSingleFile("sound/two.wav")
+            resource.AddFile("../../outside")
+            resource.AddFile("C:/outside")
+            assert(not pcall(resource.AddWorkshop, {}))
+            """)
+        XCTAssertEqual(registry.requestedWorkshopIDs, [123456])
+        XCTAssertEqual(registry.declaredResourceFiles, ["materials/one.vmt": true, "sound/two.wav": false])
+        let client = GMLuaRuntime(realm: .client, logger: { _ in })
+        defer { _ = client.close() }
+        try client.execute("assert(resource == nil)")
+    }
+
     func testCreateMaterialRetainsIdentityAndResolvedPixelsForDImage() throws {
         let state = LuaState(output: { _ in })
         let types = try GMLuaTypeSystem.install(into: state, utilityLayer: .bundledFallback)

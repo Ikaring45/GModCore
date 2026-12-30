@@ -682,6 +682,11 @@ public enum GMLuaConVar {
             return 0
         case let .number(number):
             return try integerFlag(number, function: "CreateConVar", index: 2)
+        case let .string(name):
+            // Some legacy tools pass the symbolic flag instead of its value.
+            if let flag = flagConstants[name.utf8String] { return flag }
+            return try integerFlag(number(from: value, function: "CreateConVar", index: 2),
+                                   function: "CreateConVar", index: 2)
         case let .table(table):
             var result: Int64 = 0
             var index = 1

@@ -160,7 +160,7 @@ private final class GModContentValidationCancellation: @unchecked Sendable {
     }
 }
 
-private struct GModContentPackBookmarkStore {
+struct GModContentPackBookmarkStore {
     static let storageKey = "GarrysPAD.ContentPack.SecurityScopedBookmark.v1"
 
     let defaults: UserDefaults
@@ -170,6 +170,10 @@ private struct GModContentPackBookmarkStore {
         guard let bookmark = defaults.data(forKey: key) else {
             return nil
         }
+        return try Self.resolve(bookmark)
+    }
+
+    static func resolve(_ bookmark: Data) throws -> (url: URL, isStale: Bool) {
         var isStale = false
         #if os(iOS)
         // The document picker supplies iOS security scope. Foundation marks
@@ -192,6 +196,10 @@ private struct GModContentPackBookmarkStore {
     }
 
     func save(url: URL) throws {
+        defaults.set(try Self.makeBookmark(url: url), forKey: key)
+    }
+
+    static func makeBookmark(url: URL) throws -> Data {
         #if os(iOS)
         let creationOptions: URL.BookmarkCreationOptions = []
         #else
@@ -200,12 +208,11 @@ private struct GModContentPackBookmarkStore {
             .securityScopeAllowOnlyReadAccess,
         ]
         #endif
-        let bookmark = try url.bookmarkData(
+        return try url.bookmarkData(
             options: creationOptions,
             includingResourceValuesForKeys: nil,
             relativeTo: nil
         )
-        defaults.set(bookmark, forKey: key)
     }
 
     var hasSelection: Bool { defaults.data(forKey: key) != nil }

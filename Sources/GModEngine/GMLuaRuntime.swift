@@ -97,6 +97,19 @@ public final class GMLuaRuntime {
         hasTimeSnapshot = true
     }
     private let logger: (String) -> Void
+
+    /// Optional content errors are kept separate from core startup errors.
+    /// Do not report a failed entry as a successfully loaded class or file.
+    public private(set) var addonLoadFailures: [String] = []
+    func recordAddonFailure(_ error: Error, at path: String, in files: LuaVirtualFileSystem) -> Bool {
+        guard !(error is CancellationError), !Task.isCancelled,
+              let mounts = (files as? GMLuaMountedFileSystem)?.addonMounts,
+              mounts.fileExists(at: path) else { return false }
+        let message = "[Addon] \(path) failed: \(Self.describe(error))"
+        if addonLoadFailures.count < 256 { addonLoadFailures.append(String(message.prefix(2048))) }
+        logger(message)
+        return true
+    }
     private var clientToolgunIdentity: SourceCanonicalEntityIdentity?
 
     /// Replication owns the handle and hold type, while the CLIENT owns the
@@ -254,6 +267,12 @@ public final class GMLuaRuntime {
         }
     }
 
+    /// Observe returned file chunks, including nested includes and uncached Lua modules.
+    public var fileChunkCompleted: ((String) -> Void)? {
+        get { state.fileChunkCompleted }
+        set { state.fileChunkCompleted = newValue }
+    }
+
     public func execute(_ source: String, sourceName: String = "=(gmod)") throws {
         try ensureBootstrapInstalled()
         try state.execute(source, sourceName: sourceName)
@@ -356,6 +375,49 @@ public final class GMLuaRuntime {
         state.setGlobal("__gmod_network_realm", value: .boolean(realm != .menu))
         state.setGlobal("__gmod_discovery", value: .boolean(bootstrapMode == .discovery))
         GMLuaAnimationEnums.install(into: state)
+        for (name, solid) in [
+            ("NONE", SourceEntitySolidType.none), ("BSP", .bsp), ("BBOX", .boundingBox),
+            ("OBB", .orientedBoundingBox), ("OBB_YAW", .orientedBoundingBoxYaw),
+            ("CUSTOM", .custom), ("VPHYSICS", .vPhysics)
+        ] {
+            state.setGlobal("SOLID_" + name, value: .number(Double(solid.rawValue)))
+        }
+        for (index, name) in ["GENERIC", "HEAD", "CHEST", "STOMACH", "LEFTARM", "RIGHTARM",
+                              "LEFTLEG", "RIGHTLEG"].enumerated() {
+            state.setGlobal("HITGROUP_" + name, value: .number(Double(index)))
+        }
+        state.setGlobal("HITGROUP_GEAR", value: .number(10))
+        // Source surface material codes used by trace filters and wheel physics.
+        for (index, name) in ["ANTLION", "BLOODYFLESH", "CONCRETE", "DIRT", "EGGSHELL",
+                              "FLESH", "GRATE", "ALIENFLESH", "CLIP", "SNOW", "", "PLASTIC",
+                              "METAL", "SAND", "FOLIAGE", "COMPUTER", "", "", "SLOSH", "TILE",
+                              "GRASS", "VENT", "WOOD", "DEFAULT", "GLASS", "WARPSHIELD"].enumerated()
+            where !name.isEmpty {
+            state.setGlobal("MAT_" + name, value: .number(Double(index + 65)))
+        }
+        for (name, group) in [("STATIC_HUGE", 0), ("OPAQUE_HUGE", 1), ("STATIC", 6),
+                              ("OPAQUE", 7), ("TRANSLUCENT", 8), ("BOTH", 9), ("VIEWMODEL", 10),
+                              ("VIEWMODEL_TRANSLUCENT", 11), ("OPAQUE_BRUSH", 12), ("OTHER", 13)] {
+            state.setGlobal("RENDERGROUP_" + name, value: .number(Double(group)))
+        }
+        state.setGlobal("DMG_GENERIC", value: .number(0))
+        for (bit, name) in ["CRUSH", "BULLET", "SLASH", "BURN", "VEHICLE", "FALL", "BLAST", "CLUB",
+                            "SHOCK", "SONIC", "ENERGYBEAM", "PREVENT_PHYSICS_FORCE", "NEVERGIB",
+                            "ALWAYSGIB", "DROWN", "PARALYZE", "NERVEGAS", "POISON", "RADIATION",
+                            "DROWNRECOVER", "ACID", "SLOWBURN", "REMOVENORAGDOLL", "PHYSGUN",
+                            "PLASMA", "AIRBOAT", "DISSOLVE", "BLAST_SURFACE", "DIRECT", "BUCKSHOT",
+                            "SNIPER", "MISSILEDEFENSE"].enumerated() {
+            state.setGlobal("DMG_" + name, value: .number(Double(1 << bit)))
+        }
+        for (index, name) in ["NONE", "DEBRIS", "DEBRIS_TRIGGER", "INTERACTIVE_DEBRIS", "INTERACTIVE",
+                              "PLAYER", "BREAKABLE_GLASS", "VEHICLE", "PLAYER_MOVEMENT", "NPC",
+                              "IN_VEHICLE", "WEAPON", "VEHICLE_CLIP", "PROJECTILE", "DOOR_BLOCKER",
+                              "PASSABLE_DOOR", "DISSOLVING", "PUSHAWAY", "NPC_ACTOR", "NPC_SCRIPTED",
+                              "WORLD"].enumerated() {
+            state.setGlobal("COLLISION_GROUP_" + name, value: .number(Double(index)))
+        }
+        state.setGlobal("LAST_SHARED_COLLISION_GROUP", value: .number(21))
+        state.setGlobal("COLLISION_GROUP_HL2_SPIT", value: .number(22))
         GMLuaNPCEnums.install(into: state, realm: realm)
         self.systemTimeSource = GMLuaSystemTime.install(
             into: state,
@@ -476,6 +538,13 @@ public final class GMLuaRuntime {
             try installedConsoleDispatcher.installBindings()
             consoleCommandDispatcher = installedConsoleDispatcher
             netEndpoint?.connectConsoleCommandDispatcher(installedConsoleDispatcher)
+            // Local sessions have no external HTTP transport. The stock
+            // http.Fetch/Post wrappers dispatch onfailure on a rejected request.
+            if case .nilValue = state.getGlobal("HTTP") {
+                state.setGlobal("HTTP", value: .nativeFunction(LuaNativeFunctionBox({ _ in
+                    [.boolean(false)]
+                }, debugName: "HTTP")))
+            }
             try GMLuaSQL.install(into: state)
             timerScheduler = try GMLuaTimer.install(
                 into: state,
@@ -486,6 +555,7 @@ public final class GMLuaRuntime {
                 realm: realm,
                 initialConfiguration: gameEnvironmentConfiguration
             )
+            try netTransport?.ammoCatalog.install(into: state)
             engineRegistry = try GMLuaEngineRegistry.install(
                 into: state,
                 realm: realm,
@@ -554,6 +624,23 @@ public final class GMLuaRuntime {
             return
         }
 
+        // Compile an unexecuted chunk relative to the virtual Lua root.
+        // Reading through the VFS preserves addon precedence and path checks.
+        state.register("CompileFile") { [unowned self] arguments in
+            guard case let .string(request)? = arguments.first else {
+                throw LuaError.runtime("bad argument #1 to 'CompileFile' (string expected)")
+            }
+            do {
+                let path = "lua/" + (try self.normalizeLogicalPath(request.utf8String))
+                let source = try self.readSource(at: path)
+                return [.luaFunction(try self.state.compile(source, sourceName: "@" + path))]
+            } catch {
+                if error is CancellationError || Task.isCancelled { throw error }
+                if arguments.count > 1, case .boolean(false) = arguments[1] { return [.nilValue] }
+                self.logger("[CompileFile] \(request.utf8String) failed: \(Self.describe(error))")
+                return [.nilValue]
+            }
+        }
         state.register("include") { [unowned self] arguments in
             guard let first = arguments.first, case let .string(requested) = first else {
                 throw LuaError.runtime("bad argument #1 to 'include' (string expected)")
@@ -567,11 +654,35 @@ public final class GMLuaRuntime {
             )
             let source = try self.readSource(at: logicalPath)
             self.includedFileStorage.append(logicalPath)
-            return try self.state.executeReturningValues(
-                source,
-                sourceName: "@\(logicalPath)",
-                inheritCallerEnvironmentAtLevel: 2
-            )
+            do {
+                return try self.state.executeReturningValues(
+                    source,
+                    sourceName: "@\(logicalPath)",
+                    inheritCallerEnvironmentAtLevel: 2
+                )
+            } catch {
+                // One optional STOOL must not take the built-in toolgun and
+                // every other tool down with it. Veto this exact registration.
+                guard logicalPath.hasPrefix("lua/weapons/gmod_tool/stools/"),
+                      callerSource?.hasSuffix("/gmod_tool/stool.lua") == true,
+                      let files = self.virtualFileSystem,
+                      let mounts = (files as? GMLuaMountedFileSystem)?.addonMounts else { throw error }
+                let path = mounts.fileExists(at: logicalPath) ? logicalPath :
+                    "gamemodes/sandbox/entities/" + logicalPath.dropFirst(4)
+                guard self.recordAddonFailure(error, at: path, in: files) else { throw error }
+                try self.state.execute("""
+                    local rejected = TOOL
+                    hook.Add("PreRegisterTOOL", "GarrysPAD.RejectedTool", function(tool)
+                        if tool == rejected then
+                            hook.Remove("PreRegisterTOOL", "GarrysPAD.RejectedTool")
+                            return false
+                        end
+                    end)
+                    TOOL.ClientConVar = {}
+                    TOOL.ServerConVar = {}
+                    """, sourceName: "=(reject failed tool)")
+                return []
+            }
         }
 
         state.register("AddCSLuaFile") { [unowned self] arguments in

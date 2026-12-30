@@ -438,16 +438,24 @@ public final class GMLuaVPKArchive: @unchecked Sendable {
         }
     }
 
+    private static let crcTable: [UInt32] = (0..<256).map { index in
+        var value = UInt32(index)
+        for _ in 0..<8 {
+            value = (value >> 1) ^ (value & 1 == 0 ? 0 : 0xEDB8_8320)
+        }
+        return value
+    }
+
     static func crc32(_ data: Data) -> UInt32 {
-        var crc = UInt32.max
-        for byte in data {
-            crc ^= UInt32(byte)
-            for _ in 0..<8 {
-                let mask = UInt32(bitPattern: -Int32(crc & 1))
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask)
+        data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
+            crcTable.withUnsafeBufferPointer { table in
+                var crc = UInt32.max
+                for byte in buffer {
+                    crc = (crc >> 8) ^ table[Int(UInt8(truncatingIfNeeded: crc) ^ byte)]
+                }
+                return ~crc
             }
         }
-        return ~crc
     }
 
     private static func displayPath(_ bytes: Data) -> String {

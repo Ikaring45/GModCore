@@ -23,9 +23,7 @@ extension GModPlayableSession {
             holding: holding)
         weaponAnimationInput = current
         let time = sourceAdapter.serverGlobals.currentTime
-        let active = Set(sourceAdapter.canonicalEntitySnapshots.lazy
-            .filter { $0.kind == .player }.compactMap { $0.weaponInventory.activeWeapon })
-        for id in active {
+        for id in sourceAdapter.activeWeaponIdentities {
             guard let weapon = sourceAdapter.canonicalSnapshot(for: id), weapon.kind == .weapon,
                   weapon.lifecycle == .spawned || weapon.lifecycle == .active else { continue }
             var updated = try weapon.weaponRuntime.advancingAnimation(to: time)

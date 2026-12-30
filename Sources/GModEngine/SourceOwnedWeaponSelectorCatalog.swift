@@ -47,6 +47,14 @@ public struct SourceOwnedWeaponSelectorCatalog: Equatable, Sendable {
         return entries.first { $0.weaponIdentity == activeWeaponIdentity }
     }
 
+    /// For relative commands queued before the next SERVER drain only.
+    /// A dropped weapon or a replacement with the same index cannot become
+    /// the cursor unless its complete handle is still in this inventory.
+    public func relativeSelection(from queued: SourceCanonicalEntityIdentity?) -> Self {
+        guard let queued, entries.contains(where: { $0.weaponIdentity == queued }) else { return self }
+        return Self(playerIdentity: playerIdentity, entries: entries, activeWeaponIdentity: queued)
+    }
+
     /// Returns the next class in Slot -> SlotPos -> class-name order. A Player
     /// with no active Weapon returns nil instead of guessing a starting item.
     public func nextWeaponClassName() -> String? {

@@ -291,17 +291,7 @@ private final class GModGameFrameMailbox: @unchecked Sendable {
             return nil
         }
         let ticks = fixedTickCatchUp.takePendingTicks()
-        let pulse = touchButtons.takePulse(ticks: ticks)
-        var input = movementInput
-        if !pulse.isEmpty {
-            input = GModPlayableMovementInput(viewAngles: input.viewAngles,
-                forwardMove: input.forwardMove, sideMove: input.sideMove, upMove: input.upMove,
-                buttons: input.buttons.union(pulse), normalizedAxes: input.normalizedAxes,
-                usesSourceCommandScale: input.usesSourceCommandScale,
-                physgunManipulation: input.physgunManipulation)
-        }
-        // A one-tick tap must not become an eight-tick burst on slow frames.
-        let split = !pulse.isEmpty && ticks > 1
+        let (input, split) = touchButtons.sample(movementInput, ticks: ticks)
         let batch = GModGameFrameBatch(
             token: token,
             fixedTickCount: split ? 1 : ticks,
@@ -482,6 +472,7 @@ final class GModGameSessionModel: ObservableObject {
     private var simulationDynamics: SourceDynamicsFrame = .empty
     private static let localPlayerIndex = 1
     @Published private(set) var isRiding = false
+    @Published private(set) var isAwaitingRespawn = false
     private(set) var vehicleCamera: SourceEntityTransform? {
         didSet {
             if (oldValue == nil) != (vehicleCamera == nil), vehicleCamera != nil {
@@ -620,8 +611,13 @@ final class GModGameSessionModel: ObservableObject {
     var isContextMenuTransitioning: Bool {
         transitioningClientMenu == .context
     }
+    // The CPU session is ready before the first Metal frame. Do not let
+    // shortcuts open a menu, pause or fire behind the opaque loading screen.
+    var isWorldPresented: Bool {
+        isReady && !isStarting && !isDisconnecting
+    }
     var acceptsMenuToggle: Bool {
-        isReady && !isInputSuspended && !isHostPopupPresented && !inputSuspensionInFlight
+        isWorldPresented && !isInputSuspended && !isHostPopupPresented && !inputSuspensionInFlight
     }
     var acceptsMenuInput: Bool {
         acceptsMenuToggle && !isClientMenuTransitioning
@@ -629,10 +625,11 @@ final class GModGameSessionModel: ObservableObject {
     var acceptsMenuShortcuts: Bool {
         acceptsMenuToggle && focusedClientTextEntry == nil
     }
+    var acceptsMouseLook: Bool { acceptsWorldInput && !isClientMenuOpen }
     var acceptsWorldInput: Bool {
         !hasClientPopup && !inputSuspensionInFlight && !initialForegroundSurfaceCaptureInFlight &&
             GModGameWorldInputPolicy.accepts(
-            isReady: isReady,
+            isReady: isWorldPresented,
             isInputSuspended: isInputSuspended,
             activeMenu: activeClientMenu,
             transitioningMenu: transitioningClientMenu,
@@ -641,7 +638,7 @@ final class GModGameSessionModel: ObservableObject {
     }
 
     var continuitySnapshot: GModGameSessionContinuitySnapshot? {
-        guard isReady, let activeMap else { return nil }
+        guard isWorldPresented, let activeMap else { return nil }
         return GModGameSessionContinuitySnapshot(
             map: activeMap,
             playerOrigin: playerOrigin,
@@ -1043,6 +1040,8 @@ final class GModGameSessionModel: ObservableObject {
             setDeviceKey(code, pressed: false, keyboard: true)
         }
         guard hardwareInput != GModHeldHardwareInput() else { return }
+        let cancelled = hardwareInput.exclusiveButtons(touch: heldActionButtons, jumpPressed: jumpPressed)
+        cancelPendingPress(cancelled)
         hardwareInput = GModHeldHardwareInput()
         publishMovementInput()
     }
@@ -1086,7 +1085,7 @@ final class GModGameSessionModel: ObservableObject {
     }
 
     func hardwareMouse(primary: Bool, pressed: Bool) {
-        guard acceptsWorldInput || !pressed else { return }
+        guard acceptsMouseLook || !pressed else { return }
         if primary {
             hardwareInput.primary = pressed
         } else {
@@ -1357,6 +1356,9 @@ final class GModGameSessionModel: ObservableObject {
         if presented {
             clearHeldWorldInput()
             publishMovementInput()
+            // Disabling the mailbox discards queued closures. Release any
+            // gesture that already reached Derma before the alert took over.
+            if isClientMenuOpen { cancelClientPointerIfNeeded() }
         }
     }
 
@@ -1585,7 +1587,14 @@ final class GModGameSessionModel: ObservableObject {
     /// the movement controls enabled while it routes free touches to VGUI.
     private func updateClientPointerOwner(clicker: Bool? = nil, popup: Bool? = nil) {
         let wasOpen = isClientMenuOpen
-        if let clicker, screenClickerEnabled != clicker { screenClickerEnabled = clicker }
+        if let clicker, screenClickerEnabled != clicker {
+            screenClickerEnabled = clicker
+            if clicker, hardwareInput.primary || hardwareInput.secondary {
+                let cancelled = hardwareInput.releaseMouse(touch: heldActionButtons)
+                cancelPendingPress(cancelled)
+                publishMovementInput()
+            }
+        }
         if let popup, hasClientPopup != popup {
             hasClientPopup = popup
             if popup && activeClientMenu == nil {
@@ -1604,20 +1613,27 @@ final class GModGameSessionModel: ObservableObject {
         if isClientMenuOpen {
             scheduleClientSurfaceRefresh(applicationGeneration: sessionGeneration,
                                          laneGeneration: laneGeneration, cause: .menuTransition)
-        } else if let pointerEpoch {
-            let generation = sessionGeneration
-            Task { [weak self] in
-                guard let self, self.sessionGeneration == generation, !self.isClientMenuOpen else { return }
-                do {
-                    let failure = try await self.lane.cancelClientGUIPointer(
-                        expectedGeneration: laneGeneration, expectedPointerEpoch: pointerEpoch
-                    )
-                    guard self.sessionGeneration == generation else { return }
-                    self.reportPointerCancellationFailure(failure)
-                } catch {
-                    guard self.sessionGeneration == generation, self.pointerEpoch == pointerEpoch else { return }
-                    self.reportPointerCancellationFailure(GMLuaRuntime.describe(error))
-                }
+        } else {
+            cancelClientPointerIfNeeded()
+        }
+    }
+
+    private func cancelClientPointerIfNeeded() {
+        guard let laneGeneration, let pointerEpoch, isReady, !isInputSuspended,
+              !isClientMenuTransitioning else { return }
+        let generation = sessionGeneration
+        Task { [weak self] in
+            guard let self, self.sessionGeneration == generation, self.pointerEpoch == pointerEpoch,
+                  !self.isClientMenuOpen || self.isHostPopupPresented else { return }
+            do {
+                let failure = try await self.lane.cancelClientGUIPointer(
+                    expectedGeneration: laneGeneration, expectedPointerEpoch: pointerEpoch
+                )
+                guard self.sessionGeneration == generation, self.pointerEpoch == pointerEpoch else { return }
+                self.reportPointerCancellationFailure(failure)
+            } catch {
+                guard self.sessionGeneration == generation, self.pointerEpoch == pointerEpoch else { return }
+                self.reportPointerCancellationFailure(GMLuaRuntime.describe(error))
             }
         }
     }
@@ -1723,7 +1739,9 @@ final class GModGameSessionModel: ObservableObject {
                 let transition = try await lane.transitionClientMenu(
                     from: priorMenu?.playableMenu,
                     to: replacement ? menu.playableMenu : nil,
-                    cancelActivePointer: priorMenu != nil,
+                    // A standalone popup or screen clicker can hold pointer
+                    // capture before the first Q/C menu opens.
+                    cancelActivePointer: true,
                     cancellationTimestamp: Date().timeIntervalSinceReferenceDate,
                     expectedGeneration: requestedLaneGeneration,
                     expectedPointerEpoch: requestedPointerEpoch,
@@ -1973,7 +1991,8 @@ final class GModGameSessionModel: ObservableObject {
         do {
             // Sample only on a simulation tick. Host frames without a tick
             // must not consume touches, and a catch-up batch consumes once.
-            let keyedInput = keyboardMovement(batch)
+            // A popup can take input after a batch has left the mailbox.
+            let keyedInput = acceptsWorldInput ? keyboardMovement(batch) : .idle
             let delta = batch.fixedTickCount > 0 ? cameraMouseDelta : .zero
             if batch.fixedTickCount > 0 { cameraMouseDelta = .zero }
             let movement = physgunInput.consume(keyedInput, ticks: batch.fixedTickCount)
@@ -2004,7 +2023,11 @@ final class GModGameSessionModel: ObservableObject {
             lastDeliveredMessages = report.deliveredMessages
             playerOrigin = report.playerWalkState.origin
             playerViewOffset = report.playerWalkState.viewOffset
-            if report.sandboxLoadRevision != acknowledgedLoadRevision {
+            let respawned = isAwaitingRespawn && !report.isAwaitingRespawn
+            if isAwaitingRespawn != report.isAwaitingRespawn {
+                isAwaitingRespawn = report.isAwaitingRespawn
+            }
+            if respawned || report.sandboxLoadRevision != acknowledgedLoadRevision {
                 acknowledgedLoadRevision = report.sandboxLoadRevision
                 viewAngles = report.playerWalkState.viewAngles
                 touchLookFrameState.reset(to: viewAngles)
@@ -2487,6 +2510,7 @@ final class GModGameSessionModel: ObservableObject {
         simulationDynamics = .empty
         equippedWeaponClass = nil
         if isRiding { isRiding = false }
+        if isAwaitingRespawn { isAwaitingRespawn = false }
         holdingPhysgunProp = false
         physgunBody = nil
         audioController.setPhysgunBeam(false, playRelease: false)
@@ -3007,6 +3031,7 @@ final class GModGameSessionModel: ObservableObject {
         loadingState = replacement
         loadingMap = nil
         isStarting = false
+        publishMovementInput()
         status = "READY \(map.rawValue) spawn=(" +
             "\(playerOrigin.x), \(playerOrigin.y), \(playerOrigin.z))"
     }

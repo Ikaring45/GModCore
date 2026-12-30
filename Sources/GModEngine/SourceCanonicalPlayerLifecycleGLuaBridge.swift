@@ -103,6 +103,24 @@ public enum SourceCanonicalPlayerLifecycleGLuaBridge {
             return payload
         }
 
+        // The base gamemode sets DeathTime and NextSpawnTime here. Resolve
+        // only the original entity generation, even if DropWeapon ran Lua.
+        func notifyDeath(_ report: SourceCanonicalPlayerDamageReport,
+                         inflictor: SourceCanonicalEntityIdentity?,
+                         attacker: SourceCanonicalEntityIdentity?) {
+            guard report.disposition == .killed else { return }
+            func entity(_ identity: SourceCanonicalEntityIdentity?) -> LuaValue {
+                if let identity {
+                    let value = registry.entity(at: identity.entryIndex)
+                    if registry.canonicalIdentity(for: value) == identity { return value }
+                }
+                return registry.entity(at: 0)
+            }
+            runtime.dispatchContainedHostHook(named: "PlayerDeath", arguments: [
+                entity(report.before.identity), entity(inflictor ?? attacker), entity(attacker)
+            ])
+        }
+
         try setMethod("Player:Kill", on: playerMetatable) { arguments in
             let player = try snapshot(
                 arguments.first,
@@ -114,6 +132,7 @@ public enum SourceCanonicalPlayerLifecycleGLuaBridge {
                 )
             }
             let report = try controller.kill(player: player.identity)
+            notifyDeath(report, inflictor: player.identity, attacker: player.identity)
             reportContainedFailures(
                 report.sideEffectFailures,
                 runtime: runtime
@@ -188,6 +207,7 @@ public enum SourceCanonicalPlayerLifecycleGLuaBridge {
                 report.sideEffectFailures,
                 runtime: runtime
             )
+            notifyDeath(report, inflictor: info.inflictor, attacker: info.attacker)
             switch report.disposition {
             case .ignoredNotDamageable:
                 return [.number(0)]

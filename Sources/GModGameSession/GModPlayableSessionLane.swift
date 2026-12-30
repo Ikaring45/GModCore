@@ -120,6 +120,7 @@ public struct GModPlayableHostFrameReport: Sendable, Equatable {
     public let worldHorizontalFieldOfViewDegrees: Float
     public let cameraView: GModCameraWeaponView?
     public let cameraCaptureRequests: [SourceCanonicalCameraCaptureRequest]
+    public let isAwaitingRespawn: Bool
     public let sandboxLoadRevision: UInt64
 
     public init(
@@ -138,6 +139,7 @@ public struct GModPlayableHostFrameReport: Sendable, Equatable {
             GModPlayableWorldFieldOfView.defaultHorizontalDegrees,
         cameraView: GModCameraWeaponView? = nil,
         cameraCaptureRequests: [SourceCanonicalCameraCaptureRequest] = [],
+        isAwaitingRespawn: Bool = false,
         sandboxLoadRevision: UInt64 = 0
     ) {
         self.fixedTicks = fixedTicks
@@ -152,6 +154,7 @@ public struct GModPlayableHostFrameReport: Sendable, Equatable {
         self.canonicalEntityCursor = canonicalEntityCursor
         self.cameraView = cameraView
         self.cameraCaptureRequests = cameraCaptureRequests
+        self.isAwaitingRespawn = isAwaitingRespawn
         self.sandboxLoadRevision = sandboxLoadRevision
         self.worldHorizontalFieldOfViewDegrees =
             worldHorizontalFieldOfViewDegrees
@@ -392,6 +395,7 @@ public actor GModPlayableSessionLane {
                 movementInput.buttons
             )
         } else {
+            var movementInput = movementInput
             for tickIndex in 0..<fixedTickCount {
                 // Touch deltas are accumulated, not held across catch-up ticks.
                 let delta = tickIndex == 0 && movementInput.buttons.contains(.attack2)
@@ -408,6 +412,10 @@ public actor GModPlayableSessionLane {
                     )
                 }
                 fixedTicks.append(tick)
+                // The remaining ticks still carry the pre-spawn camera sample.
+                if tick.movement.state.movement.isDead && !session.isAwaitingRespawn {
+                    movementInput.viewAngles = nil
+                }
             }
             inputButtons = fixedTicks[fixedTicks.count - 1].inputButtons
         }
@@ -443,6 +451,7 @@ public actor GModPlayableSessionLane {
                 session.clientWorldHorizontalFieldOfViewDegrees,
             cameraView: session.clientCameraView,
             cameraCaptureRequests: session.clientRuntime.cameraCaptureRequests?.drain() ?? [],
+            isAwaitingRespawn: session.isAwaitingRespawn,
             sandboxLoadRevision: session.sourceAdapter.sandboxLoadRevision
         )
     }
@@ -722,7 +731,7 @@ public actor GModPlayableSessionLane {
         try validate(expectedGeneration: expectedGeneration)
         try validate(expectedPointerEpoch: expectedPointerEpoch)
         try validate(expectedInputEpoch: expectedInputEpoch)
-        try session.updateCurrentPlayerInputButtons([])
+        try session.releaseGameplayInput()
         let cancellation = cancelActivePointer
             ? cancelPointerIfNeeded(
                 in: session,
@@ -817,7 +826,7 @@ public actor GModPlayableSessionLane {
         try validate(expectedGeneration: expectedGeneration)
         try validate(expectedPointerEpoch: expectedPointerEpoch)
         try validate(expectedInputEpoch: expectedInputEpoch)
-        try session.updateCurrentPlayerInputButtons([])
+        try session.releaseGameplayInput()
         let cancellation = cancelActivePointer
             ? cancelPointerIfNeeded(
                 in: session,
@@ -868,7 +877,7 @@ public actor GModPlayableSessionLane {
         try validate(expectedGeneration: expectedGeneration)
         try validate(expectedPointerEpoch: expectedPointerEpoch)
         try validate(expectedInputEpoch: expectedInputEpoch)
-        try session.updateCurrentPlayerInputButtons([])
+        try session.releaseGameplayInput()
         let cancellation = cancelActivePointer
             ? cancelPointerIfNeeded(
                 in: session,
@@ -950,7 +959,7 @@ public actor GModPlayableSessionLane {
         try validate(expectedGeneration: expectedGeneration)
         try validate(expectedPointerEpoch: expectedPointerEpoch)
         try validate(expectedInputEpoch: expectedInputEpoch)
-        try session.updateCurrentPlayerInputButtons([])
+        try session.releaseGameplayInput()
         let cancellation = cancelPointerIfNeeded(
             in: session,
             timestamp: cancellationTimestamp

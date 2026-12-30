@@ -253,11 +253,13 @@ enum GModLuaConformanceMain {
             return
         }
 
-        if arguments.first == "--gmod-shared-session" {
+        if arguments.first == "--gmod-shared-session" || arguments.first == "--gmod-corpus" {
+            let corpus = arguments.first == "--gmod-corpus"
             guard arguments.count == 4 else {
                 print(
                     "usage: GModLuaConformance --gmod-shared-session " +
-                    "<gmod root> <strict|discovery> <name>"
+                    "<gmod root> <strict|discovery> <name> or " +
+                    "--gmod-corpus <gmod root> <name> <report.json>"
                 )
                 terminate(2)
                 return
@@ -270,8 +272,9 @@ enum GModLuaConformanceMain {
             var clientStartup: GMLuaStartupOrchestrator?
             var phase = "setup"
             do {
-                let bootstrapMode = try gmodBootstrapMode(arguments[2])
-                let name = arguments[3]
+                let bootstrapMode = corpus ? .strict : try gmodBootstrapMode(arguments[2])
+                let name = arguments[corpus ? 2 : 3]
+                let trace = corpus ? CorpusTrace() : nil
                 let serverContext = try makeGModRuntimeContext(
                     rootPath: arguments[1],
                     realm: .server,
@@ -281,6 +284,7 @@ enum GModLuaConformanceMain {
                 )
                 let createdServer = serverContext.runtime
                 server = createdServer
+                trace?.observe(createdServer)
                 defer { _ = createdServer.close() }
 
                 print(
@@ -308,6 +312,7 @@ enum GModLuaConformanceMain {
                 let serverReport = try createdServerStartup.start(
                     targetGamemodeNamed: name
                 )
+                trace?.loadEntities(createdServer, serverContext.fileSystem, serverReport)
 
                 let clientContext = try makeGModRuntimeContext(
                     rootPath: arguments[1],
@@ -318,6 +323,7 @@ enum GModLuaConformanceMain {
                 )
                 let createdClient = clientContext.runtime
                 client = createdClient
+                trace?.observe(createdClient)
                 defer { _ = createdClient.close() }
 
                 phase = "client-core"
@@ -344,6 +350,7 @@ enum GModLuaConformanceMain {
                 let clientReport = try createdClientStartup.start(
                     targetGamemodeNamed: name
                 )
+                trace?.loadEntities(createdClient, clientContext.fileSystem, clientReport)
 
                 guard clientReport.playerConnectionModeled else {
                     throw ConformanceCLIError.sharedSessionConnectionMissing
@@ -392,6 +399,11 @@ enum GModLuaConformanceMain {
                     "addonsLoaded=false engineEntityReadiness=false " +
                     "steamAuthentication=false desktopStartupComplete=false"
                 )
+                if let trace {
+                    phase = "corpus-report"
+                    try trace.write(to: URL(fileURLWithPath: arguments[3]), target: name,
+                                    server: serverContext, client: clientContext)
+                }
                 if bootstrapMode == .discovery {
                     print(
                         "[GLUA][SESSION][SKIP][DISCOVERY] target=\(name) " +
@@ -636,7 +648,12 @@ enum GModLuaConformanceMain {
                     assert(type(GAMEMODE.FolderName) == "string", "missing FolderName")
                     assert(type(GAMEMODE.Folder) == "string", "missing Folder")
                     assert(type(GAMEMODE.Base) == "string", "missing Base")
-                    assert(baseclass.Get("gamemode_" .. GAMEMODE.FolderName) == GAMEMODE,
+                    -- The engine merges definitions into a stable active table
+                    -- so hooks cached during Base startup still see the target.
+                    local registered = assert(gamemode.Get(GAMEMODE.FolderName), "missing registered gamemode")
+                    assert(gmod.GetGamemode() == GAMEMODE and registered ~= GAMEMODE,
+                        "active and registered gamemode identity mismatch")
+                    assert(baseclass.Get("gamemode_" .. GAMEMODE.FolderName) == registered,
                         "baseclass registry identity mismatch")
                     if GAMEMODE.Base ~= "" then
                         local inherited = gamemode.Get(GAMEMODE.Base)
@@ -847,12 +864,17 @@ enum GModLuaConformanceMain {
             return
         }
 
-        if ["--file", "--trace-file", "--line-trace-file"].contains(arguments.first ?? ""),
+        if ["--file", "--parse-file", "--trace-file", "--line-trace-file"].contains(arguments.first ?? ""),
            arguments.count == 2 {
             do {
                 let data = try Data(contentsOf: URL(fileURLWithPath: arguments[1]))
                 guard let source = GMLuaRuntime.decodeSource(data) else {
                     throw ConformanceCLIError.cannotDecode(arguments[1])
+                }
+                if arguments.first == "--parse-file" {
+                    _ = try LuaState(output: { _ in }).compile(source, sourceName: "@" + arguments[1])
+                    print("[GLUA][PARSE][PASS]")
+                    return
                 }
                 let runtime = GMLuaRuntime(realm: .server) { print($0) }
                 defer { _ = runtime.close() }

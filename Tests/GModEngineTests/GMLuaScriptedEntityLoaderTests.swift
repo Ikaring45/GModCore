@@ -4,6 +4,60 @@ import GModEngine
 import GModGameSession
 
 final class GMLuaScriptedEntityLoaderTests: XCTestCase {
+    func testLegacyDTVarAndScriptedOwnerBeforeSpawn() throws {
+        let game = try GModPlayableSession(configuration: .init(map: .flatgrass), logger: { _, _ in })
+        defer { _ = try? game.close() }
+        try game.serverRuntime.execute("""
+            scripted_ents.Register({
+                Type = "anim", Base = "base_anim",
+                SetupDataTables = function(self)
+                    self:DTVar("Bool", 0, "LegacyEnabled")
+                    self:NetworkVar("Int", 0, "LegacyCount")
+                end
+            }, "sent_legacy_test")
+            local e = assert(ents.Create("sent_legacy_test"))
+            assert(IsValid(e))
+            e:SetOwner(Player(1))
+            e:SetSolid(2)
+            assert(e:GetSolid() == 2)
+            e.dt.LegacyEnabled = true
+            e:SetLegacyCount(12)
+            assert(e.dt.LegacyEnabled and e:GetLegacyCount() == 12)
+            assert(e:GetOwner() == Player(1))
+            e:SetOwner(NULL)
+            assert(not IsValid(e:GetOwner()))
+            e:Remove()
+            """)
+    }
+
+    func testWorkshopEffectEntryPointsAndRegistrationIsolation() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func put(_ path: String, _ code: String) throws {
+            let file = root.appendingPathComponent("addon/lua/" + path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(code.utf8).write(to: file)
+        }
+        try put("autorun/client/sentinel.lua", "EFFECT = { previous = 1 }")
+        try put("effects/a_bad.lua", "EFFECT.partial = true; error('broken effect')")
+        try put("effects/fixture_single.lua", "EFFECT.kind = 'single'")
+        try put("effects/fixture_dir/init.lua", "include('part.lua')")
+        try put("effects/fixture_dir/part.lua", "EFFECT.kind = 'dir'")
+        try put("effects/fixture_unused/part.lua", "BAD_INCLUDE = true")
+        let session = try GModPlayableSession(configuration: .init(
+            map: .flatgrass, loadAddons: true, addonDirectory: root, spawnLocalPlayer: false
+        ), logger: { _, _ in })
+        defer { _ = try? session.close() }
+        try session.serverRuntime.execute("assert(EFFECT == nil and BAD_INCLUDE == nil)")
+        try session.clientRuntime.execute("""
+            assert(EFFECT.previous == 1 and BAD_INCLUDE == nil)
+            assert(effects.Create("a_bad") == nil)
+            local single = assert(effects.Create("fixture_single"))
+            local dir = assert(effects.Create("fixture_dir"))
+            assert(single.kind == "single" and dir.kind == "dir" and not dir.partial)
+            """)
+    }
+
     func testSelectedAddonRegistersSENTAndNextBotWithRealmIncludesAndBaseClasses() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

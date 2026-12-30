@@ -504,7 +504,7 @@ public enum SourceCanonicalEntityGLuaBridge {
             }
             switch arguments[index] {
             case let .string(value):
-                return SourceCanonicalDefaultAmmoCatalog.type(
+                return runtime.netTransport?.ammoCatalog.type(
                     name: value.utf8String
                 )
             case let .number(value):
@@ -516,7 +516,7 @@ public enum SourceCanonicalEntityGLuaBridge {
                         "(32-bit ammo ID expected)"
                     )
                 }
-                return SourceCanonicalDefaultAmmoCatalog.type(id: id)
+                return runtime.netTransport?.ammoCatalog.type(id: id)
             default:
                 throw LuaError.runtime(
                     "bad argument #\(index) to '\(function)' " +
@@ -545,10 +545,7 @@ public enum SourceCanonicalEntityGLuaBridge {
             }
         }
 
-        func maximumReserveAmmoCount(function: String) throws -> Int32 {
-            // Garry's Mod's engine default is 9999. A positive host ConVar
-            // overrides it. Values below one request per-type maxcarry data,
-            // which this fixed default catalog does not yet own.
+        func maximumReserveAmmoCount(for type: SourceCanonicalDefaultAmmoType, function: String) throws -> Int32 {
             guard let raw = runtime.engineConVarCatalog?.currentValue(
                 for: "gmod_maxammo"
             ) else { return 9_999 }
@@ -558,19 +555,13 @@ public enum SourceCanonicalEntityGLuaBridge {
                 )
             }
             let integer = number.rounded(.towardZero)
-            guard integer >= 1 else {
-                throw LuaError.runtime(
-                    "\(function) per-ammo maxcarry is unavailable while " +
-                    "gmod_maxammo is below one"
-                )
-            }
             guard integer <= Double(Int32.max),
                   let maximum = Int32(exactly: integer) else {
                 throw LuaError.runtime(
                     "\(function) gmod_maxammo exceeds Source's 32-bit range"
                 )
             }
-            return maximum
+            return type.reserveLimit(override: maximum)
         }
 
         func requiredNonNegativeFloat(
@@ -1288,6 +1279,16 @@ public enum SourceCanonicalEntityGLuaBridge {
                   let value = liveWeaponValue(record) else { return [nullValue] }
             return [value]
         }
+        // game.GetAmmoMax exposes the ammo definition. The Sandbox override
+        // is applied separately by the player inventory, not by this query.
+        try state.setRawTableValue(
+            native("game.GetAmmoMax") { arguments in
+                let type = try resolvedDefaultAmmoType(arguments, index: 0, function: "game.GetAmmoMax")
+                return [.number(Double(type?.maximumCarry ?? 0))]
+            },
+            for: .string("GetAmmoMax"),
+            in: gameTable
+        )
         try setMethod("Player:GetAmmoCount", on: playerMetatable) { arguments in
             let player = try requiredSnapshot(
                 arguments.first,
@@ -1604,6 +1605,29 @@ public enum SourceCanonicalEntityGLuaBridge {
             return []
         }
 
+        try setMethod("Player:SetAmmo", on: playerMetatable) { arguments in
+            let method = "Player:SetAmmo"
+            let player = try requiredSnapshot(arguments.first, function: method, kind: .player)
+            let amount = try requiredAmmoAmount(arguments, index: 1, function: method)
+            guard let type = try resolvedDefaultAmmoType(arguments, index: 2, function: method) else { return [] }
+            let maximum = try maximumReserveAmmoCount(for: type, function: method)
+            let target = min(max(0, amount), maximum)
+            var reserve = try requiredPlayerAmmoState(player, function: method)
+            let current = reserve.count(for: type)
+            // Repeating add-on timers often set the same value every tick.
+            // Avoid re-publishing an identical player snapshot.
+            guard target != current else { return [] }
+            if target < current {
+                reserve.consume(current - target, of: type)
+            } else {
+                reserve.give(target - current, of: type, maximumCount: maximum)
+            }
+            _ = try requiredHost(method).updateCanonicalEntity(player.identity) {
+                $0.playerAmmoState = reserve
+            }
+            return []
+        }
+
         try setMethod("Player:GiveAmmo", on: playerMetatable) { arguments in
             let player = try requiredSnapshot(
                 arguments.first,
@@ -1628,7 +1652,7 @@ public enum SourceCanonicalEntityGLuaBridge {
             )
             guard amount > 0, let type else { return [.number(0)] }
             let maximum = try maximumReserveAmmoCount(
-                function: "Player:GiveAmmo"
+                for: type, function: "Player:GiveAmmo"
             )
             var prospective = try requiredPlayerAmmoState(
                 player,

@@ -29,6 +29,34 @@ final class GMLuaClientProps {
     let owner = GMLuaSourceMirrorOwner()
     let methods = LuaTable()
     private var serial = 0
+    private var installedLuaIndex = false
+
+    // The shipped Lua Entity extension replaces the native __index, and
+    // GetTable is consulted only after shared methods such as GetNoDraw.
+    // Route model methods by ownership before delegating to that extension.
+    private func installLuaIndexIfNeeded(_ runtime: GMLuaRuntime) throws {
+        guard !installedLuaIndex, let meta = runtime.typeSystem?.metatable(named: "Entity") else { return }
+        let state = runtime.state
+        let previous = try state.rawTableValue(for: .string("__index"), in: meta)
+        guard case .luaFunction = previous else { return }
+        let owns = LuaNativeFunctionBox({ [weak self] args in
+            guard let self, let first = args.first, let id = self.registry?.sourceMirrorIdentity(for: first)
+            else { return [.boolean(false)] }
+            return [.boolean(self.active[id] != nil)]
+        }, debugName: "isClientModel")
+        let factory = try state.compile("""
+            local methods, owns, previous = ...
+            return function(entity, key)
+                local method = methods[key]
+                if method and owns(entity) then return method end
+                return previous(entity, key)
+            end
+            """, sourceName: "=(client model methods)")
+        let index = try state.call(.luaFunction(factory), arguments: [.table(methods), .nativeFunction(owns), previous])
+        guard let installed = index.first else { throw LuaError.runtime("Missing client model index") }
+        try state.setRawTableValue(installed, for: .string("__index"), in: meta)
+        installedLuaIndex = true
+    }
     private var active = [SourceCanonicalEntityIdentity:Prop]()
     private(set) var revision: UInt64 = 0
     var snapshots: [SourceCanonicalEntitySnapshot] {
@@ -79,6 +107,7 @@ final class GMLuaClientProps {
         guard let registry = runtime.entityRegistry else { return runtime.state.getGlobal("NULL") }
         self.registry = registry
         let model = try Self.modelPath(args.first ?? .string("models/error.mdl"))
+        try installLuaIndexIfNeeded(runtime)
         let top = SourceEntityConstants.numEntEntries - 2
         guard let slot = (0..<256).lazy.map({ top - $0 }).first(where: {
             GMLuaTypeSystem.typedObject(from: registry.entity(at: $0))?.isValid != true

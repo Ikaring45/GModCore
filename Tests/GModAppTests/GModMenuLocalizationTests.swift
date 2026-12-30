@@ -120,6 +120,7 @@ final class GModMenuLocalizationTests: XCTestCase {
             }
             for key in [
                 "garryspad.control.pause",
+                "garryspad.control.respawn-hint",
                 "garryspad.control.jump",
                 "garryspad.control.undo",
                 "garryspad.control.noclip",

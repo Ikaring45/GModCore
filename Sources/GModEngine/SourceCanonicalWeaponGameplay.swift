@@ -1,6 +1,14 @@
 import Foundation
 import GModLua
 
+extension SourceCanonicalEntitySnapshot {
+    /// The inventory selection survives death and vehicle use. The selected
+    /// weapon must stop acting until the player has control of it again.
+    var usableHandWeapon: SourceCanonicalEntityIdentity? {
+        motion.isAlive && vehicle == nil ? weaponInventory.activeWeapon : nil
+    }
+}
+
 public enum SourceCanonicalWeaponInvocation: String, Equatable, Sendable {
     case setupDataTables
     case initialize
@@ -694,7 +702,7 @@ public final class SourceCanonicalWeaponGameplayController {
         guard canHolsterWeapon(for: playerIdentity), let host,
               let player = host.canonicalSnapshot(for: playerIdentity),
               player.kind == .player,
-              let weaponIdentity = player.weaponInventory.activeWeapon,
+              let weaponIdentity = player.usableHandWeapon,
               let weapon = host.canonicalSnapshot(for: weaponIdentity),
               weapon.kind == .weapon,
               let registry = runtime.entityRegistry,
@@ -826,7 +834,10 @@ public final class SourceCanonicalWeaponGameplayController {
                 // Mounted SWEP overrides always take precedence over a WeaponData class.
                 if case .nilValue = resolved,
                    try runtime.nativeWeaponSelectionMetadata(className: weapon.className) != nil {
-                    if let actions = try native.makeTable(for: weapon, player: player.identity) {
+                    if let actions = try native.makeTable(
+                        for: weapon, player: player.identity,
+                        grantDefaultAmmo: !restoredWeapons.contains(weapon.identity)
+                    ) {
                         resolved = .table(actions)
                     } else {
                         nativeWeapons.insert(weapon.identity)
@@ -911,7 +922,7 @@ public final class SourceCanonicalWeaponGameplayController {
         }
 
         let previousActive = activeWeaponByPlayer[player.identity]
-        let currentActive = player.weaponInventory.activeWeapon
+        let currentActive = player.usableHandWeapon
         var transitionCount = 0
         if previousActive != currentActive {
             // Strip and save restoration may retire the old weapon before
@@ -961,6 +972,7 @@ public final class SourceCanonicalWeaponGameplayController {
         }
 
         guard let currentActive,
+              host.canonicalSnapshot(for: player.identity)?.usableHandWeapon == currentActive,
               let activeWeapon = host.canonicalSnapshot(for: currentActive),
               initialized.contains(currentActive) else {
             return SourceCanonicalWeaponGameplayTickReport(
@@ -1009,6 +1021,7 @@ public final class SourceCanonicalWeaponGameplayController {
             let isDown = current.contains(button)
             let wasDown = previous.contains(button)
             guard isDown && (isAutomatic || !wasDown) else { continue }
+            guard host.canonicalSnapshot(for: player.identity)?.usableHandWeapon == currentActive else { break }
             guard let currentWeapon = host.canonicalSnapshot(
                 for: activeWeapon.identity
             ) else { continue }

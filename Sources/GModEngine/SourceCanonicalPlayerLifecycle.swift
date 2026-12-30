@@ -340,6 +340,12 @@ public final class SourceCanonicalPlayerLifecycleController {
             state.motion.drivingEntity = nil
             state.motion.drivingMode = 0
             state.motion.ladderNormal = .zero
+            if let observer = state.motion.playerObserverState, observer.mode != .none {
+                state.isNoDraw = false
+                state.isNotSolid = false
+                state.combat.takeDamageMode = SourceCanonicalCombatState.player.takeDamageMode
+            }
+            state.vehicle = nil
             state.motion.isAlive = true
             state.motion.playerObserverState = request.observerState
             state.combat.health = request.health

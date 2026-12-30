@@ -2,9 +2,79 @@ import Foundation
 import XCTest
 import GModEngine
 import GModGameAssets
+import GModLua
 @testable import GModGameSession
 
 final class GModMapAllocationPolicyTests: XCTestCase {
+    func testAddonNamesCannotOverrideBundledMapsOrEscapeTheMapFolder() throws {
+        XCTAssertEqual(GModBundledMap.allCases, [.construct, .flatgrass])
+        for map in GModBundledMap.allCases {
+            XCTAssertEqual(GModBundledMap(rawValue: map.rawValue), map)
+        }
+        for invalid in ["", ".", "..", "../gm_map", "maps/gm_map", "a\\b", "c:drive",
+                        "a\0b", "gm_map.bsp", "a\nb", "map;quit", " map ", "gm_construct",
+                        "GM_FLATGRASS", String(repeating: "a", count: 129)] {
+            XCTAssertNil(GModAddonMapName(invalid))
+        }
+        let name = try XCTUnwrap(GModAddonMapName("GM_Foo-1"))
+        let map = GModBundledMap.addon(name)
+        XCTAssertEqual(name.path, "maps/gm_foo-1.bsp")
+        XCTAssertEqual(map.rawValue, "gm_foo-1")
+        XCTAssertNil(GModBundledMap(rawValue: map.rawValue))
+        for kind in GModBundledMapAssetKind.allCases {
+            XCTAssertThrowsError(try GModGameAssets.url(for: map, kind: kind))
+            XCTAssertThrowsError(try GModGameAssets.data(for: map, kind: kind))
+        }
+    }
+
+    func testAddonBSPUsesOnlyTheSelectionAndPreflightsItsLength() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let maps = directory.appendingPathComponent("maps")
+        try manager.createDirectory(at: maps, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+        let bytes = Data("selected".utf8)
+        try bytes.write(to: maps.appendingPathComponent("gm_local.bsp"))
+        let game = try LuaMemoryFileSystem(initialFiles: [
+            "addons/world/maps/gm_pack.bsp": Data("other".utf8)
+        ])
+        let mounts = try GModWorkshopImport.mountAddons(game: game, selectedURL: directory)
+        XCTAssertTrue(mounts.fileExists(at: "maps/gm_pack.bsp"))
+        XCTAssertThrowsError(try mounts.readSelectedBSP(named: "gm_pack", maximumBytes: 16))
+        XCTAssertThrowsError(try mounts.readSelectedBSP(named: "../maps/gm_local", maximumBytes: 16))
+        XCTAssertThrowsError(try mounts.readSelectedBSP(named: "gm_local", maximumBytes: 0)) { error in
+            guard case let GMLuaAddonError.exceeded(actual) = error else {
+                return XCTFail("Unexpected error \(error)")
+            }
+            XCTAssertEqual(actual, bytes.count)
+        }
+        XCTAssertEqual(try mounts.readSelectedBSP(named: "gm_local", maximumBytes: bytes.count), bytes)
+        let name = try XCTUnwrap(GModAddonMapName("gm_local"))
+        XCTAssertThrowsError(try GModPlayableSession(configuration:
+            .init(map: .addon(name), loadAddons: false, addonDirectory: directory)))
+        XCTAssertThrowsError(try GModPlayableSession(configuration:
+            .init(map: .addon(name), loadAddons: true, addonDirectory: nil)))
+    }
+
+    func testAddonMapLaunchPublishesSelectedNameInBothRealms() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let maps = directory.appendingPathComponent("maps")
+        try manager.createDirectory(at: maps, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+        let name = try XCTUnwrap(GModAddonMapName("gm_selected"))
+        try manager.copyItem(at: GModGameAssets.url(for: .flatgrass, kind: .bsp),
+                             to: directory.appendingPathComponent(name.path))
+        let session = try GModPlayableSession(configuration:
+            .init(map: .addon(name), loadAddons: true, addonDirectory: directory))
+        defer { _ = try? session.close() }
+        XCTAssertEqual(session.startupReport.map, .addon(name))
+        for runtime in [session.serverRuntime, session.clientRuntime] {
+            try runtime.execute("assert(game.GetMap() == 'gm_selected')")
+        }
+        _ = try session.runFixedTick(movementInput: .init())
+    }
+
     func testEveryResourceReportsExactRequestedAndMaximumBytes() throws {
         let policy = GModMapAllocationPolicy.iPadValidated
         for resource in GModMapAllocationResource.allCases {
@@ -38,6 +108,8 @@ final class GModMapAllocationPolicyTests: XCTestCase {
                 expectedBSPBytes = 36_735_656
             case .flatgrass:
                 expectedBSPBytes = 47_430_424
+            case .addon:
+                return XCTFail("An add-on appeared in the bundled map list")
             }
             let url = try GModGameAssets.url(for: map, kind: .bsp)
             let fileSize = try XCTUnwrap(
@@ -82,6 +154,8 @@ final class GModMapAllocationPolicyTests: XCTestCase {
                     displacementVertexWorkingByteCount: 462_400,
                     displacementIndexWorkingByteCount: 196_608
                 )
+            case .addon:
+                return XCTFail("An add-on appeared in the bundled map list")
             }
             XCTAssertEqual(estimate, expectedEstimate)
             XCTAssertLessThanOrEqual(

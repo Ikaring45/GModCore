@@ -9,7 +9,7 @@ param(
     [ValidateSet("parse", "load")]
     [string] $Gate = "parse",
 
-    [ValidateSet("gmod", "gmod-discovery", "standalone")]
+    [ValidateSet("gmod", "gmod-isolated", "gmod-discovery", "standalone")]
     [string] $RuntimeMode = "gmod",
 
     [string[]] $Cohort = @(),
@@ -17,7 +17,7 @@ param(
     [string] $ReportDirectory,
 
     [ValidateRange(1, 300)]
-    [int] $TimeoutSeconds = 20,
+    [int] $TimeoutSeconds = 60,
 
     [switch] $NoBuild,
     [switch] $AllowCorpusDrift,
@@ -160,28 +160,12 @@ function Get-CohortFiles {
     return @($files | Sort-Object { Convert-ToLogicalPath -Root $Root -Path $_.FullName })
 }
 
-function Invoke-ConformanceFile {
-    param(
-        [string] $Executable,
-        [string] $FilePath,
-        [string] $LogicalPath,
-        [string] $Root,
-        [string] $Mode,
-        [int] $Timeout
-    )
+function Invoke-Conformance {
+    param([string[]] $Arguments)
 
     $startInfo = [Diagnostics.ProcessStartInfo]::new()
-    $startInfo.FileName = $Executable
-    if ($Mode -eq "gmod" -or $Mode -eq "gmod-discovery") {
-        $startInfo.ArgumentList.Add("--gmod-file")
-        $startInfo.ArgumentList.Add($Root)
-        $startInfo.ArgumentList.Add($LogicalPath)
-        $startInfo.ArgumentList.Add("server")
-        $startInfo.ArgumentList.Add($(if ($Mode -eq "gmod-discovery") { "discovery" } else { "strict" }))
-    } else {
-        $startInfo.ArgumentList.Add("--file")
-        $startInfo.ArgumentList.Add($FilePath)
-    }
+    $startInfo.FileName = $executable
+    foreach ($item in $Arguments) { $startInfo.ArgumentList.Add($item) }
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
     $startInfo.RedirectStandardOutput = $true
@@ -193,7 +177,7 @@ function Invoke-ConformanceFile {
     $null = $process.Start()
     $stdoutTask = $process.StandardOutput.ReadToEndAsync()
     $stderrTask = $process.StandardError.ReadToEndAsync()
-    $finished = $process.WaitForExit($Timeout * 1000)
+    $finished = $process.WaitForExit($TimeoutSeconds * 1000)
 
     if (-not $finished) {
         try {
@@ -219,6 +203,93 @@ function Invoke-ConformanceFile {
     }
 }
 
+# M1 stock corpus only. These are execution realms, not AddCSLuaFile recipients.
+# Collect with @(Get-M1ExpectedRealms $file.cohort $file.logicalPath).
+function Get-M1ExpectedRealms([string]$Cohort, [string]$LogicalPath) {
+    $path = $LogicalPath.Replace('\', '/')
+    $both = 'SERVER', 'CLIENT'
+    if ($Cohort -in 'bootstrap-modules', 'priority-extensions', 'sandbox-global-drive') { return $both }
+    if ($Cohort -eq 'autorun') {
+        if ($path -like 'lua/autorun/server/*') { return 'SERVER' }
+        if ($path -like 'lua/autorun/client/*') { return 'CLIENT' }
+        return $both
+    }
+    # Match realm entries before directory rules, notably Sandbox spawnmenu/init.lua.
+    if ($path -match '/cl_[^/]+\.lua$') { return 'CLIENT' }
+    if ($path -match '/init\.lua$') { return 'SERVER' }
+    switch ($Cohort) {
+        'base-gamemode' {
+            if ($path -match '/(npc|player|variable_edit)\.lua$') { return 'SERVER' }
+            return $both
+        }
+        'sandbox-gamemode' {
+            if ($path -match '/gamemode/(gui|spawnmenu)/') { return 'CLIENT' }
+            if ($path -match '/(commands|player|prop_tools)\.lua$') { return 'SERVER' }
+            return $both
+        }
+        'terrortown-regression' {
+            if ($path -match '/(entities/effects|gamemode/(lang|vgui))/') { return 'CLIENT' }
+            if ($path -match '/entities/(entities|weapons)/|/([^/]+_shd|shared|util)\.lua$') { return $both }
+            return 'SERVER'
+        }
+        default { throw "Unknown M1 cohort $Cohort" }
+    }
+}
+
+function Invoke-CorpusSession([string] $Target) {
+    # A new filename prevents a stale report from satisfying a failed launch.
+    $path = Join-Path $resolvedReportDirectory "$Target-$([guid]::NewGuid()).json"
+    $run = Invoke-Conformance @("--gmod-corpus", $resolvedGModRoot, $Target, $path)
+    $completed = @{}
+    $problem = ""
+    if ($run.timedOut) {
+        $problem = "$Target session timed out"
+    } elseif ($run.exitCode -ne 0) {
+        $problem = "$Target session failed (exit $($run.exitCode)) " + (($run.stderr, $run.stdout -join " ").Trim() -split "\r?\n")[-1]
+    } else {
+        try {
+            $trace = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+            if ($trace.target -cne $Target -or $trace.errors -isnot [array]) { throw "Invalid session report" }
+            if ($trace.errors.Count) { throw ($trace.errors -join " / ") }
+            foreach ($side in "CLIENT", "SERVER") {
+                if ($trace.realms.$side -isnot [array]) { throw "Missing $side trace" }
+                $completed[$side] = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                foreach ($file in $trace.realms.$side) { $null = $completed[$side].Add($file) }
+            }
+        } catch {
+            $problem = "$Target trace failed. $($_.Exception.Message)"
+        }
+    }
+    if ($problem) { Write-Host "[FAIL][SESSION] $problem" }
+    return [pscustomobject]@{
+        run = $run
+        completed = $completed
+        problem = $problem
+        trace = [IO.Path]::GetFileName($path)
+    }
+}
+
+function Get-SessionFileResult($Session, [string] $Group, [string] $Path) {
+    $expected = @(Get-M1ExpectedRealms $Group $Path)
+    $actual = @("SERVER", "CLIENT" | Where-Object {
+        $Session.completed.ContainsKey($_) -and $Session.completed[$_].Contains($Path)
+    })
+    $missing = @($expected | Where-Object { $_ -notin $actual })
+    $extra = @($actual | Where-Object { $_ -notin $expected })
+    $problem = $Session.problem
+    if (!$problem -and $extra.Count) {
+        $problem = "Unexpected execution in $($extra -join ', ') for $Path"
+    }
+    if (!$problem -and $missing.Count) {
+        $problem = "No successful file return in $($missing -join ', ') for $Path"
+    }
+    return [pscustomobject]@{
+        expected = $expected
+        actual = $actual
+        problem = $problem
+    }
+}
+
 function Add-MarkdownEscapes {
     param([AllowEmptyString()][string] $Value)
 
@@ -226,6 +297,25 @@ function Add-MarkdownEscapes {
 }
 
 if ($SelfTest) {
+    $trace = @{ completed = @{
+        SERVER = @("lua/includes/init.lua", "lua/autorun/server/fixture.lua")
+        CLIENT = @("lua/autorun/client/fixture.lua")
+    }; problem = "" }
+    if (!(Get-SessionFileResult $trace bootstrap-modules "lua/includes/init.lua").problem -or
+        !(Get-SessionFileResult $trace autorun "lua/autorun/client/missing.lua").problem -or
+        (Get-SessionFileResult $trace autorun "lua/autorun/client/fixture.lua").problem -or
+        (Get-SessionFileResult $trace autorun "lua/autorun/server/fixture.lua").problem) {
+        throw "Realm coverage self-test failed"
+    }
+    $trace.completed.SERVER += "lua/autorun/client/fixture.lua"
+    if (!(Get-SessionFileResult $trace autorun "lua/autorun/client/fixture.lua").problem) {
+        throw "Unexpected realm must invalidate file success"
+    }
+    $trace.problem = "registration failed"
+    if (!(Get-SessionFileResult $trace autorun "lua/autorun/server/fixture.lua").problem) {
+        throw "Session errors must invalidate file success"
+    }
+    Write-Host "[PASS][HARNESS] session coverage cases: 6"
     if (Invoke-ClassifierSelfTest) {
         exit 0
     }
@@ -269,7 +359,12 @@ $results = [Collections.Generic.List[object]]::new()
 $cohortSummaries = [Collections.Generic.List[object]]::new()
 $corpusDrift = [Collections.Generic.List[object]]::new()
 
+$sessions = @{}
 foreach ($cohortDefinition in $selectedCohorts) {
+    if ($RuntimeMode -eq "gmod") {
+        $target = if ($cohortDefinition.id -eq "terrortown-regression") { "terrortown" } else { "sandbox" }
+        if (!$sessions.ContainsKey($target)) { $sessions[$target] = Invoke-CorpusSession $target }
+    }
     $files = @(Get-CohortFiles -CohortDefinition $cohortDefinition -Root $resolvedGModRoot)
     $expectedCount = [int] $cohortDefinition.expectedFileCount
     if ($files.Count -ne $expectedCount) {
@@ -287,14 +382,20 @@ foreach ($cohortDefinition in $selectedCohorts) {
     $cohortStart = $results.Count
     foreach ($file in $files) {
         $logicalPath = Convert-ToLogicalPath -Root $resolvedGModRoot -Path $file.FullName
-        $invocation = Invoke-ConformanceFile `
-            -Executable $executable `
-            -FilePath $file.FullName `
-            -LogicalPath $logicalPath `
-            -Root $resolvedGModRoot `
-            -Mode $RuntimeMode `
-            -Timeout $TimeoutSeconds
-        $diagnostic = (@($invocation.stdout, $invocation.stderr) | Where-Object { $_ }) -join "`n"
+        $coverage = $null
+        if ($RuntimeMode -eq "gmod") {
+            $invocation = $sessions[$target].run
+            $coverage = Get-SessionFileResult $sessions[$target] $cohortDefinition.id $logicalPath
+            $diagnostic = $coverage.problem
+        } else {
+            $invocation = if ($RuntimeMode -eq "standalone") {
+                Invoke-Conformance @("--file", $file.FullName)
+            } else {
+                $bootstrap = if ($RuntimeMode -eq "gmod-discovery") { "discovery" } else { "strict" }
+                Invoke-Conformance @("--gmod-file", $resolvedGModRoot, $logicalPath, "server", $bootstrap)
+            }
+            $diagnostic = (@($invocation.stdout, $invocation.stderr) | Where-Object { $_ }) -join "`n"
+        }
 
         if ($invocation.timedOut) {
             $category = "TIMEOUT"
@@ -303,6 +404,23 @@ foreach ($cohortDefinition in $selectedCohorts) {
             $parsePassed = $false
             $loadPassed = $false
             $label = "[FAIL][TIMEOUT]"
+        } elseif ($coverage -and $coverage.problem) {
+            $category = if ($sessions[$target].problem) { "SESSION" } else { "REALM" }
+            $phase = "load"
+            $confidence = "exact"
+            $parsePassed = $coverage.actual.Count -gt 0
+            if (!$parsePassed) {
+                # An aborted session is inconclusive about individual syntax.
+                # Compile the source without running it or overriding a load failure.
+                $parse = Invoke-Conformance @("--parse-file", $file.FullName)
+                $parsePassed = $parse.exitCode -eq 0 -and $parse.stdout -ceq "[GLUA][PARSE][PASS]"
+                if (!$parsePassed) {
+                    $phase = "parse"
+                    $diagnostic += " / $($parse.stdout) $($parse.stderr)"
+                }
+            }
+            $loadPassed = $false
+            $label = "[FAIL][$category]"
         } elseif ($invocation.exitCode -eq 0 -and $RuntimeMode -eq "gmod-discovery" -and $diagnostic -match "compatibilityGaps=[1-9]") {
             # Discovery shims intentionally expose later blockers, but a file
             # that needed them is never promoted to a production load PASS.
@@ -352,7 +470,10 @@ foreach ($cohortDefinition in $selectedCohorts) {
             category = $category
             phase = $phase
             confidence = $confidence
-            elapsedMilliseconds = $invocation.elapsedMilliseconds
+            elapsedMilliseconds = if (!$coverage) { $invocation.elapsedMilliseconds }
+            session = if ($coverage) { $target }
+            requiredRealms = @($coverage | Where-Object { $_ } | ForEach-Object { $_.expected })
+            completedRealms = @($coverage | Where-Object { $_ } | ForEach-Object { $_.actual })
             exitCode = $invocation.exitCode
             diagnostic = $diagnostic
         }
@@ -426,7 +547,15 @@ $deferredGates = @(
 )
 
 $report = [ordered]@{
-    schemaVersion = 1
+    schemaVersion = 2
+    sessions = @(foreach ($target in ($sessions.Keys | Sort-Object)) {
+        [ordered]@{
+            target = $target
+            elapsedMilliseconds = $sessions[$target].run.elapsedMilliseconds
+            trace = $sessions[$target].trace
+            problem = $sessions[$target].problem
+        }
+    })
     milestone = [string] $manifest.milestone
     generatedAt = [DateTimeOffset]::Now.ToString("o")
     gmodRoot = $resolvedGModRoot

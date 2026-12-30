@@ -103,7 +103,7 @@ public final class GModContentPackGameFileSystem:
     public let limits: GModContentPackGameFileSystemLimits
     public let fileCount: Int
 
-    private let source: GModContentPackAssetSource
+    private let pack: GarrysPADContentPack
     private let records: [String: FileRecord]
     private let directories: [String: String]
     private let children: [String: [LuaVirtualFileSystemEntry]]
@@ -125,7 +125,7 @@ public final class GModContentPackGameFileSystem:
               limits.maximumPathComponentCount >= 0 else {
             throw GModContentPackGameFileSystemError.invalidLimits
         }
-        self.source = source
+        self.pack = source.pack
         self.limits = limits
 
         var scannedEntryCount = 0
@@ -229,6 +229,47 @@ public final class GModContentPackGameFileSystem:
             directories: visibleDirectories
         )
         fileCount = visibleRecords.count
+    }
+
+    /// Index a filtered, single add-on tree. No nested VPKs, extraction or
+    /// eager expansion of model and texture data. Reads share the GAME path
+    /// checks, caller byte limits and ZIP CRC validation below.
+    init(addon pack: GarrysPADContentPack, entries: [String: GarrysPADContentPack.Entry],
+         pathBudget: inout Int) throws {
+        self.pack = pack
+        limits = .init(maximumFileByteCount: GarrysPADContentPack.maximumDecodedManifestByteCount,
+                       maximumIndexedEntryCount: 65_536, maximumPathByteCount: 1_024,
+                       maximumPathComponentCount: 64, maximumIndexPathByteCount: UInt64(pathBudget))
+        var files = [String: FileRecord]()
+        var folders = ["": ""]
+        for (path, entry) in entries {
+            let components = path.split(separator: "/")
+            guard components.count <= limits.maximumPathComponentCount,
+                  path.utf8.count <= limits.maximumPathByteCount,
+                  try SourceLogicalPath.normalize(path, allowEmpty: false) == path else {
+                throw GarrysPADContentPackError.unsafePath(path)
+            }
+            var parent = ""
+            for name in components.dropLast() {
+                parent = parent.isEmpty ? String(name) : parent + "/" + name
+                if folders[parent] == nil {
+                    guard entries[parent] == nil else {
+                        throw GModContentPackGameFileSystemError.conflictingNode(path: parent)
+                    }
+                    pathBudget -= parent.utf8.count
+                    guard pathBudget >= 0, entries.count + folders.count <= 131_072 else {
+                        throw SourceWorkshopError.tooLarge
+                    }
+                    folders[parent] = parent
+                }
+            }
+            files[path] = FileRecord(path: path, byteCount: entry.uncompressedByteCount,
+                                     storage: .loose(packPath: entry.path))
+        }
+        records = files
+        directories = folders
+        children = Self.makeChildren(records: files, directories: folders)
+        fileCount = files.count
     }
 
     /// Some playable packs contain model archives but no settings/spawnlist.
@@ -337,7 +378,7 @@ public final class GModContentPackGameFileSystem:
         }
         switch record.storage {
         case let .loose(packPath):
-            return try source.pack.data(
+            return try pack.data(
                 for: packPath,
                 maximumByteCount: limits.maximumFileByteCount
             )

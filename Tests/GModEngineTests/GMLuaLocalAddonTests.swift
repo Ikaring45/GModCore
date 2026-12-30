@@ -40,6 +40,130 @@ final class GMLuaLocalAddonTests: XCTestCase {
         return data
     }
 
+    func testSelectedLargeGMAUsesBoundedReadsAndVerifiesPayload() throws {
+        let root = try temporaryFolder().appendingPathComponent("4000/12345")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appendingPathComponent("content.gma")
+        let data = String(repeating: "a", count: 2 * 1024 * 1024 + 17)
+        let crc = GMLuaVPKArchive.crc32(Data(data.utf8))
+        try gma(path: "models/item.mdl", content: data, crc: crc).write(to: file)
+        do {
+            let mounts = try GMLuaAddonMounts(selectedURL: root)
+            XCTAssertEqual(mounts.addons.first?.workshopID, "12345")
+            XCTAssertNil(mounts.workshopFiles["12345"])
+            XCTAssertThrowsError(try mounts.readFile(at: "models/item.mdl", maximumBytes: 1024))
+            XCTAssertEqual(try mounts.readFile(at: "models/item.mdl"), Data(data.utf8))
+        }
+        try gma(path: "models/item.mdl", content: data, crc: crc ^ 1).write(to: file)
+        let damaged = try GMLuaAddonMounts(selectedURL: file)
+        XCTAssertThrowsError(try damaged.readFile(at: "models/item.mdl"))
+    }
+
+    func testLegacyGMAHeaderAndOptionalPaddingRemainStrict() throws {
+        var archive = gma(path: "materials/a.vmt", content: "fixture")
+        archive[4] = 0
+        archive.remove(at: 21)
+        XCTAssertEqual(try GMLuaGMAArchive(data: archive).title, "Archive")
+        archive.append(0)
+        XCTAssertEqual(try GMLuaGMAArchive(data: archive).readFile(at: "materials/a.vmt"), Data("fixture".utf8))
+        archive[archive.endIndex - 1] = 57
+        XCTAssertThrowsError(try GMLuaGMAArchive(data: archive))
+        archive.removeLast()
+        archive[4] = 99
+        XCTAssertThrowsError(try GMLuaGMAArchive(data: archive))
+    }
+
+    func testGLuaJumpsPreserveScopesAndStringWhitespaceEscape() throws {
+        let runtime = GMLuaRuntime(realm: .server, logger: { _ in })
+        defer { _ = runtime.close() }
+        try runtime.execute(#"""
+            local n, f = 0, {}
+            ::again::
+            local captured = n
+            f[n] = function() return captured end
+            n = n + 1
+            if n < 3 then goto again end
+            assert(f[0]() == 0 and f[1]() == 1 and f[2]() == 2)
+            local hits = 0
+            for i = 1, 5 do
+                if i % 2 == 0 then goto skip end
+                local v = i
+                hits = hits + v
+                ::skip::
+            end
+            assert(hits == 9)
+            assert("a\z
+              b" == "ab")
+            assert(KEY_0 == 1 and KEY_9 == 10 and KEY_A == 11 and KEY_ENTER == 64)
+            assert(KEY_LSHIFT == 79 and KEY_LCONTROL == 83 and KEY_F1 == 92)
+            assert(MAT_DIRT == 68 and MAT_GRASS == 85 and HITGROUP_HEAD == 1)
+            """#)
+        XCTAssertThrowsError(try runtime.execute("goto missing"))
+        XCTAssertThrowsError(try runtime.execute("goto later; local x=1; ::later:: x=2"))
+        XCTAssertThrowsError(try runtime.execute("::a:: ::a::"))
+        XCTAssertThrowsError(try runtime.execute("::a:: local f = function() goto a end"))
+    }
+
+    func testAddonEntryFailureDoesNotCancelHealthySibling() throws {
+        let root = try temporaryFolder()
+        try put("error('fixture autorun')", in: root, at: "lua/autorun/a_bad.lua")
+        try put("FIXTURE_RAN = true", in: root, at: "lua/autorun/z_good.lua")
+        try put("hook.Add('InitPostEntity','fixture',function() error('bad hook') end)", in: root, at: "lua/autorun/z_hook.lua")
+        try put("error('fixture SWEP')", in: root, at: "lua/weapons/a_bad.lua")
+        try put("error('projected SWEP')", in: root, at: "gamemodes/sandbox/entities/weapons/b_bad.lua")
+        try put("COMPILED_FIXTURE = true; return 123", in: root, at: "lua/tests/compile.lua")
+        try put("SWEP.PrintName = 'Test'", in: root, at: "lua/weapons/z_good.lua")
+        let game = try GModPlayableSession(configuration: .init(
+            map: .flatgrass, loadAddons: true, addonDirectory: root, spawnLocalPlayer: false
+        ), logger: { _, _ in })
+        defer { _ = try? game.close() }
+        for runtime in [game.serverRuntime, game.clientRuntime] {
+            XCTAssertTrue(runtime.addonLoadFailures.contains { $0.contains("fixture autorun") })
+            XCTAssertTrue(runtime.addonLoadFailures.contains { $0.contains("fixture SWEP") })
+            XCTAssertTrue(runtime.addonLoadFailures.contains { $0.contains("bad hook") })
+            XCTAssertTrue(runtime.addonLoadFailures.contains { $0.contains("projected SWEP") })
+            #if canImport(CryptoKit) || os(Windows)
+            try runtime.execute("""
+                assert(util.MD5("abc") == "900150983cd24fb0d6963f7d28e17f72")
+                assert(util.SHA256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+                """)
+            #endif
+            try runtime.execute("""
+                assert(FIXTURE_RAN and not weapons.GetStored('a_bad') and not weapons.GetStored('b_bad'))
+                assert(DMG_BULLET == 2 and DMG_PHYSGUN == 8388608 and DMG_BUCKSHOT == 536870912)
+                assert(COLLISION_GROUP_WORLD == 20 and COLLISION_GROUP_WEAPON == 11)
+                assert(MAT_SNOW == 74 and MAT_DEFAULT == 88 and RENDERGROUP_OPAQUE == 7)
+                assert(physenv.GetGravity().z == -GetConVar("sv_gravity"):GetFloat())
+                local settings = physenv.GetPerformanceSettings()
+                settings.MaxVelocity = 1
+                assert(physenv.GetPerformanceSettings().MaxVelocity == 4000)
+                local origin, axes = Vector(10, -2, 4), Angle(10, -50, 60)
+                local p, a = LocalToWorld(Vector(5, 3, -2), Angle(24, 17, -25), origin, axes)
+                p, a = WorldToLocal(p, a, origin, axes)
+                assert(math.abs(p.x - 5) < 0.001 and math.abs(p.y - 3) < 0.001 and math.abs(p.z + 2) < 0.001)
+                assert(math.abs(a.p - 24) < 0.001 and math.abs(a.y - 17) < 0.001 and math.abs(a.r + 25) < 0.001)
+                local chunk = CompileFile('tests/compile.lua')
+                assert(not COMPILED_FIXTURE and chunk() == 123 and COMPILED_FIXTURE)
+                assert(CompileFile('../tests/compile.lua', false) == nil)
+                if CLIENT then
+                    local m = ClientsideModel('models/props_c17/oildrum001.mdl')
+                    assert(IsValid(m))
+                    m:SetNoDraw(true)
+                    assert(m:GetNoDraw())
+                    m:Remove()
+                    assert(not IsValid(m))
+                else
+                    assert(ClientsideModel == nil)
+                end
+                assert(weapons.GetStored('z_good').PrintName == 'Test')
+                local failed = false
+                http.Fetch('https://invalid.invalid/', function() error('unexpected') end,
+                    function() failed = true end)
+                assert(failed)
+                """)
+        }
+    }
+
     func testDirectArchiveIsReadOnlyBoundedAndDoesNotMountSiblings() throws {
         let root = try temporaryFolder()
         let file = root.appendingPathComponent("addon_12345.gma")
@@ -151,6 +275,23 @@ final class GMLuaLocalAddonTests: XCTestCase {
         ), logger: { _, _ in })
         defer { _ = try? session.close() }
         try session.serverRuntime.execute("assert(PAD_ADDON_SERVER and not PAD_ADDON_CLIENT, 'server autorun')")
+        try session.serverRuntime.execute("""
+            local p = Entity(1)
+            assert(not p:IsRagdoll())
+            p:SetNWFloat("position", 4.5)
+            p:SetNW2Float("position", -1.75)
+            p:SetNW2Bool("loaded", true)
+            p:SetNW2String("label", "probe")
+            """)
+        _ = try session.runFixedTick()
+        for rt in [session.serverRuntime, session.clientRuntime] {
+            try rt.execute("""
+                local p = Entity(1)
+                assert(p:GetNWFloat("position") == 4.5 and p:GetNW2Float("position") == -1.75)
+                assert(p:GetNW2Bool("loaded") and p:GetNW2String("label") == "probe")
+                assert(engine.TickCount() == 1 and UnPredictedCurTime() > 0)
+                """)
+        }
         try session.clientRuntime.execute("assert(PAD_ADDON_CLIENT and not PAD_ADDON_SERVER, 'client autorun')")
         for runtime in [session.serverRuntime, session.clientRuntime] {
             try runtime.execute("""

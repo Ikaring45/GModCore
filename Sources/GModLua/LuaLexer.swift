@@ -36,7 +36,7 @@ enum LuaTokenKind: Equatable {
     case assign
     case equal, notEqual, less, lessEqual, greater, greaterEqual
     case dot, concat, vararg
-    case colon
+    case colon, labelDelimiter
     case eof
 }
 
@@ -92,7 +92,13 @@ final class LuaLexer {
             case "]": tokens.append(token(.rightBracket, startLine, startColumn))
             case ",": tokens.append(token(.comma, startLine, startColumn))
             case ";": tokens.append(token(.semicolon, startLine, startColumn))
-            case ":": tokens.append(token(.colon, startLine, startColumn))
+            case ":":
+                if peek() == ":" {
+                    _ = advance()
+                    tokens.append(token(.labelDelimiter, startLine, startColumn))
+                } else {
+                    tokens.append(token(.colon, startLine, startColumn))
+                }
 
             case "-":
                 if peek() == "-" {
@@ -344,6 +350,8 @@ final class LuaLexer {
             guard !isAtEnd else { break }
             let escaped = advance()
             switch escaped {
+            case "z" where hexadecimalStringEscapes:
+                while let c = peek(), c.isWhitespace { _ = advance() }
             case "x" where hexadecimalStringEscapes:
                 guard let high = peek(), high.isHexDigit,
                       let low = peek(1), low.isHexDigit,

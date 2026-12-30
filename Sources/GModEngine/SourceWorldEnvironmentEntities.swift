@@ -418,7 +418,8 @@ public enum SourceWorldEnvironmentEntityCompiler {
         let renderColor = try color32(
             entity,
             key: "rendercolor",
-            default: SIMD4<UInt8>(255, 255, 255, 255)
+            default: SIMD4<UInt8>(255, 255, 255, 255),
+            sunRGBOnly: true
         )
         let maximum = max(renderColor.x, max(renderColor.y, renderColor.z))
         let coreColor = maximum == 0
@@ -431,7 +432,8 @@ public enum SourceWorldEnvironmentEntityCompiler {
         let overlayColor32 = try color32(
             entity,
             key: "overlaycolor",
-            default: .zero
+            default: .zero,
+            sunRGBOnly: true
         )
         let overlayColor = overlayColor32.x == 0 &&
             overlayColor32.y == 0 && overlayColor32.z == 0
@@ -676,7 +678,8 @@ public enum SourceWorldEnvironmentEntityCompiler {
     private static func color32(
         _ entity: SourceCanonicalMapEntityKeyValues,
         key: String,
-        default defaultValue: SIMD4<UInt8>
+        default defaultValue: SIMD4<UInt8>,
+        sunRGBOnly: Bool = false
     ) throws -> SIMD4<UInt8> {
         guard let text = entity.value(forKey: key) else { return defaultValue }
         let parts = text.split(whereSeparator: { $0.isWhitespace })
@@ -685,6 +688,12 @@ public enum SourceWorldEnvironmentEntityCompiler {
         }
         var channels: [UInt8] = []
         for part in parts {
+            // env_sun consumes only RGB. Some compilers append a light
+            // intensity above 255 where an RGBA entity would store alpha.
+            if sunRGBOnly, channels.count == 3, let intensity = UInt32(part) {
+                channels.append(UInt8(clamping: intensity))
+                continue
+            }
             guard let value = UInt8(part) else { throw invalid(entity, key: key) }
             channels.append(value)
         }

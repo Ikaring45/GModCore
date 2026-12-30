@@ -48,6 +48,20 @@ struct GModHeldHardwareInput: Equatable, Sendable {
     var forward: Float { (down(.forward) ? 1 : 0) - (down(.back) ? 1 : 0) }
     var side: Float { (down(.right) ? 1 : 0) - (down(.left) ? 1 : 0) }
     var jump: Bool { down(.jump) }
+    /// A disconnect is a cancellation. Keep outstanding taps owned by touch.
+    func exclusiveButtons(touch: SourceInputButtons, jumpPressed: Bool) -> SourceInputButtons {
+        var result = buttons.subtracting(touch)
+        if jump && !jumpPressed { result.insert(.jump) }
+        return result
+    }
+    /// A free VGUI cursor takes only the mouse. Walking and any keyboard or
+    /// touch fire still held independently must survive this transition.
+    mutating func releaseMouse(touch: SourceInputButtons) -> SourceInputButtons {
+        let before = buttons
+        primary = false
+        secondary = false
+        return before.subtracting(buttons).subtracting(touch)
+    }
     // Source yaw increases to the left. Pitch increases downwards.
     // Sample by simulation time, independent of OS key repeat and display FPS.
     func lookDelta(seconds: Float) -> SIMD2<Float> {
@@ -118,7 +132,7 @@ private final class GModPeripheralConnection: ObservableObject {
         mouse = GCMouse.current?.mouseInput
         mouse?.mouseMovedHandler = { [weak self] _, dx, dy in
             Task { @MainActor [weak self] in
-                guard let self, self.epoch == token, let game = self.game, game.acceptsWorldInput else { return }
+                guard let self, self.epoch == token, let game = self.game, game.acceptsMouseLook else { return }
                 // GCMouse uses a positive Y for upward motion. Match the
                 // game's positive-down touch deltas before applying invert.
                 game.adjustLook(deltaX: dx, deltaY: -dy, physicalMouse: true)
@@ -127,8 +141,8 @@ private final class GModPeripheralConnection: ObservableObject {
         mouse?.scroll.valueChangedHandler = { [weak self] _, _, y in
             guard y.isFinite, y != 0 else { return }
             Task { @MainActor [weak self] in
-                guard let self, self.epoch == token else { return }
-                self.game?.adjustPhysgun(distance: min(4, max(-4, y)) * 24)
+                guard let self, self.epoch == token, let game = self.game, game.acceptsMouseLook else { return }
+                game.adjustPhysgun(distance: min(4, max(-4, y)) * 24)
             }
         }
         mouse?.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in

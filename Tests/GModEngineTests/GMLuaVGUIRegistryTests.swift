@@ -5,6 +5,103 @@ import GModGameAssets
 import GModLua
 
 final class GMLuaVGUIRegistryTests: XCTestCase {
+    func testPanelReferencesInLuaRegistryFollowNativeLifetimeAndRespectReplacements() throws {
+        let state = LuaState(output: { _ in })
+        let types = try GMLuaTypeSystem.install(into: state, utilityLayer: .bundledFallback)
+        let registry = try GMLuaVGUI.install(into: state, typeSystem: types)
+        let surface = try GMLuaSurface.install(into: state)
+        try state.execute("""
+            function registryKey(panel)
+                for key, value in pairs(debug.getregistry()) do
+                    if ispanel(value) and value == panel then return key end
+                end
+            end
+            local bad = {}
+            function bad:Init()
+                failedKey = assert(registryKey(self))
+                error("failed panel constructor")
+            end
+            vgui.Register("FailingPanel", bad, "Panel")
+            assert(not pcall(vgui.Create, "FailingPanel"))
+            assert(failedKey and debug.getregistry()[failedKey] == nil)
+            ROOT = vgui.Create("Panel")
+            CHILD = vgui.Create("Panel", ROOT)
+            CHILD:SetVisible(false)
+            local other = vgui.Create("Panel")
+            collectgarbage("collect")
+            rootKey, childKey = assert(registryKey(ROOT)), assert(registryKey(CHILD))
+            otherKey = assert(registryKey(other))
+            debug.getregistry()[otherKey] = "owned by script"
+            ROOT:Remove()
+            other:Remove()
+            assert(CHILD:IsValid() and registryKey(CHILD) == childKey)
+            """)
+        _ = try registry.renderFrame(surface: surface, viewportWidth: 256, viewportHeight: 128)
+        try state.execute("""
+            collectgarbage("collect")
+            assert(debug.getregistry()[rootKey] == nil and debug.getregistry()[childKey] == nil)
+            assert(debug.getregistry()[otherKey] == "owned by script")
+            assert(debug.getregistry()._LOADED == package.loaded)
+            """)
+        XCTAssertEqual(registry.rootPanelCount, 0)
+    }
+
+    func testTextEntryNilOverridesUseSkinGettersAndRetainExplicitColors() throws {
+        let state = LuaState(output: { _ in })
+        let types = try GMLuaTypeSystem.install(into: state, utilityLayer: .bundledFallback)
+        let surface = try GMLuaSurface.install(into: state)
+        let registry = try GMLuaVGUI.install(into: state, typeSystem: types, surfaceCommandState: surface)
+        try state.execute("""
+            local entry = {}
+            function entry:GetTextColor() return {r=10,g=20,b=30,a=200} end
+            function entry:GetHighlightColor() return {r=2,g=2,b=3,a=80} end
+            function entry:GetCursorColor() error("explicit cursor must win") end
+            function entry:Paint()
+                self:DrawTextEntryText(nil, nil, {r=91,g=92,b=93,a=255})
+            end
+            vgui.Register("InheritedColors", entry, "TextEntry")
+            local panel = vgui.Create("InheritedColors")
+            panel:SetSize(120, 24)
+            panel:SetText("Input")
+            panel:RequestFocus()
+            local valid = {r=1,g=2,b=3,a=4}
+            assert(not pcall(panel.DrawTextEntryText, panel, "invalid", valid, valid))
+            """)
+        let frame = try registry.renderFrame(surface: surface, viewportWidth: 256, viewportHeight: 128)
+        XCTAssertEqual(frame.commands.count, 2)
+        guard case let .text(text, _, _, color, _) = try XCTUnwrap(frame.commands.first),
+              case let .rectangle(_, caret, _) = try XCTUnwrap(frame.commands.last) else {
+            return XCTFail("expected text and caret")
+        }
+        XCTAssertEqual(text.utf8String, "Input")
+        XCTAssertEqual(color, GMLuaSurfaceColor(red: 10, green: 20, blue: 30, alpha: 200))
+        XCTAssertEqual(caret, GMLuaSurfaceColor(red: 91, green: 92, blue: 93, alpha: 255))
+    }
+
+    func testPanelRegistryUsesGLuaTableInstalledAfterVGUILoad() throws {
+        let state = LuaState(output: { _ in })
+        let types = try GMLuaTypeSystem.install(into: state, utilityLayer: .bundledFallback)
+        let registry = try GMLuaVGUI.install(into: state, typeSystem: types)
+        try state.execute("""
+            local glua = {}
+            local reads = 0
+            function debug.getregistry()
+                reads = reads + 1
+                return glua
+            end
+            local root = vgui.Create("Panel")
+            local child = vgui.Create("TextEntry", root)
+            collectgarbage("collect")
+            assert(reads == 1)
+            local seen = {}
+            for _, value in pairs(glua) do
+                if ispanel(value) then seen[value] = true end
+            end
+            assert(seen[root] and seen[child])
+            """)
+        XCTAssertEqual(registry.livePanelCount, 2)
+    }
+
     func testConcurrentNativeSnapshotSeesAtomicPanelSize() throws {
         let state = LuaState(output: { _ in })
         let types = try GMLuaTypeSystem.install(into: state, utilityLayer: .bundledFallback)

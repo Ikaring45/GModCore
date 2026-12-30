@@ -66,6 +66,8 @@ enum LuaStatement {
     case doBlock([LuaStatement])
     case breakLoop(line: Int)
     case continueLoop(line: Int)
+    case jump(String, line: Int)
+    case label(String, locals: Int)
     case returnValues([LuaExpression], line: Int)
     case expression(LuaExpression, line: Int)
 }
@@ -78,6 +80,7 @@ final class LuaParser {
         var nextBindingID = 0
         var localCount = 0
         var upvalues = Set<String>()
+        var hasJumps = false
         let lineDefined: Int
     }
 
@@ -93,13 +96,68 @@ final class LuaParser {
     func parse() throws -> LuaChunk {
         functionContexts = [FunctionContext(lineDefined: 0)]
         defer { functionContexts.removeAll(keepingCapacity: false) }
-        return LuaChunk(statements: try parseBlock { kind in kind == .eof })
+        let body = try parseBlock { kind in kind == .eof }
+        try checkJumps(body)
+        return LuaChunk(statements: body)
+    }
+
+    /// LuaJIT labels are block-local. Unresolved jumps propagate outward
+    /// within one function only. Check entry into locals before execution.
+    private func checkJumps(_ body: [LuaStatement]) throws {
+        guard functionContexts.last?.hasJumps == true else { return }
+        func scan(_ body: [LuaStatement]) throws -> [(String, Int)] {
+            var labels = [String: Int]()
+            var jumps = [(String, Int, Int)]()
+            var locals = 0
+            for (index, statement) in body.enumerated() {
+                func nested(_ child: [LuaStatement]) throws {
+                    for (key, line) in try scan(child) { jumps.append((key, line, locals)) }
+                }
+                switch statement {
+                case let .label(name, count):
+                    guard labels[name] == nil else { throw parserError(peek, "duplicate label '\(name)'") }
+                    labels[name] = index == body.count - 1 ? 0 : count
+                case let .jump(name, line): jumps.append((name, line, locals))
+                case let .localDeclaration(names, _, _): locals += names.count
+                case .localFunction: locals += 1
+                case let .doBlock(block), let .whileLoop(_, block, _, _),
+                     let .repeatLoop(block, _, _), let .numericFor(_, _, _, _, block, _, _, _),
+                     let .genericFor(_, _, block, _, _, _):
+                    try nested(block)
+                case let .ifStatement(branches, other, _):
+                    for branch in branches { try nested(branch.body) }
+                    if let other { try nested(other) }
+                default: break
+                }
+            }
+            var outer = [(String, Int)]()
+            for (name, line, count) in jumps {
+                if let destination = labels[name] {
+                    if destination > count {
+                        throw parserError(peek, "goto '\(name)' at line \(line) jumps into the scope of a local")
+                    }
+                } else { outer.append((name, line)) }
+            }
+            return outer
+        }
+        if let (name, line) = try scan(body).first {
+            throw parserError(peek, "no visible label '\(name)' for goto at line \(line)")
+        }
     }
 
     private func parseBlock(until shouldStop: (LuaTokenKind) -> Bool) throws -> [LuaStatement] {
         try withSyntaxDepth {
             var statements: [LuaStatement] = []
+            var locals = 0
             while !shouldStop(peek.kind) {
+                if match(.labelDelimiter) {
+                    let name = try consumeIdentifier("expected label name")
+                    try consume(.labelDelimiter, "expected '::' after label")
+                    functionContexts[functionContexts.count - 1].hasJumps = true
+                    statements.append(.label(name, locals: locals))
+                    _ = match(.semicolon)
+                    continue
+                }
                 if isDefineBaseClassDirectiveStart {
                     let declaration = try parseDefineBaseClassDirective()
                     _ = match(.semicolon)
@@ -119,6 +177,8 @@ final class LuaParser {
                 statements.append(statement)
                 _ = match(.semicolon)
                 switch statement {
+                case let .localDeclaration(names, _, _): locals += names.count
+                case .localFunction: locals += 1
                 case .breakLoop, .returnValues:
                     if !shouldStop(peek.kind) { throw parserError(peek, "syntax error") }
                 default:
@@ -160,6 +220,13 @@ final class LuaParser {
     private func parseStatement() throws -> LuaStatement {
         let statementToken = peek
         let statementLine = peek.line
+        if case .identifier("goto") = peek.kind, current + 1 < tokens.count,
+           case let .identifier(label) = tokens[current + 1].kind {
+            functionContexts[functionContexts.count - 1].hasJumps = true
+            _ = advance()
+            _ = advance()
+            return .jump(label, line: statementLine)
+        }
         if match(.keywordLocal) {
             if match(.keywordFunction) {
                 let lineDefined = previous.line
@@ -359,6 +426,7 @@ final class LuaParser {
         varargExpressionUsage.append(false)
         let bodyTokenStart = current
         let body = try parseBlock { kind in kind == .keywordEnd || kind == .eof }
+        try checkJumps(body)
         let usesVarargExpression = varargExpressionUsage.removeLast()
         let bodyTokenEnd = current
         let lastLineDefined = peek.line

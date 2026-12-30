@@ -130,30 +130,38 @@ struct GModMetalGlassView {
     // every visible plane. Batching by material may merge unrelated faces.
     static func visible(_ scene: GModMetalWorldScene, aspect: Float,
                         brushes: SourceBrushFrame = .init()) -> [Self] {
+        guard let firstGlass = scene.passIndices.firstGlass else { return [] }
         let eye = scene.metalCameraEye, forward = scene.metalCameraForward, up = scene.metalCameraUp
         let right = V(forward.y*up.z-forward.z*up.y,forward.z*up.x-forward.x*up.z,forward.x*up.y-forward.y*up.x)
         let halfY = tan(scene.verticalFieldOfViewRadians / 2), halfX = halfY*aspect
         let sides = [forward,forward*halfX+right,forward*halfX-right,forward*halfY+up,forward*halfY-up]
         func dot(_ a: V, _ b: V) -> Float { (a*b).sum() }
         var views = [Self]()
-        let template = brushes.mirrors.isEmpty ? nil : scene.materialRanges.lazy.compactMap(\.glass).first
-        for (rangeIndex,range) in scene.materialRanges.enumerated() {
+        let template = brushes.mirrors.isEmpty ? nil : scene.materialRanges[firstGlass].glass
+        var visibilityRow = [UInt8]()
+        var rowAvailable: Bool?
+        for rangeIndex in scene.passIndices.glassCandidates {
+            let range = scene.materialRanges[rangeIndex]
             let override = range.movingModel.map { brushes.mirrors.contains($0) } ?? false
             guard let glass = range.glass ?? (override ? template : nil),
                   range.indexCount >= 3, range.firstIndex >= 0,
                   range.firstIndex <= scene.indices.count-range.indexCount else { continue }
             let moving = brushes.isMoving(range.movingModel)
             var spans: [Range<Int>]?
-            if !moving, let visibility = scene.worldVisibility, let pvs = visibility.potentialVisibility,
-               let camera = visibility.cameraCluster(at:scene.cameraEye), camera >= 0 {
-                var row: [UInt8] = []
-                if pvs.decodeRow(from:Int(camera),into:&row) {
-                    for span in visibility.spans where span.materialRangeIndex == rangeIndex {
+            if !moving, let spanIndices = scene.passIndices.glassSpanIndices[rangeIndex],
+               let visibility = scene.worldVisibility, let pvs = visibility.potentialVisibility {
+                if rowAvailable == nil {
+                    let cluster = visibility.cameraCluster(at: scene.cameraEye) ?? -1
+                    rowAvailable = cluster >= 0 && pvs.decodeRow(from: Int(cluster), into: &visibilityRow)
+                }
+                if rowAvailable == true {
+                    for i in spanIndices {
+                        let span = visibility.spans[i]
                         if spans == nil { spans = [] }
                         let start = span.clusterStartIndex, count = span.clusterCount
                         if count <= 0 || start < 0 || start > visibility.spanClusters.count-count ||
                             visibility.spanClusters[start..<(start+count)].contains(where: {
-                                $0 < 0 || Int($0) >= pvs.clusterCount || pvs.contains(Int($0),inDecodedRow:row)
+                                $0 < 0 || Int($0) >= pvs.clusterCount || pvs.contains(Int($0),inDecodedRow:visibilityRow)
                             }) {
                             spans?.append(span.firstIndex..<(span.firstIndex+span.indexCount))
                         }

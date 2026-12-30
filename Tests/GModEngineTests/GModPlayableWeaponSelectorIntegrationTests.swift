@@ -5,6 +5,33 @@ import GModLua
 import XCTest
 
 final class GModPlayableWeaponSelectorIntegrationTests: XCTestCase {
+    func testRapidRelativeSelectionsUseQueuedHandleUntilReplication() throws {
+        let session = try GModPlayableSession(configuration: .init(map: .flatgrass), logger: { _,_ in })
+        defer { _ = try? session.close() }
+        try session.serverRuntime.execute("""
+            local p = Player(1)
+            p:Give("gmod_tool")
+            p:Give("gmod_camera")
+            p:SelectWeapon("gmod_camera")
+            """)
+        try session.runFixedTick()
+        func active() throws -> String? { try session.clientOwnedWeaponSelectorCatalog().activeEntry?.className }
+        XCTAssertEqual(try active(), "gmod_camera")
+        XCTAssertEqual(try session.requestNextWeapon(), "gmod_tool")
+        XCTAssertEqual(try session.requestPreviousWeapon(), "gmod_camera")
+        XCTAssertTrue(try session.runFixedTick().actionFailures.isEmpty)
+        XCTAssertEqual(try active(), "gmod_camera")
+        XCTAssertEqual(try session.requestWeaponSlot(5), "gmod_tool")
+        XCTAssertEqual(try session.requestWeaponSlot(5), "gmod_camera")
+        XCTAssertEqual(try session.requestNextWeapon(), "gmod_tool")
+        XCTAssertEqual(try active(), "gmod_camera")
+        XCTAssertTrue(try session.runFixedTick().actionFailures.isEmpty)
+        XCTAssertEqual(try active(), "gmod_tool")
+        try session.serverRuntime.execute("Player(1):SelectWeapon('gmod_camera')")
+        try session.runFixedTick()
+        XCTAssertEqual(try session.requestNextWeapon(), "gmod_tool")
+    }
+
     func testConfiguredRealPackCyclesBetweenNativeWeaponsAndToolgun() throws {
         guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"],
               !path.isEmpty else {

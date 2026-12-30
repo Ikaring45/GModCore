@@ -397,6 +397,16 @@ public final class GMLuaHostDirectoryFileSystem: LuaVirtualFileSystem, @unchecke
         try FileManager.default.moveItem(at: source, to: destination)
     }
 
+    /// Open through the same containment and case-folding checks as readFile.
+    func openAddonArchive(_ path: String) throws -> FileHandle {
+        let url = try resolve(path, allowMissingLeaf: false)
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true else {
+            throw GMLuaAddonError.invalidSelection(path)
+        }
+        return try FileHandle(forReadingFrom: url)
+    }
+
     private func resolve(
         _ path: String,
         allowMissingLeaf: Bool,

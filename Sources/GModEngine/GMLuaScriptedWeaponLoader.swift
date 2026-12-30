@@ -165,6 +165,9 @@ public final class GMLuaScriptedWeaponLoader {
             physicalFileSystem: physicalSnapshot,
             realm: runtime.realm
         ) {
+            // The public path is projected into lua/weapons. Check ownership
+            // against the actual gamemode or addon path selected by the VFS.
+            let physicalPath = candidate.sourceRoot + "/" + candidate.entryPath.dropFirst(Self.canonicalRoot.count + 1)
             let includesBefore = runtime.includedFiles.count
             let table = try makeWeaponTable(for: candidate, runtime: runtime)
             runtime.state.setGlobal("SWEP", value: .table(table))
@@ -172,6 +175,7 @@ public final class GMLuaScriptedWeaponLoader {
             do {
                 try runtime.loadFile(candidate.entryPath)
             } catch {
+                if runtime.recordAddonFailure(error, at: physicalPath, in: fileSystem) { continue }
                 throw GMLuaScriptedWeaponLoaderError.failed(
                     phase: .entry,
                     className: candidate.className,
@@ -189,6 +193,7 @@ public final class GMLuaScriptedWeaponLoader {
                     ]
                 )
             } catch {
+                if runtime.recordAddonFailure(error, at: physicalPath, in: fileSystem) { continue }
                 throw GMLuaScriptedWeaponLoaderError.failed(
                     phase: .registration,
                     className: candidate.className,

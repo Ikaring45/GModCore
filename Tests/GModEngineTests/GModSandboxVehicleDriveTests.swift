@@ -5,6 +5,52 @@ import GModGameAssets
 @testable import GModGameSession
 
 final class GModSandboxVehicleDriveTests: XCTestCase {
+    private func garageTrace(_ ray: SourceRay) -> SourceGameTrace {
+        XCTAssertEqual(ray.extents, .init(16,16,36))
+        var hit = SourceGameTrace(ray:ray)
+        if ray.actualStart.z + 72 > 96 {
+            hit.startSolid = true
+        } else if ray.delta.z < 0 && ray.actualEnd.z < 0 {
+            hit.fraction = ray.actualStart.z / -ray.delta.z
+            hit.endPosition = ray.actualStart + ray.delta * hit.fraction
+            hit.plane = SourcePlane(normal:.init(0,0,1))
+        }
+        return hit
+    }
+
+    func testExitFitsLowGarageButNeverLandsInOwnChassis() throws {
+        let origin = SourceVector3(0,0,12)
+        let feet = try GModPlayableSession.vehicleExit(origin:origin, yaw:0,
+            trace:garageTrace, blocked:{ _ in false }, landingBlocked:{ ray in
+                XCTAssertFalse(ray.isSwept)
+                return abs(ray.actualStart.x) < 120 && abs(ray.actualStart.y) < 120
+            })
+        XCTAssertEqual(feet, .init(145,0,1))
+        XCTAssertNil(try GModPlayableSession.vehicleExit(origin:origin, yaw:0,
+            trace:garageTrace, blocked:{ _ in false }, landingBlocked:{ _ in true }))
+    }
+
+    func testExitUsesClearDiagonalWhenCardinalRoutesAreBlocked() throws {
+        let feet = try XCTUnwrap(GModPlayableSession.vehicleExit(origin:.zero, yaw:0,
+            trace:garageTrace, blocked:{ ray in
+                ray.delta.z == 0 && (ray.delta.x == 0 || ray.delta.y == 0)
+            }))
+        XCTAssertGreaterThan(feet.x, 0)
+        XCTAssertEqual(feet.y, feet.x, accuracy:0.001)
+        XCTAssertEqual(feet.z, 1)
+    }
+
+    func testWaterExitRequiresClearDescent() throws {
+        let water: (SourceRay) -> Float? = { _ in 8 }
+        XCTAssertEqual(try GModPlayableSession.vehicleExit(origin:.zero, yaw:0,
+            trace:{ SourceGameTrace(ray:$0) }, blocked:{ _ in false }, waterSurface:water),
+            .init(94,0,-32))
+        XCTAssertNil(try GModPlayableSession.vehicleExit(origin:.zero, yaw:0,
+            trace:{ SourceGameTrace(ray:$0) }, blocked:{ $0.delta.z < 0 }, waterSurface:water))
+        XCTAssertNil(try GModPlayableSession.vehicleExit(origin:.zero, yaw:0,
+            trace:{ SourceGameTrace(ray:$0) }, blocked:{ _ in false }))
+    }
+
     func testAirboatTurbineLiftAndSteering() {
         typealias Boat = SourceSandboxVehicleDrive
         XCTAssertEqual(Boat.turbine(gas:1,airborne:false,weakJump:false,elevation:0),11)
@@ -31,8 +77,9 @@ final class GModSandboxVehicleDriveTests: XCTestCase {
 
     func testMountedAirboatWaterEntry() throws { try lake(startZ:-146) }
     func testMountedAirboatResurfacesWithoutFlipping() throws { try lake(startZ:-240) }
+    func testMountedAirboatExitsSwimmingOnConstruct() throws { try lake(startZ:-146, dismount:true) }
 
-    private func lake(startZ:Float) throws {
+    private func lake(startZ:Float, dismount:Bool = false) throws {
         guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
             throw XCTSkip("Requires mounted vehicle assets")
         }
@@ -77,6 +124,15 @@ final class GModSandboxVehicleDriveTests: XCTestCase {
             if step >= 120 { XCTAssertEqual(pose.origin.z,-168,accuracy:1) }
         }
         XCTAssertEqual(host.canonicalSnapshot(for:player)?.vehicle,id)
+        if dismount {
+            _ = try host.updateCanonicalEntity(player) { $0.moveType = .walk }
+            let exit = try session.runFixedTick(movementInput:.init(buttons:.use))
+            XCTAssertFalse(exit.isRiding)
+            XCTAssertNil(host.canonicalSnapshot(for:player)?.vehicle)
+            XCTAssertEqual(exit.movement.state.waterLevel, .waist)
+            XCTAssertEqual(exit.movement.state.origin.z, surface.endPosition.z - 40, accuracy:2)
+            return
+        }
         for _ in 0..<60 { try tick([.forward]) }
         let straight = try boat()
         XCTAssertGreaterThan(straight.linearVelocity.y,250)

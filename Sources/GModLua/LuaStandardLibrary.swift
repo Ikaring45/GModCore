@@ -650,6 +650,9 @@ extension LuaState {
             // Lua 5.1 loaders receive only the module name. The searcher
             // "extra value" parameter was introduced in later Lua versions.
             let results = try self.callValue(foundLoader, arguments: [.string(name)])
+            if case let .luaFunction(function) = foundLoader {
+                self.reportCompletedFile(function)
+            }
             if let result = results.first, !self.isNil(result) {
                 loaded.rawSetValue(result, forString: name)
             }

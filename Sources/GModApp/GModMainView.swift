@@ -48,6 +48,9 @@ struct GModInGameOverlayLayout: Equatable, Sendable {
     let utilityButtonSize: Double
     let utilitySpacing: Double
     let actionSpacing: Double
+    let alignLookPadToEdge: Bool
+    let manipulationTopOffset: Double
+    let rotationPadWidth: Double
 
     init(
         width: Double,
@@ -68,20 +71,27 @@ struct GModInGameOverlayLayout: Equatable, Sendable {
         topInset = Swift.max(0, safeTop) + edge
         bottomInset = Swift.max(0, safeBottom) + edge
 
-        // Preserve a separate thumb landing area for the look pad. In
-        // split view reserve space for the joystick beside the five-key row.
+        // In a narrow window the five-button row can extend above the
+        // joystick. Only the bottom look pad needs to fit beside the stick.
         let usable = resolvedWidth - leadingInset - trailingInset
         let compact = usable < 540 || resolvedHeight < 575
         joystickDiameter = Self.clamp(shortSide * 0.16, minimum: compact ? 96 : 124, maximum: 148)
         joystickKnobDiameter = joystickDiameter * 0.36
-        lookPadWidth = Self.clamp(resolvedWidth * (isPortrait ? 0.30 : 0.22),
-                                  minimum: compact ? 176 : 224, maximum: 300)
+        lookPadWidth = min(max(44, usable - joystickDiameter - 12),
+                           Self.clamp(resolvedWidth * (isPortrait ? 0.30 : 0.22),
+                                      minimum: compact ? 176 : 224, maximum: 300))
         lookPadHeight = Self.clamp(lookPadWidth * 0.52, minimum: compact ? 96 : 124, maximum: 152)
         heldActionDiameter = compact ? 46 : Self.clamp(shortSide * 0.075, minimum: 60, maximum: 68)
         jumpDiameter = heldActionDiameter + (compact ? 6 : 12)
         utilityButtonSize = compact ? 46 : 54
         utilitySpacing = Self.clamp(shortSide * 0.008, minimum: 8, maximum: 12)
         actionSpacing = Self.clamp(shortSide * 0.012, minimum: 10, maximum: 14)
+        alignLookPadToEdge = usable < joystickDiameter + heldActionDiameter * 5 + 32 + 44
+        // Two reach buttons, two roll buttons, four gaps and panel padding.
+        rotationPadWidth = Self.clamp(usable - 220, minimum: 44, maximum: 98)
+        let utilityWidth = 3 * utilityButtonSize + 2 * utilitySpacing
+        manipulationTopOffset = usable < 220 + rotationPadWidth + 8 + utilityWidth
+            ? utilityButtonSize + 8 : 0
     }
 
     private static func clamp(
@@ -127,14 +137,10 @@ public struct GModMainView: View {
     @State private var activeHomeUtility: GMLuaMenuUtility?
     @State private var showingQuitUnavailable = false
     @State private var isChoosingContentPack = false
-    @State private var loadLocalAddons = false
-    @State private var selectedAddonURL: URL?
-    @State private var workshopSelection: GModWorkshopSelection?
+    @StateObject private var addons = GModAddonSelection()
     @State private var showsAddonSettings = false
     @State private var showsContentLibrary = false
     @State private var chooseInLibrary = false
-    @State private var isChoosingAddon = false
-    @State private var addonSelectionError: String?
     @State private var menuVolumeBeforeMute: Double
     @State private var pendingContentManagementAction:
         GModPendingContentManagementAction?
@@ -371,7 +377,18 @@ public struct GModMainView: View {
 
                         ZStack {
                             if game.acceptsWorldInput {
-                                if !game.isRiding, inputVideoSettings.showTools, !presentation.showsHomeMenu, !game.isStarting, !game.isDisconnecting,
+                                if game.isAwaitingRespawn {
+                                    Text(localizationSelection.snapshot.appText(.respawnHint))
+                                        .font(.headline)
+                                        .foregroundColor(.white)
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 10)
+                                        .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 10))
+                                        .allowsHitTesting(false)
+                                        .accessibilityIdentifier("garryspad.respawn.hint")
+                                }
+                                if !game.isAwaitingRespawn, !game.isRiding, inputVideoSettings.showTools, !presentation.showsHomeMenu, !game.isStarting, !game.isDisconnecting,
                                    game.equippedWeaponClass != nil || game.holdingPhysgunProp {
                                     GModConstructionControls(
                                         game: game, layout: layout,
@@ -382,7 +399,7 @@ public struct GModMainView: View {
                                 }
                                 VStack {
                                     Spacer(minLength: 0)
-                                    HStack(alignment: .bottom) {
+                                    ZStack(alignment: .bottom) {
                                         GModTouchJoystick(
                                             diameter: layout.joystickDiameter,
                                             knobDiameter: layout.joystickKnobDiameter
@@ -392,10 +409,10 @@ public struct GModMainView: View {
                                                 side: side
                                             )
                                         }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
 
-                                        Spacer(minLength: 44)
-
-                                        VStack(spacing: CGFloat(layout.actionSpacing)) {
+                                        VStack(alignment: layout.alignLookPadToEdge ? .trailing : .center,
+                                               spacing: CGFloat(layout.actionSpacing)) {
                                             if game.isRiding {
                                                 GModVehicleControls(game: game, layout: layout,
                                                     japanese: localizationSelection.snapshot.code == "ja")
@@ -551,6 +568,7 @@ public struct GModMainView: View {
                                                 )
                                             }
                                         }
+                                        .frame(maxWidth: .infinity, alignment: .trailing)
                                     }
                                     .padding(.leading, CGFloat(layout.leadingInset))
                                     .padding(.trailing, CGFloat(layout.trailingInset))
@@ -674,7 +692,7 @@ public struct GModMainView: View {
         }
         .preferredColorScheme(.dark)
         .background {
-            if scenePhase == .active && game.isReady && !keyboardBlocked {
+            if scenePhase == .active && game.isWorldPresented && !keyboardBlocked {
                 GModHardwareInputBridge(game: game, mouseEnabled: inputVideoSettings.mouseEnabled,
                                         escape: handleGameEscape)
             }
@@ -688,8 +706,8 @@ public struct GModMainView: View {
         .onReceive(game.guiHost.requests, perform: handleGUIRequest)
         .onReceive(dermaMenu.guiHost.requests, perform: handleGUIRequest)
         .onChange(of: guiVisibility) { _ in publishGUIVisibility() }
-        .onChange(of: pendingGUIURL) { request in
-            game.setHostPopupPresented(request != nil)
+        .onChange(of: pendingGUIURL != nil || game.studioError != nil) { presented in
+            game.setHostPopupPresented(presented)
         }
         .alert(item: $pendingGUIURL, content: guiURLConfirmation)
         .onAppear {
@@ -778,10 +796,11 @@ public struct GModMainView: View {
         )
         .onChange(of: content.activeMountGeneration) { _ in
             // Consent for one pack never authorizes a replacement ZIP.
-            loadLocalAddons = false
+            addons.setEnabled(false)
         }
         .onChange(of: game.startFailure) { failure in
             guard let failure else { return }
+            addons.startFailed()
             handlePresentationEvent(.startFailed(failure))
         }
         .onChange(of: game.isDisconnecting) { isDisconnecting in
@@ -964,6 +983,10 @@ public struct GModMainView: View {
                     .multilineTextAlignment(.center)
                     .textSelection(.enabled)
                     .frame(maxWidth: 620)
+                if addons.notice == .startFailed {
+                    Text(GModAddonNotice.startFailed.message(japanese: localizationSelection.snapshot.code == "ja"))
+                        .font(.footnote).foregroundStyle(.orange)
+                }
                 Button(
                     localizationSelection.snapshot.appText(
                         .returnHomeAfterFailure
@@ -1043,7 +1066,7 @@ public struct GModMainView: View {
                 .overlay(alignment: .topTrailing) {
                     if activeHomeUtility == nil {
                         HStack(spacing: 8) {
-                            if !game.hasActiveSession { libraryToolbar }
+                            libraryToolbar
                             optionsShortcut
                         }
                         .padding(.horizontal,12)
@@ -1164,27 +1187,38 @@ public struct GModMainView: View {
         .background(Color.black.opacity(0.45), in: Capsule())
         .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1))
         .sheet(isPresented: $showsContentLibrary) { packLibrary }
-        .sheet(isPresented: $showsAddonSettings) { addonSettings }
+        .sheet(isPresented: $showsAddonSettings, onDismiss: { addons.cancel() }) {
+            GModAddonSettings(selection: addons, japanese: ja, paused: game.hasActiveSession,
+                              canStartMap: canStartMap) { name in
+                guard addons.enabled, addons.check == nil, addons.launchURL != nil,
+                      addons.preview?.maps.contains(name) == true, !game.hasActiveSession,
+                      canStartMap, let packURL = activeContentPackURL else { return }
+                showsAddonSettings = false
+                handlePresentationEvent(.validatedMapSelected(.addon(name)), contentPackURL: packURL)
+            }
+        }
     }
 
     private func managementButtons(language: GModMenuLanguageSnapshot, japanese ja: Bool) -> some View {
         HStack(spacing: 0) {
-            Button {
-                showsContentLibrary = true
-            } label: {
-                Label(language.phrase("garryspad.content.title"), systemImage: "folder")
-                    .frame(minWidth: 44, minHeight: 44)
-                    .padding(.horizontal, 12)
-                    .contentShape(Rectangle())
+            if !game.hasActiveSession {
+                Button {
+                    showsContentLibrary = true
+                } label: {
+                    Label(language.phrase("garryspad.content.title"), systemImage: "folder")
+                        .frame(minWidth: 44, minHeight: 44)
+                        .padding(.horizontal, 12)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("garryspad.content.settings")
+                Divider().frame(height: 18).overlay(Color.white.opacity(0.2))
             }
-            .accessibilityIdentifier("garryspad.content.settings")
-            Divider().frame(height: 18).overlay(Color.white.opacity(0.2))
             Button {
                 showsAddonSettings = true
             } label: {
                 Label(
                     ja ? "アドオン" : "Add-ons",
-                    systemImage: loadLocalAddons ? "puzzlepiece.extension.fill" : "puzzlepiece.extension"
+                    systemImage: addons.enabled ? "puzzlepiece.extension.fill" : "puzzlepiece.extension"
                 )
                 .frame(minWidth: 44, minHeight: 44)
                 .padding(.horizontal, 12)
@@ -1211,103 +1245,6 @@ public struct GModMainView: View {
             onCompletion: receiveContentChoice)
     }
 
-    private var addonSettings: some View {
-        let ja = localizationSelection.snapshot.code == "ja"
-        return NavigationStack {
-            Form {
-                Section {
-                    Toggle(isOn: $loadLocalAddons) {
-                        Label(
-                            ja ? "アドオンを有効にする" : "Enable add-ons",
-                            systemImage: loadLocalAddons
-                                ? "puzzlepiece.extension.fill" : "puzzlepiece.extension")
-                    }
-                    .accessibilityIdentifier("garryspad.addons.enabled")
-                    if let selectedAddonURL {
-                        Label(
-                            selectedAddonURL.lastPathComponent,
-                            systemImage: selectedAddonURL.hasDirectoryPath ? "folder.fill" : "doc.fill"
-                        )
-                        .lineLimit(2)
-                        .truncationMode(.middle)
-                        .accessibilityIdentifier("garryspad.addons.selected")
-                        Button(ja ? "選択を解除" : "Clear selection", role: .destructive) {
-                            self.selectedAddonURL = nil
-                            self.workshopSelection = nil
-                            loadLocalAddons = false
-                            addonSelectionError = nil
-                        }
-                    }
-                } header: {
-                    Text(ja ? "次のマップで使用" : "Next map")
-                } footer: {
-                    Text(
-                        ja
-                            ? "有効にすると、選択したファイルとコンテンツZIP内の addons にある Lua を実行します。信頼できるものだけを有効にしてください。"
-                            : "When enabled, Lua runs from your selection and the ZIP’s addons folder. Enable only trusted add-ons."
-                    )
-                }
-                Section {
-                    Button {
-                        isChoosingAddon = true
-                    } label: {
-                        Label(ja ? "アドオンを選択" : "Choose add-ons", systemImage: "folder.badge.plus")
-                    }
-                    .accessibilityIdentifier("garryspad.addons.choose")
-                    if let addonSelectionError {
-                        Label(addonSelectionError, systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(.orange)
-                    }
-                } header: {
-                    Text(ja ? "ファイル" : "Files")
-                } footer: {
-                    Text(
-                        ja
-                            ? "展開済みのフォルダ、.gma、*_legacy.bin のほか、Steam の 4000 フォルダやその中の ID フォルダを選択できます。1つの ID に複数のファイルがある場合は使うアーカイブを直接選んでください。選び直すとスイッチはオフになります。"
-                            : "Choose an unpacked folder, a .gma, a *_legacy.bin, the Steam 4000 folder or an item ID folder inside it. If an ID has several archives, choose one file directly. A new selection turns the switch off."
-                    )
-                }
-                GModWorkshopSection(japanese: ja) { download in
-                    workshopSelection = download
-                    selectedAddonURL = download.url
-                    loadLocalAddons = false
-                    addonSelectionError = nil
-                }
-            }
-            .navigationTitle(ja ? "アドオン" : "Add-ons")
-            .toolbar {
-                Button(ja ? "完了" : "Done") { showsAddonSettings = false }
-            }
-            .fileImporter(
-                isPresented: $isChoosingAddon,
-                allowedContentTypes: [
-                    .folder, UTType(filenameExtension: "gma") ?? .data,
-                    UTType(filenameExtension: "bin") ?? .data,
-                ]
-            ) { result in
-                switch result {
-                case let .success(url):
-                    guard
-                        url.hasDirectoryPath || GMLuaAddonMounts.isArchiveName(url.lastPathComponent)
-                            || (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-                    else {
-                        addonSelectionError =
-                            ja
-                            ? "フォルダ、.gma、*_legacy.bin を選択してください。"
-                            : "Choose a folder, .gma or *_legacy.bin."
-                        return
-                    }
-                    selectedAddonURL = url
-                    workshopSelection = nil
-                    loadLocalAddons = false
-                    addonSelectionError = nil
-                case let .failure(error):
-                    addonSelectionError = error.localizedDescription
-                }
-            }
-        }
-    }
-
     private var activePropManifestURL: URL? {
         attestedPropPhysicsManifestURL ?? content.propPhysicsManifestURL
     }
@@ -1315,6 +1252,13 @@ public struct GModMainView: View {
     private var activeContentPackURL: URL? {
         guard case let .ready(pack, _, _) = content.state else { return nil }
         return pack.archiveURL
+    }
+
+    // The presentation reducer hides Home before start() runs. Keep the
+    // menu visible until the session can accept a new map.
+    private var canStartMap: Bool {
+        activeContentPackURL != nil && !content.isValidatingCandidate &&
+            !game.isStarting && !game.isDisconnecting
     }
 
     private var homeProblemCount: Int {
@@ -1422,7 +1366,7 @@ public struct GModMainView: View {
         } else if game.acceptsMenuInput {
             if game.activeClientMenu == .spawn { game.setSpawnMenuOpen(false) }
             else if game.activeClientMenu == .context { game.setContextMenuOpen(false) }
-            else if game.acceptsWorldInput { handlePresentationEvent(.pauseRequested(game.continuitySnapshot)) }
+            else { handlePresentationEvent(.pauseRequested(game.continuitySnapshot)) }
         }
     }
 
@@ -1597,8 +1541,8 @@ public struct GModMainView: View {
         // Only callbacks from the active mounted menu may launch a map.
         // Ignore a late WKWebView callback after changing or ejecting its ZIP.
         if case .validatedMapSelected = event {
-            guard let contentPackURL, contentPackURL == activeContentPackURL,
-                  !content.isValidatingCandidate else { return }
+            guard canStartMap, let contentPackURL,
+                  contentPackURL == activeContentPackURL else { return }
         }
         var replacement = presentation
         let effects = replacement.reduce(event)
@@ -1621,9 +1565,9 @@ public struct GModMainView: View {
                 game.start(
                     map: map,
                     contentPackURL: packURL,
-                    loadAddons: loadLocalAddons,
-                    addonDirectory: loadLocalAddons ? selectedAddonURL : nil,
-                    workshopSelection: loadLocalAddons ? workshopSelection : nil,
+                    loadAddons: addons.enabled,
+                    addonDirectory: addons.launchURL,
+                    workshopSelection: addons.launchWorkshop,
                     attestedPropPhysicsManifestURL: activePropManifestURL,
                     languageCode: localizationSelection.snapshot.code,
                     languagePhrases: localizationSelection.snapshot.phrases
@@ -1956,13 +1900,13 @@ public struct GModMainView: View {
                 handlePresentationEvent(.validatedMapSelected(.construct), contentPackURL: activeContentPackURL)
             }
             .buttonStyle(GModButtonStyle())
-            .disabled(game.isStarting || activeContentPackURL == nil)
+            .disabled(!canStartMap)
 
             Button("gm_flatgrass") {
                 handlePresentationEvent(.validatedMapSelected(.flatgrass), contentPackURL: activeContentPackURL)
             }
             .buttonStyle(GModButtonStyle())
-            .disabled(game.isStarting || activeContentPackURL == nil)
+            .disabled(!canStartMap)
 
             Text(game.status)
                 .font(.system(size: 9.5, design: .monospaced))
@@ -2307,6 +2251,7 @@ private struct GModConstructionControls: View {
             VStack(alignment: .leading, spacing: 6) {
                 if game.holdingPhysgunProp {
                     manipulation
+                        .padding(.top, CGFloat(layout.manipulationTopOffset))
                     Text(hint)
                         .font(.system(size: 12, weight: .medium))
                         .padding(.horizontal, 10).padding(.vertical, 5)
@@ -2466,7 +2411,7 @@ private struct GModConstructionControls: View {
                     game.adjustPhysgun(pitch: dy * 0.6, yaw: -dx * 0.6)
                 }
             }
-            .frame(width: 98, height: 54)
+            .frame(width: CGFloat(layout.rotationPadWidth), height: 54)
             .contentShape(Rectangle())
             .accessibilityLabel(Text(japanese ? "ドラッグで回転" : "Drag to rotate"))
             .accessibilityIdentifier("garryspad.control.physgun.rotate")
@@ -2496,7 +2441,8 @@ private struct GModVehicleControls: View {
     var body: some View {
         HStack(spacing: 8) {
             GModTouchActionButton(label: japanese ? "降りる" : "EXIT", diameter: layout.heldActionDiameter,
-                                  accessibilityIdentifier: "garryspad.control.use") {
+                                  accessibilityIdentifier: "garryspad.control.use",
+                                  onCancel: { game.cancelPendingPress(.use) }) {
                 game.setWorldActionButton(.use, pressed: $0)
             }
             GModTouchActionButton(label: japanese ? "加速" : "BOOST", diameter: layout.heldActionDiameter,
@@ -2508,7 +2454,8 @@ private struct GModVehicleControls: View {
                 game.setWorldActionButton(.duck, pressed: $0)
             }
             GModTouchActionButton(label: japanese ? "ブレーキ" : "BRAKE", diameter: layout.jumpDiameter,
-                                  accessibilityIdentifier: "garryspad.control.jump") {
+                                  accessibilityIdentifier: "garryspad.control.jump",
+                                  onCancel: { game.cancelPendingPress(.jump) }) {
                 game.setJumpPressed($0)
             }
         }
@@ -2589,6 +2536,7 @@ private struct GModTouchActionButton: View {
         .onDisappear {
             guard isPressed else { return }
             isPressed = false
+            onCancel?()
             onPressedChanged(false)
         }
         .accessibilityLabel(Text(label))

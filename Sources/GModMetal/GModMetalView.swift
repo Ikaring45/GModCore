@@ -4522,9 +4522,7 @@ public struct GModMetalView:
                 GModMetalSkyVisibilityRenderContract.draws2D(
                     scene.skyboxVisibility
                 )
-            let skyboxRanges = includes2DSky
-                ? scene.materialRanges.filter { $0.renderLayer == .sky2D }
-                : []
+            let skyboxIndices = includes2DSky ? scene.passIndices.sky2D : []
             setUniforms(
                 eye: scene.metalSkyboxCameraEye,
                 near: 1, far: 65_536
@@ -4547,7 +4545,8 @@ public struct GModMetalView:
                     lastSkyPropTriangles = propTriangles
                 }
             }
-            let paint = includes2DSky && skyboxRanges.first?.skyboxName == "painted"
+            let skyboxName = skyboxIndices.first.flatMap { scene.materialRanges[$0].skyboxName }
+            let paint = includes2DSky && skyboxName == "painted"
                 ? scene.skyPaint : nil
             let starMap = paint?.starTexture.flatMap {
                 worldTexture(for: $0, device: device, uploadBudget: &uploadBudget, isSRGB: false)
@@ -4557,7 +4556,8 @@ public struct GModMetalView:
                 hdr: scene.toneMap != nil
             )
             encoder.setFragmentBytes(&skyUniforms, length: MemoryLayout<GModMetalSkyPaintUniforms>.stride, index: 2)
-            for range in skyboxRanges {
+            for index in skyboxIndices {
+                let range = scene.materialRanges[index]
                 // A painted sky uses a single tiling intensity map across
                 // all faces. Ordinary skies retain their six clamped VTFs.
                 var texture = starMap
@@ -4590,9 +4590,6 @@ public struct GModMetalView:
                 scene.skyboxVisibility
             ) else { return }
 
-            let sky3DWaterRanges = scene.materialRanges.filter {
-                $0.renderLayer == .sky3D && $0.waterSurface != nil
-            }
             guard let sky3D = scene.sky3D else { return }
             let clipPlanes = GModMetalSky3DProjectionContract.bakedClipPlanes(
                 scale: sky3D.scale
@@ -4749,7 +4746,8 @@ public struct GModMetalView:
             ).z
             encoder.setDepthStencilState(waterDepthState)
             encoder.setFragmentSamplerState(worldSampler, index: 0)
-            for range in sky3DWaterRanges {
+            for index in scene.passIndices.sky3DWater {
+                let range = scene.materialRanges[index]
                 guard let surface = range.waterSurface,
                       let material = range.waterMaterial,
                       GModMetalWaterRenderContract.shouldRender(

@@ -160,6 +160,7 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
             )
         }
 
+        let ammoCatalog = runtime.netTransport?.ammoCatalog
         let bridge = SourceCanonicalFireBulletsGLuaBridge()
         bridge.impactRuntime = runtime
         let state = runtime.state
@@ -222,6 +223,7 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
                     bulletTable,
                     shooter: shooter.identity,
                     state: state,
+                    ammoCatalog: ammoCatalog,
                     registry: registry
                 )
                 let hookResult = try Self.dispatchEntityFireBulletsHook(
@@ -240,6 +242,7 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
                         bulletTable,
                         shooter: shooter.identity,
                         state: state,
+                        ammoCatalog: ammoCatalog,
                         registry: registry
                     )
                 }
@@ -535,6 +538,7 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
         _ table: LuaTable,
         shooter: SourceCanonicalEntityIdentity,
         state: LuaState,
+        ammoCatalog: SourceCanonicalAmmoCatalog?,
         registry: GMLuaEntityRegistry
     ) throws -> SourceCanonicalBulletRequest {
         let function = "Entity:FireBullets"
@@ -638,10 +642,10 @@ public final class SourceCanonicalFireBulletsGLuaBridge:
             function: function
         )
         let resolvedAmmo = ammoName.isEmpty ? SourceCanonicalDefaultAmmoType(id: -1, name: "") :
-            SourceCanonicalDefaultAmmoCatalog.type(name: ammoName)
+            ammoCatalog?.type(name: ammoName)
         guard let ammoType = resolvedAmmo else {
             throw LuaError.runtime(
-                "Entity:FireBullets AmmoType '\(ammoName)' is not in the canonical default ammo catalog; custom game.AddAmmoType is unavailable"
+                "Entity:FireBullets AmmoType '\(ammoName)' is not registered in this session"
             )
         }
         let tracerNameValue = try field("TracerName", in: table, state: state)

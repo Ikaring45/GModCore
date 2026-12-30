@@ -66,6 +66,32 @@ public final class GMLuaInput: @unchecked Sendable {
     public static let leftControlKey = 83
     public static let rightControlKey = 84
 
+
+    /// Shared Source key codes are also used on SERVER to build key maps.
+    /// This does not synthesize bindings, button state or any input events.
+    private static func installButtonCodes(_ state: LuaState) {
+        state.setGlobal("BUTTON_CODE_INVALID", value: .number(-1))
+        state.setGlobal("BUTTON_CODE_NONE", value: .number(0))
+        state.setGlobal("BUTTON_CODE_LAST", value: .number(171))
+        state.setGlobal("BUTTON_CODE_COUNT", value: .number(172))
+        var keys = ["NONE"] + (0...9).map(String.init)
+        keys += "ABCDEFGHIJKLMNOPQRSTUVWXYZ".map(String.init)
+        keys += (0...9).map { "PAD_\($0)" }
+        keys += ["PAD_DIVIDE", "PAD_MULTIPLY", "PAD_MINUS", "PAD_PLUS", "PAD_ENTER", "PAD_DECIMAL",
+               "LBRACKET", "RBRACKET", "SEMICOLON", "APOSTROPHE", "BACKQUOTE", "COMMA", "PERIOD",
+               "SLASH", "BACKSLASH", "MINUS", "EQUAL", "ENTER", "SPACE", "BACKSPACE", "TAB",
+               "CAPSLOCK", "NUMLOCK", "ESCAPE", "SCROLLLOCK", "INSERT", "DELETE", "HOME", "END",
+               "PAGEUP", "PAGEDOWN", "BREAK", "LSHIFT", "RSHIFT", "LALT", "RALT", "LCONTROL",
+               "RCONTROL", "LWIN", "RWIN", "APP", "UP", "LEFT", "DOWN", "RIGHT"]
+        keys += (1...12).map { "F\($0)" } + ["CAPSLOCKTOGGLE", "NUMLOCKTOGGLE", "SCROLLLOCKTOGGLE"]
+        for (number, name) in keys.enumerated() {
+            state.setGlobal("KEY_" + name, value: .number(Double(number)))
+        }
+        for (index, name) in ["LEFT", "RIGHT", "MIDDLE", "4", "5", "WHEEL_UP", "WHEEL_DOWN"].enumerated() {
+            state.setGlobal("MOUSE_" + name, value: .number(Double(leftMouseButton + index)))
+        }
+    }
+
     public let realm: GMLuaRealm
 
     private let lock = NSLock()
@@ -236,6 +262,7 @@ public final class GMLuaInput: @unchecked Sendable {
         configuration: GMLuaInputConfiguration = GMLuaInputConfiguration(),
         cursorWarpSink: GMLuaCursorWarpSink? = nil
     ) throws -> GMLuaInput? {
+        installButtonCodes(state)
         guard realm == .client || realm == .menu else { return nil }
 
         let bridge = GMLuaInput(

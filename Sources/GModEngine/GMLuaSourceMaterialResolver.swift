@@ -10,6 +10,7 @@ public enum GMLuaSourceMaterialError: Error, Sendable, Equatable,
     case entityMaterialOverrideMissing(String)
     case entityMaterialOverrideRequiresVMT(String)
     case invalidPNGHeader(String)
+    case invalidJPEGHeader(String)
     case textureWidthExceeded(path: String, actual: Int, maximum: Int)
     case textureHeightExceeded(path: String, actual: Int, maximum: Int)
     case decodedDimensionsMismatch(
@@ -34,6 +35,8 @@ public enum GMLuaSourceMaterialError: Error, Sendable, Equatable,
             return "Source Entity material override requires a VMT: \(path)"
         case let .invalidPNGHeader(path):
             return "imported material PNG header is invalid: \(path)"
+        case let .invalidJPEGHeader(path):
+            return "imported material JPEG header is invalid: \(path)"
         case let .textureWidthExceeded(path, actual, maximum):
             return "Source texture \(path) width \(actual) exceeds maximum \(maximum)"
         case let .textureHeightExceeded(path, actual, maximum):
@@ -333,7 +336,7 @@ public struct GMLuaResolvedSourceMaterial: Sendable, Equatable {
     public let rgbaBytes: Data?
     public let sourceTextureFormat: SourceVTFImageFormat?
     public let sourceTextureFlags: SourceVTFTextureFlags?
-    /// Every authored VTF mip, largest first. Imported PNGs have one level.
+    /// Every authored VTF mip, largest first. Imported images have one level.
     /// These are the real file levels; the renderer must not synthesize blur.
     public let mipImages: [SourceVTFDecodedImage]
     /// Exact supported entity-colour proxy declarations from the resolved VMT.
@@ -633,7 +636,7 @@ public struct GMLuaResolvedSourceWaterMaterial: Sendable, Equatable {
 }
 
 /// Bounded Source VMT/VTF material resolver. It resolves the explicit VMT
-/// `$basetexture` binding (or an explicitly imported PNG) and retains exact
+/// `$basetexture` binding (or an explicitly imported image) and retains exact
 /// supported entity-colour proxy declarations. Proxy evaluation, animation
 /// frames, cubemap faces, environment maps, and wrap behavior belong to their
 /// renderer contracts.
@@ -836,8 +839,8 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         if let cached = cachedValue(for: key) { return cached }
 
         let resolved: GMLuaResolvedSourceMaterial
-        if logicalPath.lowercased().hasSuffix(".png") {
-            resolved = try resolveImportedPNG(
+        if Self.isImportedImage(logicalPath.lowercased()) {
+            resolved = try resolveImportedImage(
                 logicalPath: logicalPath,
                 encodedParameters: encodedParameters
             )
@@ -1456,7 +1459,7 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         }
     }
 
-    private func resolveImportedPNG(
+    private func resolveImportedImage(
         logicalPath: String,
         encodedParameters: LuaString?
     ) throws -> GMLuaResolvedSourceMaterial {
@@ -1470,7 +1473,11 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
                 maximum: vtfLimits.maximumEncodedBytes
             )
         }
-        let header = try pngDimensions(encoded, logicalPath: logicalPath)
+        // Some Workshop icons carry JPEG data under a .png name. Check the
+        // actual frame dimensions before the platform decoder allocates pixels.
+        let header = encoded.starts(with: [0xff, 0xd8]) || !logicalPath.lowercased().hasSuffix(".png")
+            ? try jpegDimensions(encoded, logicalPath: logicalPath)
+            : try pngDimensions(encoded, logicalPath: logicalPath)
         try validateDimensions(
             width: header.width,
             height: header.height,
@@ -1483,7 +1490,7 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
               !bytes.overflow,
               bytes.partialValue <= vtfLimits.maximumDecodedBytes else {
             throw SourceVTFError.allocationLimitExceeded(
-                context: "imported PNG decoded RGBA8 bytes",
+                context: "imported image decoded RGBA8 bytes",
                 limit: vtfLimits.maximumDecodedBytes,
                 actual: bytes.partialValue
             )
@@ -1633,6 +1640,39 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         return images
     }
 
+    private func jpegDimensions(
+        _ data: Data,
+        logicalPath: String
+    ) throws -> (width: Int, height: Int) {
+        let invalid = GMLuaSourceMaterialError.invalidJPEGHeader(logicalPath)
+        guard data.starts(with: [0xff, 0xd8]) else { throw invalid }
+        var cursor = data.startIndex + 2
+        func uint16(_ position: Int) -> Int {
+            Int(data[position]) << 8 | Int(data[position + 1])
+        }
+        while cursor < data.endIndex {
+            guard data[cursor] == 0xff else { throw invalid }
+            repeat { cursor += 1 } while cursor < data.endIndex && data[cursor] == 0xff
+            guard data.endIndex - cursor >= 3 else { throw invalid }
+            let marker = data[cursor]
+            cursor += 1
+            guard marker != 0, !(0xd0...0xda).contains(marker) else { throw invalid }
+            let length = uint16(cursor)
+            guard length >= 2, length <= data.endIndex - cursor else { throw invalid }
+            if (0xc0...0xc2).contains(marker) {
+                guard length >= 8, data[cursor + 2] == 8,
+                      [1, 3, 4].contains(data[cursor + 7]),
+                      length == 8 + 3 * Int(data[cursor + 7]) else { throw invalid }
+                let width = uint16(cursor + 5)
+                let height = uint16(cursor + 3)
+                guard width > 0, height > 0 else { throw invalid }
+                return (width, height)
+            }
+            cursor += length
+        }
+        throw invalid
+    }
+
     private func pngDimensions(
         _ data: Data,
         logicalPath: String
@@ -1692,10 +1732,14 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         cachedByteCountStorage += byteCount
     }
 
+    private static func isImportedImage(_ lower: String) -> Bool {
+        lower.hasSuffix(".png") || lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg")
+    }
+
     private static func normalizedMaterialPath(_ name: String) throws -> String? {
         guard var path = try normalizedAssetStem(name) else { return nil }
         let lower = path.lowercased()
-        if lower.hasSuffix(".png") || lower.hasSuffix(".vmt") {
+        if isImportedImage(lower) || lower.hasSuffix(".vmt") {
             return "materials/" + path
         }
         path += ".vmt"

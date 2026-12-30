@@ -32,7 +32,7 @@ public final class GModInstalledStudioReader: SourceStudioBoundedAssetReading, @
                 }
             }
             guard !result.isEmpty else { throw SourceStudioRig.Failure.missing("garrysmod/garrysmod_dir.vpk") }
-            addonMounts = loadAddons ? try GMLuaAddonMounts(game:GMLuaHostDirectoryFileSystem(
+            addonMounts = loadAddons ? try GModWorkshopImport.mountAddons(game:GMLuaHostDirectoryFileSystem(
                 rootURL:directory.appendingPathComponent("garrysmod"),writable:false), selectedURL: addonDirectory) : nil
             archives = result
             root = directory

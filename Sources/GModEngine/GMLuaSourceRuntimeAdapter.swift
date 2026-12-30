@@ -209,6 +209,7 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
     private var canonicalEntityHandleOrder: [UInt32] = []
     private let canonicalMutationJournalCapacity: Int
     private var canonicalMutationJournal: [SourceEntityReplicationOperation] = []
+    private var removalsExcludedFromInitialSnapshot: Set<SourceCanonicalEntityIdentity> = []
     /// Verified body definitions waiting for the authoritative solver, keyed
     /// by complete EHANDLE generation and solid index.
     private var pendingScriptedSpheres: [SourceCanonicalEntityIdentity: SourceScriptedSphere] = [:]
@@ -422,6 +423,15 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
         }
     }
 
+    public var activeWeaponIdentities: Set<SourceCanonicalEntityIdentity> {
+        netTransport.withExclusiveLifecycleBoundary {
+            mutationLock.lock()
+            defer { mutationLock.unlock() }
+            guard !isClosedStorage, !serverRuntime.isClosed else { return [] }
+            return canonicalEntities.activeWeaponIdentities
+        }
+    }
+
     /// Falling weapons stop simulating as soon as another player picks them
     /// up. Avoid copying every prop's full snapshot to find the inventories.
     func ownedWeaponIdentities() -> Set<SourceCanonicalEntityIdentity> {
@@ -494,6 +504,15 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
     public func discardPendingCanonicalEntityOperations() throws -> Int {
         try withMutationBoundary {
             let discarded = canonicalMutationJournal.count
+            // orderedSnapshots omits entities removed during add-on startup.
+            // Their deferred SERVER cleanup must not send a remove to a
+            // CLIENT that never received the corresponding create.
+            for rawHandle in canonicalEntityHandleOrder {
+                let identity = SourceCanonicalEntityIdentity(handle: .unsafeFromIndex(rawHandle))
+                if canonicalEntities.entity(for: identity)?.lifecycle == .pendingRemoval {
+                    removalsExcludedFromInitialSnapshot.insert(identity)
+                }
+            }
             canonicalMutationJournal.removeAll(keepingCapacity: true)
             return discarded
         }
@@ -2114,6 +2133,7 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
 
             kernel.runServerTick(
                 onAddonHook: { [unowned self] phase in
+                    self.serverRuntime.engineRegistry?.setSessionTick(Int(self.kernel.globals.tickCount))
                     if phase == .think {
                         self.advanceTimer(
                             in: self.serverRuntime,
@@ -2210,6 +2230,7 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
             for attachment in attachments {
                 guard let client = attachment.runtime else { continue }
                 attachment.fixedTickCount &+= 1
+                client.engineRegistry?.setSessionTick(Int(self.kernel.globals.tickCount))
                 let sourceElapsedTime = Double(
                     Float(attachment.fixedTickCount) * SourceGlobalVars.intervalPerTick
                 )
@@ -2327,7 +2348,9 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
         if let orderIndex = canonicalEntityHandleOrder.firstIndex(of: handle.rawValue) {
             canonicalEntityHandleOrder.remove(at: orderIndex)
         }
-        canonicalMutationJournal.append(.remove(snapshot))
+        if removalsExcludedFromInitialSnapshot.remove(snapshot.identity) == nil {
+            canonicalMutationJournal.append(.remove(snapshot))
+        }
         guard let registry = serverRuntime.entityRegistry else {
             preconditionFailure(
                 "preflighted SERVER canonical registry disappeared during cleanup"
@@ -2937,6 +2960,7 @@ public final class GMLuaSourceRuntimeAdapter: @unchecked Sendable {
         entityHandleOrder.removeAll(keepingCapacity: false)
         canonicalEntityHandleOrder.removeAll(keepingCapacity: false)
         canonicalMutationJournal.removeAll(keepingCapacity: false)
+        removalsExcludedFromInitialSnapshot.removeAll(keepingCapacity: false)
         pendingScriptedSpheres.removeAll(keepingCapacity: false)
         canonicalPhysicsBodyDefinitions.removeAll(keepingCapacity: false)
         primaryPhysicsBodyIDs.removeAll(keepingCapacity: false)

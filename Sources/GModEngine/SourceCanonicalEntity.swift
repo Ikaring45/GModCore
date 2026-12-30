@@ -1512,6 +1512,18 @@ public final class SourceCanonicalEntityStore {
         }
     }
 
+    /// Read the active handles without copying a full prop snapshot for
+    /// every entity on each animation tick.
+    var activeWeaponIdentities: Set<SourceCanonicalEntityIdentity> {
+        var result: Set<SourceCanonicalEntityIdentity> = []
+        for entity in entitiesByHandle.values where entity.kind == .player {
+            guard entity.refHandle.isValid, entity.lifecycle != .pendingRemoval, entity.lifecycle != .removed,
+                  let weapon = entity.state.weaponInventory.activeWeapon else { continue }
+            result.insert(weapon)
+        }
+        return result
+    }
+
     /// Applies gameplay state as a copy/validate/commit transaction. A thrown
     /// body or failed validation leaves all entity state and revision unchanged.
     @discardableResult

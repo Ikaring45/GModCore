@@ -5,6 +5,51 @@ import GModEngine
 import GModGameAssets
 
 final class GMLuaPlatformImageAndVPKTests: XCTestCase {
+    func testJPEGWorkshopIconWithPNGNameAndExplicitJPEGNames() throws {
+        #if os(Windows) || os(iOS) || os(macOS)
+        // One 2x1 grayscale frame. The sole DCT block has zero DC and EOB.
+        var data: [UInt8] = [0xff, 0xd8, 0xff, 0xdb, 0, 67, 0]
+        data += [UInt8](repeating: 1, count: 64)
+        data += [0xff, 0xc0, 0, 11, 8, 0, 1, 0, 2, 1, 1, 0x11, 0]
+        for table: UInt8 in [0, 0x10] {
+            data += [0xff, 0xc4, 0, 20, table, 1]
+            data += [UInt8](repeating: 0, count: 16)
+        }
+        data += [0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 0x3f, 0xff, 0xd9]
+        let image = Data(data)
+        let resolver = GMLuaSourceMaterialResolver { _ in image }
+        for name in ["icon.png", "icon.jpg", "icon.jpeg"] {
+            let material = try resolver.resolve(named: name)
+            XCTAssertEqual(material.metadata.materialPath.utf8String, "materials/" + name)
+            XCTAssertEqual(material.metadata.status, .resolved)
+            XCTAssertEqual(material.metadata.dimensions, .init(width: 2, height: 1))
+            XCTAssertEqual(material.rgbaBytes?.count, 8)
+            XCTAssertEqual(material.rgbaBytes?.last, 255)
+        }
+        #else
+        throw XCTSkip("Image decoding requires a platform image decoder")
+        #endif
+    }
+
+    func testJPEGIconRejectsTruncatedSegmentsAndOversizedFramesBeforeDecode() throws {
+        let invalid: [[UInt8]] = [
+            [0xff, 0xd8, 0xff], [0xff, 0xd8, 0xff, 0xe0, 0xff, 0xff],
+            [0xff, 0xd8, 0xff, 0xc0, 0, 2], [0xff, 0xd8, 0xff, 0xda, 0, 2]
+        ]
+        for bytes in invalid {
+            let resolver = GMLuaSourceMaterialResolver { _ in Data(bytes) }
+            XCTAssertThrowsError(try resolver.resolve(named: "bad.png")) { error in
+                XCTAssertEqual(error as? GMLuaSourceMaterialError, .invalidJPEGHeader("materials/bad.png"))
+            }
+        }
+        let large = Data([0xff, 0xd8, 0xff, 0xe0, 0, 3, 0, 0xff, 0xc2, 0, 11, 8, 0, 1, 1, 0, 1, 1, 0x11, 0])
+        let resolver = GMLuaSourceMaterialResolver(maximumTextureWidth: 128) { _ in large }
+        XCTAssertThrowsError(try resolver.resolve(named: "large.png")) { error in
+            XCTAssertEqual(error as? GMLuaSourceMaterialError,
+                           .textureWidthExceeded(path: "materials/large.png", actual: 256, maximum: 128))
+        }
+    }
+
     func testBundledConstructCubemapIsAnAuthoredTextureNotAMaterial() throws {
         let bsp = try SourceBSP(data: GModGameAssets.data(for: .construct, kind: .bsp))
         let pak = try SourceBSPPakFileSystem(bsp: bsp)

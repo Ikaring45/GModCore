@@ -239,6 +239,25 @@ final class GModGameSessionModelSupportTests: XCTestCase {
         XCTAssertLessThan(layout.joystickDiameter + 5 * layout.heldActionDiameter + 76, 810 - layout.leadingInset - layout.trailingInset)
     }
 
+    func testSplitViewFitsBothThumbsAndSeparatesPhysgunFromMenuButtons() {
+        for width in [320.0, 375, 390, 430, 500, 568, 768, 1_024] {
+            let layout = GModInGameOverlayLayout(width: width, height: 768,
+                                                  safeLeading: 8, safeTrailing: 8)
+            let usable = width - layout.leadingInset - layout.trailingInset
+            let rowWidth = 5 * layout.heldActionDiameter + 4 * 8
+            XCTAssertLessThanOrEqual(rowWidth, usable)
+            let leftOfPad = layout.alignLookPadToEdge ? usable - layout.lookPadWidth
+                : usable - max(0, rowWidth - layout.lookPadWidth) / 2 - layout.lookPadWidth
+            XCTAssertGreaterThanOrEqual(leftOfPad, layout.joystickDiameter + 12)
+            XCTAssertGreaterThanOrEqual(layout.rotationPadWidth, 44)
+            let gunWidth = 220 + layout.rotationPadWidth
+            XCTAssertLessThanOrEqual(gunWidth, usable)
+            if gunWidth + 3 * layout.utilityButtonSize + 2 * layout.utilitySpacing > usable {
+                XCTAssertGreaterThan(layout.manipulationTopOffset, layout.utilityButtonSize)
+            }
+        }
+    }
+
     func testFirstWorldFrameGateRejectsStaleAndDuplicateCompletions() {
         var gate = GModGameFirstWorldFrameGate()
         gate.arm(meshIdentifier: "session-7:gm_construct")

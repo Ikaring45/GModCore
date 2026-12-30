@@ -1,8 +1,45 @@
 import Foundation
 
-public enum GModBundledMap: String, CaseIterable, Sendable {
-    case construct = "gm_construct"
-    case flatgrass = "gm_flatgrass"
+/// One direct child of an explicitly selected add-on's maps/ directory.
+/// Keep path separators, extensions and bundled map overrides out of the API.
+public struct GModAddonMapName: Hashable, Sendable {
+    public let value: String
+
+    public init?(_ name: String) {
+        guard (1...128).contains(name.utf8.count),
+              name.utf8.allSatisfy({
+                  $0 == 45 || $0 == 95 || (48...57).contains($0) ||
+                  (65...90).contains($0) || (97...122).contains($0)
+              }) else { return nil }
+        let normalized = name.lowercased()
+        guard GModBundledMap(rawValue: normalized) == nil else { return nil }
+        value = normalized
+    }
+
+    public var path: String { "maps/\(value).bsp" }
+}
+
+public enum GModBundledMap: CaseIterable, Hashable, Sendable {
+    case construct
+    case flatgrass
+    case addon(GModAddonMapName)
+
+    /// Stock menu commands and asset enumeration stay limited to bundled maps.
+    /// Add-on launches have a separate, explicit selection path.
+    public static let allCases: [Self] = [.construct, .flatgrass]
+
+    public init?(rawValue: String) {
+        guard let map = Self.allCases.first(where: { $0.rawValue == rawValue }) else { return nil }
+        self = map
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .construct: return "gm_construct"
+        case .flatgrass: return "gm_flatgrass"
+        case let .addon(name): return name.value
+        }
+    }
 }
 
 public enum GModBundledMapAssetKind: String, CaseIterable, Sendable {
@@ -242,6 +279,7 @@ public enum GModGameAssets {
         for map: GModBundledMap,
         kind: GModBundledMapAssetKind
     ) throws -> URL {
+        if case .addon = map { throw GModGameAssetError.invalidContentPath(map.rawValue) }
         let relativePath: String
         switch kind {
         case .bsp, .nav:
@@ -334,6 +372,7 @@ public enum GModGameAssets {
         kind: GModBundledMapAssetKind,
         mappedIfSafe: Bool = true
     ) throws -> Data {
+        if case .addon = map { throw GModGameAssetError.invalidContentPath(map.rawValue) }
         if kind == .nav, (try? resourceURL(relativePath: "Maps/\(map.rawValue).nav")) == nil {
             return try packedNavigation.data(for: map)
         }

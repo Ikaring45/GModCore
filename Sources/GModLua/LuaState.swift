@@ -60,6 +60,15 @@ final class LuaEnvironment {
         }
     }
 
+    var bindingCount: Int { slots.count }
+
+    func unwind(to count: Int) {
+        guard count < slots.count else { return }
+        slots.removeLast(slots.count - count)
+        visible.removeAll(keepingCapacity: true)
+        for i in slots.indices { visible[slots[i].name] = i }
+    }
+
     func child() -> LuaEnvironment {
         LuaEnvironment(parent: self, globalTable: globalTable)
     }
@@ -183,6 +192,7 @@ enum LuaControl {
     case tailCall(LuaPreparedCall)
     case breakLoop
     case continueLoop
+    case jump(String)
 }
 
 struct LuaPreparedCall {
@@ -287,6 +297,16 @@ final class LuaDebugHookState {
 }
 
 public final class LuaState {
+    /// Optional host diagnostic for file chunks that returned successfully.
+    /// Includes and Lua module loaders report completion, never just a read,
+    /// a compiled function or a cache hit. Observers must not reenter Lua.
+    public var fileChunkCompleted: ((String) -> Void)?
+
+    func reportCompletedFile(_ function: LuaFunction) {
+        guard let fileChunkCompleted, function.lineDefined == 0,
+              function.sourceName.first == "@" else { return }
+        fileChunkCompleted(String(function.sourceName.dropFirst()))
+    }
     /// Successful shared source-parse hits observed by this state. The parsed
     /// syntax tree is immutable; execution state and closures are never shared.
     public private(set) var sourceChunkCacheHitCount: UInt64 = 0
@@ -490,7 +510,9 @@ public final class LuaState {
            let callerEnvironment = currentLuaEnvironment(level: callerLevel) {
             setEnvironment(callerEnvironment.globalTable, for: chunkFunction)
         }
-        return try callValue(.luaFunction(chunkFunction), arguments: [], returningToHost: true)
+        let results = try callValue(.luaFunction(chunkFunction), arguments: [], returningToHost: true)
+        reportCompletedFile(chunkFunction)
+        return results
     }
 
     /// Returns the source name of an active Lua caller. Native integration
@@ -820,7 +842,7 @@ public final class LuaState {
                 case let .expression(expression, _):
                     visitExpression(expression, scopes: scopes)
 
-                case .breakLoop, .continueLoop:
+                case .breakLoop, .continueLoop, .jump, .label:
                     break
                 }
             }
@@ -839,7 +861,11 @@ public final class LuaState {
                 stack.frames[frameIndex].environment = previousEnvironment
             }
         }
-        for statement in statements {
+        let entryBindings = environment.bindingCount
+        var pc = 0
+        while pc < statements.count {
+            let statement = statements[pc]
+            pc += 1
             let control: LuaControl
             do {
                 control = try execute(statement, environment: environment, stack: stack)
@@ -856,6 +882,15 @@ public final class LuaState {
                 )
             }
             if case .normal = control {
+                try garbageCollector.safePoint()
+                continue
+            }
+            if case let .jump(target) = control, let index = statements.firstIndex(where: {
+                if case let .label(name, _) = $0 { return name == target }
+                return false
+            }), case let .label(_, count) = statements[index] {
+                environment.unwind(to: entryBindings + count)
+                pc = index + 1
                 try garbageCollector.safePoint()
                 continue
             }
@@ -949,7 +984,7 @@ public final class LuaState {
                 switch control {
                 case .normal, .continueLoop: continue
                 case .breakLoop: return .normal
-                case .returned, .tailCall: return control
+                case .returned, .tailCall, .jump: return control
                 }
             }
 
@@ -959,7 +994,7 @@ public final class LuaState {
                 let control = try executeBlock(body, environment: loopEnvironment, stack: stack)
                 switch control {
                 case .breakLoop: return .normal
-                case .returned, .tailCall: return control
+                case .returned, .tailCall, .jump: return control
                 case .normal, .continueLoop: break
                 }
                 // Locals declared inside repeat stay alive through its until test.
@@ -990,7 +1025,7 @@ public final class LuaState {
                 let control = try executeBlock(body, environment: iterationEnvironment.child(), stack: stack)
                 switch control {
                 case .breakLoop: return .normal
-                case .returned, .tailCall: return control
+                case .returned, .tailCall, .jump: return control
                 case .normal, .continueLoop: break
                 }
                 current += step
@@ -1040,7 +1075,7 @@ public final class LuaState {
                 let control = try executeBlock(body, environment: iterationEnvironment.child(), stack: stack)
                 switch control {
                 case .breakLoop: return .normal
-                case .returned, .tailCall: return control
+                case .returned, .tailCall, .jump: return control
                 case .normal, .continueLoop: break
                 }
                 try traceInstruction(stack, line: line, forceLineEvent: true)
@@ -1055,6 +1090,10 @@ public final class LuaState {
             try traceInstruction(stack, line: line)
             return .breakLoop
 
+        case .label: return .normal
+        case let .jump(name, line):
+            try traceInstruction(stack, line: line)
+            return .jump(name)
         case let .continueLoop(line):
             try traceInstruction(stack, line: line)
             return .continueLoop
@@ -1772,6 +1811,9 @@ public final class LuaState {
                 cleanFrames()
                 throw LuaError.runtime("no loop to break")
 
+            case let .jump(label):
+                cleanFrames()
+                throw LuaError.runtime("no visible label '\(label)'")
             case .continueLoop:
                 cleanFrames()
                 throw LuaError.runtime("no loop to continue")

@@ -4,6 +4,47 @@ import XCTest
 import GModLua
 
 final class GMLuaEntityRegistryTests: XCTestCase {
+    func testFindByModelTracksCanonicalAndClientPropModels() throws {
+        let server = GMLuaRuntime(realm: .server, logger: { _ in })
+        defer { _ = server.close() }
+        let registry = try XCTUnwrap(server.entityRegistry)
+        func prop(_ index: Int, _ path: String, revision: UInt64 = 1) -> SourceCanonicalEntitySnapshot {
+            .init(identity: .init(handle: .init(entryIndex: index, serialNumber: 1)),
+                  kind: .propPhysics, className: "prop_physics",
+                  transform: .identity, motion: .init(), model: .init(path),
+                  solidType: .vPhysics, moveType: .vPhysics, lifecycle: .active,
+                  isNetworkable: true, revision: revision)
+        }
+        let barrel = "models/props_c17/oildrum001.mdl"
+        try registry.applyAuthoritativeSnapshot(prop(20, barrel))
+        try registry.applyAuthoritativeSnapshot(prop(10, barrel))
+        try registry.register(index: 4, className: "without_model")
+        try server.execute("""
+            local found = ents.FindByModel("MODELS/PROPS_C17/OILDRUM001.MDL")
+            assert(#found == 2 and found[1] == Entity(10) and found[2] == Entity(20))
+            assert(#ents.FindByModel("models/props_*") == 2 and #ents.FindByModel("*") == 2)
+            assert(#ents.FindByModel("models/props_c17/oildrum001") == 0)
+            assert(not pcall(ents.FindByModel, {}) and not pcall(ents.FindByModel))
+            """)
+        try registry.applyAuthoritativeSnapshot(prop(10, "models/props_c17/chair01a.mdl", revision: 2))
+        try server.execute("""
+            assert(ents.FindByModel("models/props_c17/oil*")[1] == Entity(20))
+            assert(ents.FindByModel("models/props_c17/chair*")[1] == Entity(10))
+            """)
+
+        let client = GMLuaRuntime(realm: .client, logger: { _ in })
+        defer { _ = client.close() }
+        try client.execute("""
+            local p = ents.CreateClientProp("models/tools/test.mdl")
+            assert(ents.FindByModel("models/tools/test.mdl")[1] == p)
+            p:SetModel("models/tools/other.mdl")
+            assert(#ents.FindByModel("models/tools/test.mdl") == 0)
+            assert(ents.FindByModel("models/tools/other.mdl")[1] == p)
+            p:Remove()
+            assert(#ents.FindByModel("*") == 0)
+            """)
+    }
+
     func testEntityIndexRejectsIntOverflowWithoutTrapping() throws {
         let runtime = GMLuaRuntime(realm: .server, logger: { _ in })
         try runtime.execute(

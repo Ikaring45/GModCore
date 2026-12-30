@@ -544,6 +544,9 @@ public enum GMLuaTimer {
         // Publish the actual CurTime increment before dispatching callbacks.
         // The combat bridge can still supply its authoritative fixed tick.
         state.register("FrameTime") { [scheduler] _ in [.number(scheduler.frameTime)] }
+        // The simulation scheduler tracks fixed time independently of any
+        // transient player prediction context.
+        state.register("UnPredictedCurTime") { [scheduler] _ in [.number(scheduler.currentTime)] }
         state.setGlobal(
             "CurTime",
             value: .nativeFunction(

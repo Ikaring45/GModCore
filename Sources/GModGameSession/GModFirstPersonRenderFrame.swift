@@ -30,7 +30,7 @@ extension GModPlayableSession {
     /// between definition selection, viewmodel projection and hands projection.
     public func clientFirstPersonRenderFrame() throws -> GModFirstPersonRenderFrame? {
         guard !isClosed else { throw GModPlayableSessionError.closed }
-        guard !isRiding else { return nil }
+        guard !isRiding, !playerWalkState.movement.isDead else { return nil }
         guard let registry = clientRuntime.entityRegistry,
               let cursor = registry.canonicalEntityReplicationCursor else { return nil }
         let entities = registry.canonicalEntitySnapshots

@@ -374,6 +374,88 @@ final class GModSandboxPursuitTests: XCTestCase {
             """)
     }
 
+    func testMountedExplicitReloadCoverAndRetreatOrders() throws {
+        guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
+            throw XCTSkip("Requires the mounted playable ZIP")
+        }
+        let game = try GModPlayableSession(configuration:.init(map:.flatgrass,contentPackURL:URL(fileURLWithPath:path)), logger:{_,_ in})
+        defer { _ = try? game.close() }
+        for _ in 0..<3 {
+            let tick = try game.runFixedTick(movementInput:.init(viewAngles:.init(pitch:0)))
+            XCTAssertEqual(tick.actionFailures,[])
+        }
+        do {
+            try game.serverRuntime.execute("""
+                local p=player.GetAll()[1]
+                local e=ents.Create("npc_combine_s")
+                e:SetPos(p:GetPos()+Vector(256,0,16))
+                e:SetKeyValue("additionalequipment","weapon_ar2")
+                e:Spawn()
+                e:Activate()
+                e:SetHealth(100)
+                e:SetEnemy(p)
+                local function decide(order)
+                    if order then e:SetSchedule(order) end
+                    e.SandboxDecision=0
+                    __padAdvanceSandboxActors()
+                    assert(not e.SandboxError,e.SandboxError)
+                end
+                local hp=p:Health()
+                decide(SCHED_RELOAD)
+                assert(e.SandboxClip==30 and not e.SandboxReload and e:IsCurrentSchedule(SCHED_NONE))
+                e.SandboxClip=18
+                e.SandboxSlot=1
+                decide(SCHED_RELOAD)
+                local pending=assert(e.SandboxReload,"partial reload ignored")
+                assert(pending.finish>CurTime() and not e.SandboxSlot and not e.SandboxHeading)
+                decide()
+                assert(e.SandboxReload==pending and e.SandboxClip==18 and p:Health()==hp)
+                decide(SCHED_NPC_FREEZE)
+                assert(not e.SandboxReload and e.SandboxClip==18,"cancelled reload still active")
+                e:ClearEnemyMemory()
+                decide(SCHED_HIDE_AND_RELOAD)
+                assert(e:IsCurrentSchedule(SCHED_RELOAD) and e.SandboxReload,"missing reload fallback")
+                e.SandboxReload.finish=0
+                decide()
+                assert(e.SandboxClip==30 and e:IsCurrentSchedule(SCHED_NONE) and not e.SandboxReload)
+                e:SetEnemy(p)
+                e.SandboxClip=3
+                local start=e:GetPos()
+                -- Seed the same cover cache that the world hull probes fill.
+                e.SandboxTactic={point=start+Vector(0,96,0),cover=true,protected=true,
+                    threat=p:GetPos()+Vector(0,0,24),untilTime=CurTime()+10}
+                decide(SCHED_HIDE_AND_RELOAD)
+                assert(e.SandboxHeading and not e.SandboxReload and e.SandboxClip==3,"refilled before cover")
+                e.SandboxScheduleUntil=0
+                decide()
+                assert(e:IsCurrentSchedule(SCHED_RELOAD) and e.SandboxReload and not e.SandboxHeading)
+                e.SandboxReload.finish=0
+                decide()
+                assert(e.SandboxClip==30 and p:Health()==hp)
+                decide(SCHED_STANDOFF)
+                assert(not e.SandboxHeading and e:IsCurrentSchedule(SCHED_STANDOFF))
+                e.SandboxScheduleUntil=0
+                decide()
+                assert(e:IsCurrentSchedule(SCHED_NONE) and p:Health()==hp)
+                for _,n in ipairs({SCHED_RUN_FROM_ENEMY_FALLBACK,SCHED_RUN_FROM_ENEMY_MOB}) do
+                    e:SetEnemy(p)
+                    decide(n)
+                    assert(e.SandboxHeading and e.SandboxScheduleGoal.x>start.x)
+                    e:ClearEnemyMemory()
+                    decide(SCHED_BACK_AWAY_FROM_SAVE_POSITION)
+                    assert(e.SandboxHeading and e.SandboxScheduleGoal.x>start.x,"lost saved danger")
+                end
+                e:SetKeyValue("additionalequipment","weapon_stunstick")
+                decide(SCHED_RELOAD)
+                assert(not e.SandboxReload and not e.SandboxClip and e:IsCurrentSchedule(SCHED_NONE))
+                e:Remove()
+                """,sourceName:"=(NPC assigned reload and retreat)")
+        } catch {
+            XCTFail(GMLuaRuntime.describe(error))
+            throw error
+        }
+    }
+
     func testMountedScheduleControlAidAndSpecialAttacks() throws {
         guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
             throw XCTSkip("Requires the mounted playable ZIP")

@@ -24,6 +24,7 @@ struct GModMenuLanguageSnapshot: Equatable, Sendable {
 /// A missing pack entry remains visibly identifiable by its key.
 enum GModAppLocalizedTextKey: String, CaseIterable, Sendable {
     case pauseButton = "garryspad.control.pause"
+    case respawnHint = "garryspad.control.respawn-hint"
     case jumpButton = "garryspad.control.jump"
     case fireButton = "garryspad.control.fire"
     case alternateFireButton = "garryspad.control.alt-fire"

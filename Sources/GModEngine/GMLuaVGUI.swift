@@ -567,6 +567,8 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
     ]
 
     private let state: LuaState
+    private weak var luaRegistry: LuaTable?
+    private var resolvedLuaRegistry = false
     private let typeSystem: GMLuaTypeSystem
     private let panelMetatable: LuaTable
     private let overlayPanelValue: LuaValue
@@ -2992,6 +2994,22 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         return controls[name]
     }
 
+    // includes/util.lua replaces debug.getregistry with a GLua table after
+    // VGUI installation. Resolve it at first use, without holding the panel
+    // lock or calling back into Lua on every Create. The realm owns the table.
+    private func resolveLuaRegistryIfNeeded() {
+        guard !resolvedLuaRegistry else { return }
+        resolvedLuaRegistry = true
+        guard case let .table(debug) = state.getGlobal("debug"),
+              let getter = try? state.rawTableValue(for: .string("getregistry"), in: debug)
+        else { return }
+        switch getter {
+        case .nativeFunction, .luaFunction:
+            if case let .table(table)? = try? state.call(getter).first { luaRegistry = table }
+        default: break
+        }
+    }
+
     fileprivate func create(
         className: String,
         parent: LuaValue?,
@@ -3013,6 +3031,7 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         let resolution = try resolveClassChain(className)
         guard let resolution else { return .nilValue }
 
+        resolveLuaRegistryIfNeeded()
         lock.lock()
         let identifier = nextPanelIdentifier
         nextPanelIdentifier += 1
@@ -3034,6 +3053,14 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
         lock.unlock()
 
         do {
+            if let luaRegistry {
+                // Negative slots leave package metadata and the numeric
+                // sequence alone. Never overwrite a script's own entry.
+                let key = LuaValue.number(-Double(identifier))
+                if isNil(try state.rawTableValue(for: key, in: luaRegistry)) {
+                    try state.setRawTableValue(value, for: key, in: luaRegistry)
+                }
+            }
             try state.setRawTableValue(.number(0), for: .string("x"), in: descriptor.instanceTable)
             try state.setRawTableValue(.number(0), for: .string("y"), in: descriptor.instanceTable)
             try state.setRawTableValue(
@@ -3162,6 +3189,16 @@ public final class GMLuaVGUIRegistry: @unchecked Sendable {
             GMLuaTypeSystem.typedObject(from: value)?.isValid = false
         }
         lock.unlock()
+        if let luaRegistry {
+            for value in removed {
+                guard let descriptor = panelDescriptor(from: value) else { continue }
+                let key = LuaValue.number(-Double(descriptor.identifier))
+                if let current = try? state.rawTableValue(for: key, in: luaRegistry),
+                   panelDescriptor(from: current) === descriptor {
+                    try? state.setRawTableValue(.nilValue, for: key, in: luaRegistry)
+                }
+            }
+        }
     }
 
     private func finalizeMarkedPanelRemovals() throws {
@@ -4696,20 +4733,32 @@ public enum GMLuaVGUI {
             }),
             ("DrawTextEntryText", { arguments in
                 let panel = try requiredTextEntry(arguments, "DrawTextEntryText")
+                // Some skins pass the optional color overrides directly.
+                // Use DTextEntry's own getter for each missing override.
+                var colors = arguments
+                for (index, name) in [(1, "GetTextColor"), (2, "GetHighlightColor"), (3, "GetCursorColor")]
+                    where colors.indices.contains(index) && isNil(colors[index]) {
+                    let getter = try registry.indexedPanelTableValue(.string(LuaString(name)), in: panel.instanceTable)
+                    switch getter {
+                    case .luaFunction, .nativeFunction:
+                        colors[index] = try state.call(getter, arguments: [arguments[0]]).first ?? .nilValue
+                    default: break
+                    }
+                }
                 let textColor = try requiredPanelColorTable(
-                    arguments,
+                    colors,
                     index: 1,
                     state: state,
                     function: "DrawTextEntryText"
                 )
                 let highlightColor = try requiredPanelColorTable(
-                    arguments,
+                    colors,
                     index: 2,
                     state: state,
                     function: "DrawTextEntryText"
                 )
                 let cursorColor = try requiredPanelColorTable(
-                    arguments,
+                    colors,
                     index: 3,
                     state: state,
                     function: "DrawTextEntryText"

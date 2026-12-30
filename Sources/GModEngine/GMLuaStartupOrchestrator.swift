@@ -212,10 +212,10 @@ public final class GMLuaStartupOrchestrator {
         activeStageStorage = .sharedAutorun
         let sharedPaths = try autorunPaths(in: "lua/autorun")
         let sharedIncludesBefore = runtime.includedFiles.count
-        try executeAutorun(sharedPaths, runtime: runtime)
+        let sharedLoaded = try executeAutorun(sharedPaths, runtime: runtime)
         record(
             .sharedAutorun,
-            paths: sharedPaths,
+            paths: sharedLoaded,
             includes: Array(runtime.includedFiles.dropFirst(sharedIncludesBefore)),
             detail: "direct shared autorun files executed A-Z; nested includes are reported separately"
         )
@@ -226,10 +226,10 @@ public final class GMLuaStartupOrchestrator {
             : "lua/autorun/client"
         let realmPaths = try autorunPaths(in: realmDirectory)
         let realmIncludesBefore = runtime.includedFiles.count
-        try executeAutorun(realmPaths, runtime: runtime)
+        let realmLoaded = try executeAutorun(realmPaths, runtime: runtime)
         record(
             .realmAutorun,
-            paths: realmPaths,
+            paths: realmLoaded,
             includes: Array(runtime.includedFiles.dropFirst(realmIncludesBefore)),
             detail: "direct \(runtime.realm.rawValue)-only autorun files executed A-Z"
         )
@@ -418,11 +418,14 @@ public final class GMLuaStartupOrchestrator {
             .sorted(by: Self.alphabetical)
             .map { directory + "/" + $0.name }
         let includesBefore = runtime.includedFiles.count
+        var loaded = [String]()
         for path in paths {
             activePathStorage = path
             do {
                 try runtime.loadFile(path)
+                loaded.append(path)
             } catch {
+                if runtime.recordAddonFailure(error, at: path, in: fileSystem) { continue }
                 throw GMLuaStartupError.clientBootstrap(
                     stage: stage,
                     path: path,
@@ -433,7 +436,7 @@ public final class GMLuaStartupOrchestrator {
         activePathStorage = nil
         record(
             stage,
-            paths: paths,
+            paths: loaded,
             includes: Array(runtime.includedFiles.dropFirst(includesBefore)),
             detail: detail + "; this is a host reproducibility rule, not an asserted public A-Z contract"
         )
@@ -456,12 +459,15 @@ public final class GMLuaStartupOrchestrator {
             .map { directory + "/" + $0.name }
     }
 
-    private func executeAutorun(_ paths: [String], runtime: GMLuaRuntime) throws {
+    private func executeAutorun(_ paths: [String], runtime: GMLuaRuntime) throws -> [String] {
+        var loaded = [String]()
         for path in paths {
             activePathStorage = path
             do {
                 try runtime.loadFile(path)
+                loaded.append(path)
             } catch {
+                if runtime.recordAddonFailure(error, at: path, in: fileSystem) { continue }
                 throw GMLuaStartupError.autorunExecution(
                     path: path,
                     reason: GMLuaRuntime.describe(error)
@@ -469,6 +475,7 @@ public final class GMLuaStartupOrchestrator {
             }
         }
         activePathStorage = nil
+        return loaded
     }
 
     private func dispatchLifecycle(
@@ -537,10 +544,56 @@ public final class GMLuaStartupOrchestrator {
             )
         }
         do {
-            _ = try runtime.state.call(
-                call,
-                arguments: [.string(LuaString(event)), gamemode]
-            )
+            // During startup, keep an exception from an optional addon hook
+            // scoped to that handler. The original hook.Call still controls
+            // priority, short-circuit returns and gamemode dispatch.
+            let state = runtime.state
+            let args = [LuaValue.string(LuaString(event)), gamemode]
+            if let addons = (fileSystem as? GMLuaMountedFileSystem)?.addonMounts, !addons.addons.isEmpty {
+                let protect = try state.executeReturningValues("""
+                    return function(event, isAddon, failed)
+                        local hooks = hook.GetTable()[event]
+                        if not hooks then return end
+                        local replaced = {}
+                        local function wrap(fn, path)
+                            local function check(ok, ...)
+                                if ok then return ... end
+                                failed(path, tostring((...)))
+                            end
+                            return function(...) return check(pcall(fn, ...)) end
+                        end
+                        for id, fn in pairs(hooks) do
+                            local source = debug.getinfo(fn, "S").source
+                            if source and source:sub(1, 1) == "@" and isAddon(source:sub(2)) then
+                                local wrapper = wrap(fn, source:sub(2))
+                                replaced[id] = {fn, wrapper}
+                                hooks[id] = wrapper
+                            end
+                        end
+                        return function()
+                            for id, pair in pairs(replaced) do
+                                if hooks[id] == pair[2] then hooks[id] = pair[1] end
+                            end
+                        end
+                    end
+                    """, sourceName: "=(addon startup hooks)")[0]
+                let belongs = LuaNativeFunctionBox({ values in
+                    guard let value = values.first else { return [.boolean(false)] }
+                    return [.boolean(addons.fileExists(at: value.printable))]
+                }, debugName: "addonHookSource")
+                let report = LuaNativeFunctionBox({ [weak runtime, fileSystem] values in
+                    guard values.count == 2 else { return [] }
+                    _ = runtime?.recordAddonFailure(LuaError.runtime(values[1].printable),
+                                                     at: values[0].printable, in: fileSystem)
+                    return []
+                }, debugName: "addonHookFailure")
+                let restore = try state.call(protect, arguments: [args[0], .nativeFunction(belongs),
+                                                                  .nativeFunction(report)]).first
+                defer { if let restore { _ = try? state.call(restore) } }
+                _ = try state.call(call, arguments: args)
+            } else {
+                _ = try state.call(call, arguments: args)
+            }
         } catch {
             throw GMLuaStartupError.lifecycleExecution(
                 event: event,

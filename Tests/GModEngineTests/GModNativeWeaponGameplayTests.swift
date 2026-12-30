@@ -255,6 +255,86 @@ final class GModNativeWeaponGameplayTests: XCTestCase {
         }
     }
 
+    func testMountedReloadTapDuringRecoveryAndEmptyMagazineReload() throws {
+        let game = try session()
+        defer { _ = try? game.close() }
+        try step(game)
+        try equip("weapon_pistol", in: game)
+        func clip() throws -> Int32 { try find("weapon_pistol", in: game).weaponRuntime.clip1 }
+        func waitForReload(_ expected: Int32) throws {
+            for _ in 0..<230 {
+                try step(game)
+                if try clip() == expected { return }
+            }
+            XCTAssertEqual(try clip(), expected)
+        }
+        let full = try clip()
+        XCTAssertGreaterThan(full, 1)
+        try game.serverRuntime.execute("""
+            local p = Player(1)
+            p:RemoveAllAmmo()
+            p:GiveAmmo(4, "Pistol", true)
+            """)
+        try step(game, .attack)
+        try step(game, .reload)
+        XCTAssertEqual(try clip(), full - 1)
+        try waitForReload(full)
+        try game.serverRuntime.execute("""
+            local p = Player(1)
+            assert(p:GetAmmoCount("Pistol") == 3)
+            p:GetActiveWeapon():SetClip1(1)
+            """)
+        try step(game, .attack)
+        XCTAssertEqual(try clip(), 0)
+        try waitForReload(3)
+        try game.serverRuntime.execute("assert(Player(1):GetAmmoCount('Pistol') == 0)")
+    }
+
+    func testMountedRecreatingSavedWeaponsDoesNotRestockEmptyReserves() throws {
+        let game = try session()
+        defer { _ = try? game.close() }
+        try step(game)
+        try game.serverRuntime.execute("""
+            local p = Player(1)
+            p:StripWeapons()
+            p:Give("weapon_rpg")
+            p:Give("weapon_smg1")
+            p:Give("weapon_slam")
+            """)
+        try step(game)
+        try game.serverRuntime.execute("""
+            local p = Player(1)
+            p:RemoveAllAmmo()
+            NO_RESERVE = gmsave.SaveMap()
+            p:StripWeapons()
+            """)
+        try step(game)
+        try game.serverRuntime.execute("assert(gmsave.LoadMap(NO_RESERVE))")
+        let restored = try step(game)
+        XCTAssertEqual(restored.weaponGameplay.newlyInitializedWeapons.count, 3)
+        let player = try find("player", in: game)
+        XCTAssertTrue(try XCTUnwrap(player.playerAmmoState).entries.isEmpty)
+    }
+
+    func testMountedVehicleEntryCancelsPendingAR2Shot() throws {
+        let game = try session()
+        defer { _ = try? game.close() }
+        _ = try game.updateViewport(width: 1280, height: 920)
+        try step(game, pitch: 24)
+        try equip("weapon_ar2", in: game, pitch: 24)
+        _ = try game.executeClientConsoleCommandLine("gm_spawnvehicle Airboat")
+        for _ in 0..<12 { try step(game, pitch: 24) }
+        let ammo = try find("player", in: game).playerAmmoState
+        try step(game, .attack2, pitch: 24)
+        XCTAssertNotNil(try find("weapon_ar2", in: game).weaponRuntime.pendingSecondaryOwner)
+        let entered = try step(game, .use, pitch: 24)
+        XCTAssertTrue(entered.isRiding)
+        XCTAssertNil(try find("weapon_ar2", in: game).weaponRuntime.pendingSecondaryOwner)
+        for _ in 0..<38 { try step(game, pitch: 24) }
+        XCTAssertEqual(game.nativeProjectileCount, 0)
+        XCTAssertEqual(try find("player", in: game).playerAmmoState, ammo)
+    }
+
     func testSandboxLoadCancelsPendingChargeAndRetiresLiveProjectiles() throws {
         let game = try session()
         defer { _ = try? game.close() }
@@ -411,6 +491,40 @@ final class GModNativeWeaponGameplayTests: XCTestCase {
         try step(game, pitch: 25)
         XCTAssertTrue(try animation().animationSequenceName.hasPrefix("draw"))
         XCTAssertLessThan(try animation().animationCycle, 0.1)
+    }
+
+    func testMountedGravityGunHeldSecondaryCatchesDistantCrateWithoutDroppingIt() throws {
+        let game = try session()
+        defer { _ = try? game.close() }
+        let pitch: Float = 11
+        try step(game, pitch: pitch)
+        try equip("weapon_physcannon", in: game, pitch: pitch)
+        try game.clientRuntime.execute("""
+            RunConsoleCommand("gm_spawn","models/props_junk/wood_crate001a.mdl","0","")
+            """, sourceName: "=(distant gravity gun target)")
+        for _ in 0..<10 { try step(game, pitch: pitch) }
+        let crate = try XCTUnwrap(game.sourceAdapter.canonicalEntitySnapshots.first { $0.kind == .propPhysics })
+        let player = try find("player", in: game)
+        let eye = player.transform.origin + player.viewOffset
+        let delta = crate.transform.origin - eye
+        XCTAssertGreaterThan(delta.length, 250)
+        func aimAtCrate() throws -> Float {
+            let target = try XCTUnwrap(game.sourceAdapter.canonicalSnapshot(for: crate.identity))
+            let d = target.transform.origin - eye
+            return -atan2(d.z, sqrt(d.x*d.x + d.y*d.y)) * 180 / Float.pi
+        }
+        try step(game, .attack2, pitch: aimAtCrate())
+        XCTAssertNil(game.gravityGunHeldEntity)
+        for _ in 0..<68 {
+            if game.gravityGunHeldEntity != nil { break }
+            try step(game, .attack2, pitch: aimAtCrate())
+        }
+        XCTAssertEqual(game.gravityGunHeldEntity, crate.identity)
+        for _ in 0..<24 { try step(game, .attack2, pitch: 0) }
+        XCTAssertEqual(game.gravityGunHeldEntity, crate.identity)
+        try step(game, pitch: 0)
+        try step(game, .attack2, pitch: 0)
+        XCTAssertNil(game.gravityGunHeldEntity)
     }
 
     func testMountedGravityGunCatchesCarriesAndPuntsAnAuthoredBody() throws {

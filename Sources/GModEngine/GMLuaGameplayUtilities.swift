@@ -1,5 +1,10 @@
 import Foundation
 import GModLua
+#if canImport(CryptoKit)
+import CryptoKit
+#elseif os(Windows)
+import WinSDK
+#endif
 
 /// One set per Lua realm. All operations execute on the owning session lane.
 /// Rendering receives immutable client prop snapshots, never Lua values.
@@ -143,6 +148,74 @@ public final class GMLuaGameplayUtilities {
             }
         }
         guard runtime.realm != .menu else { return }
+        #if canImport(CryptoKit) || os(Windows)
+        // Addons use byte-string digests for deterministic model/cache names.
+        for name in ["MD5", "SHA256"] {
+            try register("util", name) { _, _, args in
+                guard case let .string(text)? = args.first else {
+                    throw LuaError.runtime("util.\(name) expected a string")
+                }
+                let input = Data(text.bytes)
+                #if canImport(CryptoKit)
+                let digest = name == "MD5" ? Array(Insecure.MD5.hash(data: input)) : Array(SHA256.hash(data: input))
+                #elseif os(Windows)
+                // CALG_MD5 and CALG_SHA_256 are C macros omitted by WinSDK's Swift overlay.
+                let algorithm = ALG_ID(name == "MD5" ? 0x8003 : 0x800C)
+                var digest = [UInt8](repeating: 0, count: name == "MD5" ? 16 : 32)
+                var size = DWORD(digest.count)
+                guard let count = DWORD(exactly: input.count) else { throw LuaError.runtime("Digest input too large") }
+                let ok = input.withUnsafeBytes { bytes in
+                    CryptHashCertificate(0, algorithm, 0, bytes.bindMemory(to: UInt8.self).baseAddress,
+                                         count, &digest, &size)
+                }
+                guard ok, Int(size) == digest.count else { throw LuaError.runtime("util.\(name) unavailable") }
+                #endif
+                return [.string(LuaString(digest.map { String(format: "%02x", $0) }.joined()))]
+            }
+        }
+        #endif
+        state.setGlobal("physenv", value: .table(LuaTable()))
+        try register("physenv", "GetGravity") { _, runtime, _ in
+            guard let types = runtime.typeSystem else { throw LuaError.runtime("Missing Vector type") }
+            var gravity = SourceDeterministicPhysicsEnvironment.sourceDefaultGravity
+            if let text = runtime.conVarRegistry?.stringValue(for: "sv_gravity"),
+               let magnitude = Float(text), magnitude.isFinite { gravity.z = -magnitude }
+            return [try Self.lua(gravity, types)]
+        }
+        // GLua's default physics profile. Return an independent table per call.
+        try register("physenv", "GetPerformanceSettings") { _, runtime, _ in
+            [try Self.table([
+                "LookAheadTimeObjectsVsObject": .number(0.5), "LookAheadTimeObjectsVsWorld": .number(1),
+                "MaxCollisionChecksPerTimestep": .number(50000), "MaxCollisionsPerObjectPerTimestep": .number(10),
+                "MaxVelocity": .number(4000), "MaxAngularVelocity": .number(7272.7280273438),
+                "MinFrictionMass": .number(10), "MaxFrictionMass": .number(2500)
+            ], runtime.state)]
+        }
+        // These transforms are needed by shared autoruns, before the poser is installed.
+        for name in ["WorldToLocal", "LocalToWorld"] {
+            state.register(name) { [weak runtime] args in
+                guard args.count >= 4, let types = runtime?.typeSystem else {
+                    throw LuaError.runtime("\(name) expected position, angles, origin and orientation")
+                }
+                let point = try Self.vector(args[0], name)
+                let basis = try SourceCanonicalDuplicatorGLuaBridge.sourceAngle(args[1], function: name).sourceBasis
+                let frame = try SourceEntityTransform(origin: Self.vector(args[2], name),
+                    angles: SourceCanonicalDuplicatorGLuaBridge.sourceAngle(args[3], function: name))
+                let inverse = name == "WorldToLocal"
+                let result = inverse ? frame.inverseTransformPointToLocal(point) : frame.transformPointFromLocal(point)
+                func rotate(_ v: SourceVector3) -> SourceVector3 {
+                    inverse ? frame.inverseTransformDirectionToLocal(v) : frame.transformDirectionFromLocal(v)
+                }
+                let f = rotate(basis.forward), left = rotate(-basis.right), up = rotate(basis.up)
+                let xy = hypot(f.x, f.y)
+                let pitch = atan2(-f.z, xy)
+                let yaw = xy > 0.000001 ? atan2(f.y, f.x) : atan2(-left.x, left.y)
+                let roll = xy > 0.000001 ? atan2(left.z, up.z) : 0
+                let degrees = 180 / Double.pi
+                return [try Self.lua(result, types), try GMLuaVectorAngle.makeNetworkAngle(
+                    Double(pitch) * degrees, Double(yaw) * degrees, Double(roll) * degrees, typeSystem: types)]
+            }
+        }
         try register("util", "IsValidRagdoll") { utility, _, args in
             [.boolean(utility.isValidRagdoll(try Self.string(args.first, "IsValidRagdoll")))]
         }
@@ -161,6 +234,12 @@ public final class GMLuaGameplayUtilities {
         } else {
             try register("ents", "CreateClientProp") { utility, runtime, args in
                 [try utility.props.create(args, runtime: runtime)]
+            }
+            // Clientside models share the local, non-networked render store.
+            runtime.state.register("ClientsideModel") { [weak self, weak runtime] args in
+                guard let self, let runtime else { throw LuaError.runtime("ClientsideModel runtime is closed") }
+                guard !args.isEmpty else { throw LuaError.runtime("ClientsideModel expected a model path") }
+                return [try self.props.create(args, runtime: runtime)]
             }
             try props.installMethods(in: runtime)
             try register("util", "GetSunInfo") { utility, runtime, _ in

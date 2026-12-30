@@ -211,12 +211,12 @@
     {
       "category": "BEHAVIOR",
       "status": "SKIP",
-      "reason": "Lifecycle and deterministic gameplay scenarios require the M1 realm/VFS/API substrate."
+      "reason": "Gameplay scenarios beyond startup and registration require independent tests."
     },
     {
       "category": "RENDER",
       "status": "SKIP",
-      "reason": "Headless VGUI/render command capture is not implemented by this static corpus harness."
+      "reason": "This core corpus does not check VGUI or render command output."
     },
     {
       "category": "WORKSHOP",

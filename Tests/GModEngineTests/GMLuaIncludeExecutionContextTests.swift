@@ -4,6 +4,31 @@ import XCTest
 import GModLua
 
 final class GMLuaIncludeExecutionContextTests: XCTestCase {
+    func testFileTraceCountsSuccessfulIncludesAndUncachedModulesOnly() throws {
+        let files = try LuaMemoryFileSystem(initialFiles: [
+            "lua/main.lua": data("include('child.lua'); require('trace_mod'); require('trace_mod')"),
+            "lua/child.lua": data("return 1"),
+            "lua/trace_mod.lua": data("return {}"),
+            "lua/broken.lua": data("error('abort')"),
+            "lua/unparsed.lua": data("local ="),
+            "lua/bad_module.lua": data("error('rejected')")
+        ])
+        let runtime = GMLuaRuntime(realm: .client, logger: { _ in }, virtualFileSystem: files,
+                                  bootstrapMode: .strict)
+        defer { _ = runtime.close() }
+        var paths = [String]()
+        runtime.fileChunkCompleted = { paths.append($0) }
+        try runtime.loadFile("lua/main.lua")
+        XCTAssertThrowsError(try runtime.loadFile("lua/broken.lua"))
+        XCTAssertThrowsError(try runtime.loadFile("lua/unparsed.lua"))
+        XCTAssertThrowsError(try runtime.execute("require('bad_module')"))
+        try runtime.execute("assert(loadfile('lua/child.lua'))")
+        XCTAssertEqual(paths, ["lua/child.lua", "lua/trace_mod.lua", "lua/main.lua"])
+        runtime.fileChunkCompleted = nil
+        try runtime.loadFile("lua/child.lua")
+        XCTAssertEqual(paths.count, 3)
+    }
+
     func testDynamicRootChunkContextAcrossHelpersNestedModulesAndCallbacks() throws {
         let fixtureURL = try XCTUnwrap(
             Bundle.module.url(

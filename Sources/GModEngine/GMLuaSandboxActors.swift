@@ -398,6 +398,7 @@ return function(create,sequence,navigate)
         if definition and not classes[name] then
             local inherited=scripted_ents.Get(name)
             for k,v in pairs(inherited or definition.t) do data[k]=v end
+            data.Entity=ent -- Pre-GMod 13 scripted entities refer to self.Entity.
             ent.SandboxBot=data.Type=="nextbot"
             if ent.SandboxBot then bots[ent]=true attachLoco(ent) ent:SetHealth(100) end
         end
@@ -562,8 +563,10 @@ return function(create,sequence,navigate)
         ent.ClearSchedule=function(s)
             release(s)
             stop(s)
+            if s.SandboxReload and s.SandboxReload.scheduled then s.SandboxReload=nil end
             s.SandboxSchedule=nil
             s.SandboxScheduleGoal=nil
+            s.SandboxScheduleUntil=nil
             s.SandboxJump=nil
             s.SandboxRoute=nil
             s.SandboxDecision=0
@@ -1044,6 +1047,12 @@ return function(create,sequence,navigate)
         end
         return weapon
     end
+    local reloadTime,coverTimeout=1.6,1.8
+    local function reloadCover(e,pos,threat,friends,now)
+        local point=lateral(e,pos,threat,e.SandboxEnemy,friends,true,now)
+        if e.SandboxTactic and e.SandboxTactic.protected then return point end
+        return pos
+    end
     local function skill(key,fallback)
         local v=GetConVar(key)
         local n=v and v:GetFloat()
@@ -1296,6 +1305,36 @@ return function(create,sequence,navigate)
     local function runSchedule(e,ply,c,pos,now)
         local n=e.SandboxSchedule
         e.SandboxDecision=now+0.1
+        if n==SCHED_RELOAD or n==SCHED_HIDE_AND_RELOAD then
+            local weapon=(c=="npc_combine_s" or c=="npc_metropolice") and loadout(e,c,now)
+            local capacity=magazines[weapon]
+            if not capacity or e.SandboxClip>=capacity then e:ClearSchedule() return true end
+            -- Run to actual cover before starting the reload timer. A failed
+            -- cover search falls back to reloading in place, never to firing.
+            if n==SCHED_HIDE_AND_RELOAD and not e.SandboxReload and e.SandboxLastSeen then
+                if not e.SandboxScheduleGoal then
+                    e.SandboxScheduleGoal=reloadCover(e,pos,e.SandboxLastSeen+Vector(0,0,24),{},now)
+                    e.SandboxScheduleUntil=now+coverTimeout
+                end
+                if now<e.SandboxScheduleUntil and (e.SandboxScheduleGoal-pos):Length()>12 then
+                    approach(e,pos,e.SandboxScheduleGoal,nil,215,now)
+                    return true
+                end
+                face(e,pos,e.SandboxLastSeen)
+            end
+            stop(e)
+            e.SandboxSchedule=SCHED_RELOAD
+            e.SandboxReload=e.SandboxReload or {point=pos,finish=now+reloadTime,deadline=now}
+            e.SandboxReload.scheduled=true
+            return true
+        end
+        if n==SCHED_STANDOFF then
+            stop(e)
+            e.SandboxScheduleUntil=e.SandboxScheduleUntil or now+2
+            if e.SandboxLastSeen then face(e,pos,e.SandboxLastSeen) end
+            if now>=e.SandboxScheduleUntil then e:ClearSchedule() end
+            return true
+        end
         if n==SCHED_NPC_FREEZE or n==SCHED_WAIT_FOR_SCRIPT or n==SCHED_SCRIPTED_WAIT or
             n==SCHED_SLEEP or n==SCHED_COWER or n==SCHED_COMBAT_STAND then
             stop(e)
@@ -1317,8 +1356,16 @@ return function(create,sequence,navigate)
             end
             tolerance=54
         elseif n==SCHED_BACK_AWAY_FROM_ENEMY or n==SCHED_MOVE_AWAY_FROM_ENEMY or
-            n==SCHED_RUN_FROM_ENEMY or n==SCHED_MOVE_AWAY or n==SCHED_TAKE_COVER_FROM_ENEMY then
+            n==SCHED_RUN_FROM_ENEMY or n==SCHED_MOVE_AWAY or n==SCHED_TAKE_COVER_FROM_ENEMY or
+            n==SCHED_RUN_FROM_ENEMY_FALLBACK or n==SCHED_RUN_FROM_ENEMY_MOB or
+            n==SCHED_BACK_AWAY_FROM_SAVE_POSITION then
             local threat=n==SCHED_MOVE_AWAY and IsValid(ply) and ply:GetPos() or e.SandboxLastSeen
+            if n==SCHED_BACK_AWAY_FROM_SAVE_POSITION then
+                threat=e.SandboxSavedThreat
+            elseif (n==SCHED_RUN_FROM_ENEMY_FALLBACK or n==SCHED_RUN_FROM_ENEMY_MOB) and
+                not e.SandboxScheduleGoal and threat then
+                e.SandboxSavedThreat=Vector(threat.x,threat.y,threat.z)
+            end
             if threat and not e.SandboxScheduleGoal then
                 local away=pos-threat
                 if not e.SandboxFlying then away.z=0 end
@@ -1669,9 +1716,7 @@ return function(create,sequence,navigate)
             local blocked=inSpread(eye,threat,friends)
             local reload=e.SandboxReload
             if e.SandboxClip==0 and not reload then
-                local point=lateral(e,pos,threat,e.SandboxEnemy,friends,true,now)
-                local hidden=e.SandboxTactic and e.SandboxTactic.protected
-                reload={point=hidden and point or pos,finish=now+1.6,deadline=now+1.8}
+                reload={point=reloadCover(e,pos,threat,friends,now),finish=now+reloadTime,deadline=now+coverTimeout}
                 e.SandboxReload=reload
             end
             if reload then
@@ -1694,7 +1739,7 @@ return function(create,sequence,navigate)
             if reload then
                 -- Bound the cover-seeking phase if a moving prop blocks
                 -- the planned path, then finish reloading in place.
-                if now<reload.deadline and (goal-pos):Length()>12 then reload.finish=now+1.6 end
+                if now<reload.deadline and (goal-pos):Length()>12 then reload.finish=now+reloadTime end
             elseif attack then
                 e.SandboxTactic=nil
             elseif blocked or e.SandboxWaiting then

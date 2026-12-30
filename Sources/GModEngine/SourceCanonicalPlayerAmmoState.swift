@@ -1,11 +1,48 @@
 import Foundation
+import GModLua
 
-/// One engine-defined Garry's Mod ammo type. IDs and canonical spellings are
-/// taken from the default ammo catalog; custom `game.AddAmmoType` registration
-/// remains a separate engine service rather than being guessed from use sites.
+/// A default or explicitly registered session-local ammo type.
 struct SourceCanonicalDefaultAmmoType: Equatable, Sendable {
     let id: Int32
     let name: String
+    private let customMaximum: Int32?
+
+    init(id: Int32, name: String, customMaximum: Int32? = nil) {
+        self.id = id
+        self.name = name
+        self.customMaximum = customMaximum
+    }
+
+    /// Player reserve amounts from the stock skill.cfg and skill1.cfg.
+    /// A type without a player reserve (for example, an NPC cannon) has
+    /// no default grant when the global Sandbox override is turned off.
+    var maximumCarry: Int32 {
+        if let customMaximum { return customMaximum }
+        switch id {
+        case 1: return 60   // AR2
+        case 2, 8, 9: return 3
+        case 3, 12: return 150
+        case 4: return 225
+        case 5: return 12
+        case 6: return 10
+        case 7, 13, 18: return 30
+        case 10, 11: return 5
+        case 23: return 250
+        case 24: return 36
+        case 25: return 125
+        case 26: return 50
+        case 27, 30: return 10
+        case 28, 33, 34: return 5
+        case 29: return 100
+        case 31: return 8
+        case 32: return 15
+        default: return 0
+        }
+    }
+
+    func reserveLimit(override: Int32) -> Int32 {
+        override > 0 ? override : maximumCarry
+    }
 }
 
 enum SourceCanonicalDefaultAmmoCatalog {
@@ -58,6 +95,90 @@ enum SourceCanonicalDefaultAmmoCatalog {
     }
 }
 
+/// The transport owns this registry for exactly one game. Shared Lua
+/// files run twice, so re-registering a name must preserve the first ID.
+final class SourceCanonicalAmmoCatalog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var types = SourceCanonicalDefaultAmmoCatalog.all
+    private var byName = Dictionary(uniqueKeysWithValues:
+        SourceCanonicalDefaultAmmoCatalog.all.map { ($0.name.lowercased(), $0) })
+
+    var all: [SourceCanonicalDefaultAmmoType] {
+        lock.lock()
+        defer { lock.unlock() }
+        return types
+    }
+
+    func type(id: Int32) -> SourceCanonicalDefaultAmmoType? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard id > 0, id <= types.count else { return nil }
+        return types[Int(id) - 1]
+    }
+
+    func type(name: String) -> SourceCanonicalDefaultAmmoType? {
+        lock.lock()
+        defer { lock.unlock() }
+        return byName[name.lowercased()]
+    }
+
+    private func register(_ name: String, maximum: Int32) throws {
+        guard (1...128).contains(name.utf8.count), !name.unicodeScalars.contains(where: { $0.value < 32 }) else {
+            throw LuaError.runtime("game.AddAmmoType requires a nonempty ammo name of at most 128 bytes")
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        let key = name.lowercased()
+        guard byName[key] == nil else { return }
+        guard types.count < 255 else { throw LuaError.runtime("game.AddAmmoType exceeded the ammo catalog limit") }
+        let entry = SourceCanonicalDefaultAmmoType(id: Int32(types.count + 1), name: name, customMaximum: maximum)
+        types.append(entry)
+        byName[key] = entry
+    }
+
+    func install(into state: LuaState) throws {
+        guard case let .table(game) = state.getGlobal("game") else { throw LuaError.runtime("game library missing") }
+        func bind(_ name: String, _ body: @escaping LuaNativeFunction) throws {
+            try state.setRawTableValue(.nativeFunction(LuaNativeFunctionBox(body, debugName: "game." + name)),
+                                       for: .string(LuaString(name)), in: game)
+        }
+        try bind("AddAmmoType") { [weak state, self] arguments in
+            guard let state, case let .table(fields)? = arguments.first,
+                  case let .string(name) = try state.rawTableValue(for: .string("name"), in: fields) else {
+                throw LuaError.runtime("game.AddAmmoType expected a table with a name")
+            }
+            let maximum: Int32
+            switch try state.rawTableValue(for: .string("maxcarry"), in: fields) {
+            case .nilValue:
+                maximum = 9_999
+            case let .number(n) where n.isFinite && n >= 0 && n <= Double(Int32.max):
+                maximum = Int32(n)
+            default:
+                throw LuaError.runtime("game.AddAmmoType expected nonnegative maxcarry")
+            }
+            try register(name.utf8String, maximum: maximum)
+            return []
+        }
+        try bind("GetAmmoID") { [self] arguments in
+            guard case let .string(name)? = arguments.first else { throw LuaError.runtime("game.GetAmmoID expected a name") }
+            return [.number(Double(type(name: name.utf8String)?.id ?? -1))]
+        }
+        try bind("GetAmmoName") { [self] arguments in
+            guard case let .number(n)? = arguments.first, let id = Int32(exactly: n),
+                  let entry = type(id: id) else { return [.nilValue] }
+            return [.string(LuaString(entry.name))]
+        }
+        try bind("GetAmmoTypes") { [weak state, self] _ in
+            guard let state else { return [] }
+            let result = LuaTable()
+            for entry in all {
+                try state.setRawTableValue(.string(LuaString(entry.name)), for: .number(Double(entry.id)), in: result)
+            }
+            return [.table(result)]
+        }
+    }
+}
+
 /// Player-only reserve ammunition. Zero counts are represented by absence so
 /// `RemoveAllAmmo` clears one small, ordered value while SERVER and CLIENT
 /// snapshots retain identical ammo IDs, names, and counts.
@@ -66,11 +187,21 @@ public struct SourceCanonicalPlayerAmmoState: Equatable, Sendable {
         public let typeID: Int32
         public let typeName: String
         public var count: Int32
+        // Only actual registry lookups may introduce non-default IDs.
+        fileprivate let registered: Bool
+
+        init(type: SourceCanonicalDefaultAmmoType, count: Int32) {
+            typeID = type.id
+            typeName = type.name
+            self.count = count
+            registered = true
+        }
 
         public init(typeID: Int32, typeName: String, count: Int32) {
             self.typeID = typeID
             self.typeName = typeName
             self.count = count
+            registered = SourceCanonicalDefaultAmmoCatalog.type(id: typeID)?.name == typeName
         }
     }
 
@@ -101,11 +232,7 @@ public struct SourceCanonicalPlayerAmmoState: Equatable, Sendable {
         if let index = entries.firstIndex(where: { $0.typeID == type.id }) {
             entries[index].count += added
         } else {
-            entries.append(Entry(
-                typeID: type.id,
-                typeName: type.name,
-                count: added
-            ))
+            entries.append(Entry(type: type, count: added))
             entries.sort { $0.typeID < $1.typeID }
         }
         return added
@@ -144,10 +271,7 @@ public struct SourceCanonicalPlayerAmmoState: Equatable, Sendable {
         for entry in entries {
             guard entry.typeID > previousID,
                   entry.count > 0,
-                  let type = SourceCanonicalDefaultAmmoCatalog.type(
-                    id: entry.typeID
-                  ),
-                  type.name == entry.typeName else { return false }
+                  entry.registered else { return false }
             previousID = entry.typeID
         }
         return true

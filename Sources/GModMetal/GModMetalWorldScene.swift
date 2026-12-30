@@ -1027,12 +1027,15 @@ enum GModMetalWaterRenderTargetContract {
     static func batches(
         materialRanges: [GModMetalWorldMaterialRange],
         cameraZ: Float,
+        candidateIndices: [Int]? = nil,
         includes: (Int) -> Bool = { _ in true }
     ) -> [GModMetalWaterBatch] {
         guard cameraZ.isFinite else { return [] }
         var byHeight: [Float: [Int]] = [:]
-        for (index, range) in materialRanges.enumerated() where range.renderLayer == .world {
-            guard let surface = range.waterSurface, surface.surfaceZ.isFinite,
+        for position in 0..<(candidateIndices?.count ?? materialRanges.count) {
+            let index = candidateIndices?[position] ?? position
+            let range = materialRanges[index]
+            guard range.renderLayer == .world, let surface = range.waterSurface, surface.surfaceZ.isFinite,
                   let material = range.waterMaterial, material.hasSurfacePass,
                   GModMetalWaterRenderContract.shouldRender(material, surface: surface, cameraZ: cameraZ),
                   includes(index) else { continue }
@@ -2524,6 +2527,17 @@ public struct GModMetalWorldScene: Sendable, Equatable {
     public let metalNormals: [SIMD3<Float>]
     public let indices: [UInt32]
     public let materialRanges: [GModMetalWorldMaterialRange]
+    /// Original range indices in BSP order. Only membership is static.
+    /// Visibility, water side, moving brushes and animation stay view-dependent.
+    struct PassIndices: Sendable, Equatable {
+        var water = [Int]()
+        var sky2D = [Int]()
+        var sky3DWater = [Int]()
+        var glassCandidates = [Int]()
+        var firstGlass: Int?
+        var glassSpanIndices = [Int: [Int]]()
+    }
+    let passIndices: PassIndices
     private let waterBounds: [Int: WaterBounds]
     let decalIndex: SourceDecalIndex
     public let materialDiagnostics: GModMetalWorldMaterialDiagnostics
@@ -2614,12 +2628,33 @@ public struct GModMetalWorldScene: Sendable, Equatable {
             : sourceDisplacementAlphas
         self.metalPositions = sourcePositions.map(Self.convertSourceVector)
         self.metalNormals = sourceNormals.map(Self.convertSourceVector)
-        // Cache only static water bounds and share them across camera updates.
+        var passes = PassIndices()
         var bounds: [Int: WaterBounds] = [:]
-        for (index, range) in materialRanges.enumerated()
-            where range.renderLayer == .world && range.waterSurface != nil && range.movingModel == nil {
-            bounds[index] = WaterBounds(range, positions: sourcePositions, indices: indices)
+        for (index, range) in materialRanges.enumerated() {
+            switch range.renderLayer {
+            case .sky2D: passes.sky2D.append(index)
+            case .sky3D:
+                if range.waterSurface != nil { passes.sky3DWater.append(index) }
+            case .world:
+                if range.waterSurface != nil {
+                    passes.water.append(index)
+                    if range.movingModel == nil {
+                        bounds[index] = WaterBounds(range, positions: sourcePositions, indices: indices)
+                    }
+                }
+            }
+            // A brush can become a mirror using the first authored glass
+            // material even if the brush's own range has no glass binding.
+            if range.glass != nil && passes.firstGlass == nil { passes.firstGlass = index }
+            if range.glass != nil || range.movingModel != nil { passes.glassCandidates.append(index) }
         }
+        if passes.firstGlass != nil, let visibility = worldVisibility {
+            let candidates = Set(passes.glassCandidates)
+            for (i, span) in visibility.spans.enumerated() where candidates.contains(span.materialRangeIndex) {
+                passes.glassSpanIndices[span.materialRangeIndex, default: []].append(i)
+            }
+        }
+        self.passIndices = passes
         self.decalIndex = SourceDecalIndex(positions: metalPositions, indices: indices)
         self.waterBounds = bounds
         self.indices = indices
@@ -2670,6 +2705,8 @@ public struct GModMetalWorldScene: Sendable, Equatable {
             metalNormals: metalNormals,
             decalIndex: decalIndex,
             waterBounds: waterBounds,
+            passIndices: passIndices,
+            materialDiagnostics: materialDiagnostics,
             indices: indices,
             materialRanges: materialRanges,
             lightmapAtlas: lightmapAtlas,
@@ -2713,6 +2750,8 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         metalNormals: [SIMD3<Float>],
         decalIndex: SourceDecalIndex,
         waterBounds: [Int: WaterBounds],
+        passIndices: PassIndices,
+        materialDiagnostics: GModMetalWorldMaterialDiagnostics,
         indices: [UInt32],
         materialRanges: [GModMetalWorldMaterialRange],
         lightmapAtlas: GModMetalWorldLightmapAtlas?,
@@ -2744,9 +2783,10 @@ public struct GModMetalWorldScene: Sendable, Equatable {
         self.metalNormals = metalNormals
         self.decalIndex = decalIndex
         self.waterBounds = waterBounds
+        self.passIndices = passIndices
         self.indices = indices
         self.materialRanges = materialRanges
-        self.materialDiagnostics = Self.makeMaterialDiagnostics(materialRanges)
+        self.materialDiagnostics = materialDiagnostics
         self.lightmapAtlas = lightmapAtlas
         self.lightmapDiagnostics = lightmapDiagnostics
         self.shadowControl = shadowControl
@@ -2861,6 +2901,7 @@ extension GModMetalWorldScene {
     }
 
     func visibleWaterBatches(aspect: Float) -> [GModMetalWaterBatch] {
+        guard !passIndices.water.isEmpty else { return [] }
         func vector(_ p: SIMD3<Float>) -> SourceVector3 { .init(p.x, p.y, p.z) }
         let basis = GModMetalWorldVisibilityWorkspace.cameraBasis(forward: cameraForward, up: cameraUp)
         let frustum = basis.flatMap {
@@ -2868,7 +2909,8 @@ extension GModMetalWorldScene {
                                 up: vector($0.up), verticalRadians: verticalFieldOfViewRadians,
                                 aspect: aspect, near: 1, far: 65_536)
         }
-        return GModMetalWaterRenderTargetContract.batches(materialRanges: materialRanges, cameraZ: cameraEye.z) {
+        return GModMetalWaterRenderTargetContract.batches(materialRanges: materialRanges, cameraZ: cameraEye.z,
+                                                         candidateIndices: passIndices.water) {
             guard let bounds = waterBounds[$0], let frustum else { return true }
             if frustum.intersects(minimum: bounds.low, maximum: bounds.high) { return true }
             // A submerged eye still needs the main clip when looking down.
@@ -2912,7 +2954,8 @@ extension GModMetalWorldScene {
 
     func underwaterOverlay(at eye: SIMD3<Float>) -> GModMetalWaterOverlay? {
         var nearest: (height: Float, overlay: GModMetalWaterOverlay?)?
-        for range in materialRanges where range.renderLayer == .world {
+        for index in passIndices.water {
+            let range = materialRanges[index]
             guard let surface = range.waterSurface, let water = range.waterMaterial,
                   !water.isAboveWater, surface.surfaceZ < (nearest?.height ?? .infinity),
                   waterContains(eye, range: range) else { continue }

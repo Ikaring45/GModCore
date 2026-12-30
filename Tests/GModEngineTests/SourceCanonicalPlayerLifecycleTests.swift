@@ -121,6 +121,82 @@ final class SourceCanonicalPlayerLifecycleTests: XCTestCase {
         XCTAssertFalse(player.motion.isAlive)
     }
 
+    func testSandboxDeathWaitsForFreshCommandAndRestoresPlayableState() throws {
+        let session = try GModPlayableSession(configuration: .init(map: .flatgrass))
+        defer { _ = try? session.close() }
+        try session.serverRuntime.execute("""
+            assert(Player(1):Team() == TEAM_UNASSIGNED)
+            Player(1):SetTeam(2)
+            deaths = 0
+            hook.Add("PlayerDeath", "death-count", function(ply, inflictor, attacker)
+                assert(ply == Player(1) and attacker == ply)
+                deaths = deaths + 1
+            end)
+            local p = Player(1)
+            p:Kill()
+            p:Kill()
+            assert(deaths == 1 and not p:Alive())
+            assert(p.NextSpawnTime == p.DeathTime + 2)
+            """, sourceName: "=(death transition)")
+        let held = GModPlayableMovementInput(buttons: .attack)
+        // The initial press is within the cooldown. Keeping it down past
+        // the deadline must not become a new attack or an implicit spawn.
+        for _ in 0..<136 { try session.runFixedTick(movementInput: held) }
+        XCTAssertFalse(try canonicalPlayer(in: session).motion.isAlive)
+        XCTAssertNil(try session.clientFirstPersonRenderFrame())
+        try session.clientRuntime.execute("assert(LocalPlayer():Team() == 2)",
+                                          sourceName: "=(replicated team)")
+        try session.runFixedTick()
+        // A display-only preview must not consume the next server edge.
+        try session.updateCurrentPlayerInputButtons(.jump)
+        try session.runFixedTick(movementInput: .init(buttons: .jump))
+        let player = try canonicalPlayer(in: session)
+        XCTAssertTrue(player.motion.isAlive)
+        XCTAssertEqual(player.combat.health, player.combat.maximumHealth)
+        XCTAssertEqual(player.transform.origin, session.spawnPoint.origin)
+        XCTAssertTrue(try clientCanonicalPlayer(in: session).motion.isAlive)
+        let next = try session.runFixedTick(movementInput: .init(buttons: .jump))
+        XCTAssertFalse(next.inputButtons.buttons.contains(.jump))
+        XCTAssertFalse(next.movement.state.movement.isDead)
+        try session.runFixedTick()
+        let fresh = try session.runFixedTick(movementInput: .init(buttons: .jump))
+        XCTAssertTrue(fresh.inputButtons.buttons.contains(.jump))
+    }
+
+    func testDeathThinkRespectsGamemodeAndPreviewDoesNotEatWeaponEdges() throws {
+        let session = try GModPlayableSession(configuration: .init(map: .construct))
+        defer { _ = try? session.close() }
+        try session.serverRuntime.execute("""
+            local p = Player(1)
+            local dmg = DamageInfo()
+            dmg:SetDamage(500)
+            p:TakeDamageInfo(dmg)
+            assert(not p:Alive() and p.NextSpawnTime > CurTime())
+            p.NextSpawnTime = 0
+            hook.Add("PlayerDeathThink", "block", function() return false end)
+            """, sourceName: "=(damage and respawn veto)")
+        try session.runFixedTick(movementInput: .init(buttons: .attack2))
+        XCTAssertFalse(try canonicalPlayer(in: session).motion.isAlive)
+        try session.serverRuntime.execute("hook.Remove('PlayerDeathThink','block')",
+                                          sourceName: "=(end veto)")
+        try session.releaseGameplayInput()
+        try session.updateCurrentPlayerInputButtons(.attack2)
+        try session.runFixedTick(movementInput: .init(buttons: .attack2))
+        XCTAssertTrue(try canonicalPlayer(in: session).motion.isAlive)
+        try session.runFixedTick()
+        try session.updateCurrentPlayerInputButtons(.use)
+        try session.runFixedTick(movementInput: .init(buttons: .use))
+        try session.serverRuntime.execute("assert(Player(1):KeyPressed(IN_USE))",
+                                          sourceName: "=(preview to tick)")
+        try session.runFixedTick(movementInput: .init(buttons: .use))
+        try session.serverRuntime.execute("assert(not Player(1):KeyPressed(IN_USE))",
+                                          sourceName: "=(held command)")
+        try session.updateCurrentPlayerInputButtons([])
+        try session.runFixedTick()
+        try session.serverRuntime.execute("assert(Player(1):KeyReleased(IN_USE))",
+                                          sourceName: "=(preview release)")
+    }
+
     private func canonicalPlayer(
         in session: GModPlayableSession
     ) throws -> SourceCanonicalEntitySnapshot {

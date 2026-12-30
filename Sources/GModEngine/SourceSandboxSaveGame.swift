@@ -98,6 +98,17 @@ private final class SourceSandboxSaveGame: @unchecked Sendable {
         try c.set(body, "Origin", c.vector(player.transform.origin))
         try c.set(body, "Angle", c.angle(player.transform.angles))
         try c.set(body, "MoveType", .number(Double(player.moveType.rawValue)))
+        let stance = LuaTable()
+        try c.set(stance, "Ducked", .boolean(player.motion.isDucked))
+        try c.set(stance, "OnGround", .boolean(player.motion.isOnGround))
+        try c.set(stance, "ViewOffset", c.vector(player.viewOffset))
+        if let progress = player.motion.duckProgress {
+            try c.set(stance, "DuckProgress", .number(Double(progress)))
+        }
+        if player.moveType == .ladder {
+            try c.set(stance, "LadderNormal", c.vector(player.motion.ladderNormal))
+        }
+        try c.set(body, "Stance", .table(stance))
         try savePlayerStats(player, codec: c, body: body)
         try saveActors(c, root: root)
         let result = try c.state.call(c.get(util,"TableToJSON"), arguments: [.table(root)])
@@ -128,6 +139,7 @@ private final class SourceSandboxSaveGame: @unchecked Sendable {
 
         // Keep the existing scene until every incoming prop and joint has
         // succeeded. Entity:Remove walks the same constraint stores as a tool.
+        let walk = try savedWalkState(codec: c, body: body, origin: pos, angles: ang, move: move)
         let stats = try readPlayerStats(codec: c, body: body)
         let actors = try readActors(c, root: root, host: host)
         // Legacy saves contain no actor snapshot. Leave the existing actors
@@ -181,10 +193,15 @@ private final class SourceSandboxSaveGame: @unchecked Sendable {
         }
         _ = try host.updateCanonicalEntity(player.identity) { state in
             if let loadout { state.weaponInventory = loadout.inventory }
-            state.transform = .init(origin: pos, angles: ang)
-            state.moveType = move
-            state.motion.linearVelocity = .zero
-            state.motion.baseVelocity = .zero
+            // Loading teleports the player. Never carry a water jump, current,
+            // held jump, or vehicle handle across the change of scene.
+            var movement = walk
+            movement.movement.isDead = !state.motion.isAlive
+            movement.movement.entityGravity = state.motion.entityGravity
+            state.applyPlayerWalkState(movement)
+            state.vehicle = nil
+            state.motion.drivingEntity = nil
+            state.motion.drivingMode = 0
             if let stats {
                 // Match Entity:SetHealth in the same canonical mutation so a
                 // replicated player never has positive HP with a dead motion state.
@@ -203,6 +220,43 @@ private final class SourceSandboxSaveGame: @unchecked Sendable {
         host.sandboxLoadRevision &+= 1
     }
 
+    private func savedWalkState(codec c: SourceDuplicatorCodec, body: LuaTable,
+                                origin: SourceVector3, angles: SourceQAngle,
+                                move: SourceMoveType) throws -> SourceWorldWalkState {
+        var walk = SourceWorldWalkState(origin: origin, viewAngles: angles)
+        walk.moveType = move
+        let saved = try c.get(body, "Stance")
+        if case .nilValue = saved {
+            // Old saves have no contact plane. A ladder tick with a zero
+            // normal throws before the solver can reacquire the ladder.
+            if move == .ladder { walk.moveType = .walk }
+            return walk
+        }
+        guard case let .table(stance) = saved,
+              case let .boolean(ducked) = try c.get(stance, "Ducked"),
+              case let .boolean(grounded) = try c.get(stance, "OnGround") else {
+            throw LuaError.runtime("save: invalid player stance")
+        }
+        walk.isDucked = ducked
+        walk.isOnGround = grounded
+        walk.viewOffset = try SourceCanonicalDuplicatorGLuaBridge.sourceVector(
+            c.get(stance, "ViewOffset"), function: "gm_load")
+        guard walk.viewOffset.lengthSquared.isFinite else { throw LuaError.runtime("save: invalid eye offset") }
+        switch try c.get(stance, "DuckProgress") {
+        case .nilValue: break
+        case let .number(progress) where (0...1).contains(progress): walk.duckProgress = Float(progress)
+        default: throw LuaError.runtime("save: invalid crouch progress")
+        }
+        if move == .ladder {
+            walk.ladderNormal = try SourceCanonicalDuplicatorGLuaBridge.sourceVector(
+                c.get(stance, "LadderNormal"), function: "gm_load")
+            guard abs(walk.ladderNormal.lengthSquared - 1) <= 0.001 else {
+                throw LuaError.runtime("save: invalid ladder normal")
+            }
+        }
+        return walk
+    }
+
     private struct PlayerStats {
         let health, maximumHealth, armor, maximumArmor: Int32
         let reserve: SourceCanonicalPlayerAmmoState
@@ -219,7 +273,11 @@ private final class SourceSandboxSaveGame: @unchecked Sendable {
         try c.set(stats,"Armor",.number(Double(max(0,settings.armor))))
         try c.set(stats,"MaxArmor",.number(Double(settings.maximumArmor)))
         for entry in ammo.entries {
-            try c.state.setRawTableValue(.number(Double(entry.count)), for: .number(Double(entry.typeID)), in: reserve)
+            // IDs for add-on ammo depend on registration order. Preserve
+            // existing numeric keys for stock ammo and save custom names.
+            let key: LuaValue = SourceCanonicalDefaultAmmoCatalog.type(id: entry.typeID) != nil
+                ? .number(Double(entry.typeID)) : .string(LuaString("addon:" + entry.typeName))
+            try c.state.setRawTableValue(.number(Double(entry.count)), for: key, in: reserve)
         }
         try c.set(stats,"ReserveAmmo",.table(reserve))
         try saveLoadout(player, codec: c, stats: stats)
@@ -241,21 +299,36 @@ private final class SourceSandboxSaveGame: @unchecked Sendable {
             return v
         }
         let pairs = try c.state.rawTablePairs(in: ammo)
-        guard pairs.count <= SourceCanonicalDefaultAmmoCatalog.all.count else {
+        guard let catalog = server?.netTransport?.ammoCatalog, pairs.count <= catalog.all.count else {
             throw LuaError.runtime("save: too many ammo types")
         }
         // Respect the same per-type reserve limit as Player:GiveAmmo. Setting
         // the immutable inventory snapshot avoids pickup sounds, hooks and
         // re-granting ammo or weapons when loading the same save twice.
         let limit = server?.engineConVarCatalog?.currentValue(for: "gmod_maxammo") ?? "9999"
-        let maximum = Double(limit).flatMap { Int32(exactly:$0.rounded(.towardZero)) } ?? 0
+        guard let maximum = Double(limit).flatMap({ Int32(exactly: $0.rounded(.towardZero)) }) else {
+            throw LuaError.runtime("save: invalid gmod_maxammo")
+        }
         var entries: [SourceCanonicalPlayerAmmoState.Entry] = []
         for (key,count) in pairs {
-            guard case let .number(rawID) = key, let id = Int32(exactly:rawID),
-                  let type = SourceCanonicalDefaultAmmoCatalog.type(id:id),
+            let resolved: SourceCanonicalDefaultAmmoType?
+            switch key {
+            case let .number(rawID):
+                resolved = Int32(exactly: rawID).flatMap { SourceCanonicalDefaultAmmoCatalog.type(id: $0) }
+            case let .string(key) where key.utf8String.hasPrefix("addon:"):
+                resolved = catalog.type(name: String(key.utf8String.dropFirst(6)))
+                if let resolved, SourceCanonicalDefaultAmmoCatalog.type(id: resolved.id) != nil {
+                    throw LuaError.runtime("save: invalid custom ammo")
+                }
+            default:
+                resolved = nil
+            }
+            guard let type = resolved,
                   case let .number(rawCount) = count, let amount = Int32(exactly:rawCount),
-                  amount > 0, amount <= maximum else { throw LuaError.runtime("save: invalid reserve ammo") }
-            entries.append(.init(typeID:id, typeName:type.name, count:amount))
+                  amount > 0, amount <= type.reserveLimit(override: maximum) else {
+                throw LuaError.runtime("save: invalid reserve ammo")
+            }
+            entries.append(.init(type: type, count: amount))
         }
         let reserve = SourceCanonicalPlayerAmmoState(entries:entries)
         guard reserve.isValid else { throw LuaError.runtime("save: malformed reserve ammo") }

@@ -50,6 +50,42 @@ final class SourceCanonicalWeaponGameplayTests: XCTestCase {
         XCTAssertEqual(blocked.endPosition, .zero)
     }
 
+    func testDeathSuspendsRetainedScriptedWeaponUntilSpawn() throws {
+        let harness = try makeHarness()
+        let session = harness.session
+        defer { _ = try? session.close() }
+        let player = try canonicalPlayer(in: session)
+        try session.serverRuntime.execute("""
+            weapons.Register({
+                Base = "weapon_base",
+                Reload = function(self) RELOAD_COUNT = RELOAD_COUNT + 1 end
+            }, "weapon_respawn_check")
+            RELOAD_COUNT = 0
+            local p = Player(1)
+            p:Give("weapon_respawn_check")
+            p:SelectWeapon("weapon_respawn_check")
+            p:ShouldDropWeapon(false)
+            """)
+        _ = try runWeaponTick(harness, player: player.identity, buttons: [])
+        try session.serverRuntime.execute("Player(1):Kill()")
+        let dead = try runWeaponTick(harness, player: player.identity, buttons: .reload)
+        XCTAssertEqual(dead.failures, [])
+        XCTAssertFalse(dead.invocations.contains { $0.invocation == .reload })
+        try session.serverRuntime.execute("""
+            local p = Player(1)
+            assert(not p:Alive() and IsValid(p:GetActiveWeapon()) and RELOAD_COUNT == 0)
+            p:Spawn()
+            -- Sandbox selects its own default weapon during PlayerLoadout.
+            assert(p:Alive() and p:HasWeapon("weapon_respawn_check"))
+            p:SelectWeapon("weapon_respawn_check")
+            assert(p:GetActiveWeapon():GetClass() == "weapon_respawn_check")
+            """)
+        _ = try runWeaponTick(harness, player: player.identity, buttons: [])
+        let spawned = try runWeaponTick(harness, player: player.identity, buttons: .reload)
+        XCTAssertEqual(spawned.failures, [])
+        try session.serverRuntime.execute("assert(RELOAD_COUNT == 1)")
+    }
+
     func testScriptedWeaponLifecycleInputSelectionDropAndReplication() throws {
         do {
         let harness = try makeHarness()

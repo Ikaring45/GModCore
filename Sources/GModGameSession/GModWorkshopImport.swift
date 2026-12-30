@@ -1,6 +1,7 @@
 import Foundation
 import GModEngine
 import GModGameAssets
+import GModLua
 
 /// The picker and every map loading or using a download retain the same object.
 /// Replacing the picker selection cannot evict a mount in an older session.
@@ -137,6 +138,74 @@ final class GModWorkshopCache: @unchecked Sendable {
 /// Stages a new selection. Neither previously enabled addons nor the pack
 /// are modified. Author distributions are never substituted for Steam files.
 public enum GModWorkshopImport {
+    /// Local selections never enter the download cache. The mount owns the
+    /// selected URL's security scope for all delayed reads, including ZIPs.
+    public static func mountAddons(
+        game: (any LuaVirtualFileSystem & Sendable)? = nil, selectedURL: URL? = nil
+    ) throws -> GMLuaAddonMounts {
+        try GMLuaAddonMounts(game: game, selectedURL: selectedURL, zipReader: openLocalZIP)
+    }
+
+    private static let contentRoots: Set<String> = [
+        "lua", "materials", "models", "sound", "scripts", "particles", "resource",
+        "maps", "gamemodes", "data_static", "settings"
+    ]
+
+    private static func isNativeModule(_ path: String) -> Bool {
+        path.hasPrefix("lua/bin/") ||
+            ["dll", "so", "dylib", "exe"].contains((path as NSString).pathExtension)
+    }
+
+    /// Accept a single loose add-on or a single parent folder, e.g. the
+    /// wrapper used by repository downloads. Never merge two projects.
+    static func openLocalZIP(_ url: URL, bytes: Int, count: Int, paths: Int) throws -> (
+        source: any GMLuaBoundedAddonSource & Sendable, bytes: Int, entries: Int, pathBytes: Int
+    ) {
+        try Task.checkCancellation()
+        let pack = try GarrysPADContentPack(url: url, requirePlayableContent: false, readingAddon: true)
+        let invalid = GMLuaAddonError.invalidSelection(url.lastPathComponent)
+        guard !pack.contains(GarrysPADContentPack.rootManifestPath) else { throw invalid }
+        guard pack.entries.count <= count, bytes >= 0, paths >= 0 else { throw SourceWorkshopError.tooLarge }
+        // The lazy ZIP reference retains its complete directory, including
+        // entries omitted from GAME. Charge those keys to the shared budget.
+        var budget = paths
+        var prefix: String?
+        for path in pack.entries.keys {
+            budget -= path.utf8.count
+            guard budget >= 0 else { throw SourceWorkshopError.tooLarge }
+            let parts = path.split(separator: "/", maxSplits: 2)
+            guard parts.count >= 2, parts[0] != "__macosx", !parts[0].hasPrefix(".") else { continue }
+            let candidate: String
+            if contentRoots.contains(String(parts[0])) {
+                candidate = ""
+            } else if parts.count == 3, contentRoots.contains(String(parts[1])) {
+                candidate = String(parts[0]) + "/"
+            } else { continue }
+            guard prefix == nil || prefix == candidate else { throw invalid }
+            prefix = candidate
+        }
+        guard let prefix else { throw invalid }
+        var selected = [String: GarrysPADContentPack.Entry]()
+        var remaining = bytes
+        for (path, entry) in pack.entries where path.hasPrefix(prefix) {
+            try Task.checkCancellation()
+            let relative = String(path.dropFirst(prefix.count))
+            let parts = relative.split(separator: "/", maxSplits: 1)
+            guard relative == "addon.json" || (parts.count == 2 && contentRoots.contains(String(parts[0]))),
+                  !isNativeModule(relative) else { continue }
+            guard entry.compressionMethod == 0 || entry.compressionMethod == 8 else {
+                throw GarrysPADContentPackError.unsupportedCompression(path: path, method: entry.compressionMethod)
+            }
+            guard max(entry.compressedByteCount, entry.uncompressedByteCount)
+                    <= GarrysPADContentPack.maximumDecodedManifestByteCount,
+                  entry.uncompressedByteCount <= UInt64(remaining) else { throw SourceWorkshopError.tooLarge }
+            remaining -= Int(entry.uncompressedByteCount)
+            selected[relative] = entry
+        }
+        let source = try GModContentPackGameFileSystem(addon: pack, entries: selected, pathBudget: &budget)
+        return (source, bytes - remaining, pack.entries.count, paths - budget)
+    }
+
     private static let cache = Result { () throws -> GModWorkshopCache in
         let parent = try cacheRoot()
         return GModWorkshopCache(root: parent)
@@ -201,8 +270,7 @@ public enum GModWorkshopImport {
         }
         let prefix = name.lowercased() + "-master/"
         let archive = try GarrysPADContentPack(url:zip,requirePlayableContent:false,readingAddon:true)
-        let roots = Set(["lua","materials","models","sound","scripts","particles","resource","maps",
-                         "gamemodes","data_static","addon.json","license","license.txt","license.md","notice","readme.md"])
+        let roots = contentRoots.union(["addon.json","license","license.txt","license.md","notice","readme.md"])
         var output = Data(), entries = [(String, String, UInt32)]()
         var total: UInt64 = 0
         func emit<T: FixedWidthInteger>(_ value: T) {
@@ -218,9 +286,7 @@ public enum GModWorkshopImport {
             guard path.hasPrefix(prefix), let entry = archive.entries[path] else { throw SourceWorkshopError.invalidArchive }
             let relative = String(path.dropFirst(prefix.count))
             guard let first = relative.split(separator:"/").first, roots.contains(String(first)) else { continue }
-            if relative.hasPrefix("lua/bin/") || ["dll","so","dylib","exe"].contains((relative as NSString).pathExtension) {
-                continue
-            }
+            if isNativeModule(relative) { continue }
             guard relative.utf8.count <= 1024, entries.count < 65_536, entry.uncompressedByteCount <= 32*1024*1024 else {
                 throw SourceWorkshopError.tooLarge
             }

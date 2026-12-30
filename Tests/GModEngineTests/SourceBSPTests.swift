@@ -285,6 +285,35 @@ final class SourceBSPTests: XCTestCase {
         XCTAssertEqual(color.z, 64.0 / 255.0, accuracy: 0.0001)
     }
 
+    func testHDROnlyMapRequiresCompleteBoundedHDRLighting() throws {
+        let original = makeCompleteBSP(
+            version: 20, entityText: "{}\0", lightOffset: 0,
+            lighting: Data(repeating: 1, count: 16 * 16 * 4)
+        )
+        func descriptor(_ lump: SourceBSPLumpKind) -> Range<Int> {
+            let start = 8 + 16 * lump.rawValue
+            return start..<(start + 16)
+        }
+        func setLength(_ length: UInt8, _ lump: SourceBSPLumpKind, in bytes: inout Data) {
+            let start = descriptor(lump).lowerBound + 4
+            bytes.replaceSubrange(start..<(start + 4), with: [length, 0, 0, 0])
+        }
+        var bytes = original
+        setLength(0, .lighting, in: &bytes)
+        XCTAssertThrowsError(try SourceBSP(data: bytes))
+        bytes.replaceSubrange(descriptor(.lightingHDR), with: original[descriptor(.lighting)])
+        XCTAssertThrowsError(try SourceBSP(data: bytes))
+        bytes.replaceSubrange(descriptor(.facesHDR), with: original[descriptor(.faces)])
+        let map = try SourceBSP(data: bytes)
+        XCTAssertEqual(map.lightmap(forFaceAt: 0)?.kind, .highDynamicRange)
+        XCTAssertNil(map.lightmap(forFaceAt: 0, preferHighDynamicRange: false))
+        var truncated = bytes
+        setLength(4, .lightingHDR, in: &truncated)
+        XCTAssertThrowsError(try SourceBSP(data: truncated))
+        setLength(4, .lighting, in: &bytes)
+        XCTAssertThrowsError(try SourceBSP(data: bytes))
+    }
+
     func testLeafAmbientDecodesAbsoluteIrradianceSeparatelyFromLightmapTexels() {
         let sample = SourceBSPRGBExponent(red: 128, green: 64, blue: 32, exponent: -8)
         XCTAssertEqual(sample.studioIrradiance.x, 0.5, accuracy: 0.000001)

@@ -233,6 +233,40 @@ public final class GMLuaResourceRegistry: @unchecked Sendable {
     private var registeredDecalNames: Set<LuaString> = []
     private var decalRegistrationStorage: [GMLuaDecalRegistration] = []
 
+    // Add-ons can declare assets to a local server. This ledger never
+    // initiates Steam, HTTP, filesystem writes or arbitrary native loading.
+    private var workshopRequests = Set<UInt64>()
+    private var fileRequests = [String: Bool]()
+
+    public var requestedWorkshopIDs: [UInt64] {
+        lock.lock()
+        defer { lock.unlock() }
+        return workshopRequests.sorted()
+    }
+
+    /// A true value records AddFile's companion-file intent. AddSingleFile
+    /// must not downgrade a previously declared file family.
+    public var declaredResourceFiles: [String: Bool] {
+        lock.lock()
+        defer { lock.unlock() }
+        return fileRequests
+    }
+
+    fileprivate func declare(_ operation: String, _ raw: String) {
+        guard raw.utf8.count <= 1_024 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        if operation == "AddWorkshop" {
+            guard let id = UInt64(raw), id > 0, workshopRequests.count < 8_192 else { return }
+            workshopRequests.insert(id)
+        } else {
+            guard !raw.contains(":"), !raw.unicodeScalars.contains(where: { $0.value < 32 }),
+                  let file = try? SourceLogicalPath.normalize(raw, allowEmpty: false),
+                  fileRequests[file] != nil || fileRequests.count < 8_192 else { return }
+            fileRequests[file] = operation == "AddFile" || fileRequests[file] == true
+        }
+    }
+
     fileprivate init(typeSystem: GMLuaTypeSystem) {
         self.typeSystem = typeSystem
     }
@@ -1106,6 +1140,19 @@ public enum GMLuaResources {
             in: utilTable
         )
         state.setGlobal("util", value: .table(utilTable))
+
+        if realm == .server {
+            let resources = LuaTable()
+            for name in ["AddFile", "AddSingleFile", "AddWorkshop"] {
+                let add = LuaNativeFunctionBox({ arguments in
+                    let value = try requiredString(arguments, index: 0, functionName: "resource." + name)
+                    registry.declare(name, value.utf8String)
+                    return []
+                }, debugName: "resource." + name)
+                try state.setRawTableValue(.nativeFunction(add), for: .string(LuaString(name)), in: resources)
+            }
+            state.setGlobal("resource", value: .table(resources))
+        }
 
         if realm == .server || realm == .client {
             let precacheParticleSystem = LuaNativeFunctionBox(

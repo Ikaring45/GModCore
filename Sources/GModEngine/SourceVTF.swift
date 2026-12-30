@@ -247,7 +247,7 @@ public struct SourceVTFDecodedImage: Sendable, Equatable {
     }
 }
 
-/// Bounds-checked reader for Source 1 VTF 7.1 through the GMod-observed 7.5.
+/// Bounds-checked reader for Source 1 VTF 7.0 through the GMod-observed 7.5.
 public struct SourceVTFFile: Sendable, Equatable {
     private static let signature: [UInt8] = [0x56, 0x54, 0x46, 0x00] // VTF\0
     private static let lowResolutionResource: UInt32 = 0x000001
@@ -303,7 +303,7 @@ public struct SourceVTFFile: Sendable, Equatable {
         let major = Int(try reader.int32(at: 4, context: "major version"))
         let minor = Int(try reader.int32(at: 8, context: "minor version"))
         let parsedVersion = SourceVTFVersion(major: major, minor: minor)
-        guard major == 7, (1...5).contains(minor) else {
+        guard major == 7, (0...5).contains(minor) else {
             throw SourceVTFError.unsupportedVersion(parsedVersion)
         }
 
@@ -316,7 +316,9 @@ public struct SourceVTFFile: Sendable, Equatable {
         // VectorAligned contributes trailing padding to the final derived
         // header even under pack(1). vtf.h calls this a compatibility-critical
         // historical quirk.
-        let fixedMinimum = minor == 1 ? 64 : 80
+        // Workshop 7.0 textures also have the 64-byte header, with thumbnail
+        // data directly before the main mip chain and no depth field.
+        let fixedMinimum = minor < 2 ? 64 : 80
         guard parsedHeaderSize >= fixedMinimum else {
             throw SourceVTFError.invalidHeaderSize(parsedHeaderSize, minimum: fixedMinimum)
         }

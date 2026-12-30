@@ -4,6 +4,69 @@ import GModEngine
 @testable import GModMetal
 
 final class GModMetalWorldSceneTests: XCTestCase {
+    func testCameraKeepsOriginalRangeIndicesAndUpdatesWaterSide() {
+        let surface = GModMetalWorldWaterSurface(surfaceZ:0, minimumZ:-128)
+        func pool(_ above: Bool, _ layer: GModMetalWorldRenderLayer, moving: Int? = nil) -> GModMetalWorldMaterialRange {
+            let material = GModMetalWorldWaterMaterial(
+                resourceIdentifier:"water/test", isAboveWater:above, fogColor:.zero,
+                fogStart:nil, fogEnd:nil, reflectionAmount:nil, refractionAmount:1,
+                normalBitmap:nil, textureScrollRate:nil, textureScrollAngleDegrees:nil,
+                unsupportedBumpTextureFormat:nil)
+            return .init(materialName:"water/test", firstIndex:0, indexCount:3, bitmap:nil,
+                         waterSurface:surface, waterMaterial:material, renderLayer:layer, movingModel:moving)
+        }
+        let ranges: [GModMetalWorldMaterialRange] = [
+            .init(materialName:"brick/missing",firstIndex:0,indexCount:3,bitmap:nil),
+            pool(true,.sky3D), pool(true,.world),
+            .init(materialName:"skybox/paintedrt",firstIndex:0,indexCount:3,bitmap:nil,renderLayer:.sky2D),
+            pool(false,.world,moving:5)
+        ]
+        let scene = fixtureScene(materialRanges:ranges)
+        let moved = scene.updatingCamera(eye:.init(0,0,-12),forward:.init(1,0,0))
+        XCTAssertEqual(scene.passIndices, moved.passIndices)
+        XCTAssertEqual(moved.passIndices.water, [2,4])
+        XCTAssertEqual(moved.passIndices.sky2D, [3])
+        XCTAssertEqual(moved.passIndices.sky3DWater, [1])
+        XCTAssertEqual(moved.materialDiagnostics, scene.materialDiagnostics)
+        // Zero aspect disables frustum pruning to compare the indexed pass
+        // with the full list above and below the surface.
+        for view in [scene,moved] {
+            let batches = view.visibleWaterBatches(aspect:0)
+            XCTAssertEqual(batches, GModMetalWaterRenderTargetContract.batches(
+                materialRanges:ranges, cameraZ:view.cameraEye.z))
+            XCTAssertEqual(batches.first?.rangeIndices, view.cameraEye.z < 0 ? [4] : [2])
+        }
+        let replacement = fixtureScene(materialRanges:[])
+        XCTAssertTrue(replacement.visibleWaterBatches(aspect:1).isEmpty)
+        XCTAssertEqual(replacement.materialDiagnostics.missingWorldMaterialRangeCount, 0)
+    }
+
+    func testGlassVisibilityFollowsEyeAndMovingBrushAfterCameraUpdate() throws {
+        let glass = try XCTUnwrap(GModMetalReflectiveGlass(.parse(source:
+            #"LightmappedReflective { "$reflecttexture" "_rt_waterreflection" }"#)))
+        let tree = fixtureWorldVisibility(potentialVisibility:.init(
+            clusterCount:2,encodedBytes:[1,2],pvsOffsets:[0,1]))
+        let scene = GModMetalWorldScene(meshIdentifier:"mirrors",
+            sourcePositions:[.init(4,0,0),.init(4,1,0),.init(4,0,1)],
+            sourceNormals:Array(repeating:.init(-1,0,0),count:3),
+            indices:[0,1,2,0,1,2,0,1,2,0,1,2],
+            materialRanges:[
+                .init(materialName:"mirrorA",firstIndex:0,indexCount:6,bitmap:nil,glass:glass,movingModel:9),
+                .init(materialName:"mirrorB",firstIndex:6,indexCount:6,bitmap:nil,glass:glass),
+                .init(materialName:"brush",firstIndex:0,indexCount:3,bitmap:nil,movingModel:10)
+            ], worldVisibility:tree, cameraEye:.init(1,0,0), cameraForward:.init(1,0,0))
+        let moved = scene.updatingCamera(eye:.init(-1,0,0),forward:.init(1,0,0))
+        XCTAssertEqual(moved.passIndices.glassCandidates, [0,1,2])
+        func starts(_ view:GModMetalWorldScene, _ brushes:SourceBrushFrame = .init()) -> [Int] {
+            GModMetalGlassView.visible(view,aspect:1,brushes:brushes).flatMap { $0.surfaces.map(\.firstIndex) }
+        }
+        XCTAssertEqual(starts(scene), [0,9])
+        XCTAssertEqual(starts(moved), [6])
+        var moving = SourceBrushFrame()
+        moving.offsets[9] = .init(1,0,0)
+        XCTAssertEqual(starts(moved,moving), [0,6])
+    }
+
     func testSourceDefaultHorizontalFOVUsesVerticalProjectionAngle() throws {
         let vertical = try XCTUnwrap(
             GModMetalSourceFOVContract.verticalRadians(

@@ -95,6 +95,36 @@ final class SourceWorldEnvironmentEntitiesTests: XCTestCase {
         XCTAssertEqual(angleSun.hdrColorScale, 2)
     }
 
+    func testSunAcceptsAnIntensitySuffixWithoutRelaxingColorChannelsOrFogAlpha() throws {
+        let state = try compile(
+            """
+            {
+            "classname" "env_sun"
+            "use_angles" "1"
+            "angles" "-60 180 0"
+            "rendercolor" "242 234 218 560"
+            "overlaycolor" "128 64 32 560"
+            }
+            """,
+            mode: .standardDynamicRange
+        )
+        let sun = try XCTUnwrap(state.suns.first)
+        assertVector(sun.core.displayRGB, SourceVector3(1, 234.0 / 242, 218.0 / 242))
+        assertVector(sun.overlay.displayRGB, SourceVector3(128.0 / 255, 64.0 / 255, 32.0 / 255))
+        for invalid in ["256 1 2 560", "10 20 30 -1", "10 20 30 bad"] {
+            XCTAssertThrowsError(try compile(
+                """
+                { "classname" "env_sun" "use_angles" "1" "angles" "-60 180 0" "rendercolor" "\(invalid)" }
+                """, mode: .standardDynamicRange
+            ))
+        }
+        XCTAssertThrowsError(try compile(
+            """
+            { "classname" "sky_camera" "origin" "0 0 0" "fogcolor" "242 234 218 560" }
+            """, mode: .standardDynamicRange
+        ))
+    }
+
     func testCompilesSkyCameraScaleOriginAndActivatedFogDirection() throws {
         let state = try compile(
             """

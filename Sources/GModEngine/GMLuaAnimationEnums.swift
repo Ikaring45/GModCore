@@ -280,6 +280,15 @@ public enum GMLuaAnimationEnums {
 
     public static var installedConstants: [String: Int] {
         activityConstantsRequiredByBundledGamemodes
+            // Deployment activities used by mounted SWEPs outside the bundled corpus.
+            .merging([
+                "ACT_VM_DRAW": 172, "ACT_VM_HOLSTER": 173, "ACT_VM_FIDGET": 175,
+                "ACT_VM_PULLBACK": 176, "ACT_VM_PULLBACK_HIGH": 177, "ACT_VM_PULLBACK_LOW": 178,
+                "ACT_VM_RELEASE": 210, "ACT_VM_IDLE_SILENCED": 496, "ACT_VM_DRAW_DEPLOYED": 520,
+                "ACT_VM_DRAW_EMPTY": 521, "ACT_VM_PRIMARYATTACK_EMPTY": 522, "ACT_VM_RELOAD_EMPTY": 523,
+                "ACT_VM_IDLE_EMPTY": 524, "ACT_VM_DEPLOY_8": 554, "ACT_VM_DEPLOY_7": 555,
+                "ACT_VM_PRIMARYATTACK_1": 570, "ACT_VM_HOLSTER_EMPTY": 1899
+            ]) { _, rhs in rhs }
             .merging(playerConstants) { _, rhs in rhs }
             .merging(playerAnimationEventConstants) { _, rhs in rhs }
             .merging(gestureSlotConstants) { _, rhs in rhs }

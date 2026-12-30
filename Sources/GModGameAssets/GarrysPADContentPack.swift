@@ -477,6 +477,11 @@ public final class GarrysPADContentPack: @unchecked Sendable {
               centralSize <= fileSize - centralOffset else {
             throw GarrysPADContentPackError.invalidArchive("central directory is out of bounds")
         }
+        // The much larger map packs keep their own policy. Bound add-on
+        // metadata before allocating the directory or decoding any paths.
+        if addon && (centralSize > 16 * 1_024 * 1_024 || entryCount > 131_072) {
+            throw GarrysPADContentPackError.invalidArchive("add-on ZIP index exceeds its limit")
+        }
         let central = try readExactly(
             handle,
             offset: centralOffset,
@@ -511,6 +516,14 @@ public final class GarrysPADContentPack: @unchecked Sendable {
             let nameData = central.subdata(in: cursor + 46..<cursor + 46 + nameCount)
             guard let rawName = String(data: nameData, encoding: .utf8) else {
                 throw GarrysPADContentPackError.invalidArchive("entry name is not UTF-8")
+            }
+            if addon {
+                let unixType = u32(central, cursor + 38) >> 28
+                guard nameCount <= 1_024, !rawName.contains(":"),
+                      !rawName.unicodeScalars.contains(where: { $0.value < 32 }),
+                      unixType != 0xA else {
+                    throw GarrysPADContentPackError.unsafePath(rawName)
+                }
             }
             if addon, rawName.hasSuffix("/") {
                 _ = try normalizedPath(String(rawName.dropLast()))
@@ -556,6 +569,9 @@ public final class GarrysPADContentPack: @unchecked Sendable {
             }
             guard result[path] == nil else {
                 throw GarrysPADContentPackError.duplicatePath(path)
+            }
+            if addon && (result.count >= 65_536 || localOffset >= centralOffset) {
+                throw GarrysPADContentPackError.invalidArchive("invalid add-on ZIP index")
             }
             result[path] = Entry(
                 path: path,

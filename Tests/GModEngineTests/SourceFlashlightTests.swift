@@ -190,7 +190,7 @@ final class SourceFlashlightTests: XCTestCase {
         XCTAssertEqual(cleared, expected)
     }
 
-    #if canImport(PADIVP)
+    #if canImport(PADIVP) || os(Windows)
     func testCarBlocksLightAndCameraChangesOrigin() throws {
         guard let root = ProcessInfo.processInfo.environment["PAD_STUDIO_ROOT"] else {
             throw XCTSkip("Set PAD_STUDIO_ROOT for mounted light and vehicle")

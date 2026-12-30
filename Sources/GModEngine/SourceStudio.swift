@@ -358,7 +358,9 @@ public struct SourceStudioSequence: Equatable, Sendable {
 /// default bone pose; it does not claim to evaluate animated poses or meshes.
 public struct SourceStudioModel: Sendable {
     public static let magic: UInt32 = 0x5453_4449 // little-endian bytes "IDST"
-    public static let supportedVersions: Set<Int32> = [44, 45, 46, 47, 48]
+    // Workshop v49 models use the same identity and Studio fields decoded
+    // below. The version does not bypass any individual table or asset check.
+    public static let supportedVersions: Set<Int32> = [44, 45, 46, 47, 48, 49]
     public static let studioHeaderSize = 408
     public static let boneRecordSize = 216
     public static let hitboxSetRecordSize = 12

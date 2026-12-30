@@ -33,6 +33,7 @@ enum GModGameClientMenu: String, Sendable, Equatable {
 struct GModGameTouchButtons: Sendable {
     private var pending: SourceInputButtons = []
     private var held: SourceInputButtons = []
+    private var sampled: SourceInputButtons = []
 
     mutating func update(_ buttons: SourceInputButtons) {
         let actions = buttons.intersection([.attack, .attack2, .use, .reload, .jump])
@@ -42,10 +43,23 @@ struct GModGameTouchButtons: Sendable {
 
     mutating func cancel(_ button: SourceInputButtons) { pending.subtract(button) }
 
-    mutating func takePulse(ticks: Int) -> SourceInputButtons {
-        guard ticks > 0 else { return [] }
-        defer { pending = [] }
-        return pending.subtracting(held)
+    /// A release followed by a new press between samples still needs an up
+    /// tick. Otherwise Use (including vehicle exit), jump and semi-auto fire
+    /// see one continuous hold. Preserve just the newest press per action.
+    mutating func sample(_ input: GModPlayableMovementInput, ticks: Int)
+        -> (input: GModPlayableMovementInput, split: Bool) {
+        guard ticks > 0 else { return (input, false) }
+        let release = pending.intersection(sampled)
+        sampled = held.union(pending).subtracting(release)
+        pending = release
+        let pulse = sampled.subtracting(held)
+        guard !pulse.isEmpty || !release.isEmpty else { return (input, false) }
+        return (.init(viewAngles: input.viewAngles,
+                      forwardMove: input.forwardMove, sideMove: input.sideMove, upMove: input.upMove,
+                      buttons: input.buttons.subtracting(release).union(pulse),
+                      normalizedAxes: input.normalizedAxes,
+                      usesSourceCommandScale: input.usesSourceCommandScale,
+                      physgunManipulation: input.physgunManipulation), ticks > 1)
     }
 }
 

@@ -32,6 +32,43 @@ final class SourceEntityReplicationTests: XCTestCase {
         }
     }
 
+    func testFirstDeltaSkipsOnlyRemovalsOmittedFromStartupSnapshot() throws {
+        let server = GMLuaRuntime(
+            realm: .server, logger: { _ in }, netTransport: GMLuaNetTransport()
+        )
+        let adapter = try GMLuaSourceRuntimeAdapter(
+            serverRuntime: server, initialEntitySerialNumber: 1
+        )
+        defer {
+            try? adapter.close()
+            _ = server.close()
+        }
+        try server.execute("GAMEMODE = {}; hook = { Call = function() end }")
+        let transient = try adapter.createCanonicalEntity(kind: .propPhysics, at: 2)
+        let visible = try adapter.createCanonicalEntity(kind: .propPhysics, at: 3)
+        try adapter.markCanonicalEntityForRemoval(transient.identity)
+
+        var client = SourceEntityReplicationClientState()
+        XCTAssertTrue(client.connect(generation: generation1))
+        client.apply(packet(sequence: 1, payload: .snapshot(adapter.canonicalEntitySnapshots)))
+        XCTAssertEqual(client.snapshot?.entities, [visible])
+        try adapter.discardPendingCanonicalEntityOperations()
+
+        try adapter.markCanonicalEntityForRemoval(visible.identity)
+        let report = try adapter.runServerFixedTick()
+        XCTAssertTrue(report.removedEntities.contains(transient.identity))
+        XCTAssertTrue(report.removedEntities.contains(visible.identity))
+        XCTAssertNil(adapter.canonicalSnapshot(for: transient.identity))
+        let replacement = try adapter.createCanonicalEntity(kind: .propPhysics, at: 2)
+        XCTAssertNotEqual(replacement.identity, transient.identity)
+        try adapter.publishPendingCanonicalEntityOperations { operations in
+            client.apply(packet(sequence: 2, payload: .delta(operations)))
+            return 1
+        }
+        XCTAssertEqual(client.lastAppliedSequence, 2)
+        XCTAssertEqual(client.snapshot?.entities, [replacement])
+    }
+
     func testClientRejectsMissingDuplicateStaleAndOutOfOrderSequences() {
         var client = SourceEntityReplicationClientState()
         XCTAssertTrue(client.connect(generation: generation1))

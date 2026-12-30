@@ -230,7 +230,8 @@ public final class GMLuaSharedSession: @unchecked Sendable {
     /// buttons; this boundary never infers them from analog movement axes.
     public func updatePlayerInputButtons(
         for client: GMLuaRuntime,
-        buttons: SourceInputButtons
+        buttons: SourceInputButtons,
+        previousServerCommand: SourceInputButtons? = nil
     ) throws {
         connectionMutationLock.lock()
         defer { connectionMutationLock.unlock() }
@@ -256,7 +257,8 @@ public final class GMLuaSharedSession: @unchecked Sendable {
         guard serverRegistry.setPlayerInputButtons(
             index: record.playerIndex,
             generation: record.playerGeneration,
-            buttons: buttons
+            buttons: buttons,
+            previous: previousServerCommand
         ) else {
             throw GMLuaSharedSessionError.missingRuntimeSurface(
                 .server,

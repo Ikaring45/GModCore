@@ -345,11 +345,11 @@ public struct GModPlayableFixedTickReport: Equatable, Sendable {
 }
 
 public struct GModPlayableMovementInput: Equatable, Sendable {
-    public let viewAngles: SourceQAngle?
+    public internal(set) var viewAngles: SourceQAngle?
     public let forwardMove: Float
     public let sideMove: Float
     public let upMove: Float
-    public let buttons: SourceInputButtons
+    public fileprivate(set) var buttons: SourceInputButtons
     /// Joystick samples are fractions of the live Player speed. Keyboard,
     /// console and replay callers continue to supply Source units directly.
     public let normalizedAxes: Bool
@@ -445,11 +445,11 @@ public enum GModPlayableSessionError: Error, CustomStringConvertible, Equatable 
         case .surfaceMaterialResponseAttestationRequiresSurfaceProperties:
             return "a surface material response attestation requires mounted surfaceproperties"
         case let .missingEntityText(map):
-            return "bundled map \(map) has no UTF-8 entity lump"
+            return "map \(map) has no UTF-8 entity lump"
         case let .missingPlayerStart(map):
-            return "bundled map \(map) has no info_player_start"
+            return "map \(map) has no info_player_start or info_player_deathmatch"
         case let .malformedPlayerStart(value):
-            return "invalid info_player_start origin: \(value)"
+            return "invalid player spawn position or angles: \(value)"
         case let .missingRuntimeSurface(realm, surface):
             return "\(realm.rawValue) runtime has no \(surface)"
         case let .deliveryLimitExceeded(limit):
@@ -632,10 +632,14 @@ public final class GModPlayableSession {
         )
     }
 
+    // Scroll and number-key inputs can arrive several times between ticks.
+    // Keep their cursor separate from the replicated selection shown in the HUD.
+    private var queuedWeaponSelection: SourceCanonicalEntityIdentity?
+
     /// Select from the replicated inventory, leaving empty slots untouched.
     @discardableResult
     public func requestWeaponSlot(_ slot: Int) throws -> String? {
-        let catalog = try clientOwnedWeaponSelectorCatalog()
+        let catalog = try clientOwnedWeaponSelectorCatalog().relativeSelection(from: queuedWeaponSelection)
         guard let className = catalog.weaponClassName(inSlot: slot) else { return nil }
         return try requestWeaponSelection(className: className, catalog: catalog)
     }
@@ -645,7 +649,7 @@ public final class GModPlayableSession {
     /// inferred and no console request is queued.
     @discardableResult
     public func requestNextWeapon() throws -> String? {
-        let catalog = try clientOwnedWeaponSelectorCatalog()
+        let catalog = try clientOwnedWeaponSelectorCatalog().relativeSelection(from: queuedWeaponSelection)
         guard let className = catalog.nextWeaponClassName() else { return nil }
         return try requestWeaponSelection(
             className: className,
@@ -657,7 +661,7 @@ public final class GModPlayableSession {
     /// EHANDLE, with the same no-active fail-closed behavior as next.
     @discardableResult
     public func requestPreviousWeapon() throws -> String? {
-        let catalog = try clientOwnedWeaponSelectorCatalog()
+        let catalog = try clientOwnedWeaponSelectorCatalog().relativeSelection(from: queuedWeaponSelection)
         guard let className = catalog.previousWeaponClassName() else {
             return nil
         }
@@ -928,34 +932,24 @@ public final class GModPlayableSession {
             let base = try GModContentPackAssetSource.sessionBase(
                 for: contentPackURL, mounted: mountedContent
             )
-            let pack = base.pack
             let packFiles = try GModContentPackGameFileSystem(source: base)
             loadedContentPackGameFileSystem = packFiles
             if configuration.loadAddons {
-                addons = try GMLuaAddonMounts(game: packFiles, selectedURL: configuration.addonDirectory)
+                addons = try GModWorkshopImport.mountAddons(game: packFiles, selectedURL: configuration.addonDirectory)
             }
             let contentSource = addons.map { GModContentPackAssetSource(base: base, addonMounts: $0) } ?? base
-            bspData = try pack.data(
-                for: "garrysmod/maps/\(configuration.map.rawValue).bsp",
-                maximumByteCount:
-                    mapAllocationPolicy.maximumBSPEncodedByteCount
-            )
             loadedStudioModelRepository = GModStudioModelRepository(
                 reader: contentSource
             )
             loadedContentPackAssetSource = contentSource
         } else {
-            bspData = try GModGameAssets.data(
-                for: configuration.map,
-                kind: .bsp
-            )
             if let directory = configuration.studioDirectory {
                 let reader = try GModInstalledStudioReader(directory: directory, loadAddons: configuration.loadAddons,
                                                            addonDirectory: configuration.addonDirectory)
                 loadedStudioModelRepository = GModStudioModelRepository(reader:reader)
                 addons = reader.addonMounts
             } else if configuration.loadAddons, let url = configuration.addonDirectory {
-                let mounted = try GMLuaAddonMounts(selectedURL: url)
+                let mounted = try GModWorkshopImport.mountAddons(selectedURL: url)
                 addons = mounted
                 loadedStudioModelRepository = GModStudioModelRepository(reader: mounted)
             } else {
@@ -963,6 +957,23 @@ public final class GModPlayableSession {
             }
             loadedContentPackAssetSource = nil
             loadedContentPackGameFileSystem = nil
+        }
+        if case let .addon(name) = configuration.map {
+            // Read the freshly mounted selection, never a stale menu entry
+            // or a different add-on that happens to be in the base pack.
+            guard configuration.loadAddons, configuration.addonDirectory != nil,
+                  let addons else { throw GMLuaAddonError.invalidSelection(name.path) }
+            bspData = try addons.readSelectedBSP(
+                named: name.value,
+                maximumBytes: Int(mapAllocationPolicy.maximumBSPEncodedByteCount)
+            )
+        } else if let source = loadedContentPackAssetSource {
+            bspData = try source.pack.data(
+                for: "garrysmod/maps/\(configuration.map.rawValue).bsp",
+                maximumByteCount: mapAllocationPolicy.maximumBSPEncodedByteCount
+            )
+        } else {
+            bspData = try GModGameAssets.data(for: configuration.map, kind: .bsp)
         }
         var loadedAttestedPropPhysicsAssets = attestedPropPhysicsAssets
         if let manifestURL = configuration.attestedPropPhysicsManifestURL {
@@ -1186,6 +1197,17 @@ public final class GModPlayableSession {
         )
         let serverConVars = try GMLuaEngineConVarCatalog(descriptors: [
             GMLuaEngineConVarDescriptor(
+                name: "sv_gravity",
+                defaultValue: String(Int(-SourceDeterministicPhysicsEnvironment.sourceDefaultGravity.z)),
+                flags: 8192
+            ),
+            GMLuaEngineConVarDescriptor(
+                name: "gmod_maxammo",
+                defaultValue: "9999",
+                flags: 8192, // FCVAR_REPLICATED
+                minimum: 0, maximum: Double(Int32.max)
+            ),
+            GMLuaEngineConVarDescriptor(
                 name: "mp_friendlyfire",
                 defaultValue: "0"
             ),
@@ -1212,6 +1234,8 @@ public final class GModPlayableSession {
                 helpText: "Source horizontal field of view"
             ),
         ])
+        clientConVars.share("gmod_maxammo", from: serverConVars)
+        clientConVars.share("sv_gravity", from: serverConVars)
         if trimmedGamemode == "sandbox" {
             for name in ["ai_disabled","ai_ignoreplayers","ai_serverragdolls","npc_citizen_auto_player_squad"] {
                 try serverConVars.define(.init(name:name,defaultValue:name == "npc_citizen_auto_player_squad" ? "1" : "0",
@@ -1272,19 +1296,15 @@ public final class GModPlayableSession {
             client.viewModelSequenceResolver = { model, query in try resolver.resolve(model: model, query: query) }
         }
         do {
-            server.consoleCommandDispatcher?.connectHost { invocation in
-                guard invocation.command.caseInsensitiveCompare("mp_friendlyfire")
-                    == .orderedSame else {
-                    return .unhandled
-                }
+            let applyServerSetting: GMLuaConsoleCommandHostHandler = { invocation in
+                let name = invocation.command.lowercased()
+                guard name == "mp_friendlyfire" || name == "gmod_maxammo" else { return .unhandled }
                 if let value = invocation.arguments.first {
-                    _ = serverConVars.setCurrentValue(
-                        value,
-                        for: "mp_friendlyfire"
-                    )
+                    _ = serverConVars.setCurrentValue(value, for: name)
                 }
                 return .handled
             }
+            server.consoleCommandDispatcher?.connectHost(applyServerSetting)
             client.resourceRegistry?.setMaterialPixelResolver(
                 loadedClientMaterialResolver
             )
@@ -1550,6 +1570,23 @@ public final class GModPlayableSession {
                     host: sourceAdapter
                 )
 
+            // The stock DeathNoticeEvent receiver reads Team on both players.
+            // Use the same replicated player value in both realms, including
+            // after respawn. The default is the base gamemode's unassigned team.
+            for realm in [server, client] {
+                try realm.execute("""
+                    local meta = FindMetaTable("Player")
+                    local key = "GarrysPAD.Player.Team"
+                    function meta:Team()
+                        return self:GetNWInt(key, TEAM_UNASSIGNED)
+                    end
+                    if SERVER then
+                        function meta:SetTeam(id)
+                            self:SetNWInt(key, id)
+                        end
+                    end
+                    """, sourceName: "=(player team)")
+            }
             try server.loadFile("lua/includes/init.lua")
             // The official Entity extension implements this pair in Lua and
             // would otherwise keep creator ownership in a realm-local field.
@@ -1699,16 +1736,7 @@ public final class GModPlayableSession {
                     }
                     return .handled
                 }
-                if invocation.command.caseInsensitiveCompare("mp_friendlyfire")
-                    == .orderedSame {
-                    if let value = invocation.arguments.first {
-                        _ = serverConVars.setCurrentValue(
-                            value,
-                            for: "mp_friendlyfire"
-                        )
-                    }
-                    return .handled
-                }
+                if try applyServerSetting(invocation) == .handled { return .handled }
                 if invocation.command.caseInsensitiveCompare(
                     SourceCanonicalNoClipConsoleCommand.commandName
                 ) == .orderedSame {
@@ -1826,6 +1854,10 @@ public final class GModPlayableSession {
             if trimmedGamemode == "sandbox" { try client.installLocalSandboxSavePanel() }
             try client.installScriptedEntityDataTables()
             GMLuaScriptedEntityLoader.load(
+                runtime: client, fileSystem: clientFiles,
+                gamemodeLoadOrder: clientStartup.targetReport.loadOrder, logger: logger
+            )
+            GMLuaScriptedEntityLoader.loadEffects(
                 runtime: client, fileSystem: clientFiles,
                 gamemodeLoadOrder: clientStartup.targetReport.loadOrder, logger: logger
             )
@@ -2030,7 +2062,7 @@ public final class GModPlayableSession {
         ifChangedFrom revision: UInt64?
     ) throws -> GModFirstPersonViewModelSceneSnapshot? {
         try ensureOpen()
-        guard !isRiding, let projector = firstPersonViewModelSceneProjector else {
+        guard !isRiding, !playerWalkState.movement.isDead, let projector = firstPersonViewModelSceneProjector else {
             return nil
         }
         guard let registry = clientRuntime.entityRegistry else {
@@ -2063,7 +2095,7 @@ public final class GModPlayableSession {
         ifChangedFrom revision: UInt64?
     ) throws -> GModFirstPersonHandsSceneSnapshot? {
         try ensureOpen()
-        guard !isRiding, let projector = firstPersonHandsSceneProjector else {
+        guard !isRiding, !playerWalkState.movement.isDead, let projector = firstPersonHandsSceneProjector else {
             return nil
         }
         guard let registry = clientRuntime.entityRegistry else {
@@ -2115,12 +2147,14 @@ public final class GModPlayableSession {
     /// Player mirrors. Analog movement is intentionally not interpreted here.
     @discardableResult
     public func updateCurrentPlayerInputButtons(
-        _ buttons: SourceInputButtons
+        _ buttons: SourceInputButtons,
+        previousServerCommand: SourceInputButtons? = nil
     ) throws -> GModPlayableInputButtonReport {
         try ensureOpen()
         try sharedSession.updatePlayerInputButtons(
             for: clientRuntime,
-            buttons: buttons
+            buttons: buttons,
+            previousServerCommand: previousServerCommand
         )
         return GModPlayableInputButtonReport(
             buttons: buttons,
@@ -2129,6 +2163,14 @@ public final class GModPlayableSession {
         )
     }
 
+    func releaseGameplayInput() throws {
+        try updateCurrentPlayerInputButtons([])
+        previousMoveButtons = []
+        vehicleUseHeld = false
+        consumedButtons = []
+    }
+
+    private var consumedButtons: SourceInputButtons = []
     private let projectorWorld: any SourceWorldWalkCollisionProvider
     private let pushWorld: SourceBSPDetailedWorldCollisionProvider
     private let brushState: SourceBrushState
@@ -2144,6 +2186,10 @@ public final class GModPlayableSession {
     private var studioReflections: SourceStudioReflectionLibrary?
     private var studioRigs: [SourceStudioRig.Kind: SourceStudioRig] = [:]
     private let construction: GModSandboxTools
+    var isAwaitingRespawn: Bool {
+        guard let player = sourceAdapter.canonicalSnapshot(for: playerIdentity) else { return false }
+        return !player.motion.isAlive && player.combat.health <= 0
+    }
     var isRiding: Bool { occupiedVehicle != nil || piloting }
     private var drivingFrom: SourceQAngle?
     private var piloting = false
@@ -2244,29 +2290,47 @@ public final class GModPlayableSession {
         }
     }
 
-    /// The complete standing hull must be able to leave the seat, reach
-    /// walkable ground and stand at the destination. Never cross a wall.
+    /// Ignore the occupied chassis only while leaving it. The final standing
+    /// hull must clear every body, including the vehicle we just left.
     static func vehicleExit(origin: SourceVector3, yaw: Float,
                             trace: (SourceRay) throws -> SourceGameTrace,
-                            blocked: (SourceRay) throws -> Bool) throws -> SourceVector3? {
-        let start = origin + SourceVector3(0,0,48)
+                            blocked: (SourceRay) throws -> Bool,
+                            landingBlocked: (SourceRay) throws -> Bool = { _ in false },
+                            waterSurface: (SourceRay) throws -> Float? = { _ in nil }) throws -> SourceVector3? {
         let axis = SourceQAngle(yaw:yaw).sourceBasis.forward
         let side = SourceVector3(-axis.y,axis.x,0)
+        let diagonal = (axis + side) / Float(2).squareRoot()
+        let opposite = (axis - side) / Float(2).squareRoot()
         func hull(_ a: SourceVector3, _ b: SourceVector3) -> SourceRay {
             SourceRay(start:a, end:b, mins:.init(-16,-16,0), maxs:.init(16,16,72))
         }
-        for distance: Float in [94,145] {
-            for direction in [axis,-axis,side,-side] {
-                let end = start + direction * distance
-                let across = hull(start, end)
-                guard try !trace(across).didHit, try !blocked(across) else { continue }
-                let down = hull(end, end - SourceVector3(0,0,170))
-                let floor = try trace(down)
-                guard !floor.startSolid, !floor.allSolid, floor.fraction > 0, floor.fraction < 1,
-                      floor.plane.normal.z >= 0.7 else { continue }
-                let feet = floor.endPosition + SourceVector3(0,0,1)
-                guard try !blocked(hull(end, feet)), try !trace(hull(feet, feet)).didHit else { continue }
-                return feet
+        // A garage can have room for a standing player but not another
+        // 48 units above their head. Retry lower without shrinking the hull.
+        for height: Float in [48,2] {
+            let start = origin + SourceVector3(0,0,height)
+            for distance: Float in [94,145] {
+                for direction in [axis,-axis,side,-side,diagonal,-diagonal,opposite,-opposite] {
+                    let end = start + direction * distance
+                    let across = hull(start, end)
+                    guard try !trace(across).didHit, try !blocked(across) else { continue }
+                    let down = hull(end, end - SourceVector3(0,0,170))
+                    let floor = try trace(down)
+                    guard !floor.startSolid, !floor.allSolid, floor.fraction > 0 else { continue }
+                    let feet: SourceVector3
+                    if let surface = try waterSurface(SourceRay(start:end, end:end - SourceVector3(0,0,72))),
+                       floor.endPosition.z < surface - 40 {
+                        // Waist in the water, eyes above it. Never drop the
+                        // airboat driver to the bottom of a deep lake.
+                        feet = SourceVector3(end.x, end.y, surface - 40)
+                    } else {
+                        guard floor.fraction < 1, floor.plane.normal.z >= 0.7 else { continue }
+                        feet = floor.endPosition + SourceVector3(0,0,1)
+                    }
+                    let standing = hull(feet, feet)
+                    guard try !blocked(hull(end, feet)), try !trace(standing).didHit,
+                          try !landingBlocked(standing) else { continue }
+                    return feet
+                }
             }
         }
         return nil
@@ -2277,7 +2341,18 @@ public final class GModPlayableSession {
         if let id = occupiedVehicle, let car = sourceAdapter.canonicalSnapshot(for:id) {
             destination = try Self.vehicleExit(origin:car.transform.origin, yaw:car.transform.angles.yaw,
                 trace:{ try projectorWorld.traceWorldWalk($0, mask:SourceMasks.playerSolidBrushOnly) },
-                blocked:{ try physicsEnvironment.clipDynamicBodies($0, excluding:id).didHit })
+                blocked:{ try physicsEnvironment.clipDynamicBodies($0, excluding:id).didHit },
+                landingBlocked:{ try physicsEnvironment.clipDynamicBodies($0).didHit },
+                waterSurface:{ ray in
+                    guard car.className == "prop_vehicle_airboat" else { return nil }
+                    let water = try projectorWorld.traceWorldWalk(ray, mask:.water)
+                    guard !water.startSolid, !water.allSolid, water.fraction < 1,
+                          water.plane.normal.z >= 0.7,
+                          try projectorWorld.worldWalkPointContents(
+                            at:water.endPosition - SourceVector3(0,0,39), mask:.water).contains(.water)
+                    else { return nil }
+                    return water.endPosition.z
+                })
             if destination == nil && !forced { return }
         }
         if piloting { try? physicsEnvironment.driveSourceVehicle(throttle:0,steering:0,brake:1,handbrake:true,entity:occupiedVehicle) }
@@ -2294,13 +2369,24 @@ public final class GModPlayableSession {
     private func useSandboxVehicle(_ input: GModPlayableMovementInput, player: SourceCanonicalEntitySnapshot) throws {
         let use = input.buttons.contains(.use)
         defer { vehicleUseHeld = use }
-        if let id = occupiedVehicle, sourceAdapter.canonicalSnapshot(for:id) == nil || player.combat.health <= 0 {
+        if let id = occupiedVehicle, player.vehicle != id {
+            // Spawn or save restoration already chose the new position.
+            if piloting {
+                try? physicsEnvironment.driveSourceVehicle(throttle:0,steering:0,brake:1,handbrake:true,entity:id)
+            }
+            piloting = false
+            cockpit = false
+            occupiedVehicle = nil
+            drivingFrom = nil
+            return
+        }
+        if let id = occupiedVehicle, sourceAdapter.canonicalSnapshot(for:id) == nil || !player.motion.isAlive {
             try exitSandboxVehicle(forced:true)
             return
         }
-        guard use && !vehicleUseHeld && player.combat.health > 0 else { return }
+        guard use && !vehicleUseHeld && player.motion.isAlive && player.combat.health > 0 else { return }
         if occupiedVehicle != nil { try exitSandboxVehicle(); return }
-        let eye = player.transform.origin + SourceVector3(0,0,60)
+        let eye = player.transform.origin + player.viewOffset
         let aim = (input.viewAngles ?? player.transform.angles).sourceBasis.forward
         var closest: (Float,SourceCanonicalEntityIdentity)?
         for car in sourceAdapter.canonicalEntitySnapshots where car.className.hasPrefix("prop_vehicle_") &&
@@ -2473,8 +2559,13 @@ public final class GModPlayableSession {
                 playerSnapshot.motion.playerMovementSettings else {
             preconditionFailure("canonical Player movement state is unavailable")
         }
+        // Exiting must not also activate a button or item at the landing point.
+        consumedButtons.formIntersection(movementInput.buttons)
+        if occupiedVehicle != nil && movementInput.buttons.contains(.use) { consumedButtons.insert(.use) }
         try useSandboxVehicle(movementInput,player:playerSnapshot)
-        let movementInput = try routedInput(movementInput, speed: playerMovement.maximumSpeed(for: movementInput.buttons))
+        var filtered = movementInput
+        filtered.buttons.subtract(consumedButtons)
+        let movementInput = try routedInput(filtered, speed: playerMovement.maximumSpeed(for: filtered.buttons))
         // Exit can teleport the canonical player to a clear side of the chassis.
         // Do not overwrite that position with the snapshot taken before Use.
         let dismounted = playerSnapshot.vehicle != nil && occupiedVehicle == nil
@@ -2507,7 +2598,10 @@ public final class GModPlayableSession {
         // overrides the entire solver. Player:KeyDown/GetMaxSpeed must
         // describe this command during SetupMove, not the previous tick.
         try worldWalkSolver.validate(command: command)
-        let inputButtons = try updateCurrentPlayerInputButtons(movementInput.buttons)
+        // Preview frames can update KeyDown between simulation ticks.
+        // Compare SERVER key edges with the previous actual command.
+        let inputButtons = try updateCurrentPlayerInputButtons(
+            movementInput.buttons, previousServerCommand: previousMoveButtons)
         let movement: GModPlayableMovementResult
         var requestedWeapon = weaponPickupUseTarget
         do {
@@ -2589,7 +2683,8 @@ public final class GModPlayableSession {
         try serverRuntime.weaponDrops.advance(host: sourceAdapter,
             world: physicsEnvironment.playerCollisionProvider(over: projectorWorld),
             gravity: worldWalkSolver.configuration.movement.gravity)
-        let weaponPickup = try weaponPickupController.runServerTick(
+        let weaponPickup: SourceCanonicalWeaponPickupTickReport =
+            isRiding || stateBeforeMovement.movement.isDead ? .idle : try weaponPickupController.runServerTick(
             playerIdentity: playerIdentity,
             contactCandidates: weaponPickupContactCandidates,
             useTarget: requestedWeapon
@@ -2601,12 +2696,27 @@ public final class GModPlayableSession {
             playerIdentity: playerIdentity,
             manipulationInput: movementInput.physgunManipulation
         )
+        // Let the active gamemode own the delay, input edges and Spawn.
+        // Run after weapon processing so a spawn press cannot fire a gun.
+        if !playerSnapshot.motion.isAlive, playerSnapshot.combat.health <= 0,
+           let registry = serverRuntime.entityRegistry,
+           sourceAdapter.canonicalSnapshot(for: playerIdentity)?.motion.isAlive == false {
+            do {
+                try serverRuntime.dispatchHostHook(named: "PlayerDeathThink",
+                    arguments: [registry.player(at: playerIdentity.entryIndex)])
+            } catch {
+                lifecycleLogger(.server, "[PlayerDeathThink] \(GMLuaRuntime.describe(error))")
+            }
+            if sourceAdapter.canonicalSnapshot(for: playerIdentity)?.motion.isAlive == true {
+                consumedButtons.formUnion(command.buttons.intersection([.attack, .attack2, .jump]))
+            }
+        }
         let serverReport = try sourceAdapter.runServerFixedTick()
         try serverRuntime.advanceSandboxActors()
         try advanceCanonicalWeaponAnimations(player: playerIdentity, buttons: command.buttons,
             physgun: physgunGameplay, holding: currentPlayerPhysgunHold != nil)
         if configuration.enableSandboxTools {
-            construction.update(self, walk: movement.state, world: projectorWorld, piloting: piloting)
+            construction.update(self, walk: movement.state, world: projectorWorld, piloting: isRiding)
         }
         try toolDevices?.tick(player: playerIdentity,
                               use: command.buttons.contains(.use) && !movement.state.movement.isDead)
@@ -2645,6 +2755,9 @@ public final class GModPlayableSession {
             }
             try sourceAdapter.publishConstraintBreak(event, wave: wave)
         }
+        // Even if a weapon refused to holster, the next scroll starts at
+        // the selection confirmed by the server.
+        queuedWeaponSelection = nil
         let delivery = try Self.drainReportingForwardedConsoleFailures(
             sharedSession,
             sourceAdapter: sourceAdapter,
@@ -2661,13 +2774,13 @@ public final class GModPlayableSession {
         var frame = physicsEnvironment.dynamicsFrame(following: occupiedVehicle).lit(in: bsp, reflections: studioReflections)
         if configuration.enableSandboxTools {
             frame.sandbox = construction.snapshot(self, walk: movement.state, world: projectorWorld,
-                                                  physics: propPhysics, piloting: piloting)
+                                                  physics: propPhysics, piloting: isRiding)
         }
         frame.sandbox.lines += serverRopeConstraintBridge.renderLines(in: propPhysics, world: projectorWorld)
         if let toolDevices { frame.sandbox.lines += toolDevices.lines }
         weaponGameplayController.presentNativeProjectiles(in: clientRuntime)
         frame.sandbox.lines += weaponGameplayController.nativeWeaponLines
-        frame.sandbox.decals = paint.snapshots(entities: sourceAdapter.canonicalEntitySnapshots)
+        frame.sandbox.decals = paint.snapshots(resolving: { sourceAdapter.canonicalSnapshot(for: $0) })
         let seconds = Double(propPhysics.simulationTick) * Double(SourceGlobalVars.intervalPerTick)
         frame.sandbox.trails = trailRegistry.sample(time: seconds)
         if let last = lastLuaRender { frame.sandbox.luaRender = last }
@@ -3055,6 +3168,7 @@ public final class GModPlayableSession {
             command: SourceCanonicalWeaponUseConsoleCommand.commandName,
             arguments: [entry.className]
         )
+        queuedWeaponSelection = entry.weaponIdentity
         return entry.className
     }
 
@@ -3328,8 +3442,11 @@ public final class GModPlayableSession {
             throw GModPlayableSessionError.missingEntityText(mapName)
         }
         var parser = SourceEntityLumpParser(text)
-        for entity in try parser.parse() {
-            guard entity["classname"] == "info_player_start" else { continue }
+        let entities = try parser.parse()
+        // Base's gmod_player_start aliases include multiplayer deathmatch
+        // spawns. Prefer an authored single-player spawn when both exist.
+        if let entity = entities.first(where: { $0["classname"] == "info_player_start" })
+            ?? entities.first(where: { $0["classname"] == "info_player_deathmatch" }) {
             guard let rawOrigin = entity["origin"] else {
                 throw GModPlayableSessionError.malformedPlayerStart("<missing>")
             }

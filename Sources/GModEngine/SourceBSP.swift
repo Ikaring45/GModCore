@@ -1373,12 +1373,18 @@ public struct SourceBSP: Sendable, Equatable {
                 surfaceEdges: surfaceEdges
             )
         }
-        try Self.validateLightmapReferences(
-            faces: faces,
-            contextPrefix: "face",
-            textureInfo: textureInfo,
-            lighting: lighting
-        )
+        // HDR-only compiles can retain face offsets for an omitted LDR
+        // lump. Only the complete, independently validated HDR pair can
+        // supply lightmaps in that case. Never relax bounds on present data.
+        let hdrOnly = lighting.isEmpty && !facesHDR.isEmpty && !lightingHDR.isEmpty
+        if !hdrOnly {
+            try Self.validateLightmapReferences(
+                faces: faces,
+                contextPrefix: "face",
+                textureInfo: textureInfo,
+                lighting: lighting
+            )
+        }
         if !facesHDR.isEmpty || !lightingHDR.isEmpty {
             try Self.validateLightmapReferences(
                 faces: facesHDR.isEmpty ? faces : facesHDR,

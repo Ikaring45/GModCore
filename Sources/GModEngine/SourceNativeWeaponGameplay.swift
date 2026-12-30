@@ -134,7 +134,9 @@ final class SourceNativeWeaponGameplay {
     private let runtime: GMLuaRuntime
     private weak var host: (any SourceCanonicalEntityLuaHost)?
     private var held: Hold?
+    private var pulling: (weapon: ID, body: SourcePhysicsBodyID)?
     private var reload: Reload?
+    private var afterShot: (weapon: ID, script: Script, reloadRequested: Bool)?
     private var charging: (weapon: ID, owner: ID, deadline: Float, script: Script)?
     func canHolster(_ owner: ID) -> Bool {
         guard let charging, charging.owner == owner,
@@ -150,7 +152,7 @@ final class SourceNativeWeaponGameplay {
     var zoomed: Bool {
         // The net FIFO can select another weapon after the last server tick.
         guard let scoped, let player = host?.canonicalSnapshot(for: scoped.player) else { return false }
-        return player.motion.isAlive && player.weaponInventory.activeWeapon == scoped.weapon
+        return player.usableHandWeapon == scoped.weapon
     }
     private static let tracerDuration: Float = 0.045
     var renderLines: [SourceSandboxLine] {
@@ -181,7 +183,7 @@ final class SourceNativeWeaponGameplay {
         self.host = host
     }
 
-    func makeTable(for weapon: Entity, player: ID) throws -> LuaTable? {
+    func makeTable(for weapon: Entity, player: ID, grantDefaultAmmo: Bool) throws -> LuaTable? {
         guard let kind = Weapon(rawValue:weapon.className),
               let fields = try runtime.nativeWeaponData(className:weapon.className),
               let models = try runtime.nativeWeaponRenderDefinition(className:weapon.className) else { return nil }
@@ -220,14 +222,14 @@ final class SourceNativeWeaponGameplay {
                     // Clipless RPG rounds and SMG grenades otherwise start empty.
                     let extra = (kind == .rpg || kind == .slam) ? script.ammo : (kind == .smg ? script.secondary : nil)
                     let amount: Int32 = kind == .slam ? script.reserve : 1
-                    if let extra, owner.playerAmmoState?.count(for:extra) == 0 {
+                    if grantDefaultAmmo, let extra, owner.playerAmmoState?.count(for:extra) == 0 {
                         _ = try host.updateCanonicalEntity(player) {
                             _ = $0.playerAmmoState?.give(amount,of:extra,maximumCount:amount)
                         }
                     }
                     return []
                 }
-                guard owner.weaponInventory.activeWeapon == id, owner.motion.isAlive else { return [] }
+                guard owner.usableHandWeapon == id else { return [] }
                 if method == "Reload" {
                     try self.startReload(w,owner,script)
                 } else {
@@ -291,6 +293,29 @@ final class SourceNativeWeaponGameplay {
         reload = .init(weapon:weapon.identity,script:script,deadline:now+delay)
         try cooldown(weapon.identity,delay)
         try sound(owner.identity,script.sounds["reload"])
+    }
+
+    // Native shots lock both channels during recovery. Keep a short R tap
+    // through that lock and reload an empty clip without a second trigger pull.
+    // A switch, death, vehicle entry or save restore cancels the request.
+    private func finishShot(_ owner: Entity, active: ID?) throws {
+        guard let shot = afterShot else { return }
+        guard active == shot.weapon, let weapon = host?.canonicalSnapshot(for: shot.weapon) else {
+            afterShot = nil
+            return
+        }
+        if now < max(weapon.weaponRuntime.nextPrimaryFire, weapon.weaponRuntime.nextSecondaryFire) {
+            if !shot.reloadRequested,
+               let buttons = try runtime.entityRegistry?.playerInputButtonState(for: value(owner.identity)),
+               buttons.current.contains(.reload), !buttons.previous.contains(.reload) {
+                afterShot?.reloadRequested = true
+            }
+            return
+        }
+        afterShot = nil
+        if shot.reloadRequested || weapon.weaponRuntime.clip1 == 0 {
+            try startReload(weapon, owner, shot.script)
+        }
     }
 
     private func feed(_ pending:Reload,_ owner:Entity) throws {
@@ -466,6 +491,7 @@ final class SourceNativeWeaponGameplay {
         }
         if clip {
             _ = try host?.updateCanonicalEntity(weapon) { $0.weaponRuntime.clip1 -= count }
+            afterShot = (weapon, script, false)
         } else {
             try consume(count,from:player,type:ammo)
         }
@@ -579,7 +605,7 @@ final class SourceNativeWeaponGameplay {
             if shot.kind == .frag { line(shot.position-V(0,0,1),shot.position+V(0,0,1),.projectile,dt) }
             return true
         }
-        if shot.kind == .rocket, guided, owner.weaponInventory.activeWeapon == shot.weapon {
+        if shot.kind == .rocket, guided, owner.usableHandWeapon == shot.weapon {
             let eye = owner.transform.origin + owner.viewOffset
             let sight = try sweep(eye,eye+owner.transform.angles.sourceBasis.forward*8192,
                                   player:shot.owner,weapon:shot.weapon,radius:0)
@@ -648,7 +674,7 @@ final class SourceNativeWeaponGameplay {
 
     private func releaseBait(_ owner: Entity) throws {
         guard let pending = baitWindup else { return }
-        guard owner.motion.isAlive, owner.weaponInventory.activeWeapon == pending.weapon else {
+        guard owner.usableHandWeapon == pending.weapon else {
             baitWindup = nil
             return
         }
@@ -823,7 +849,22 @@ final class SourceNativeWeaponGameplay {
         }
     }
 
-    private func gravity(_ w: Entity,_ p: Entity,alternate:Bool) throws {
+    private func continuePull(_ owner: Entity) throws {
+        guard let pull = pulling else { return }
+        guard owner.usableHandWeapon == pull.weapon, held == nil,
+              let weapon = host?.canonicalSnapshot(for: pull.weapon),
+              let buttons = try runtime.entityRegistry?.playerInputButtonState(for: value(owner.identity)),
+              buttons.current.contains(.attack2), !buttons.current.contains(.attack) else {
+            pulling = nil
+            return
+        }
+        guard now >= weapon.weaponRuntime.nextSecondaryFire else { return }
+        pulling = nil
+        try gravity(weapon, owner, alternate: true, continuingPull: pull.body)
+    }
+
+    private func gravity(_ w: Entity,_ p: Entity,alternate:Bool,
+                         continuingPull: SourcePhysicsBodyID? = nil) throws {
         guard let physics = host as? any SourceCanonicalPhysicsObjectLuaHost else {
             throw LuaError.runtime("Gravity Gun requires VPhysics")
         }
@@ -841,6 +882,9 @@ final class SourceNativeWeaponGameplay {
                                 player:p.identity,weapon:w.identity,radius:0)
             picked = hit.entityHandle.flatMap { physics.primaryCanonicalPhysicsObject(for:ID(handle:$0)) }
         }
+        // Holding secondary may finish the original pull, but never switch
+        // to a different body, reach through a wall or drop a caught object.
+        if let continuingPull, picked?.bodyID != continuingPull { return }
         try cooldown(w.identity,alternate ? 0.25 : 0.5)
         guard let body = picked, body.isMotionEnabled, body.motionType == .dynamicBody,
               let target = host?.canonicalSnapshot(for:body.bodyID.entityIdentity),target.kind == .propPhysics else {
@@ -855,9 +899,12 @@ final class SourceNativeWeaponGameplay {
                                                   arguments:[value(p.identity),value(target.identity)])
             if case .boolean(false)? = allowed.first { return }
             if (center-eye).length > 250 {
+                let direction = (eye-center) / (eye-center).length
+                let gain = max(0, 500 - max(0, body.linearVelocity.dot(direction)))
                 try physics.enqueueCanonicalPhysicsObjectMutation(.init(bodyID:body.bodyID,mutation:.wake))
                 try physics.enqueueCanonicalPhysicsObjectMutation(.init(bodyID:body.bodyID,
-                    mutation:.addLinearVelocity((eye-center)*(500/max(1,(center-eye).length)))))
+                    mutation:.addLinearVelocity(direction * gain)))
+                pulling = (w.identity, body.bodyID)
             } else {
                 let span = body.localAxisAlignedBounds.maxs - body.localAxisAlignedBounds.mins
                 held = Hold(bodyID:body.bodyID,weapon:w.identity,angles:body.transform.angles,
@@ -865,7 +912,9 @@ final class SourceNativeWeaponGameplay {
                 _ = try runtime.callHostHook(named:"GravGunOnPickedUp",
                                             arguments:[value(p.identity),value(target.identity)])
             }
-            try sound(p.identity,"weapons/physcannon/physcannon_pickup.wav")
+            if continuingPull == nil || held != nil {
+                try sound(p.identity,"weapons/physcannon/physcannon_pickup.wav")
+            }
         } else {
             let allowed = try runtime.callHostHook(named:"GravGunPunt",
                                                   arguments:[value(p.identity),value(target.identity)])
@@ -891,7 +940,7 @@ final class SourceNativeWeaponGameplay {
     private func carry(_ hold:Hold,_ player:Entity) throws {
         guard let physics = host as? any SourceCanonicalPhysicsObjectLuaHost,
               let body = physics.canonicalPhysicsObject(for:hold.bodyID), body.isMotionEnabled,
-              player.weaponInventory.activeWeapon == hold.weapon, player.motion.isAlive else {
+              player.usableHandWeapon == hold.weapon else {
             try drop(player)
             return
         }
@@ -914,7 +963,8 @@ final class SourceNativeWeaponGameplay {
     private func advanceAR2Charge(_ owner: Entity, active: ID?) throws {
         guard let pending = charging else { return }
         // Scripted strip, forced switch and death may still interrupt the windup.
-        guard let weapon = host?.canonicalSnapshot(for: pending.weapon) else {
+        guard let weapon = host?.canonicalSnapshot(for: pending.weapon),
+              weapon.lifecycle == .spawned || weapon.lifecycle == .active else {
             charging = nil
             return
         }
@@ -944,7 +994,9 @@ final class SourceNativeWeaponGameplay {
         for index in shots.indices.reversed() { retire(index) }
         effects.removeAll(keepingCapacity: true)
         held = nil
+        pulling = nil
         reload = nil
+        afterShot = nil
         charging = nil
         baitWindup = nil
         scoped = nil
@@ -955,9 +1007,10 @@ final class SourceNativeWeaponGameplay {
         let dt = SourceGlobalVars.intervalPerTick
         for index in effects.indices { effects[index].remaining -= dt }
         effects.removeAll { $0.remaining <= 0 }
-        let active = owner.motion.isAlive ? owner.weaponInventory.activeWeapon : nil
+        let active = owner.usableHandWeapon
         if scoped?.weapon != active { scoped = nil }
         try advanceAR2Charge(owner, active: active)
+        try finishShot(owner, active: active)
         if let pending = reload {
             if active != pending.weapon { reload = nil }
             else if now >= pending.deadline {
@@ -966,6 +1019,7 @@ final class SourceNativeWeaponGameplay {
             }
         }
         if let held { try carry(held,owner) }
+        try continuePull(owner)
         try releaseBait(owner)
         for index in shots.indices.reversed() {
             var shot = shots[index]

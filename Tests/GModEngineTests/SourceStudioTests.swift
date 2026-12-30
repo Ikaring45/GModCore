@@ -97,7 +97,20 @@ final class SourceStudioTests: XCTestCase {
         XCTAssertFalse(SourceStudioModel.decodesCompressedAnimations)
         XCTAssertFalse(SourceStudioModel.parsesVTX)
         XCTAssertFalse(SourceStudioModel.parsesVVD)
-        XCTAssertEqual(SourceStudioModel.supportedVersions, [44, 45, 46, 47, 48])
+        XCTAssertEqual(SourceStudioModel.supportedVersions, [44, 45, 46, 47, 48, 49])
+    }
+
+    func testWorkshopV49RetainsBoneHitboxSequenceAndRangeChecks() throws {
+        var data = bytes(of: makeStudioModel())
+        putInt32(49, at: 4, into: &data)
+        let model = try SourceStudioModel(data: Data(data), expectedChecksum: 0x1234_5678)
+        XCTAssertEqual(model.header.version, 49)
+        XCTAssertEqual(model.bones.last?.name, "child")
+        XCTAssertEqual(model.hitboxSets.first?.hitboxes.first?.name, "child_box")
+        XCTAssertEqual(model.sequences.first?.activityModifiers.first?.name, "moving")
+        XCTAssertThrowsError(try SourceStudioModel(data: Data(data), expectedChecksum: 123))
+        putInt32(Int32(data.count - 1), at: 160, into: &data)
+        XCTAssertThrowsError(try SourceStudioModel(data: Data(data)))
     }
 
     func testDefaultBoneWorldUsesParentTimesLocalSourceOrder() throws {
@@ -155,9 +168,9 @@ final class SourceStudioTests: XCTestCase {
         }
 
         var invalidVersion = bytes(of: makeStudioModel())
-        putInt32(49, at: 4, into: &invalidVersion)
+        putInt32(50, at: 4, into: &invalidVersion)
         XCTAssertThrowsError(try SourceStudioModel(data: Data(invalidVersion))) { error in
-            XCTAssertEqual(error as? SourceStudioError, .unsupportedVersion(49))
+            XCTAssertEqual(error as? SourceStudioError, .unsupportedVersion(50))
         }
 
         XCTAssertThrowsError(

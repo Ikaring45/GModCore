@@ -342,6 +342,10 @@ public final class GMLuaEngineRegistry: @unchecked Sendable {
                 in: engineTable
             )
         }
+        let ticks = LuaNativeFunctionBox({ [registry] _ in
+            [.number(Double(registry.sessionTick))]
+        }, debugName: "engine.TickCount")
+        try state.setRawTableValue(.nativeFunction(ticks), for: .string("TickCount"), in: engineTable)
         let interval = LuaNativeFunctionBox({ _ in
             [.number(Double(SourceGlobalVars.intervalPerTick))]
         },debugName: "engine.TickInterval")

@@ -160,6 +160,14 @@ final class SourcePaintDecalTests: XCTestCase {
         }
         let moved = store.snapshots(entities: [prop(.init(20,0,0), yaw: 90)])
         XCTAssertEqual(moved.count, 32)
+        var lookups = 0
+        let projected = store.snapshots(resolving: { id in
+            lookups += 1
+            XCTAssertEqual(id, original.identity)
+            return prop(.init(20,0,0), yaw: 90)
+        })
+        XCTAssertEqual(lookups, 1)
+        XCTAssertEqual(projected, moved)
         let item = try XCTUnwrap(moved.first)
         XCTAssertEqual(item.material, "decals/prop")
         XCTAssertEqual(item.uvMin, .zero)

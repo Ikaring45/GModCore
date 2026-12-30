@@ -1428,6 +1428,9 @@ public final class GMLuaNetTransport: @unchecked Sendable,
     SourceCanonicalPropPhysicsMutationCommandQueue,
     SourceCanonicalPhysicsConstraintCommandQueue
 {
+    // The paired realms must resolve the same local add-on ammo IDs.
+    let ammoCatalog = SourceCanonicalAmmoCatalog()
+
     public static let maximumPayloadBytes = 65_533
     public static let maximumPayloadBits = maximumPayloadBytes * 8
     /// Current documented Garry's Mod `Player:SendLua` script limit. Counted

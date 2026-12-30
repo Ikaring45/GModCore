@@ -12,16 +12,17 @@ final class SourceStudioFileIdentityTests: XCTestCase {
         return data
     }
     func testIdentitySupportsOnlyEvidencedPrefixesAndValidatesLengthChecksum() throws {
-        for version: UInt32 in [44, 48] {
+        for version: UInt32 in [44, 48, 49] {
             let identity = try SourceStudioFileIdentity(data: fixture(version: version), expectedChecksum: 123)
             XCTAssertEqual(identity.version, Int32(version))
             XCTAssertEqual(identity.name, "test")
             XCTAssertEqual(identity.byteCount, 80)
         }
         XCTAssertThrowsError(try SourceStudioFileIdentity(data: fixture(version: 43)))
+        XCTAssertThrowsError(try SourceStudioFileIdentity(data: fixture(version: 50)))
         XCTAssertThrowsError(try SourceStudioFileIdentity(data: fixture(version: 44, length: 81)))
         XCTAssertThrowsError(try SourceStudioFileIdentity(data: fixture(version: 44), expectedChecksum: 124))
         XCTAssertThrowsError(try SourceStudioFileIdentity(data: Data(repeating: 0, count: 79)))
-        XCTAssertEqual(SourceStudioModel.supportedVersions, [44, 45, 46, 47, 48])
+        XCTAssertEqual(SourceStudioModel.supportedVersions, [44, 45, 46, 47, 48, 49])
     }
 }

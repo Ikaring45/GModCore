@@ -45,14 +45,27 @@ extension GMLuaRuntime {
             _ = try serverHost.updateCanonicalEntity(id) { $0.collisionProperty = value }
             return []
         }, debugName: "Entity:SetCollisionBounds")
+        let solid = LuaNativeFunctionBox({ [weak registry, weak serverHost] args in
+            guard args.count >= 2, let id = registry?.canonicalIdentity(for: args[0]), let serverHost,
+                  case let .number(value) = args[1], let raw = UInt8(exactly: value),
+                  let type = SourceEntitySolidType(rawValue: raw),
+                  let entity = serverHost.canonicalSnapshot(for: id), entity.kind == .propPhysics else {
+                throw LuaError.runtime("SetSolid requires a valid prop or scripted entity and SOLID type")
+            }
+            guard entity.solidType != type else { return [] }
+            _ = try serverHost.updateCanonicalEntity(id) { $0.solidType = type }
+            return []
+        }, debugName: "Entity:SetSolid")
         let installer = try state.executeReturningValues(Self.scriptedEntityDTSource, sourceName: "=(SENT data tables)")
         if let function = installer.first {
-            _ = try state.call(function, arguments: [.nativeFunction(identity), .nativeFunction(sphere), .nativeFunction(bounds)])
+            _ = try state.call(function, arguments: [
+                .nativeFunction(identity), .nativeFunction(sphere), .nativeFunction(bounds), .nativeFunction(solid)
+            ])
         }
     }
 
     private static let scriptedEntityDTSource = #"""
-    return function(identity, sphere, bounds)
+    return function(identity, sphere, bounds, solid)
     local meta = FindMetaTable("Entity")
     -- Property toggles must survive replication and entity index reuse.
     -- Store booleans using the canonical NWInt transport, like DT Bool.
@@ -63,6 +76,25 @@ extension GMLuaRuntime {
         function meta:SetNWBool(name, value)
             self:SetNWInt(name, value and 1 or 0)
         end
+    end
+    -- NWInt already transports Source floats. The local two-realm host
+    -- multiplexes NW2 scalar keys over the same canonical entity snapshots.
+    -- As with DT keys, use a separate prefix to avoid reusing a plain NW key.
+    local function nw2(name)
+        assert(type(name) == "string", "expected NW2 key")
+        return "__pad_nw2_" .. name
+    end
+    function meta:GetNWFloat(name, fallback) return self:GetNWInt(name, fallback or 0) end
+    function meta:GetNW2String(name, fallback) return self:GetNWString(nw2(name), fallback or "") end
+    function meta:GetNW2Float(name, fallback) return self:GetNWFloat(nw2(name), fallback) end
+    function meta:GetNW2Int(name, fallback) return self:GetNWInt(nw2(name), fallback or 0) end
+    function meta:GetNW2Bool(name, fallback) return self:GetNWBool(nw2(name), fallback) end
+    if SERVER then
+        function meta:SetNWFloat(name, value) self:SetNWInt(name, value) end
+        function meta:SetNW2String(name, value) self:SetNWString(nw2(name), value) end
+        function meta:SetNW2Float(name, value) self:SetNWFloat(nw2(name), value) end
+        function meta:SetNW2Int(name, value) self:SetNWInt(nw2(name), value) end
+        function meta:SetNW2Bool(name, value) self:SetNWBool(nw2(name), value) end
     end
     if not meta.OBBCenter then
         function meta:OBBCenter() return (self:OBBMins() + self:OBBMaxs()) * 0.5 end
@@ -127,6 +159,35 @@ extension GMLuaRuntime {
     end
     for _, t in ipairs({"Float","Int","String","Bool","Entity","Vector","Angle"}) do bind(t) end
 
+    -- Legacy SENTs call DTVar directly from SetupDataTables. Use the
+    -- mounted extension's own dt table and accessors, just like NetworkVar.
+    function meta:DTVar(...)
+        local data = self:GetTable()
+        if not data.DTVar then self:InstallDataTable() end
+        return data.DTVar(self, ...)
+    end
+
+    -- Scripted owners use the same index + generation check as an Entity
+    -- data table slot. Leave inventory and player-hands ownership untouched.
+    local originalOwner = meta.GetOwner
+    function meta:GetOwner()
+        if self:IsValid() and not self:IsWeapon() and not self:IsPlayer()
+            and self:GetNWInt("__sent_owner", -1) >= 0 then
+            return read(self, "__sent_owner", "Entity")
+        end
+        return originalOwner(self)
+    end
+    if SERVER then
+        function meta:SetOwner(owner)
+            local custom = self:GetTable().SetOwner
+            if custom then return custom(self, owner) end
+            if self:IsPlayer() or self:IsWeapon() or self:GetClass() == "gmod_hands" then
+                error("SetOwner requires a non-inventory entity", 2)
+            end
+            write(self, "__sent_owner", "Entity", owner)
+        end
+    end
+
     -- Canonical SWEP accessors live on the metatable. The stock entity
     -- extension puts each SENT's DTVar, metadata, notifications and generated
     -- accessors on the instance table instead.
@@ -153,6 +214,7 @@ extension GMLuaRuntime {
             if name == "gmod_hands" or not scripted_ents.GetStored(name) then return end
             local definition, data = scripted_ents.Get(name), ent:GetTable()
             for k,v in pairs(definition) do data[k] = v end
+            data.Entity = ent
             -- Local overrides belong to the replica. They never mutate SERVER state.
             data.SetMaterial = data.SetMaterial or function(self, material)
                 self.LocalSENTMaterial = material
@@ -200,6 +262,7 @@ extension GMLuaRuntime {
         self.SandboxSolidType = solid
         return self:GetModel() ~= nil
     end
+    meta.SetSolid = solid
     meta.PhysicsInitSphere = sphere
     meta.SetCollisionBounds = bounds
     end

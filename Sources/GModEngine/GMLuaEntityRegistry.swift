@@ -962,7 +962,8 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
     func setPlayerInputButtons(
         index: Int,
         generation: UInt64,
-        buttons: SourceInputButtons
+        buttons: SourceInputButtons,
+        previous: SourceInputButtons? = nil
     ) -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -972,7 +973,7 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
               let payload = object.payload as? GMLuaEntityValue,
               payload.kind == .player,
               payload.generation == generation else { return false }
-        payload.previousInputButtons = payload.inputButtons
+        payload.previousInputButtons = previous ?? payload.inputButtons
         payload.inputButtons = buttons
         return true
     }
@@ -1228,7 +1229,8 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
     }
 
     private func all(kind: GMLuaEntityKind? = nil, classQuery: LuaString? = nil,
-                     name: LuaString? = nil, spatial: SpatialQuery? = nil, bots: Bool? = nil) -> [LuaValue] {
+                     name: LuaString? = nil, model: LuaString? = nil,
+                     spatial: SpatialQuery? = nil, bots: Bool? = nil) -> [LuaValue] {
         lock.lock()
         defer { lock.unlock() }
         var matches: [LuaValue] = []
@@ -1239,9 +1241,14 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
             if let kind, entity.kind != kind { continue }
             if let classQuery, !Self.classMatches(entity.className, query: classQuery) { continue }
             if let name, entity.targetName.isEmpty || !Self.classMatches(entity.targetName, query: name) { continue }
-            if let spatial {
-                guard let snapshot = entity.canonicalSnapshot ?? clientProps?.snapshot(generation: entity.generation),
-                      spatial.matches(snapshot) else { continue }
+            if spatial != nil || model != nil {
+                guard let snapshot = entity.canonicalSnapshot ?? clientProps?.snapshot(generation: entity.generation)
+                else { continue }
+                if let model {
+                    guard let path = snapshot.model?.path, !path.isEmpty,
+                          Self.classMatches(path, query: model) else { continue }
+                }
+                if let spatial, !spatial.matches(snapshot) { continue }
             }
             if let bots, (entity.canonicalSnapshot?.combat.isBot ?? false) != bots { continue }
             matches.append(value)
@@ -1286,7 +1293,7 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
                 )
             )
         }
-        for methodName in ["EntIndex", "GetClass", "IsPlayer", "IsNPC", "IsWeapon", "IsVehicle"] {
+        for methodName in ["EntIndex", "GetClass", "IsPlayer", "IsNPC", "IsWeapon", "IsVehicle", "IsRagdoll"] {
             let function = entityNativeFunction("Entity:\(methodName)") { arguments in
                         let descriptor = try descriptor(arguments.first, method: methodName)
                         switch methodName {
@@ -1295,6 +1302,9 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
                         case "IsPlayer": return [.boolean(descriptor?.kind == .player)]
                         case "IsNPC": return [.boolean(descriptor.map { SandboxActorClass.isNPC($0.className) } ?? false)]
                         case "IsWeapon": return [.boolean(descriptor?.kind == .weapon)]
+                        case "IsRagdoll":
+                            return [.boolean(descriptor?.className == "prop_ragdoll" ||
+                                             descriptor?.className == "prop_ragdoll_attached")]
                         case "IsVehicle": return [.boolean(descriptor?.kind == .vehicle || descriptor?.className.hasPrefix("prop_vehicle_") == true)]
                         default: return []
                         }
@@ -1646,6 +1656,14 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
             return [.table(try valueArray(registry.all(name: name), state: state))]
         }
         try state.setRawTableValue(findByName, for: .string("FindByName"), in: ents)
+        let findByModel = entityNativeFunction("ents.FindByModel") { [weak registry, weak state] args in
+            guard case let .string(model)? = args.first else {
+                throw LuaError.runtime("bad argument #1 to 'FindByModel' (string expected)")
+            }
+            guard let registry, let state else { return [.table(LuaTable())] }
+            return [.table(try valueArray(registry.all(model: model), state: state))]
+        }
+        try state.setRawTableValue(findByModel, for: .string("FindByModel"), in: ents)
         for method in ["FindInBox", "FindInSphere", "FindInCone", "FindAlongRay"] {
             let find = entityNativeFunction("ents.\(method)") { [weak registry, weak state] args in
                 guard let registry, let state else { return [.table(LuaTable())] }

@@ -2,6 +2,27 @@ import XCTest
 import GModEngine
 
 final class SourceVTFTests: XCTestCase {
+    func testWorkshopV70UsesThumbnailAnd64ByteHeaderWithoutDepthOrResources() throws {
+        let thumbnail = [UInt8](repeating: 7, count: 8)
+        let data = makeVTF(
+            minor: 0, width: 2, height: 2, format: .bgra8888,
+            imageData: Array(0..<16), lowResolutionFormat: .dxt1,
+            lowResolutionWidth: 2, lowResolutionHeight: 2, lowResolutionData: thumbnail
+        )
+        let file = try SourceVTFFile(data: data)
+        XCTAssertEqual(file.version, SourceVTFVersion(major: 7, minor: 0))
+        XCTAssertEqual(file.headerSize, 64)
+        XCTAssertEqual(file.depth, 1)
+        XCTAssertEqual(file.lowResolutionData(), Data(thumbnail))
+        XCTAssertEqual(file.imageDataRange, 72..<88)
+        XCTAssertEqual(try file.decodeRGBA8().pixel(x: 0, y: 0),
+                       SourceVTFColorRGBA8(red: 2, green: 1, blue: 0, alpha: 3))
+        XCTAssertThrowsError(try SourceVTFFile(data: data.dropLast()))
+        var shortHeader = data
+        shortHeader[12] = 63
+        XCTAssertThrowsError(try SourceVTFFile(data: shortHeader))
+    }
+
     func testSlicedVTFUsesFileRelativeOffsetsForThumbnailAndAnimatedFrames() throws {
         let thumbnail = [UInt8](repeating: 0x3C, count: 8)
         let texture = makeVTF(
@@ -634,18 +655,18 @@ final class SourceVTFTests: XCTestCase {
     }
 
     func testMalformedTruncatedUnknownUnsupportedAndOverflowAreExplicit() throws {
-        var unsupportedV70 = Array(makeVTF(
+        var unsupportedVersion = Array(makeVTF(
             minor: 1,
             width: 1,
             height: 1,
             format: .rgba8888,
             imageData: [0, 0, 0, 0]
         ))
-        write(UInt32(0), at: 8, in: &unsupportedV70)
-        XCTAssertThrowsError(try SourceVTFFile(data: Data(unsupportedV70))) { error in
+        write(UInt32(6), at: 8, in: &unsupportedVersion)
+        XCTAssertThrowsError(try SourceVTFFile(data: Data(unsupportedVersion))) { error in
             XCTAssertEqual(
                 error as? SourceVTFError,
-                .unsupportedVersion(SourceVTFVersion(major: 7, minor: 0))
+                .unsupportedVersion(SourceVTFVersion(major: 7, minor: 6))
             )
         }
 
@@ -877,7 +898,7 @@ final class SourceVTFTests: XCTestCase {
         bytesBeforeImage: [UInt8] = []
     ) -> Data {
         let resourceCount = minor >= 3 ? 1 + additionalResources.count : 0
-        let fixedHeaderSize = minor == 1 ? 64 : 80
+        let fixedHeaderSize = minor < 2 ? 64 : 80
         let headerSize = minor >= 3 ? 80 + resourceCount * 8 : fixedHeaderSize
         let imageOffset = headerSize + bytesBeforeImage.count
         var bytes = [UInt8](repeating: 0, count: headerSize)

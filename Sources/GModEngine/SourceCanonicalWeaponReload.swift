@@ -63,11 +63,10 @@ struct SourceCanonicalWeaponReloadPlan: Equatable, Sendable {
             currentClip: currentSecondaryClip,
             name: "DefaultReload secondary"
         )
-        let consumptions = SourceCanonicalDefaultAmmoCatalog.all.compactMap {
-            ammoType -> Consumption? in
-            guard let count = consumptionsByType[ammoType.id], count > 0 else {
-                return nil
-            }
+        let channels = [primary.ammoType, secondary.ammoType].compactMap { $0 }
+        let consumptions = consumptionsByType.keys.sorted().compactMap { id -> Consumption? in
+            guard let ammoType = channels.first(where: { $0.id == id }),
+                  let count = consumptionsByType[id], count > 0 else { return nil }
             return Consumption(ammoType: ammoType, count: count)
         }
         return SourceCanonicalWeaponReloadPlan(
@@ -239,13 +238,13 @@ public enum SourceCanonicalWeaponReloadBridge {
             let ammoType: SourceCanonicalDefaultAmmoType?
             if ammoName.isEmpty || ammoName.caseInsensitiveCompare("none") == .orderedSame {
                 ammoType = nil
-            } else if let resolved = SourceCanonicalDefaultAmmoCatalog.type(
+            } else if let resolved = runtime.netTransport?.ammoCatalog.type(
                 name: ammoName
             ) {
                 ammoType = resolved
             } else {
                 throw LuaError.runtime(
-                    "\(function) ammo type '\(ammoName)' is not in the canonical default catalog; custom game.AddAmmoType is unavailable"
+                    "\(function) ammo type '\(ammoName)' is not registered in this session"
                 )
             }
             return SourceCanonicalWeaponReloadChannel(
@@ -273,7 +272,7 @@ public enum SourceCanonicalWeaponReloadBridge {
                         "bad argument #\(index) to '\(function)' (32-bit ammo ID expected)"
                     )
                 }
-                return SourceCanonicalDefaultAmmoCatalog.type(id: id)
+                return runtime.netTransport?.ammoCatalog.type(id: id)
             case let .string(name):
                 let spelling = name.utf8String
                 if spelling.isEmpty ||
@@ -281,9 +280,9 @@ public enum SourceCanonicalWeaponReloadBridge {
                     return nil
                 }
                 if let numeric = Int32(spelling) {
-                    return SourceCanonicalDefaultAmmoCatalog.type(id: numeric)
+                    return runtime.netTransport?.ammoCatalog.type(id: numeric)
                 }
-                return SourceCanonicalDefaultAmmoCatalog.type(name: spelling)
+                return runtime.netTransport?.ammoCatalog.type(name: spelling)
             default:
                 throw LuaError.runtime(
                     "bad argument #\(index) to '\(function)' (ammo ID or name expected)"
