@@ -11,7 +11,7 @@ The public Apple product is **GModApp**. It exports `GModMainView` through a typ
 
 ## Rebuild Quick
 
-Use the same game sources and resource paths for both SDKs. The 0.2.7 archives come from [the Quick build for both editions](https://github.com/Ikaring45/GModCore/actions/runs/52576586954). On macOS with Xcode, start from a clean checkout.
+Use the same game sources and resource paths for both SDKs. The 0.2.7 archives come from [the Quick build for both editions](https://github.com/Ikaring45/GModCore/actions/runs/52688610872). On macOS with Xcode, start from a clean checkout.
 
 ~~~sh
 python3 Tools/ReadyURL/client.py

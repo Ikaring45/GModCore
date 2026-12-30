@@ -1,10 +1,15 @@
 # Garry's PAD in Swift Playgrounds
 
-## Swift Playgrounds on iPad · 0.2.7 candidate
+## Swift Playgrounds on iPad · [0.2.7](https://github.com/Ikaring45/GModCore/releases/tag/0.2.7)
 
-**This branch is under test.** Use [0.2.6](https://github.com/Ikaring45/GModCore/releases/tag/0.2.6) for the current public release. For testing, open the Quick candidate as its own project or use a URL starter pinned to the validation commit. Both require a content ZIP from your own installation.
+**Upgrading an existing project?** Update GModCore to **0.2.7**, select **GModApp** and keep the existing `GModMainView()` call. Quick and the URL package use the same precompiled game library.
 
-Keep your previous document and saves. If your URL project already calls `GModMainView()`, keep that view. The Quick project has its own entry point.
+| Download for iPad | When to choose it |
+| --- | --- |
+| [Quick](https://github.com/Ikaring45/GModCore/releases/download/0.2.7/GarrysPAD-0.2.7-Quick.swiftpm.zip) | Open a standalone document with the library included. No package download is needed. |
+| [URL starter](https://github.com/Ikaring45/GModCore/releases/download/0.2.7/GarrysPAD-0.2.7-Playgrounds.swiftpm.zip) | Open a small project linked to this release. Connect to GitHub on the first run. |
+
+Both documents target iPadOS 26 or later and need the content ZIP from your own installation. Keep your previous document and saves until you have tested this release.
 
 ### Open a downloaded project
 
@@ -20,7 +25,7 @@ Keep your previous document and saves. If your URL project already calls `GModMa
 https://github.com/Ikaring45/GModCore
 ~~~
 
-2. For the public release select **0.2.6** and add **GModApp**. If your editor supports revisions, use the full commit ID from the [validation branch](https://github.com/Ikaring45/GModCore/tree/codex/ipad-validation-0.2.7) for the candidate. Keep `MyApp.swift` unchanged.
+2. Select **0.2.7** and add **GModApp**. Keep `MyApp.swift` unchanged.
 3. Replace the entire default `ContentView.swift` with the following code. Keep only one copy of the view.
 
 ```swift
@@ -34,7 +39,7 @@ struct ContentView: View {
 
 4. Tap **Run**. At **Choose ZIP from Files**, select your existing **Playable** or **CompleteBase** game content ZIP. Keep it compressed. The content pack comes from your own installation.
 
-[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/codex/ipad-validation-0.2.7/Apps/GarrysPADPlayground/ContentView.swift) · [Apple’s package instructions](https://developer.apple.com/documentation/swift-playgrounds/add-a-swift-package)
+[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.2.7/Apps/GarrysPADPlayground/ContentView.swift) · [Apple’s package instructions](https://developer.apple.com/documentation/swift-playgrounds/add-a-swift-package)
 
 ### What to expect on the first run
 
@@ -43,9 +48,15 @@ For a URL project, Git downloads the repository and Playgrounds must copy resour
 | Symptom | What to try |
 | --- | --- |
 | `PACKAGE-TARGET:PADRuntime` or `Could not decode ContextModel parameter` | Confirm the resolved commit matches the intended project. If the old reference is stuck, remove only the package and add it again. |
-| `Quick.o` missing or `GarrysPADQuickRoot` undefined | The editor may handle library search paths differently. Try the standalone Quick candidate or the older [source-only 0.2.5 Compact app](https://github.com/Ikaring45/GModCore/releases/download/0.2.5/GarrysPAD-0.2.5-Compact.swiftpm.zip). Open either as its own document. |
+| `Quick.o` missing or `GarrysPADQuickRoot` undefined | The editor may handle library search paths differently. Try the standalone Quick document or the older [source-only 0.2.5 Compact app](https://github.com/Ikaring45/GModCore/releases/download/0.2.5/GarrysPAD-0.2.5-Compact.swiftpm.zip). Open either as its own document. |
 | `No such module 'GModApp'` | Select **GModApp** in the package’s products. |
 | Run stops or the editor closes | Record the first error, iPad model, iPadOS and Playgrounds versions. A simulator test cannot establish how the editor links on your device. |
+
+### Local add-ons
+
+1. From Home, open **Add-ons → Choose add-ons**. Choose a folder, a single add-on ZIP, a `.gma` or a `*_legacy.bin` file. For several add-ons, choose a parent folder that includes the required dependencies.
+2. Review the selection. Turn on **Enable add-ons** only for content you trust. This can run Lua from both the selection and the content pack’s `addons` folder. Selecting a replacement or restarting the app switches execution off.
+3. Start a new map for the change to take effect. Resuming the current session keeps its previous selection.
 
 ### External keyboard
 

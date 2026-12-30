@@ -1,15 +1,18 @@
-## Sandbox and keyboard controls on iPad · Candidate notes
+## Sandbox and keyboard controls on iPad · 0.2.7
 
-### Source changes awaiting iPad validation
+### Sandbox, scripting and rendering
 
-- PBR materials use metalness, roughness and ambient occlusion on models and world surfaces. The terrain path now handles ShatteredGlass, Cloud and LightmappedTwoTexture. A missing MRAO map defaults to a nonmetallic surface so a missing texture cannot turn a lightmapped wall black. Studio cloak effects use a copy of the scene behind the model. [Source shader inventory](Docs/Source82/shaders.csv) records related entry points. The inventory does not measure visual parity.
+- Local add-on selection shows a preview and requires explicit consent before running scripts. GLua improvements cover scripted entities, weapon ammunition, model filters, input fields, HUD drawing and effects registration.
+- Combine soldiers and Metro Police can reload a partially filled magazine or take cover first. New orders also handle standoffs and retreat from a remembered threat. Some schedule IDs still use regular combat decisions.
+
+- PBR materials use metalness, roughness and ambient occlusion on models and world surfaces. The terrain path now handles ShatteredGlass, Cloud and LightmappedTwoTexture. A missing MRAO map defaults to a nonmetallic surface so a missing texture cannot turn a lightmapped wall black. Studio cloak effects use a copy of the scene behind the model. [Source shader inventory](https://github.com/Ikaring45/GModCore/blob/0.2.7/Docs/Source82/shaders.csv) records related entry points. The inventory does not measure visual parity.
 - Rotating objects can hit more than one body in a single step. The solver carries a late collision across a tick boundary, refreshes existing contact pairs after another impact and wakes sleeping bodies for new constraints.
 - The Toolgun duplicator keeps hydraulic limits, speed, keys and the physics material and gravity of a prop. Fixed hydraulics and muscles each restore their own guide. Removing one leaves separate sliders in place. The duplicator reads both stock and older PAD hydraulic fields and clears auxiliary constraints and key bindings on a failed paste.
 - Server scripts can direct an NPC toward a position or target, query its last sighting, clear a schedule or freeze the NPC. Only a subset of the 88 schedule identifiers has a specific handler. Examples include a medic citizen healing allies, a Hunter firing volleys, an Antlion Guard charging, a Vortigaunt winding up an electrical attack a fast zombie leaping and a poison zombie throwing a headcrab.
 - GLua adds cone and [ray queries](https://wiki.facepunch.com/gmod/ents.FindAlongRay), replicated spawn flags, frame deltas, console output and surface state queries. See the [entity query](https://wiki.facepunch.com/gmod/ents.FindInCone) and [NPC schedule](https://wiki.facepunch.com/gmod/Enums/SCHED) references.
 - Lua splits weak table processing, finalizers, remarking, retention and sweeping across collection steps. A single finalizer or a coroutine shutdown can still take longer than one frame.
 
-### Previously packaged changes
+### Controls, performance and other changes
 
 - Quick and the URL package use the same rebuilt game library. A release check compares the library bytes for each Apple SDK.
 - Water and mirror views on maps such as `gm_construct` skip geometry outside each camera's frustum or behind its clip plane. Camera movement reuses texture and geometry checks, and updates the playfield separately from the touch controls.
@@ -31,9 +34,14 @@
 - NPCs use class and individual relationship priorities for targeting. Mobile NPCs can retreat from feared targets. Friendly-fire checks account for allies and squad members.
 - Buttons release held devices when removed or reassigned. Releasing one control keeps the output active while another control still holds it.
 
-**This branch is under test.** Use [0.2.6](https://github.com/Ikaring45/GModCore/releases/tag/0.2.6) for the current public release. For testing, open the Quick candidate as its own project or use a URL starter pinned to the validation commit. Both require a content ZIP from your own installation.
+**Upgrading an existing project?** Update GModCore to **0.2.7**, select **GModApp** and keep the existing `GModMainView()` call. Quick and the URL package use the same precompiled game library.
 
-Keep your previous document and saves. If your URL project already calls `GModMainView()`, keep that view. The Quick project has its own entry point.
+| Download for iPad | When to choose it |
+| --- | --- |
+| [Quick](https://github.com/Ikaring45/GModCore/releases/download/0.2.7/GarrysPAD-0.2.7-Quick.swiftpm.zip) | Open a standalone document with the library included. No package download is needed. |
+| [URL starter](https://github.com/Ikaring45/GModCore/releases/download/0.2.7/GarrysPAD-0.2.7-Playgrounds.swiftpm.zip) | Open a small project linked to this release. Connect to GitHub on the first run. |
+
+Both documents target iPadOS 26 or later and need the content ZIP from your own installation. Keep your previous document and saves until you have tested this release.
 
 ### Open a downloaded project
 
@@ -49,7 +57,7 @@ Keep your previous document and saves. If your URL project already calls `GModMa
 https://github.com/Ikaring45/GModCore
 ~~~
 
-2. For the public release select **0.2.6** and add **GModApp**. If your editor supports revisions, use the full commit ID from the [validation branch](https://github.com/Ikaring45/GModCore/tree/codex/ipad-validation-0.2.7) for the candidate. Keep `MyApp.swift` unchanged.
+2. Select **0.2.7** and add **GModApp**. Keep `MyApp.swift` unchanged.
 3. Replace the entire default `ContentView.swift` with the following code. Keep only one copy of the view.
 
 ```swift
@@ -63,7 +71,13 @@ struct ContentView: View {
 
 4. Tap **Run**. At **Choose ZIP from Files**, select your existing **Playable** or **CompleteBase** game content ZIP. Keep it compressed. The content pack comes from your own installation.
 
-[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/codex/ipad-validation-0.2.7/Apps/GarrysPADPlayground/ContentView.swift) · [Apple’s package instructions](https://developer.apple.com/documentation/swift-playgrounds/add-a-swift-package)
+[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.2.7/Apps/GarrysPADPlayground/ContentView.swift) · [Apple’s package instructions](https://developer.apple.com/documentation/swift-playgrounds/add-a-swift-package)
+
+### Local add-ons
+
+1. From Home, open **Add-ons → Choose add-ons**. Choose a folder, a single add-on ZIP, a `.gma` or a `*_legacy.bin` file. For several add-ons, choose a parent folder that includes the required dependencies.
+2. Review the selection. Turn on **Enable add-ons** only for content you trust. This can run Lua from both the selection and the content pack’s `addons` folder. Selecting a replacement or restarting the app switches execution off.
+3. Start a new map for the change to take effect. Resuming the current session keeps its previous selection.
 
 ### External keyboard
 
@@ -88,6 +102,6 @@ To test the Physgun, spawn a prop in Q, close Q, press **P**, aim with the arrow
 
 ### Verification and limits
 
-[Quick library build](https://github.com/Ikaring45/GModCore/actions/runs/52576586954) · [Apple host and tests](https://github.com/Ikaring45/GModCore/actions/runs/52574741245) · [Guide and known issues](https://github.com/Ikaring45/GModCore/blob/codex/ipad-validation-0.2.7/README.md)
+[Quick library build](https://github.com/Ikaring45/GModCore/actions/runs/52688610872) · [Apple host and tests](https://github.com/Ikaring45/GModCore/actions/runs/52688610865) · [Guide and known issues](https://github.com/Ikaring45/GModCore/blob/0.2.7/README.md)
 
-Apple SDK builds and iPad Simulator launch checks do not establish physical iPad performance or hardware keyboard delivery in Swift Playgrounds. The paid game and personal content pack are separate. Keep your content pack private.
+GLua APIs, NPC schedules, shader combinations, vehicle physics and Workshop dependencies have partial coverage. Some Lua collection steps still run synchronously. Apple SDK builds and iPad Simulator launch checks do not establish physical iPad performance or hardware keyboard delivery in Swift Playgrounds. The paid game and personal content pack are separate. Keep your content pack private.
