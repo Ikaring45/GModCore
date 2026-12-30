@@ -207,6 +207,81 @@ final class GModMountedDeviceTests: XCTestCase {
         try check("assert(not IsValid(machines.cw))")
     }
 
+    func testFixedActuatorsKeepLimitsBindingsAndSingleGuideAfterJSONPaste() throws {
+        guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
+            throw XCTSkip("Requires the mounted playable ZIP")
+        }
+        let session = try GModPlayableSession(configuration: .init(
+            map: .flatgrass, contentPackURL: URL(fileURLWithPath: path)), logger: { _, _ in })
+        defer { _ = try? session.close() }
+        func tick() throws {
+            let f = try session.runFixedTick(movementInput: .init(viewAngles: .init(pitch: 25)))
+            XCTAssertEqual(f.actionFailures, [])
+        }
+        func check(_ code: String) throws {
+            do { try session.serverRuntime.execute(code, sourceName: "=(fixed actuator round trip)") }
+            catch { XCTFail(GMLuaRuntime.describe(error)); throw error }
+        }
+        try tick()
+        try session.executeClientConsoleCommandLine("gm_spawn models/props_junk/wood_crate001a.mdl 0")
+        for _ in 0..<4 { try tick() }
+        try check("""
+            local p=player.GetAll()[1]
+            local a=assert(ents.FindByClass("prop_physics")[1])
+            local b=game.GetWorld()
+            local origin=a:GetPos()
+            local tip=origin+Vector(100,0,0)
+            local mat="cable/cable2"
+            assert(not constraint.Hydraulic(p,a,b,0,0,Vector(),tip,nil,90,2,40,1,20,mat,true))
+            assert(not constraint.Muscle(p,a,b,0,0,Vector(),tip,70,130,2,38,1,0/0,15,true,mat))
+            local h,_,ch,sh=constraint.Hydraulic(p,a,b,0,0,Vector(),tip,130,70,2,40,1,37,mat,false)
+            assert(IsValid(ch) and IsValid(sh),"missing hydraulic guide")
+            local m,_,cm,sm=constraint.Muscle(p,a,b,0,0,Vector(),tip,80,120,2,38,1,3,10,true,mat)
+            assert(IsValid(cm) and IsValid(sm),"missing muscle guide")
+            local separate=constraint.Slider(a,b,0,0,Vector(),tip,1,mat)
+            assert(IsValid(separate))
+            construct.SetPhysProp(p,a,0,nil,{GravityToggle=false,Material="metal"})
+            duplicator.SetLocalPos(origin)
+            local data=util.JSONToTable(assert(util.TableToJSON(duplicator.Copy(a))))
+            local saved=data.Entities[a:EntIndex()].BoneMods[0].physprops
+            assert(saved.Material=="metal" and saved.GravityToggle==false)
+            local count=0
+            for _,v in pairs(data.Constraints) do
+                assert(v.Type and not v.UnsupportedType,"guide leaked into copy")
+                count=count+1
+            end
+            assert(count==3,"wrong edge count "..count)
+            duplicator.SetLocalPos(origin+Vector(0,300,0))
+            local ents2,links=duplicator.Paste(p,data.Entities,data.Constraints)
+            local b2=assert(ents2[a:EntIndex()])
+            local copy={}
+            for _,v in pairs(links) do
+                assert(v.Ent1==b2 and v.Ent2==b)
+                assert(v.LPos2:Distance(tip+Vector(0,300,0))<0.05)
+                copy[v.Type]=v
+            end
+            local hh,mm=copy.Hydraulic,copy.Muscle
+            assert(IsValid(copy.Slider) and IsValid(hh.slider) and IsValid(mm.slider))
+            assert(copy.Slider~=hh.slider and hh.slider~=mm.slider)
+            assert(hh.controller.min_length==70 and hh.controller.max_length==130)
+            assert(hh.fwd_speed==37 and hh.bwd_speed==37 and not hh.toggle and hh.key==40)
+            assert(mm.period==3 and mm.amplitude==10 and mm.controller:GetDirection()==1)
+            dupeGuide={ent=b2,guide=hh.slider,controller=hh.controller,independent=copy.Slider,m=mm}
+            duplicator.SetLocalPos(Vector())
+            """)
+        try tick()
+        try check("assert(constraint.RemoveConstraints(dupeGuide.ent,'Hydraulic'))")
+        for _ in 0..<3 { try tick() }
+        try check("""
+            local t=dupeGuide
+            assert(not IsValid(t.guide) and not IsValid(t.controller))
+            assert(not t.ent:GetPhysicsObject():IsGravityEnabled())
+            assert(string.lower(t.ent:GetPhysicsObject():GetMaterial())=="metal")
+            assert(t.ent.BoneMods[0].physprops.Material=="metal")
+            assert(IsValid(t.m.slider) and IsValid(t.independent))
+            """)
+    }
+
     func testMountedToolgunDevicesKeysAndSpringLifecycle() throws {
         guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
             throw XCTSkip("Requires the mounted playable ZIP")

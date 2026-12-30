@@ -10,6 +10,14 @@ import zipfile
 # Family matches identify where to review the implementation. A branch name
 # match cannot establish pixel parity or the state of every static combo.
 families = [
+    ("^pbr_", "padPBRRead,padPBRLighting,padPBRDirect"),
+    ("^cloud(_dx9|_[pv]s20|[.])", "padLayerAlbedo,padCloudColor"),
+    ("^shatteredglass(?!_dx[78])", "gmodSampleTerrainBase,padWorldProbe"),
+    ("^lightmappedtwotexture", "padLayerAlbedo,worldTexturedLightmappedFragmentMain"),
+    ("^unlittwotexture(?!_dx[68])", "padLayerAlbedo,padShadeStudio"),
+    ("^teeth(?!_dx[68])", "padShadeStudio,padTeethAttenuation,padTeethExponent"),
+    ("^vortwarp(?!_dx[78])", "padVortWarp,padEmissiveScroll"),
+    ("^modulate(?!_dx6)", "padModulateColor"),
     ("^flashlight_ps2x|^lightmappedgeneric_flashlight_vs20", "padWorldFlashAttenuation,padTerrainFlashlight,padFlashAlbedo"),
     ("^eyes_(dx9|vs20|ps2x)|^eye_refract", "padShadeStudio,padPupilUV,padIrisResponse"),
     ("lightmappedgeneric|worldvertextransition|lightmappedreflective|worldtwotexture", "worldTexturedLightmappedFragmentMain"),

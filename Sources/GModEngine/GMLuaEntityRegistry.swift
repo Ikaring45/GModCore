@@ -48,6 +48,7 @@ private final class GMLuaEntityValue: @unchecked Sendable {
     // Target names belong to this exact realm-local EHANDLE generation.
     // They are independent of the mutable Entity:GetTable() and Player:Nick().
     var targetName = ""
+    var spawnFlags: UInt32 = 0
     var inputButtons: SourceInputButtons = []
     var previousInputButtons: SourceInputButtons = []
     var luaTable: LuaTable? = LuaTable()
@@ -1159,9 +1160,39 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
         payload.targetName = name
     }
 
+    func setSpawnFlags(_ arguments: [LuaValue]) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let payload = try Self.descriptor(arguments.first, method: "SetKeyValue"),
+              let current = values[payload.index],
+              GMLuaTypeSystem.typedObject(from: current)?.payload as? GMLuaEntityValue === payload else {
+            throw LuaError.runtime("Entity:SetKeyValue invalid Entity")
+        }
+        payload.spawnFlags = try Self.inputButtonMask(arguments, index: 2, function: "SetKeyValue")
+    }
+
     private enum SpatialQuery {
         case box(SourceVector3, SourceVector3)
         case sphere(SourceVector3, Float)
+        case cone(SourceVector3, SourceVector3, Float, Float)
+        case ray(SourceVector3, SourceVector3, SourceVector3, SourceVector3)
+
+        // Intersect the whole segment with one expanded world-space box.
+        // Keep a common parameter interval across all three slabs. This
+        // also handles stationary hulls, axial rays and off-centre hulls.
+        private static func overlaps(_ start: SourceVector3, _ end: SourceVector3,
+                                     _ low: SourceVector3, _ high: SourceVector3) -> Bool {
+            var enter: Float = 0, leave: Float = 1
+            func slab(_ p: Float, _ q: Float, _ lo: Float, _ hi: Float) -> Bool {
+                if p == q { return lo <= p && p <= hi }
+                let a = (lo - p) / (q - p), b = (hi - p) / (q - p)
+                enter = max(enter, min(a, b))
+                leave = min(leave, max(a, b))
+                return enter <= leave
+            }
+            return slab(start.x, end.x, low.x, high.x) &&
+                slab(start.y, end.y, low.y, high.y) && slab(start.z, end.z, low.z, high.z)
+        }
 
         func matches(_ entity: SourceCanonicalEntitySnapshot) -> Bool {
             guard entity.kind != .world, entity.lifecycle == .active || entity.lifecycle == .spawned else { return false }
@@ -1184,6 +1215,21 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
             case let .sphere(center, radius):
                 let closest = (try? bounds?.nearestPoint(to: center, transform: pose)) ?? pose.origin
                 return (closest - center).lengthSquared <= radius * radius
+            case let .cone(origin, direction, extent, cosine):
+                let box = try? bounds?.worldAxisAlignedBounds(transform: pose)
+                let low = box?.mins ?? pose.origin, high = box?.maxs ?? pose.origin
+                // FindInCone filters a box query by WorldSpaceCenter.
+                // A sphere cutoff would lose candidates in its corners.
+                guard low.x <= origin.x+extent, high.x >= origin.x-extent,
+                      low.y <= origin.y+extent, high.y >= origin.y-extent,
+                      low.z <= origin.z+extent, high.z >= origin.z-extent else { return false }
+                let offset = (low + high) * 0.5 - origin
+                let length = offset.lengthSquared.squareRoot()
+                return length > 0 ? offset.dot(direction) >= cosine * length : cosine <= 0
+            case let .ray(start, end, mins, maxs):
+                let box = try? bounds?.worldAxisAlignedBounds(transform: pose)
+                return Self.overlaps(start, end, (box?.mins ?? pose.origin) - maxs,
+                                     (box?.maxs ?? pose.origin) - mins)
             }
         }
     }
@@ -1437,6 +1483,17 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
             [.string(LuaString(try descriptor(arguments.first, method: "GetName")?.targetName ?? ""))]
         }
         try state.setRawTableValue(getName, for: .string("GetName"), in: entityMetatable)
+        let getFlags = entityNativeFunction("Entity:GetSpawnFlags") { arguments in
+            let flags = try descriptor(arguments.first, method: "GetSpawnFlags")?.spawnFlags ?? 0
+            return [.number(Double(Int32(bitPattern: flags)))]
+        }
+        let hasFlags = entityNativeFunction("Entity:HasSpawnFlags") { arguments in
+            let flags = try descriptor(arguments.first, method: "HasSpawnFlags")?.spawnFlags ?? 0
+            let mask = try inputButtonMask(arguments, index: 1, function: "HasSpawnFlags")
+            return [.boolean(flags & mask != 0)]
+        }
+        try state.setRawTableValue(getFlags, for: .string("GetSpawnFlags"), in: entityMetatable)
+        try state.setRawTableValue(hasFlags, for: .string("HasSpawnFlags"), in: entityMetatable)
         if realm == .server {
             let setName = entityNativeFunction("Entity:SetName") { [weak registry] arguments in
                 guard arguments.count >= 2, case let .string(name) = arguments[1],
@@ -1591,7 +1648,7 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
             return [.table(try valueArray(registry.all(name: name), state: state))]
         }
         try state.setRawTableValue(findByName, for: .string("FindByName"), in: ents)
-        for method in ["FindInBox", "FindInSphere"] {
+        for method in ["FindInBox", "FindInSphere", "FindInCone", "FindAlongRay"] {
             let find = entityNativeFunction("ents.\(method)") { [weak registry, weak state] args in
                 guard let registry, let state else { return [.table(LuaTable())] }
                 guard args.count >= 2 else { throw LuaError.runtime("ents.\(method) requires two arguments") }
@@ -1603,7 +1660,28 @@ public final class GMLuaEntityRegistry: @unchecked Sendable {
                 }
                 let first = try vector(args[0])
                 let query: SpatialQuery
-                if method == "FindInBox" {
+                if method == "FindInCone" {
+                    let axis = try vector(args[1])
+                    let length = axis.lengthSquared.squareRoot()
+                    guard length > 0, args.count >= 4,
+                          case let .number(radius) = args[2], radius >= 0, Float(radius * radius).isFinite,
+                          case let .number(cosine) = args[3], (-1.0...1.0).contains(cosine) else {
+                        throw LuaError.runtime("ents.FindInCone requires a direction, nonnegative range and cosine")
+                    }
+                    query = .cone(first, axis / length, Float(radius), Float(cosine))
+                } else if method == "FindAlongRay" {
+                    func extent(_ index: Int) throws -> SourceVector3 {
+                        guard args.indices.contains(index) else { return .zero }
+                        if case .nilValue = args[index] { return .zero }
+                        return try vector(args[index])
+                    }
+                    let second = try vector(args[1])
+                    let mins = try extent(2), maxs = try extent(3)
+                    guard mins.x <= maxs.x, mins.y <= maxs.y, mins.z <= maxs.z else {
+                        return [.table(LuaTable())]
+                    }
+                    query = .ray(first, second, mins, maxs)
+                } else if method == "FindInBox" {
                     let second = try vector(args[1])
                     guard first.x <= second.x, first.y <= second.y, first.z <= second.z else {
                         return [.table(LuaTable())]

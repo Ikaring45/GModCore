@@ -263,18 +263,50 @@ extension SourceSwiftDynamics {
         }
         guard free.count > 1 else { return [] }
         var boxes = [SourcePhysicsDynamicBroadphaseEntry]()
+        var swept = [SourcePhysicsDynamicBroadphaseEntry]()
+        var paths = [Trajectory]()
+        // Translation alone misses both ends of a spinning beam. A pair
+        // already in contact also needs to share the event queue with any
+        // new arrival, even if it would normally use the two-core solver.
+        let checkSweeps = free.contains { id in
+            guard let b = bodies[id] else { return false }
+            return !b.ivpAnchors.isEmpty || (free.count > 2 &&
+                (b.angularVelocity != .zero || b.ivpPair != nil || !b.ivpNeighbours.isEmpty))
+        }
         for (i,id) in free.enumerated() {
             guard let b = bodies[id] else { continue }
             let p = ContactPose(b)
             var lo = V(Float.infinity,Float.infinity,Float.infinity), hi = -lo
+            var turn2: Float = 0
+            if checkSweeps {
+                var core = ImpactCore(b,orientation:p.q)
+                let limit = Float.pi * 0.5 / dt
+                if core.spin.length >= limit { core.spin *= 0.9 * limit / core.spin.length }
+                paths.append(try Trajectory(p.center,core,duration:dt,inertia:b.massProperties.principalInertia))
+            }
             for part in b.creation.shape.parts {
                 for v in part.vertices {
-                    let x = p.center + p.q.rotate(v-b.massProperties.massCenterLocal)
+                    let arm = v-b.massProperties.massCenterLocal
+                    let offset = p.q.rotate(arm)
+                    let x = p.center + offset
+                    if checkSweeps && b.angularVelocity != .zero {
+                        // Shortest-arc interpolation never displaces a vertex
+                        // farther from its start than its endpoint chord.
+                        turn2 = max(turn2,(paths[i].endPose.rotate(arm)-offset).lengthSquared)
+                    }
                     for k in 0..<3 { lo[k] = min(lo[k],x[k]); hi[k] = max(hi[k],x[k]) }
                 }
             }
             let r = Self.releaseDistance*0.5, margin = V(r,r,r)
             boxes.append(.init(sourceOrder:i,minimums:lo-margin,maximums:hi+margin,isMovable:true,isDynamic:true))
+            if checkSweeps {
+                let turn = turn2.squareRoot() + Self.tolerance*0.5
+                for k in 0..<3 {
+                    lo[k] += min(0,paths[i].delta[k])-turn
+                    hi[k] += max(0,paths[i].delta[k])+turn
+                }
+                swept.append(.init(sourceOrder:i,minimums:lo,maximums:hi,isMovable:true,isDynamic:true))
+            }
         }
         var pending = [Bridge](), count = [ID:Int]()
         let pairs = SourcePhysicsDynamicSweepAndPrune.candidates(from:boxes)
@@ -384,6 +416,37 @@ extension SourceSwiftDynamics {
                         }
                     }
                 }
+            }
+        }
+        if checkSweeps {
+            var seen = [ID:Set<ID>]()
+            for link in pending { seen[link.a,default:[]].insert(link.b) }
+            var shapes = [Int:[Ledge]]()
+            func geometry(_ i: Int, _ b: Body) -> [Ledge] {
+                if let cached = shapes[i] { return cached }
+                let parts = b.creation.shape.parts.map { Ledge($0,pivot:b.massProperties.massCenterLocal,coupled:true) }
+                shapes[i] = parts
+                return parts
+            }
+            for edge in SourcePhysicsDynamicSweepAndPrune.candidates(from:swept).candidatePairs {
+                let i = edge.firstSourceOrder, j = edge.secondSourceOrder
+                let x = free[i], y = free[j]
+                guard seen[x]?.contains(y) != true, allowed(x,y), allows(x,y),
+                      let a = bodies[x], let b = bodies[y],
+                      !a.isSleeping || !b.isSleeping,
+                      a.angularVelocity != .zero || b.angularVelocity != .zero ||
+                      count[x] != nil || count[y] != nil ||
+                      !a.ivpAnchors.isEmpty || !b.ivpAnchors.isEmpty else { continue }
+                // Bounds can overlap on the side receding from the target.
+                // Do not wake a sleeping pile or change the two-body solver
+                // until the finite ledges actually have an incoming event.
+                let first = geometry(i,a), second = geometry(j,b)
+                guard first.contains(where: { u in second.contains { v in
+                    Self.pairEvent(u,v,paths[i],paths[j],previous:false,dt:dt) != nil
+                } }) else { continue }
+                pending.append(.init(a:x,b:y,points:[]))
+                count[x,default:0] += 1
+                count[y,default:0] += 1
             }
         }
         return pending.filter {
@@ -1124,9 +1187,16 @@ extension SourceSwiftDynamics {
             if !pushed { break }
         }
         cores = velocitySnapshot()
+        // Broad-phase neighbours may miss while the rest of the island
+        // collides. Preserve the exact advanceCore path of untouched cores.
+        let touched = Set(contacts.flatMap { [$0.i,$0.j] })
         for i in 1..<count {
             let id = ids[i-1], path = (samplePaths ?? paths)[i]
             guard var b = bodies[id] else { throw Failure.invalidStep }
+            guard touched.contains(i) else {
+                bodies[id]?.ivpAnchors = []
+                continue
+            }
             try (sampleCores ?? cores)[i].store(&b)
             let fraction = max(0,1-tail/(samplePaths == nil ? left : sampleLeft))
             let q = path.orientation(fraction), end = paths[i].center+paths[i].delta

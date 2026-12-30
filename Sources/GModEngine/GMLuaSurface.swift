@@ -313,6 +313,18 @@ public final class GMLuaSurfaceCommandState: @unchecked Sendable {
         return drawColor
     }
 
+    fileprivate var currentTextColor: GMLuaSurfaceColor {
+        lock.lock()
+        defer { lock.unlock() }
+        return textColor
+    }
+
+    fileprivate var currentAlphaMultiplier: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return surfaceAlphaMultiplier
+    }
+
     private var drawColor = GMLuaSurfaceColor(red: 255, green: 255, blue: 255, alpha: 255)
     private var textColor = GMLuaSurfaceColor(red: 255, green: 255, blue: 255, alpha: 255)
     private var textPosition = GMLuaCursorPosition(x: 0, y: 0)
@@ -1347,6 +1359,7 @@ public enum GMLuaSurface {
     @discardableResult
     public static func install(
         into state: LuaState,
+        typeSystem: GMLuaTypeSystem? = nil,
         languageRegistry: GMLuaLanguageRegistry? = nil,
         textMeasurer: any GMLuaTextMeasurer = GMLuaLogicalTextMeasurer(),
         maximumDrawCommandCount: Int =
@@ -1703,6 +1716,22 @@ public enum GMLuaSurface {
             },
             debugName: "surface.GetScissorRect"
         )
+        func colorGetter(_ name: String, text: Bool) -> LuaNativeFunctionBox {
+            LuaNativeFunctionBox({ [unowned state, weak typeSystem, commandState] _ in
+                let color = text ? commandState.currentTextColor : commandState.currentDrawColor
+                let table = LuaTable()
+                table.metatable = typeSystem?.metatable(named: "Color")
+                for (key, value) in [("r", color.red), ("g", color.green),
+                                     ("b", color.blue), ("a", color.alpha)] {
+                    try state.setRawTableValue(.number(value), for: .string(LuaString(key)), in: table)
+                }
+                return [.table(table)]
+            }, debugName: "surface.\(name)")
+        }
+        let getAlphaMultiplier = LuaNativeFunctionBox(
+            { [commandState] _ in [.number(commandState.currentAlphaMultiplier)] },
+            debugName: "surface.GetAlphaMultiplier"
+        )
         let setAlphaMultiplier = LuaNativeFunctionBox(
             { [commandState] arguments in
                 let values = try finiteNumbers(arguments, count: 1, function: "SetAlphaMultiplier")
@@ -1713,6 +1742,9 @@ public enum GMLuaSurface {
         )
         for (name, function) in [
             ("GetScissorRect", getScissorRect), ("SetAlphaMultiplier", setAlphaMultiplier),
+            ("GetDrawColor", colorGetter("GetDrawColor", text: false)),
+            ("GetTextColor", colorGetter("GetTextColor", text: true)),
+            ("GetAlphaMultiplier", getAlphaMultiplier),
             ("SetDrawColor", setDrawColor), ("SetTextColor", setTextColor),
             ("DrawRect", drawRect), ("DrawOutlinedRect", drawOutlinedRect),
             ("SetTextPos", setTextPos),

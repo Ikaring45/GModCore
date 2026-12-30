@@ -910,6 +910,7 @@ public final class SourceDeterministicPhysicsEnvironment:
         #if !canImport(PADIVP)
         let savedBrushes = ivp?.simulatedBrushes
         let savedClock = ivp?.movementClock
+        let savedSectors = pairSectors
         #endif
         defer {
             if !committed {
@@ -919,6 +920,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                 #else
                 ivp?.simulatedBrushes = savedBrushes
                 if let savedClock { ivp?.movementClock = savedClock }
+                pairSectors = savedSectors
                 #endif
             }
         }
@@ -934,6 +936,25 @@ public final class SourceDeterministicPhysicsEnvironment:
         var candidateImpacts = latestImpacts
         var candidateBreaks = [SourcePhysicsConstraintID]()
         var queryResults: [SourcePhysicsQueryResultSnapshot] = []
+
+        // A newly stretched rope can be the only source of motion in an
+        // otherwise sleeping unit. Wake it before beginUnits skips the group.
+        func wakeEndpoints(_ a: SourcePhysicsBodyID, _ b: SourcePhysicsBodyID) {
+            for id in [a,b] {
+                if var body = candidateBodies[id] {
+                    wake(&body)
+                    candidateBodies[id] = body
+                }
+            }
+        }
+        #if !canImport(PADIVP)
+        // A sector is only meaningful for uninterrupted motion of these two
+        // hulls. A pose change, removal or disabling collisions ends the walk.
+        func forgetSectors(_ id: SourcePhysicsBodyID) {
+            guard !pairSectors.isEmpty else { return }
+            pairSectors = pairSectors.filter { $0.key.first != id && $0.key.second != id }
+        }
+        #endif
 
         for command in batch.commands {
             switch command.payload {
@@ -1006,6 +1027,9 @@ public final class SourceDeterministicPhysicsEnvironment:
                 guard candidateBodies.removeValue(forKey: deletion.bodyID) != nil else {
                     throw Error.missingBody(deletion.bodyID)
                 }
+                #if !canImport(PADIVP)
+                forgetSectors(deletion.bodyID)
+                #endif
 
             case let .mutateBody(command):
                 guard var body = candidateBodies[command.bodyID] else {
@@ -1013,6 +1037,13 @@ public final class SourceDeterministicPhysicsEnvironment:
                 }
                 try apply(command.mutation, to: &body, physgun: command.isPhysgunMotor)
                 candidateBodies[command.bodyID] = body
+                #if !canImport(PADIVP)
+                switch command.mutation {
+                case .setPosition, .setAngles, .setCollisionEnabled(false):
+                    forgetSectors(command.bodyID)
+                default: break
+                }
+                #endif
 
             case let .createFixedConstraint(creation):
                 guard candidateFixedConstraints[creation.constraintID] == nil,
@@ -1050,6 +1081,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                         bodyID: creation.attachedBodyID
                     )
                 }
+                if ivp != nil { wakeEndpoints(creation.referenceBodyID,creation.attachedBodyID) }
                 candidateFixedConstraints[creation.constraintID] =
                     FixedConstraintState(
                         creationSequence: command.sequence,
@@ -1098,6 +1130,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                     fallbackDirection: SourceVector3(1, 0, 0),
                     constraintID: creation.constraintID
                 )
+                if ivp != nil { wakeEndpoints(creation.reference.bodyID,creation.attached.bodyID) }
                 candidateLengthConstraints[creation.constraintID] =
                     LengthConstraintState(
                         creationSequence: command.sequence,
@@ -1123,12 +1156,7 @@ public final class SourceDeterministicPhysicsEnvironment:
                     constraintID: creation.constraintID, bodies: candidateBodies)
                 let attached = try constraintEndpointTransform(creation.attached,
                     constraintID: creation.constraintID, bodies: candidateBodies)
-                for endpoint in [creation.reference, creation.attached] {
-                    if var b = candidateBodies[endpoint.bodyID] {
-                        wake(&b)
-                        candidateBodies[endpoint.bodyID] = b
-                    }
-                }
+                wakeEndpoints(creation.reference.bodyID,creation.attached.bodyID)
                 let pose = SourcePhysicsFixedConstraintPose(reference: reference, attached: attached)
                 var joint = JointConstraintState(creationSequence: command.sequence, creation: creation,
                     relativePose: pose, creationReferenceRotation: .init(reference.angles))
@@ -2078,7 +2106,13 @@ public final class SourceDeterministicPhysicsEnvironment:
             for id in orderedIDs where bodies[id]?.isDynamic == true {
                 if bodies[id]?.isSleeping == true { continue }
                 let old = bodies[id]?.ivpNeighbours ?? []
-                let new = linked[id] ?? []
+                var new = linked[id] ?? []
+                // A pair may have first touched after the public sample.
+                // Retain its anchors for the next PSI without reporting a
+                // visible contact before the impact has happened.
+                if let pair = bodies[id]?.ivpPair, bodies[id]?.ivpPhase?.pending != nil {
+                    new.insert(pair.first == id ? pair.second : pair.first)
+                }
                 if !old.isSubset(of:new) { bodies[id]?.ivpCalm?.resetTime(ivp.movementClock.time) }
                 if let pair = bodies[id]?.ivpPair, !new.contains(pair.first == id ? pair.second : pair.first) {
                     bodies[id]?.ivpPair = nil
@@ -2641,7 +2675,10 @@ public final class SourceDeterministicPhysicsEnvironment:
             let angle = min(Float.pi,b.angularVelocity.length * dt * Float.pi / 180)
             let radius = (box.maximums-box.minimums).length * 0.5 + ((box.minimums+box.maximums)*0.5-b.worldMassCenter).length
             let reach = start[id]?.ivpPair == nil ? collisionGap : SourceSwiftDynamics.releaseDistance
-            let swept = motionBounds(start: -d, end: .zero, minimums: box.minimums,
+            // Include the unsampled end of a free trajectory. At high speed
+            // the last 1% alone exceeds the entire resting-contact band.
+            let tail = b.ivpPhase.flatMap { $0.sampled == b.transform ? $0.center-b.worldMassCenter : nil } ?? .zero
+            let swept = motionBounds(start: -d, end: tail, minimums: box.minimums,
                                      maximums: box.maximums).expanded(reach * 0.5 + radius * angle)
             entries.append(.init(sourceOrder:index, minimums:swept.minimums, maximums:swept.maximums,
                                  isMovable:b.isMovable, isDynamic:b.isDynamic))
@@ -2677,25 +2714,25 @@ public final class SourceDeterministicPhysicsEnvironment:
                     let coeff = try contactMaterialCoefficients(for:cell(.zero,.zero))
                     let key = BodyPair(i,j)
                     var sector = previousSectors[key]
-                    let events = try SourceSwiftDynamics.pairStep(previousA:a,previousB:b,a:&x,b:&y,sector:&sector,
+                    let impact = try SourceSwiftDynamics.pairStep(previousA:a,previousB:b,a:&x,b:&y,sector:&sector,
                         dt:dt,material:coeff,gravity:configuration.gravity.length*SourceSwiftDynamics.inch,
                         prepared:prepared[key],
                         freeFlight:free && !controlled.contains(i) && !controlled.contains(j)
                             && ivp.carIndex(i) == nil && ivp.carIndex(j) == nil)
                     if let sector { pairSectors[key] = sector }
-                    if let first = events.first {
+                    if let (time,events) = impact {
                         let points = events.map { cell($0.n,$0.point) }
                         // A separating contact can remain in the friction
                         // band for another PSI without applying a push. It
                         // must not veto a later hit from a third core.
-                        if retained && events.allSatisfy({ $0.time == 0 }),
+                        if retained && time == 0 && x.ivpPhase?.pending == nil && events.allSatisfy({ $0.time == 0 }),
                            x.linearVelocity == bodies[i]?.linearVelocity, y.linearVelocity == bodies[j]?.linearVelocity,
                            x.angularVelocity == bodies[i]?.angularVelocity, y.angularVelocity == bodies[j]?.angularVelocity {
                             bodies[i]?.ivpPair = x.ivpPair
                             bodies[j]?.ivpPair = y.ivpPair
                             resolved.append(contentsOf:points)
                         } else {
-                            impacts.append((first.time,i,j,x,y,points))
+                            impacts.append((time,i,j,x,y,points))
                         }
                         continue
                     }

@@ -205,8 +205,15 @@ extension GModStudioModelRepository {
             }
             guard let base = m.base else { throw SourceStudioRig.Failure.missing("$basetexture") }
             let albedo = try texture(base,frame:m.textureFrame("$frame"))
+            let pbr = m.effects().pbr
             func optionalMap(_ path: String?, _ variable: String? = nil) throws -> SourceVTFDecodedImage? {
                 guard let path else { return nil }
+                if pbr != nil {
+                    // PBR supplies default map names even when the user's
+                    // mount lacks those VTFs. Keep the skinned mesh usable.
+                    let frame = variable == "$bumpframe" ? m.textureFrame("$bumpframe") : 0
+                    return try? texture(path,frame:frame).image
+                }
                 return try texture(path,frame:variable.map(m.textureFrame) ?? 0).image
             }
             let environment = cube(m)

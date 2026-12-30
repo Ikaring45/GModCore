@@ -9,7 +9,8 @@ final class GMLuaNPCEnumTests: XCTestCase {
         XCTAssertEqual(GMLuaNPCEnums.serverSpawnFlagConstants.count, 24)
         XCTAssertEqual(GMLuaNPCEnums.citizenTypeConstants.count, 5)
         XCTAssertEqual(GMLuaNPCEnums.npcStateConstants.count, 9)
-        XCTAssertEqual(GMLuaNPCEnums.allServerConstants.count, 48)
+        XCTAssertEqual(GMLuaNPCEnums.scheduleConstants.values.sorted(), Array(0...87))
+        XCTAssertEqual(GMLuaNPCEnums.allServerConstants.count, 136)
 
         XCTAssertEqual(
             GMLuaNPCEnums.serverSpawnFlagConstants["SF_NPC_DROP_HEALTHKIT"],
@@ -22,6 +23,16 @@ final class GMLuaNPCEnumTests: XCTestCase {
         XCTAssertEqual(GMLuaNPCEnums.citizenTypeConstants["CT_UNIQUE"], 4)
         XCTAssertEqual(GMLuaNPCEnums.npcStateConstants["NPC_STATE_INVALID"], -1)
         XCTAssertEqual(GMLuaNPCEnums.npcStateConstants["NPC_STATE_DEAD"], 7)
+    }
+
+    func testScheduleConstantsAreServerOnly() throws {
+        for realm in [GMLuaRealm.server, .client, .menu] {
+            let state = LuaState(output: { _ in })
+            GMLuaNPCEnums.install(into: state, realm: realm)
+            try state.execute(realm == .server
+                ? "assert(SCHED_FORCED_GO_RUN == 72 and SCHED_TARGET_FACE == 20 and SCHED_SLEEP == 87)"
+                : "assert(SCHED_FORCED_GO_RUN == nil and SCHED_SLEEP == nil)")
+        }
     }
 
     func testServerFixtureRunsAgainstNativeInstallation() throws {

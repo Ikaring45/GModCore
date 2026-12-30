@@ -121,6 +121,37 @@ public struct GMLuaSourceWorldVertexTransitionParameters: Sendable, Equatable {
     }
 }
 
+/// Brush and Studio PBR use a common set of linear data and sRGB colour
+/// maps. A missing default VTF is handled by a neutral shader constant.
+public struct SourcePBRMaterial: Equatable, Sendable {
+    public let normal, mrao: String
+    public let emission, specular, environment: String?
+    public let useEnvironmentAmbient: Bool
+    public let parallaxDepth, parallaxCenter: Float
+
+    public init?(_ document: SourceVMTDocument) {
+        guard document.shader.lowercased() == "pbr" else { return nil }
+        func path(_ key: String, _ fallback: String? = nil) -> String? {
+            guard let token = try? document.string(named:key) else { return fallback }
+            let value = token.trimmingCharacters(in:.whitespacesAndNewlines)
+            return value.isEmpty || value == "0" ? nil : value
+        }
+        func number(_ key: String, _ fallback: Float) -> Float {
+            guard let v = try? document.number(named:key), Float(v).isFinite else { return fallback }
+            return max(-1,min(1,Float(v)))
+        }
+        // The deprecated spelling is copied over BUMPMAP during shader init.
+        normal = path("$normaltexture") ?? path("$bumpmap") ?? "dev/flat_normal"
+        mrao = path("$mraotexture") ?? "dev/pbr_mraotexture"
+        emission = path("$emissiontexture")
+        specular = path("$speculartexture")
+        environment = path("$envmap","env_cubemap")
+        useEnvironmentAmbient = (try? document.boolean(named:"$useenvambient")) == true
+        parallaxDepth = (try? document.boolean(named:"$parallax")) == true ? number("$parallaxdepth",0.003) : 0
+        parallaxCenter = number("$parallaxcenter",0.5)
+    }
+}
+
 /// Complete static result shared by GLua resource handles and renderer adapters.
 /// `rgbaBytes == nil` is intentional for real VMTs whose base texture is an
 /// engine render target or is absent from the mounted search paths.
@@ -130,11 +161,18 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
     /// shares the detail sampler with LightmappedGeneric, but not its math.
     public enum LayerShader: Int, Sendable, Equatable {
         case standard = 0, unlitMultiply = 1, detailOver = 2, detailMask = 3
+        case shatteredGlass = 4, lightmappedTwoTexture = 5, cloud = 6
+
+        public var separateDetailUV: Bool { self == .shatteredGlass || self == .cloud }
+        public var fixedDetail: Bool { separateDetailUV || self == .lightmappedTwoTexture }
 
         public var usesDetailAlpha: Bool { self == .detailOver || self == .detailMask }
 
         init(_ document: SourceVMTDocument) {
             switch document.shader.lowercased() {
+            case "shatteredglass": self = .shatteredGlass
+            case "lightmappedtwotexture": self = .lightmappedTwoTexture
+            case "cloud", "cloud_dx9": self = .cloud
             case "unlittwotexture", "unlittwotexture_dx9":
                 self = .unlitMultiply
             case "worldtwotextureblend", "worldtwotextureblend_dx9":
@@ -145,6 +183,9 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
         }
     }
     public let layerShader: LayerShader
+    public let unlitFactor: Float
+    public let cloudScale, maskScale: SIMD2<Float>
+    public let pbr: SourcePBRMaterial?
     public let bump, bump2: String?
     public let selfShadowed, unlit, noFog: Bool
     public let alphaTest: Float?
@@ -179,8 +220,18 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
         let shader = document.shader.lowercased()
         let layer = LayerShader(document)
         layerShader = layer
+        pbr = SourcePBRMaterial(document)
+        func scale(_ key: String) -> SIMD2<Float> {
+            if let v = try? document.vector(named:key,componentCount:2...4),
+               Float(v[0]).isFinite, Float(v[1]).isFinite { return .init(Float(v[0]),Float(v[1])) }
+            return .init(repeating:scalar(key,1))
+        }
+        unlitFactor = layer == .shatteredGlass ? min(1,max(0,scalar("$unlitfactor",0.3))) : 0
+        cloudScale = layer == .cloud ? scale("$cloudscale") : .init(repeating:1)
+        maskScale = layer == .cloud ? scale("$maskscale") :
+            (layer == .lightmappedTwoTexture ? scale("$envmapmaskscale") : .init(repeating:1))
         secondFrame = document.textureFrame(named:"$frame2")
-        detailFrame = document.textureFrame(named:"$detailframe")
+        detailFrame = document.textureFrame(named:layer == .lightmappedTwoTexture ? "$frame" : "$detailframe")
         bumpFrame = document.textureFrame(named:"$bumpframe")
         bumpFrame2 = document.textureFrame(named:"$bumpframe2")
         maskFrame = document.textureFrame(named:"$envmapmaskframe")
@@ -200,15 +251,15 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
         let hasAlpha = textureFlags.map {
             !$0.intersection([.oneBitAlpha, .eightBitAlpha]).isEmpty
         } ?? true
-        let emits = layer != .unlitMultiply && flag("$selfillum") && (!(mapped || layer.usesDetailAlpha) || hasAlpha)
+        let emits = pbr == nil && !layer.fixedDetail && layer != .unlitMultiply && flag("$selfillum") && (!(mapped || layer.usesDetailAlpha) || hasAlpha)
         let alpha = flag("$noalphamod") ? 1 : min(1,max(0,scalar("$alpha",1)))
         let alpha2 = scalar("$alpha2",1)
-        let surface = color("$color",1) * color("$color2",1) * color("$srgbtint",1)
+        let surface = pbr == nil ? color("$color",1) * color("$color2",1) * color("$srgbtint",1) : color("$color",1)
         let opacity = mapped ? alpha * alpha * (alpha2 > 0 ? alpha2 : 1) : alpha
         modulation = .init(surface.x.isFinite ? surface.x : 1, surface.y.isFinite ? surface.y : 1,
                            surface.z.isFinite ? surface.z : 1, layer == .unlitMultiply ? 1 : min(1,opacity))
         scrolls = GMLuaSourceTextureScroll.bindings(in: document)
-        detailScale = scalar("$detailscale",4)
+        detailScale = scalar("$detailscale",layer.fixedDetail ? 1 : 4)
         // lightmappedgeneric_dx9_helper.cpp registers c2, c3, c4, c8.
         detailTint = color("$detailtint",1)
         outlineLimits = .init(scalar("$outlinestart0",0),scalar("$outlinestart1",0),
@@ -217,7 +268,7 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
         edge = .init(scalar("$edgesoftnessstart",0.5),scalar("$edgesoftnessend",0.5),
                      mapped && flag("$outline") ? 1 : 0,mapped && flag("$softedges") ? 1 : 0)
         let authored = try? document.string(named:"$envmap")
-        environment = (mapped || shader == "vertexlitgeneric") && authored?.isEmpty == false ? authored : nil
+        environment = pbr?.environment ?? ((mapped || shader == "vertexlitgeneric" || layer == .shatteredGlass || layer == .lightmappedTwoTexture) && authored?.isEmpty == false ? authored : nil)
         let tint = color("$envmaptint",1)
         envTint = .init(tint.x,tint.y,tint.z)
         contrast = scalar("$envmapcontrast",0)
@@ -232,8 +283,8 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
         // or masked blending. Keep their authored UVs in those combinations.
         seamlessScale = mapped && (try? document.string(named:"$detail")) == nil &&
             (try? document.string(named:"$blendmodulatetexture")) == nil ? scalar("$seamless_scale",0) : 0
-        bump = normal("$bumpmap")
-        bump2 = bump == nil ? nil : normal("$bumpmap2")
+        bump = layer.fixedDetail ? nil : pbr?.normal ?? normal("$bumpmap")
+        bump2 = bump == nil || pbr != nil ? nil : normal("$bumpmap2")
         diffuseBump = !flag("$nodiffusebumplighting")
         maskedBlending = flag("$maskedblending")
         let hasDetail = (try? document.string(named:"$detail")) != nil
@@ -245,14 +296,14 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
             ? (try? document.string(named:"$lightwarptexture")) : nil
         normalAlphaMask = bump != nil && flag("$normalmapalphaenvmapmask")
         baseAlphaMask = bump == nil && hasAlpha && !emits && flag("$basealphaenvmapmask")
-        mask = environment != nil && bump2 == nil && !normalAlphaMask && !baseAlphaMask
+        mask = pbr == nil && environment != nil && bump2 == nil && !normalAlphaMask && (!baseAlphaMask || layer == .shatteredGlass)
             ? (try? document.string(named:"$envmapmask")) : nil
         auxiliaryTransform = try? document.matrix(named:bump2 == nil ? "$envmapmasktransform" : "$bumptransform2")
         selfShadowed = flag("$ssbump")
-        unlit = shader == "unlitgeneric" || layer == .unlitMultiply
-        noFog = flag("$nofog")
+        unlit = shader == "unlitgeneric" || layer == .unlitMultiply || layer == .cloud
+        noFog = flag("$nofog") || layer == .cloud
         let cutoff = (try? document.number(named:"$alphatestreference")) ?? 0
-        let alphaReserved = (mapped && (emits || baseAlphaMask)) || (layer.usesDetailAlpha && emits) || layer == .unlitMultiply
+        let alphaReserved = (layer.fixedDetail && baseAlphaMask) || (mapped && (emits || baseAlphaMask)) || (layer.usesDetailAlpha && emits) || layer == .unlitMultiply
         alphaTest = flag("$alphatest") && !alphaReserved ? (cutoff > 0 ? Float(min(1,cutoff)) : 0.5) : nil
         if emits {
             let c = color("$selfillumtint",1)
@@ -263,8 +314,8 @@ public struct GMLuaSourceSurfaceLighting: Sendable, Equatable {
         additive = flag("$additive")
         let textureBlend = hasAlpha && flag("$translucent") && !flag("$opaquetexture") && alphaTest == nil
         let alphaBlend = (!alphaReserved && textureBlend) || alpha < 1 || flag("$vertexalpha")
-        usesTextureAlpha = !alphaReserved && (alphaTest != nil || alphaBlend)
-        translucent = additive || alphaBlend
+        usesTextureAlpha = layer == .cloud || layer == .shatteredGlass || (!alphaReserved && (alphaTest != nil || alphaBlend))
+        translucent = layer == .cloud || additive || alphaBlend
         if layer == .standard && secondFrame == 0 && detailFrame == 0 && scrolls.isEmpty && modulation == .init(repeating:1) && !translucent && edge.z == 0 && edge.w == 0 && detailTint == .init(repeating:1) &&
             bump == nil && !unlit && !noFog && alphaTest == nil && selfIllumTint == nil &&
             seamlessScale == 0 && baseTransform == nil && baseTransform2 == nil && environment == nil && warp == nil && !maskedBlending { return nil }
@@ -1047,7 +1098,7 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         }
         let shader = LuaString(document.shader)
         let entityColorProxies = Self.entityColorProxies(in: document)
-        let detailParameters = GMLuaSourceSurfaceLighting.LayerShader(document) == .unlitMultiply
+        let detailParameters = document.shader.lowercased() == "pbr" || GMLuaSourceSurfaceLighting.LayerShader(document) == .unlitMultiply
             ? nil : try Self.detailParameters(in: document)
         let worldVertexTransitionParameters = try Self
             .worldVertexTransitionParameters(in: document)
@@ -1126,7 +1177,8 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
     private static func detailParameters(
         in document: SourceVMTDocument
     ) throws -> GMLuaSourceDetailMaterialParameters? {
-        guard let rawTexture = try document.string(named: "$detail"),
+        let layer = GMLuaSourceSurfaceLighting.LayerShader(document)
+        guard let rawTexture = try document.string(named: layer == .cloud ? "$cloudalphatexture" : "$detail"),
               !rawTexture.trimmingCharacters(
                 in: .whitespacesAndNewlines
               ).isEmpty else { return nil }
@@ -1146,7 +1198,15 @@ public final class GMLuaSourceMaterialResolver: GMLuaMaterialMetadataResolver,
         }
 
         let blendMode: Int?
-        let worldBlend = GMLuaSourceSurfaceLighting.LayerShader(document).usesDetailAlpha
+        if layer.fixedDetail {
+            // Cloud and ShatteredGlass multiply two colour textures. The
+            // fixed-function LightmappedTwoTexture uses linear MOD2X.
+            let scale = layer == .cloud ? 1 : (try float("$detailscale") ?? 1)
+            return GMLuaSourceDetailMaterialParameters(
+                textureName:textureName, scale:scale, blendFactor:1,
+                blendMode:layer.separateDetailUV ? 1 : 0, textureTransform:nil)
+        }
+        let worldBlend = layer.usesDetailAlpha
         if worldBlend {
             // Raw linear detail alpha and RGB. No LMG pre/post-lighting mode.
             blendMode = 0

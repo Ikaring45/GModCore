@@ -735,8 +735,11 @@ public final class GMLuaSandboxDevices {
             return c,c.rope,c.controller
         end
         function constraint.Hydraulic(p,a,b,i,j,l1,l2,minimum,maximum,width,key,fixed,speed,material,toggle,color)
+            if type(minimum)~="number" or type(maximum)~="number" or
+                not (math.abs(minimum)<math.huge and math.abs(maximum)<math.huge) then return false end
             speed=num(speed,100,0,10000)
             local c=spring({Type="Hydraulic",pl=p,key=key,Length1=minimum,Length2=maximum,
+                lengthMin=minimum,lengthMax=maximum,speed=speed,
                 fwd_speed=speed,bwd_speed=speed,fixed=fixed,toggle=toggle==nil or flag(toggle)},
                 a,b,i,j,l1,l2,width,material,color)
             if not valid(c) then return false end
@@ -745,7 +748,10 @@ public final class GMLuaSandboxDevices {
             return c,c.rope,c.controller,c.slider
         end
         function constraint.Muscle(p,a,b,i,j,l1,l2,first,second,width,key,fixed,period,amp,starton,material,color)
-            if not amp or amp==0 or not period or period<=0 then return false end
+            if type(first)~="number" or type(second)~="number" or
+                not (math.abs(first)<math.huge and math.abs(second)<math.huge) or
+                type(amp)~="number" or amp==0 or not (math.abs(amp)<math.huge) or
+                type(period)~="number" or not (period>0 and period<math.huge) then return false end
             local c=spring({Type="Muscle",pl=p,Length1=first,Length2=second,key=key,fixed=fixed,period=period,
                 amplitude=amp,toggle=true,starton=starton},a,b,i,j,l1,l2,width,material,color)
             if not valid(c) then return false end
@@ -824,8 +830,12 @@ public final class GMLuaSandboxDevices {
             end
             if dir==0 then return end
             local p,q=phys(wheel,c.Bone1),phys(c.Ent2,c.Bone2)
-            if not p then return end
-            local axis=(p:LocalToWorld(c.LPos1)-p:LocalToWorld(c.LocalAxis)):GetNormalized()
+            if not p and wheel~=game.GetWorld() then return end
+            -- Axis stores two points in the first endpoint's frame. For
+            -- a world-first motor that frame is already world space.
+            local axis=c.LPos1-c.LocalAxis
+            if p then axis=p:LocalToWorldVector(axis) end
+            axis=axis:GetNormalized()
             local amount=dt*dir*num(amount,0,0,1e6)
             torque(p,axis,amount)
             torque(q,axis,-amount)

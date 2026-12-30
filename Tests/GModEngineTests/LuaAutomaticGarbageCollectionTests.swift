@@ -2,6 +2,309 @@ import XCTest
 import GModLua
 
 final class LuaAutomaticGarbageCollectionTests: XCTestCase {
+    private func smallStep(_ state: LuaState) throws -> Bool {
+        let result = try state.call(state.getGlobal("collectgarbage"), arguments: [.string("step"), .number(1)])
+        guard case let .boolean(done)? = result.first else {
+            XCTFail("collectgarbage('step') must return a boolean")
+            return true
+        }
+        return done
+    }
+
+    func testManualStepsDoNotLoseCompletionToInterveningSafePoints() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        try state.execute("""
+            local done=false
+            for i=1,512 do
+                if collectgarbage("step",1) then done=true break end
+            end
+            assert(done)
+            """)
+        XCTAssertEqual(state.garbageCollectionMetrics.completedCycles, 1)
+    }
+
+    func testFullCollectionDrainsAPartialSweepAndRetainsNewAllocations() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        try state.execute("""
+            collectgarbage("stop")
+            local dead={}
+            for i=1,4096 do dead[i]=i end
+            """)
+        var partial = false
+        for _ in 0..<500 {
+            if try smallStep(state) { break }
+            if state.garbageCollectionMetrics.lastSliceReleasedSlots > 0 {
+                partial = true
+                break
+            }
+        }
+        XCTAssertTrue(partial)
+        try state.execute("""
+            saved={child={id=83}}
+            collectgarbage()
+            assert(saved.child.id==83)
+            """)
+        XCTAssertEqual(state.garbageCollectionMetrics.completedCycles, 2)
+    }
+
+    func testWeakSlotsAndDeadTableStorageAreReclaimedAcrossSteps() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        try state.execute("""
+            collectgarbage("stop")
+            weak=setmetatable({}, {__mode="v"})
+            local discarded={}
+            for i=1,512 do
+                weak[i]={nested={id=i}}
+                discarded[i]=i
+            end
+            discarded.self=discarded
+            """)
+        var weakSlices = 0, sweepSlices = 0, releaseSlices = 0
+        for _ in 0..<2000 {
+            let done = try smallStep(state)
+            let metrics = state.garbageCollectionMetrics
+            XCTAssertLessThanOrEqual(metrics.lastSliceWeakSlots + metrics.lastSliceSweptObjects +
+                                     metrics.lastSliceReleasedSlots, 16)
+            if metrics.lastSliceWeakSlots > 0 {
+                weakSlices += 1
+                if weakSlices == 1 {
+                    // Keep an as yet unvisited weak value in a captured local.
+                    try state.execute("""
+                        assert(weak[1]==nil)
+                        local saved=weak[512]
+                        readSaved=function() return saved.nested.id end
+                        """)
+                }
+            }
+            if metrics.lastSliceSweptObjects > 0 { sweepSlices += 1 }
+            if metrics.lastSliceReleasedSlots > 0 { releaseSlices += 1 }
+            if done { break }
+        }
+        XCTAssertEqual(state.garbageCollectionMetrics.completedCycles, 1)
+        XCTAssertGreaterThanOrEqual(weakSlices, 32)
+        XCTAssertGreaterThanOrEqual(sweepSlices, 32)
+        XCTAssertGreaterThanOrEqual(releaseSlices, 32)
+        XCTAssertGreaterThanOrEqual(state.garbageCollectionMetrics.lastReclaimedObjects, 1023)
+        try state.execute("""
+            assert(readSaved()==512 and weak[512].nested.id==512)
+            readSaved=nil
+            collectgarbage()
+            assert(next(weak)==nil)
+            """)
+    }
+
+    func testPollingAWeakSlotDoesNotPinItButAYieldedLocalSurvives() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        try state.execute("""
+            collectgarbage('stop')
+            local weak=setmetatable({}, {__mode='v'})
+            for i=1,1024 do weak[i]={nest={i=i}} end
+            local worker=coroutine.create(function()
+              local saved=weak[1024]
+              coroutine.yield()
+              assert(saved and saved.nest.i==1024)
+            end)
+            local resumed=false
+            for i=1,2000 do
+              local finished=collectgarbage('step', 1)
+              if weak[1]==nil and not resumed then
+                resumed=true
+                assert(coroutine.resume(worker))
+              end
+              if finished then break end
+            end
+            assert(resumed)
+            assert(coroutine.resume(worker))
+            collectgarbage()
+            assert(weak[1024]==nil)
+            """)
+    }
+
+    func testPollingWeakValuesThroughCallResultsDoesNotPinThem() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        try state.execute("""
+            collectgarbage('stop')
+            local weak = setmetatable({}, {__mode='v'})
+            weak[1] = {id=123}
+            local function read() return weak[1] end
+            for i=1,512 do
+                if rawget(weak,1)==nil or read()==nil or next(weak)==nil then break end
+                if collectgarbage('step',1) then break end
+            end
+            assert(next(weak)==nil and read()==nil and rawget(weak,1)==nil)
+            """)
+    }
+
+    func testEnvironmentRebindingDuringWeakSweepRetainsNewGraph() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        try state.execute("""
+            collectgarbage('stop')
+            local weak = setmetatable({}, {__mode='v'})
+            for i=1,512 do weak[i]={nested={id=i}} end
+            local function f() return nested.id end
+            local function g() return nested.id end
+            local worker = coroutine.create(function() end)
+            local rebound, done = false, false
+            for i=1,2000 do
+                done = collectgarbage('step', 1)
+                if weak[1]==nil and not rebound then
+                    assert(weak[509]~=nil)
+                    setfenv(f,weak[512])
+                    debug.setfenv(g,weak[511])
+                    debug.setfenv(print,weak[510])
+                    debug.setfenv(worker,weak[509])
+                    rebound = true
+                end
+                if done then break end
+            end
+            assert(rebound and done)
+            assert(f()==512 and g()==511)
+            assert(debug.getfenv(print).nested.id==510)
+            assert(debug.getfenv(worker).nested.id==509)
+            setfenv(f,_G)
+            debug.setfenv(g,_G)
+            debug.setfenv(print,_G)
+            debug.setfenv(worker,_G)
+            collectgarbage()
+            assert(next(weak)==nil)
+            """)
+    }
+
+    func testSharedModeChangeDuringWeakSweepProtectsNewStrongEdges() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        try state.execute("""
+            collectgarbage("stop")
+            mode={__mode="v"}
+            left=setmetatable({},mode)
+            right=setmetatable({},mode)
+            for i=1,128 do
+                left[i]={id=i}
+                right[i]={id=i+10}
+            end
+            """)
+        var changed = false
+        for _ in 0..<1000 {
+            let done = try smallStep(state)
+            if !changed && state.garbageCollectionMetrics.lastSliceWeakSlots > 0 {
+                changed = true
+                try state.execute("mode.__mode=''")
+            }
+            if done { break }
+        }
+        XCTAssertTrue(changed)
+        XCTAssertEqual(state.garbageCollectionMetrics.completedCycles, 1)
+        try state.execute("assert(left[128].id==128 and right[128].id==138)")
+    }
+
+    func testFinalizersRunAcrossStepsInReverseOrderAndCanResumeWorkers() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        try state.execute("""
+            collectgarbage("stop")
+            order={}
+            held=setmetatable({}, {__mode="k"})
+            values=setmetatable({}, {__mode="v"})
+            worker=coroutine.create(function()
+                local payload={n=75}
+                coroutine.yield()
+                collectgarbage("collect")
+                return payload.n
+            end)
+            assert(coroutine.resume(worker))
+            local function install(n)
+                local obj=newproxy(true)
+                held[obj]=n
+                values[n]=obj
+                getmetatable(obj).__gc=function(o)
+                    assert(held[o]==n and values[n]==nil)
+                    assert(collectgarbage("step",1))
+                    order[#order+1]=n
+                    if n==7 then
+                        local ok,result=coroutine.resume(worker)
+                        assert(ok and result==75)
+                        revived=o
+                    end
+                end
+            end
+            for i=1,12 do install(i) end
+            """)
+        var callbackSlices = 0
+        for _ in 0..<1000 {
+            let done = try smallStep(state)
+            let count = state.garbageCollectionMetrics.lastSliceFinalizers
+            XCTAssertLessThanOrEqual(count, 1)
+            callbackSlices += count
+            if done { break }
+        }
+        XCTAssertEqual(state.garbageCollectionMetrics.completedCycles, 1)
+        XCTAssertEqual(callbackSlices, 12)
+        XCTAssertEqual(state.garbageCollectionMetrics.lastFinalizers, 12)
+        try state.execute("""
+            for i=1,12 do assert(order[i]==13-i) end
+            assert(held[revived]==7)
+            revived=nil
+            collectgarbage()
+            assert(next(held)==nil and #order==12)
+            """)
+    }
+
+    func testOneFinalizerWithALargeCapturedTableSpreadsRetentionAcrossSteps() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        try state.execute("""
+            collectgarbage("stop")
+            local t={}
+            for i=1,1024 do t[i]=i end
+            local u=newproxy(true)
+            getmetatable(u).__gc=function() observed=t[1024] end
+            """)
+        var slices = 0
+        for _ in 0..<1000 {
+            let done = try smallStep(state)
+            let retained = state.garbageCollectionMetrics.lastSliceRetainedSlots
+            XCTAssertLessThanOrEqual(retained, 16)
+            if retained > 0 { slices += 1 }
+            if done { break }
+        }
+        XCTAssertEqual(state.garbageCollectionMetrics.completedCycles, 1)
+        XCTAssertGreaterThanOrEqual(slices, 64)
+        try state.execute("assert(observed==1024)")
+    }
+
+    func testIncrementalFinalizerErrorDoesNotDropQueueOrRepeatCallbacks() throws {
+        let state = LuaState(output: { _ in })
+        defer { _ = state.close() }
+        try state.execute("""
+            collectgarbage("stop")
+            local function install(i)
+                local u=newproxy(true)
+                getmetatable(u).__gc=function()
+                    calls=calls..i
+                    if i==2 then error({reason="first"}) end
+                    if i==1 then error("second") end
+                end
+            end
+            calls=""
+            for i=1,3 do install(i) end
+            local ok,message=pcall(function()
+                for i=1,1000 do
+                    if collectgarbage("step",1) then break end
+                end
+            end)
+            assert(not ok and message.reason=="first")
+            assert(calls=="321")
+            collectgarbage()
+            assert(calls=="321")
+            """)
+    }
+
     func testWeakKeyDeathPreservesPendingUserdata() throws {
         let state = LuaState(output: { _ in })
         defer { _ = state.close() }

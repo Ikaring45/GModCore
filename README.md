@@ -140,6 +140,17 @@ The importer can fetch public files when Steam supplies a direct download URL. R
 
 ## Changes in 0.2.7
 
+### Source changes awaiting iPad validation
+
+- PBR materials use metalness, roughness and ambient occlusion on models and world surfaces. The terrain path now handles ShatteredGlass, Cloud and LightmappedTwoTexture. [Source shader inventory](Docs/Source82/shaders.csv) records related entry points. The inventory does not measure visual parity.
+- Rotating objects can hit more than one body in a single step. The solver carries a late collision across a tick boundary, refreshes existing contact pairs after another impact and wakes sleeping bodies for new constraints.
+- The Toolgun duplicator keeps hydraulic limits, speed, keys and the physics material and gravity of a prop. Fixed hydraulics and muscles each restore their own guide. Removing one leaves separate sliders in place.
+- Server scripts can direct an NPC toward a position or target, query its last sighting, clear a schedule or freeze the NPC. Only a subset of the 88 schedule identifiers has a specific handler. Examples include a medic citizen healing allies, a Hunter firing volleys, an Antlion Guard charging, a Vortigaunt winding up an electrical attack and a fast zombie leaping.
+- GLua adds cone and ray queries, spawn flag reads, frame deltas, console output and surface state queries. See the [entity query](https://wiki.facepunch.com/gmod/ents.FindInCone) and [NPC schedule](https://wiki.facepunch.com/gmod/Enums/SCHED) references.
+- Lua splits weak table processing, finalizers, remarking, retention and sweeping across collection steps. A single finalizer or a coroutine shutdown can still take longer than one frame.
+
+### Previously packaged changes
+
 - Quick and the URL package use the same rebuilt game library. A release check compares the library bytes for each Apple SDK.
 - Water and mirror views on maps such as `gm_construct` skip geometry outside each camera's frustum or behind its clip plane. Camera movement reuses texture and geometry checks, and updates the playfield separately from the touch controls.
 - Hands and weapons use nearby BSP lighting and sky visibility. This approximates shelter with light probes. Physgun glow follows the weapon tint.

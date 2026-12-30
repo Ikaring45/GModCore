@@ -128,6 +128,7 @@ public enum SourceStudioModulation: Int, Equatable, Sendable {
 
 /// Constant and texture inputs for the DX9 generic and skin shader branches.
 public struct SourceStudioEffects: Sendable, Equatable {
+    public let pbr: SourcePBRMaterial?
     public let eye: SourceStudioEye?
     public let teeth: SourceStudioTeeth?
     public let modulationBlend: SourceStudioModulation?
@@ -149,7 +150,7 @@ public struct SourceStudioEffects: Sendable, Equatable {
     public let detailMode: Int
     /// UnlitTwoTexture reuses the generic detail slot, with separate UV and frame semantics.
     public let twoTexture: Bool
-    public var detailIsSRGB: Bool { eye != nil || twoTexture || detailMode != 0 }
+    public var detailIsSRGB: Bool { pbr != nil || eye != nil || twoTexture || detailMode != 0 }
     fileprivate static func isTwoTexture(_ shader: String) -> Bool {
         switch shader.lowercased() {
         case "unlittwotexture", "unlittwotexture_dx9": return true
@@ -180,6 +181,7 @@ public struct SourceStudioEffects: Sendable, Equatable {
             guard f.count == 3, f.allSatisfy({ $0.isFinite }) else { return fallback }
             return SourceVector3(f[0],f[1],f[2]) / (token.contains("{") ? 255 : 1)
         }
+        pbr = document.flatMap(SourcePBRMaterial.init)
         eye = document.flatMap(SourceStudioEye.init)
         switch shader.lowercased() {
         case "teeth", "teeth_dx9":
@@ -296,6 +298,16 @@ public struct SourceStudioMaterialBindings: Sendable {
                   x.isFinite, y.isFinite, z.isFinite else { return fallback }
             return SourceVector3(x,y,z) / (token.hasPrefix("{") ? 255 : 1)
         }
+        let pbr = SourcePBRMaterial(document)
+        if let pbr {
+            // Keep generic/Skin flags in a Patch from reserving alpha or
+            // overwriting the PBR texture slots. All maps use base UVs.
+            for key in ["$phong","$envmapmask","$normalmapalphaenvmapmask","$basealphaenvmapmask",
+                        "$selfillum","$selfillum_envmapmask_alpha","$blendtintbybasealpha","$lightwarptexture",
+                        "$detail","$envmaptint","$color2","$halflambert"] { vars[key] = nil }
+            vars["$bumpmap"] = pbr.normal
+            vars["$envmap"] = pbr.environment
+        }
         let twoTexture = SourceStudioEffects.isTwoTexture(document.shader)
         let unlit = twoTexture || document.shader.lowercased() == "unlitgeneric"
         if twoTexture {
@@ -323,9 +335,9 @@ public struct SourceStudioMaterialBindings: Sendable {
         baseAlphaPhong = skin && flag("$basemapalphaphongmask")
         base = map("$basetexture")
         bump = baseAlphaPhong ? nil : map("$bumpmap")
-        exponent = skin ? map("$phongexponenttexture") : nil
+        exponent = pbr?.mrao ?? (skin ? map("$phongexponenttexture") : nil)
         phongWarp = skin ? map("$phongwarptexture") : nil
-        detail = eye.map { map($0.refractive ? "$ambientoccltexture" : "$iris") } ?? map(twoTexture ? "$texture2" : "$detail")
+        detail = pbr?.specular ?? eye.map { map($0.refractive ? "$ambientoccltexture" : "$iris") } ?? map(twoTexture ? "$texture2" : "$detail")
         detailFrameVariable = twoTexture ? "$frame2" : "$detailframe"
         let normalMask = hasNormal && !baseAlphaPhong && flag("$normalmapalphaenvmapmask")
         normalAlphaEnvironment = normalMask
@@ -343,7 +355,7 @@ public struct SourceStudioMaterialBindings: Sendable {
             vars["$selfillumfresnel"] = "0"
         }
         if !skin && (hasNormal || lightWarp != nil) { vars["$selfillummask"] = nil }
-        emissionMask = flag("$selfillum") ? map("$selfillummask") : nil
+        emissionMask = pbr?.emission ?? (flag("$selfillum") ? map("$selfillummask") : nil)
         let white = SourceVector3(1,1,1)
         let environment = conflict ? nil : map("$envmap")?.lowercased()
         environmentTint = environment != nil && environment != "0" ? vector("$envmaptint", white) : .zero

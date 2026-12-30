@@ -3457,6 +3457,7 @@ final class GModGameSessionModel: ObservableObject {
                 bump2: resolved.bump2.map(retainWorldResolution),
                 mask: resolved.mask.map(retainWorldResolution),
                 bumpMaskOrWarp: resolved.bumpMaskOrWarp.map(retainWorldResolution),
+                pbr: resolved.pbr?.retaining(retainWorldResolution),
                 probe: probe(range, environment:resolved.lighting?.environment,frame:resolved.lighting?.environmentFrame),
                 detail: detail,
                 vertexTransition: transition

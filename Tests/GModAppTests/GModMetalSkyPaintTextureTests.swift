@@ -27,6 +27,114 @@ final class GModMetalSkyPaintTextureTests: XCTestCase {
         return bytes
     }
 
+    func testGlassCloudAndFixedFunctionLayersSelectAuthoredUVAndAlpha() throws {
+        let image = intensityMap()
+        var alpha = image
+        alpha[21] |= 0x20 // TEXTUREFLAGS_EIGHTBITALPHA
+        let alphaMap = alpha
+        let resolver = GModMetalSurfaceSourceMaterialResolver { path in
+            switch path {
+            case "materials/p/glass.vmt":
+                return Data(#"""
+                    ShatteredGlass {
+                        "$basetexture" "p/base" "$detail" "p/a" "$detailscale" "3"
+                        "$envmap" "env_cubemap" "$envmapmask" "p/base"
+                        Proxies { TextureScroll { textureScrollVar "$basetexturetransform" textureScrollRate ".25" } }
+                    }
+                    """#.utf8)
+            case "materials/p/cloud.vmt":
+                return Data(#"""
+                    Cloud {
+                        "$basetexture" "p/base" "$cloudalphatexture" "p/a"
+                        "$cloudscale" "[2 3]" "$maskscale" "[4 5]"
+                        Proxies { TextureScroll { textureScrollVar "$basetexturetransform" textureScrollRate ".25" } }
+                    }
+                    """#.utf8)
+            case "materials/p/fixed.vmt":
+                return Data(#"""
+                    LightmappedTwoTexture {
+                        "$basetexture" "p/base" "$detail" "p/a" "$detailblendmode" "5"
+                        "$envmap" "env_cubemap" "$envmapmask" "p/base" "$envmapmaskscale" "2"
+                    }
+                    """#.utf8)
+            case "materials/p/base.vtf": return image
+            case "materials/p/a.vtf": return alphaMap
+            default: return nil
+            }
+        }
+        let glass = try XCTUnwrap(resolver.resolveWorldTerrainMaterial(named:"p/glass"))
+        XCTAssertEqual(glass.lighting?.layerShader,.shatteredGlass)
+        XCTAssertEqual(glass.lighting?.unlitFactor,0.3)
+        XCTAssertEqual(glass.detail?.samplesAsSRGB,true)
+        XCTAssertTrue(glass.translucent)
+        let uv = glass.coordinates(at:1)
+        XCTAssertEqual(uv.base.row0.z,0.25)
+        XCTAssertEqual(uv.detail.row0,.init(3,0,0))
+        XCTAssertEqual(uv.detail,uv.aux)
+        let cloud = try XCTUnwrap(resolver.resolveWorldTerrainMaterial(named:"p/cloud"))
+        XCTAssertEqual(cloud.lighting?.layerShader,.cloud)
+        XCTAssertTrue(cloud.translucent)
+        XCTAssertNotNil(cloud.detail?.bitmap)
+        XCTAssertEqual(cloud.coordinates(at:1).base.row0,.init(2,0,0.5))
+        XCTAssertEqual(cloud.coordinates(at:1).base.row1,.init(0,3,0))
+        XCTAssertEqual(cloud.coordinates(at:1).detail.row0,.init(4,0,0))
+        XCTAssertEqual(cloud.coordinates(at:1).detail.row1,.init(0,5,0))
+        let fixed = try XCTUnwrap(resolver.resolveWorldTerrainMaterial(named:"p/fixed"))
+        XCTAssertEqual(fixed.lighting?.layerShader,.lightmappedTwoTexture)
+        XCTAssertEqual(fixed.detail?.blendMode,0)
+        XCTAssertFalse(fixed.translucent)
+        XCTAssertEqual(fixed.coordinates(at:1).detail,.identity)
+        XCTAssertEqual(fixed.coordinates(at:1).aux.row0,.init(2,0,0))
+    }
+
+    func testPBRBrushResolvesDefaultNormalMRAOAndIndependentColorMaps() throws {
+        let image = intensityMap()
+        let resolver = GModMetalSurfaceSourceMaterialResolver { path in
+            switch path {
+            case "materials/p/plate.vmt":
+                return Data(#"""
+                    pBr {
+                        "$basetexture" "p/base" "$emissiontexture" "p/e" "$speculartexture" "p/s"
+                        "$parallax" "1" "$useenvambient" "1" "$detail" "p/wrong"
+                        "$selfillum" "1" "$alphatest" "1" "$basetexture2" "p/wrong"
+                        Proxies { TextureScroll { textureScrollVar "$basetexturetransform" textureScrollRate ".125" } }
+                    }
+                    """#.utf8)
+            case "materials/p/base.vtf", "materials/p/e.vtf", "materials/p/s.vtf",
+                 "materials/dev/flat_normal.vtf", "materials/dev/pbr_mraotexture.vtf": return image
+            default: return nil
+            }
+        }
+        let terrain = try XCTUnwrap(resolver.resolveWorldTerrainMaterial(named:"p/plate"))
+        let fx = try XCTUnwrap(terrain.lighting)
+        let pbr = try XCTUnwrap(fx.pbr)
+        XCTAssertEqual(pbr.normal,"dev/flat_normal")
+        XCTAssertEqual(pbr.mrao,"dev/pbr_mraotexture")
+        XCTAssertEqual(pbr.parallaxDepth,0.003)
+        XCTAssertEqual(pbr.parallaxCenter,0.5)
+        XCTAssertTrue(pbr.useEnvironmentAmbient)
+        XCTAssertEqual(fx.environment,"env_cubemap")
+        XCTAssertEqual(fx.alphaTest,0.5)
+        XCTAssertNil(terrain.detail)
+        XCTAssertNil(terrain.vertexTransition)
+        XCTAssertNil(fx.selfIllumTint)
+        XCTAssertNotNil(terrain.bump?.bitmap)
+        XCTAssertEqual(terrain.coordinates(at:2).base.row0.z,0.25)
+        let maps = try XCTUnwrap(terrain.pbr)
+        var colors = [Bool]()
+        maps.visit { _,srgb in colors.append(srgb) }
+        XCTAssertEqual(colors,[false,true,true])
+        var count = 0
+        let limited = maps.retaining { resolution in
+            count += 1
+            return count == 1 ? resolution : .sourceMissing
+        }
+        XCTAssertEqual(count,3)
+        XCTAssertNotNil(limited.mrao.bitmap)
+        XCTAssertNil(limited.emission?.bitmap)
+        XCTAssertNil(limited.specular?.bitmap)
+    }
+
     func testSSBumpTextureFlagAndProxyCoordinatesReachTheWorld() throws {
         let base = intensityMap()
         var marked = base

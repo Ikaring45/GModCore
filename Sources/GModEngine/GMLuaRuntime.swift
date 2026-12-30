@@ -80,6 +80,11 @@ public final class GMLuaRuntime {
     }
     public private(set) var systemTimeSource: (any GMLuaSystemTimeSource)?
     private var realTimeSnapshot: Double = 0
+    private var realFrameDelta: Double = 0
+    private var hasTimeSnapshot = false
+    /// Optional host destinations. The default logger accepts plain text.
+    public var coloredConsoleSink: (([GMLuaChatArgumentSnapshot]) -> Void)?
+    public var serverLogSink: ((String) -> Void)?
 
     /// Unscaled uptime, sampled at realm Think/frame boundaries rather than
     /// on every Lua call (SysTime remains the high-resolution live clock).
@@ -87,7 +92,9 @@ public final class GMLuaRuntime {
         guard let value = systemTimeSource?.currentSystemTime(), value.isFinite, value >= 0 else {
             throw LuaError.runtime("RealTime host source returned an invalid uptime")
         }
+        realFrameDelta = hasTimeSnapshot ? min(0.1, max(0, value - realTimeSnapshot)) : 0
         realTimeSnapshot = value
+        hasTimeSnapshot = true
     }
     private let logger: (String) -> Void
     private var clientToolgunIdentity: SourceCanonicalEntityIdentity?
@@ -354,6 +361,12 @@ public final class GMLuaRuntime {
             into: state,
             source: systemTimeSource
         )
+        if realm != .server {
+            state.register("RealFrameTime") { [weak self] _ in
+                guard let self else { throw LuaError.runtime("RealFrameTime runtime is closed") }
+                return [.number(self.realFrameDelta)]
+            }
+        }
         state.register("RealTime") { [weak self] _ in
             guard let self else { throw LuaError.runtime("RealTime runtime is closed") }
             return [.number(self.realTimeSnapshot)]
@@ -491,6 +504,7 @@ public final class GMLuaRuntime {
                 screenMetrics = installedScreenMetrics
                 let installedSurfaceCommandState = try GMLuaSurface.install(
                     into: state,
+                    typeSystem: installedTypeSystem,
                     languageRegistry: languageRegistry,
                     textMeasurer: textMeasurer ?? GMLuaLogicalTextMeasurer()
                 )
@@ -603,6 +617,48 @@ public final class GMLuaRuntime {
         state.register("Msg") { [unowned self] arguments in
             self.logger("[\(self.realm.rawValue)][Lua] " + arguments.map(\.printable).joined())
             return []
+        }
+        state.register("MsgC") { [unowned self] arguments in
+            var formatted: [GMLuaChatArgumentSnapshot] = []
+            var plain = ""
+            for argument in arguments {
+                if case let .table(table) = argument,
+                   let meta = table.metatable, meta === self.typeSystem?.metatable(named: "Color") {
+                    func component(_ name: LuaString) throws -> Double? {
+                        guard case let .number(value) = try self.state.rawTableValue(
+                            for: .string(name), in: table
+                        ) else { return nil }
+                        return value
+                    }
+                    formatted.append(.color(try GMLuaChatColorSnapshot(
+                        r: component("r"), g: component("g"), b: component("b"), a: component("a")
+                    )))
+                } else {
+                    let text: LuaString
+                    if case let .string(value) = argument { text = value }
+                    else { text = LuaString(argument.printable) }
+                    plain += text.utf8String
+                    formatted.append(.text(text))
+                }
+            }
+            if let sink = self.coloredConsoleSink { sink(formatted) }
+            else { self.logger("[\(self.realm.rawValue)][Lua] " + plain) }
+            return []
+        }
+        if realm == .server {
+            state.register("ServerLog") { [unowned self] arguments in
+                guard case let .string(text)? = arguments.first else {
+                    throw LuaError.runtime("bad argument #1 to 'ServerLog' (string expected)")
+                }
+                let message = "ServerLog: " + text.utf8String
+                self.serverLogSink?(message)
+                let echo = self.conVarRegistry?.stringValue(for: "sv_logecho")
+                    ?? self.engineConVarCatalog?.currentValue(for: "sv_logecho")
+                if echo.flatMap({ Double($0) }) != 0 {
+                    self.logger("[SERVER][Lua] " + message)
+                }
+                return []
+            }
         }
         state.register("MsgAll") { [unowned self] arguments in
             let message = arguments.map(\.printable).joined()

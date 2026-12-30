@@ -12,6 +12,11 @@ public struct LuaCollectionMetrics: Equatable, Sendable {
     public internal(set) var lastReclaimedObjects: Int = 0
     public internal(set) var lastEstimatedHeapBytes: Int = 0
     public internal(set) var lastFinalizers: Int = 0
+    public internal(set) var lastSliceWeakSlots: Int = 0
+    public internal(set) var lastSliceFinalizers: Int = 0
+    public internal(set) var lastSliceSweptObjects: Int = 0
+    public internal(set) var lastSliceReleasedSlots: Int = 0
+    public internal(set) var lastSliceRetainedSlots: Int = 0
 }
 
 extension LuaState {
@@ -72,15 +77,16 @@ final class LuaGarbageCollector {
     private var userdataSerial: [ObjectIdentifier: UInt64] = [:]
     private var nextUserdataSerial: UInt64 = 0
     private var finalizedUserdata = Set<ObjectIdentifier>()
-    private var finalizerGrace = Set<ObjectIdentifier>()
+    // Stable registration order also supplies reverse __gc order. Snapshot
+    // just the upper bound. Appending cannot invalidate incremental cursors.
+    private var heapOrder: [ObjectIdentifier] = []
 
     private var running = true
     private var pause = 200
     private var stepMultiplier = 200
     // A full mark/sweep at every few dozen table literals is catastrophically
     // expensive for parser/constructor stress tests. Lua 5.1 amortizes this work
-    // incrementally; use a multi-megabyte nursery before committing our atomic
-    // sweep while explicit collectgarbage("step") retains fine-grained control.
+    // incrementally. Start automatic slices at a multi-megabyte threshold.
     private static let minimumAutomaticThresholdBytes = 4 * 1024 * 1024
     private var collectionThresholdBytes = LuaGarbageCollector.minimumAutomaticThresholdBytes
     // LuaString is a byte-value backed by Swift ARC, so it is not retained in
@@ -89,7 +95,7 @@ final class LuaGarbageCollector {
     // collection commits so string-only loops can drive automatic collection
     // of otherwise unreachable Lua reference objects.
     private var stringAllocationDebtBytes = 0
-    private var partialMark: TableMark?
+    private var cycle: Cycle?
     private var sample = LuaCollectionMetrics()
     private var lastTableStorageBytes = 0
     var metrics: LuaCollectionMetrics {
@@ -125,7 +131,6 @@ final class LuaGarbageCollector {
     }
 
     private var isCollecting = false
-    private var bornDuringCollection = Set<ObjectIdentifier>()
     private var isClosing = false
     private var closeReport: LuaCloseReport?
 
@@ -141,21 +146,21 @@ final class LuaGarbageCollector {
         self.state = state
     }
 
-    func adopt(_ value: LuaValue) {
+    func adopt(_ value: LuaValue, temporaryResult: Bool = false) {
         guard value.collectableObjectIdentifier != nil else { return }
         lock.lock(); defer { lock.unlock() }
         guard closeReport == nil else { return }
-        adoptLocked(value)
+        adoptLocked(value, temporaryResult: temporaryResult)
     }
 
-    func adopt(_ values: [LuaValue]) {
+    func adopt(_ values: [LuaValue], temporaryResult: Bool = false) {
         // Empty and scalar return lists are ubiquitous in paint callbacks.
         guard !values.isEmpty else { return }
-        if values.count == 1 { adopt(values[0]); return }
+        if values.count == 1 { adopt(values[0], temporaryResult: temporaryResult); return }
         guard values.contains(where: { $0.collectableObjectIdentifier != nil }) else { return }
         lock.lock(); defer { lock.unlock() }
         guard closeReport == nil else { return }
-        for value in values { adoptLocked(value) }
+        for value in values { adoptLocked(value, temporaryResult: temporaryResult) }
     }
 
     func adopt(callable: LuaValue, arguments: [LuaValue]) {
@@ -300,10 +305,9 @@ final class LuaGarbageCollector {
         environments.removeAll(keepingCapacity: false)
         userdataSerial.removeAll(keepingCapacity: false)
         finalizedUserdata.removeAll(keepingCapacity: false)
-        finalizerGrace.removeAll(keepingCapacity: false)
-        bornDuringCollection.removeAll(keepingCapacity: false)
+        heapOrder.removeAll(keepingCapacity: false)
         stringAllocationDebtBytes = 0
-        partialMark = nil
+        cycle = nil
     }
 
     func stop() -> Int {
@@ -337,9 +341,9 @@ final class LuaGarbageCollector {
     func safePoint() throws {
         lock.lock()
         let shouldStep = running && !isCollecting && !retiringWorkers &&
-            automaticCollectionPressureBytes >= collectionThresholdBytes && state != nil
+            (cycle?.automatic == true || automaticCollectionPressureBytes >= collectionThresholdBytes) && state != nil
         lock.unlock()
-        if shouldStep { _ = try step(32) }
+        if shouldStep { _ = try step(32, automatic: true) }
     }
 
     @discardableResult
@@ -353,9 +357,17 @@ final class LuaGarbageCollector {
         // locals.lua suites rely on collectgarbage() restoring automatic GC.
         guard !isCollecting && !retiringWorkers && closeReport == nil else { return 0 }
         running = true
-        partialMark = nil
         start = DispatchTime.now().uptimeNanoseconds
-        return try collect(state: state)
+        beginSlice()
+        defer { isCollecting = false }
+        // Once callbacks or in-place heap compaction have begun we must
+        // drain them before taking a new full snapshot. A premark can go.
+        if let active = cycle, active.phase != .mark {
+            _ = try advance(state: state, budget: .max)
+        }
+        cycle = nil
+        _ = try advance(state: state, budget: .max)
+        return 0
     }
 
     /// Incrementally traverse the table graph. Mutable stacks, closures,
@@ -369,6 +381,7 @@ final class LuaGarbageCollector {
             let metatableRevision: UInt64?
             let weakKeys: Bool
             let weakValues: Bool
+            var retried = false
             var changed: Bool {
                 table.gcRevision != revision || table.metatable?.gcRevision != metatableRevision
             }
@@ -419,8 +432,7 @@ final class LuaGarbageCollector {
                 weakKeys: mode.contains("k"), weakValues: mode.contains("v")))
         }
 
-        func advance(budget: Int) -> Bool {
-            var remaining = budget
+        func advance(budget remaining: inout Int) -> Bool {
             while remaining > 0 {
                 if let environment = pendingEnvironments.popLast() {
                     let refs = environment.gcReferences()
@@ -435,7 +447,7 @@ final class LuaGarbageCollector {
                 let table = scan.table
                 if !scan.changed {
                     if slot == 0, let meta = table.metatable { enqueue(.table(meta)) }
-                    let end = min(table.gcSlotCount, slot + remaining)
+                    let end = slot + min(table.gcSlotCount - slot, remaining)
                     table.gcVisitPairs(from: slot, until: end) { key, value in
                         if !scan.weakKeys { enqueue(key) }
                         if !scan.weakValues { enqueue(value) }
@@ -443,6 +455,17 @@ final class LuaGarbageCollector {
                     remaining -= max(1, end - slot)
                     slot = end
                     if end < table.gcSlotCount { return false }
+                } else if !scan.retried {
+                    // Restart a modified long table once within the slice
+                    // budget. Repeated writes still fall back to the final
+                    // rescan, so a growing table cannot starve the cycle.
+                    let mode = table.weakMode
+                    scans[cursor] = Scan(table: table, revision: table.gcRevision,
+                        metatableRevision: table.metatable?.gcRevision,
+                        weakKeys: mode.contains("k"), weakValues: mode.contains("v"), retried: true)
+                    slot = 0
+                    remaining -= 1
+                    continue
                 } else {
                     remaining -= 1
                 }
@@ -462,7 +485,7 @@ final class LuaGarbageCollector {
         }
     }
 
-    func step(_ sizeKilobytes: Int) throws -> Bool {
+    func step(_ sizeKilobytes: Int, automatic: Bool = false) throws -> Bool {
         lock.lock()
         var start: UInt64?
         defer { unlockAndRetireThreads(since: start) }
@@ -470,16 +493,18 @@ final class LuaGarbageCollector {
         start = DispatchTime.now().uptimeNanoseconds
         let slots = saturatingMultiply(max(1, sizeKilobytes), 16)
         let budget = max(1, saturatingMultiply(slots, max(1, stepMultiplier)) / 200)
-        let slice = partialMark ?? TableMark(state: state, count: tables.count)
-        partialMark = slice
-        guard slice.advance(budget: budget) else { return false }
-        partialMark = nil
-        _ = try collect(state: state, premark: slice)
-        return true
+        beginSlice()
+        defer { isCollecting = false }
+        return try advance(state: state, budget: budget, automatic: automatic)
     }
 
-    private var trackedCount: Int {
-        tables.count + functions.count + nativeFunctions.count + userdatas.count + threads.count + environments.count
+    private func beginSlice() {
+        isCollecting = true
+        sample.lastSliceWeakSlots = 0
+        sample.lastSliceFinalizers = 0
+        sample.lastSliceSweptObjects = 0
+        sample.lastSliceReleasedSlots = 0
+        sample.lastSliceRetainedSlots = 0
     }
 
     private func tableStorageBytes() -> Int {
@@ -520,16 +545,23 @@ final class LuaGarbageCollector {
     // The heap maps double as the visited set during adoption. Install a
     // strong entry before following any references, including native captures,
     // so recursive object and closure cycles always stop at the first edge back.
-    private func adoptLocked(_ value: LuaValue) {
+    private func adoptLocked(_ value: LuaValue, temporaryResult: Bool = false) {
         guard let id = value.collectableObjectIdentifier else { return }
         // Most calls are repeated reads of a callable or a host-owned panel.
         // Do not allocate a traversal stack for already registered objects.
         switch value {
         case .table where tables[id] != nil, .luaFunction where functions[id] != nil,
              .nativeFunction where nativeFunctions[id] != nil, .thread where threads[id] != nil,
-             .userdata where userdatas[id] != nil: return
+             .userdata where userdatas[id] != nil:
+            // rawget, next and Lua wrappers can return a weak reference just
+            // to test it for nil. Only retain it if the caller stores it or
+            // a live expression still holds it when collection resumes.
+            if temporaryResult { observeRead(value) }
+            else { protect(value) }
+            return
         default: break
         }
+        protect(value)
         var work: [MarkWork] = [.value(value)]
         func push(_ value: LuaValue) {
             if value.collectableObjectIdentifier != nil { work.append(.value(value)) }
@@ -541,6 +573,7 @@ final class LuaGarbageCollector {
                 let id = ObjectIdentifier(environment)
                 guard environments[id] == nil else { continue }
                 environments[id] = environment
+                heapOrder.append(id)
                 let refs = environment.gcReferences()
                 push(.table(refs.globalTable))
                 if let parent = refs.parent { work.append(.environment(parent)) }
@@ -551,6 +584,7 @@ final class LuaGarbageCollector {
                 case let .table(table):
                     guard tables[id] == nil else { continue }
                     tables[id] = table
+                    table.gcOwner = self
                     if let meta = table.metatable { push(.table(meta)) }
                     table.gcVisitPairs { key, child in push(key); push(child) }
                 case let .luaFunction(fn):
@@ -566,6 +600,7 @@ final class LuaGarbageCollector {
                 case let .userdata(userdata):
                     guard userdatas[id] == nil else { continue }
                     userdatas[id] = userdata
+                    userdata.gcOwner = self
                     nextUserdataSerial &+= 1
                     userdataSerial[id] = nextUserdataSerial
                     if let meta = userdata.metatable { push(.table(meta)) }
@@ -578,218 +613,444 @@ final class LuaGarbageCollector {
                     for environment in refs.environments { work.append(.environment(environment)) }
                 default: continue
                 }
-                if isCollecting { bornDuringCollection.insert(id) }
+                heapOrder.append(id)
             }
             // Keep DFS registration order, including reverse-order __gc.
             if work.count - start > 1 { work[start...].reverse() }
         }
     }
 
-    private func collect(state: LuaState, premark: TableMark? = nil) throws -> Int {
-        guard !isCollecting else { return 0 }
-        let previousCount = trackedCount
-        let collectedStringAllocationDebt = stringAllocationDebtBytes
-        isCollecting = true
-        bornDuringCollection.removeAll(keepingCapacity: true)
-        defer { isCollecting = false }
-
-        let roots = state.garbageCollectionRoots()
-        var initialMarks = Marks()
-        if let premark {
-            premark.commit(into: &initialMarks)
-            mark(values: premark.frontier, environments: [], marks: &initialMarks)
-        }
-        mark(values: roots.values, environments: roots.environments, marks: &initialMarks)
-
-        var potentialFinalizers: [(ObjectIdentifier, LuaUserdata, LuaValue, UInt64)] = []
-        for (identifier, userdata) in userdatas
-            where !initialMarks.objects.contains(identifier) && !finalizedUserdata.contains(identifier) {
-            guard let metatable = userdata.metatable else { continue }
-            let finalizer = metatable.rawValue(forString: "__gc")
-            guard !finalizer.isNilValue else { continue }
-            potentialFinalizers.append((identifier, userdata, finalizer, userdataSerial[identifier] ?? 0))
+    private final class Cycle {
+        enum Phase {
+            case mark, candidates, weak, validate, cleanCancelledKeys, finalize
+            case remark, findWeakAfterFinalizers, weakAfterFinalizers, retain, sweep
         }
 
-        let potentialIDs = Set(potentialFinalizers.map(\.0))
-        var weakEntriesRemoved = false
-        for table in tables.values {
-            if table.gcSweepWeakEntries(
-                marked: initialMarks.objects,
-                preservingFinalizingKeys: potentialIDs
-            ) { weakEntriesRemoved = true }
-        }
-        if potentialFinalizers.isEmpty && !weakEntriesRemoved && bornDuringCollection.isEmpty {
-            sweep(retaining: initialMarks.objects, retainedEnvironments: initialMarks.environments)
-            finalizerGrace.removeAll(keepingCapacity: true)
-            finishCycle(previousCount: previousCount, finalizers: 0, stringDebt: collectedStringAllocationDebt)
-            return 0
-        }
+        // An automatic cycle must keep running as sweep lowers pressure.
+        // A low-pressure explicit cycle advances only at explicit steps.
+        var automatic = false
+        var phase: Phase = .mark
+        var trace: TableMark?
+        var marks = Marks()
+        var limit = 0
+        var stringDebt = 0
+        var cursor = 0
+        var slot = 0
+        var kept = 0
+        var storage = 0
+        var retentionLimit = 0
+        var releasing: LuaTable?
+        let dependencies = MarkQueue()
+        var weakTables: [(table: LuaTable, limit: Int)] = []
+        var candidates: [ObjectIdentifier] = []
+        var pending = Set<ObjectIdentifier>()
+        var callbacks: [(ObjectIdentifier, LuaUserdata, LuaValue)] = []
+        var cutEdge = false
+        var firstError: Error?
+        var checkStacks = false
+        var promoted: [ObjectIdentifier: LuaValue] = [:]
+        var changedTables = Set<ObjectIdentifier>()
+        var changedModes = Set<ObjectIdentifier>()
 
-        // A finalizer itself can be a weak metatable value. Re-read it after
-        // weak-value cleanup so such a function is correctly considered dead.
-        potentialFinalizers = potentialFinalizers.compactMap { item in
-            guard let metatable = item.1.metatable else { return nil }
-            let current = metatable.rawValue(forString: "__gc")
-            return current.isNilValue ? nil : (item.0, item.1, current, item.3)
+        func move(to next: Phase) {
+            phase = next
+            cursor = 0
+            slot = 0
         }
-        let finalizerIDs = Set(potentialFinalizers.map(\.0))
-        if finalizerIDs != potentialIDs {
-            for table in tables.values {
-                table.gcSweepWeakEntries(
-                    marked: initialMarks.objects,
-                    preservingFinalizingKeys: finalizerIDs
-                )
-            }
-        }
-
-        var firstFinalizerError: Error?
-        var newlyFinalized = Set<ObjectIdentifier>()
-        for (identifier, userdata, finalizer, _) in potentialFinalizers.sorted(by: { $0.3 > $1.3 }) {
-            finalizedUserdata.insert(identifier)
-            newlyFinalized.insert(identifier)
-            do {
-                try invokeFinalizer(finalizer, for: userdata, in: state)
-            } catch {
-                if firstFinalizerError == nil { firstFinalizerError = error }
-            }
-        }
-
-        let rootsAfterFinalizers = state.garbageCollectionRoots()
-        var reachableMarks = Marks()
-        mark(
-            values: rootsAfterFinalizers.values,
-            environments: rootsAfterFinalizers.environments,
-            marks: &reachableMarks
-        )
-
-        // Unresurrected finalized userdata and their strong dependencies remain
-        // intact until the next cycle. This is what makes weak finalized keys
-        // observable during __gc but gone after a second collection.
-        var retained = reachableMarks
-        for identifier in newlyFinalized where !reachableMarks.objects.contains(identifier) {
-            if let userdata = userdatas[identifier] {
-                mark(values: [.userdata(userdata)], environments: [], marks: &retained)
-            }
-        }
-
-        // A weak key can disappear, or a finalizer can drop the last strong
-        // reference to another userdata after the finalization queue was built.
-        // Preserve its metatable, callback and captured upvalues for the next
-        // cycle. Running it here would violate the queue's ordering guarantee.
-        for (id, userdata) in userdatas where !finalizedUserdata.contains(id)
-            && !retained.objects.contains(id) {
-            guard let metatable = userdata.metatable,
-                  !metatable.rawValue(forString: "__gc").isNilValue else { continue }
-            mark(values: [.userdata(userdata)], environments: [], marks: &retained)
-        }
-
-        // Objects allocated by a finalizer are not part of the cycle that is
-        // already being swept. Keep their graph until the next collection so a
-        // newproxy(o) created inside __gc can itself be finalized later.
-        let newbornValues = bornDuringCollection.compactMap(value(for:))
-        mark(values: newbornValues, environments: [], marks: &retained)
-
-        let graceKeys = Set(newlyFinalized.filter { !reachableMarks.objects.contains($0) })
-        for table in tables.values {
-            table.gcSweepWeakEntries(marked: reachableMarks.objects, preservingFinalizingKeys: graceKeys)
-        }
-
-        sweep(retaining: retained.objects, retainedEnvironments: retained.environments)
-        finalizerGrace = graceKeys
-        finishCycle(previousCount: previousCount, finalizers: newlyFinalized.count,
-                    stringDebt: collectedStringAllocationDebt)
-        if let firstFinalizerError { throw firstFinalizerError }
-        return 0
     }
 
-    private func finishCycle(previousCount: Int, finalizers: Int, stringDebt: Int) {
-        bornDuringCollection.removeAll(keepingCapacity: true)
-        stringAllocationDebtBytes = max(0, stringAllocationDebtBytes - stringDebt)
-        partialMark = nil
-        lastTableStorageBytes = tableStorageBytes()
+    func hasActiveCursor(in table: LuaTable) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if cycle?.dependencies.table === table { return true }
+        guard let cycle, cycle.slot > 0, cycle.cursor < cycle.weakTables.count else { return false }
+        return cycle.weakTables[cycle.cursor].table === table
+    }
+
+    // Polling a weak slot for nil must not pin it forever. Strong writes
+    // are protected separately. Revisit live expression stacks in case an
+    // intervening call or yield kept this value as an unassigned temporary.
+    func observeRead(_ value: LuaValue) {
+        guard let id = value.collectableObjectIdentifier else { return }
+        lock.lock(); defer { lock.unlock() }
+        guard !isCollecting, let cycle, cycle.phase != .mark, cycle.phase != .remark,
+              !cycle.marks.objects.contains(id) else { return }
+        cycle.checkStacks = true
+    }
+
+    /// Between slices a host handoff or strong assignment can
+    /// expose an object outside the committed graph. Trace its entire graph
+    /// before the next destructive operation, including closure cells.
+    func protect(_ value: LuaValue) {
+        guard let id = value.collectableObjectIdentifier else { return }
+        lock.lock(); defer { lock.unlock() }
+        guard !isCollecting, let cycle, cycle.phase != .mark, cycle.phase != .remark,
+              !cycle.marks.objects.contains(id) else { return }
+        cycle.promoted[id] = value
+    }
+
+    func tableModeChanged(_ table: LuaTable, isMetatable: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        guard !isCollecting, let cycle, cycle.phase != .mark, cycle.phase != .remark else { return }
+        let id = ObjectIdentifier(table)
+        if isMetatable { cycle.changedModes.insert(id) }
+        else { cycle.changedTables.insert(id) }
+    }
+
+    private func updateBarriers(in pass: Cycle, state: LuaState) {
+        if !pass.changedModes.isEmpty {
+            for (id, table) in tables {
+                if let meta = table.metatable, pass.changedModes.contains(ObjectIdentifier(meta)) {
+                    pass.changedTables.insert(id)
+                }
+            }
+            pass.changedModes.removeAll()
+        }
+        for id in pass.changedTables {
+            if let table = tables[id], pass.marks.objects.remove(id) != nil {
+                pass.promoted[id] = .table(table)
+            }
+        }
+        pass.changedTables.removeAll()
+        let roots: [LuaValue]
+        if pass.checkStacks {
+            pass.checkStacks = false
+            let current = state.garbageCollectionRoots()
+            for env in current.environments { pass.marks.environments.remove(ObjectIdentifier(env)) }
+            // This includes resumer frames and temporaries of a worker
+            // which yielded between the lookup and this step.
+            var stacks = current.values
+            for (id, thread) in threads where pass.marks.objects.remove(id) != nil {
+                // Only attached workers already reached by the root snapshot
+                // can promote values. Never make a dead worker a new root.
+                stacks.append(.thread(thread))
+            }
+            mark(values: stacks, environments: current.environments, marks: &pass.marks)
+            roots = []
+        } else {
+            roots = state.externalGarbageCollectionRoots()
+        }
+        if !roots.isEmpty || !pass.promoted.isEmpty {
+            mark(values: roots + pass.promoted.values, environments: [], marks: &pass.marks)
+            pass.promoted.removeAll(keepingCapacity: true)
+        }
+    }
+
+    private func advance(state: LuaState, budget: Int, automatic: Bool = false) throws -> Bool {
+        let pass = cycle ?? Cycle()
+        cycle = pass
+        if automatic { pass.automatic = true }
+        var remaining = budget
+        if pass.phase != .mark && pass.phase != .remark {
+            updateBarriers(in: pass, state: state)
+        }
+
+        while remaining > 0 {
+            switch pass.phase {
+            case .mark, .remark:
+                let trace = pass.trace ?? TableMark(state: state, count: tables.count)
+                pass.trace = trace
+                guard trace.advance(budget: &remaining) else { return false }
+                pass.trace = nil
+                pass.marks = Marks()
+                trace.commit(into: &pass.marks)
+                let roots = state.garbageCollectionRoots()
+                mark(values: trace.frontier, environments: [], marks: &pass.marks)
+                mark(values: roots.values, environments: roots.environments, marks: &pass.marks)
+                if pass.phase == .mark {
+                    pass.limit = heapOrder.count
+                    pass.stringDebt = stringAllocationDebtBytes
+                    pass.move(to: .candidates)
+                } else {
+                    // A callback can leave a Lua value as its error object.
+                    if let raised = pass.firstError as? LuaRaisedError {
+                        mark(values: [raised.value], environments: [], marks: &pass.marks)
+                    }
+                    // A callback may have created a weak table or changed
+                    // the mode or size of an old one. Discover them afresh.
+                    pass.weakTables.removeAll(keepingCapacity: true)
+                    pass.retentionLimit = heapOrder.count
+                    pass.move(to: .findWeakAfterFinalizers)
+                }
+
+            case .findWeakAfterFinalizers:
+                guard pass.cursor < pass.retentionLimit else {
+                    pass.move(to: .weakAfterFinalizers)
+                    continue
+                }
+                let id = heapOrder[pass.cursor]
+                pass.cursor += 1
+                remaining -= 1
+                if let table = tables[id], table.metatable != nil {
+                    let mode = table.weakMode
+                    if mode.contains("k") || mode.contains("v") {
+                        pass.weakTables.append((table, table.gcSlotCount))
+                    }
+                }
+
+            case .candidates:
+                guard pass.cursor < pass.limit else {
+                    pass.move(to: .weak)
+                    continue
+                }
+                let id = heapOrder[pass.limit - 1 - pass.cursor]
+                pass.cursor += 1
+                remaining -= 1
+                if let table = tables[id], table.metatable != nil {
+                    let mode = table.weakMode
+                    if mode.contains("k") || mode.contains("v") {
+                        pass.weakTables.append((table, table.gcSlotCount))
+                    }
+                } else if let userdata = userdatas[id], !pass.marks.objects.contains(id),
+                          !finalizedUserdata.contains(id), let meta = userdata.metatable,
+                          !meta.rawValue(forString: "__gc").isNilValue {
+                    pass.candidates.append(id)
+                    pass.pending.insert(id)
+                }
+
+            case .weak, .cleanCancelledKeys, .weakAfterFinalizers:
+                if pass.cursor == pass.weakTables.count {
+                    switch pass.phase {
+                    case .weak: pass.move(to: .validate)
+                    case .cleanCancelledKeys: pass.move(to: .finalize)
+                    default: pass.move(to: .retain)
+                    }
+                    continue
+                }
+                let (table, limit) = pass.weakTables[pass.cursor]
+                let end = pass.slot + min(limit - pass.slot, remaining)
+                if table.gcSweepWeakEntries(marked: pass.marks.objects,
+                    preservingFinalizingKeys: pass.pending, from: pass.slot, until: end) {
+                    pass.cutEdge = true
+                }
+                remaining -= max(1, end - pass.slot)
+                sample.lastSliceWeakSlots += end - pass.slot
+                pass.slot = end
+                if end == limit {
+                    pass.cursor += 1
+                    pass.slot = 0
+                }
+
+            case .validate:
+                // Re-read __gc after weak values disappear, and freeze the
+                // complete callback order before invoking any Lua code.
+                guard pass.cursor < pass.candidates.count else {
+                    pass.move(to: pass.pending.count == pass.candidates.count ? .finalize : .cleanCancelledKeys)
+                    continue
+                }
+                let id = pass.candidates[pass.cursor]
+                pass.cursor += 1
+                remaining -= 1
+                guard !pass.marks.objects.contains(id), let object = userdatas[id],
+                      let callback = object.metatable?.rawValue(forString: "__gc"),
+                      !callback.isNilValue else {
+                    pass.pending.remove(id)
+                    continue
+                }
+                pass.callbacks.append((id, object, callback))
+
+            case .finalize:
+                guard pass.cursor < pass.callbacks.count else {
+                    pass.move(to: !pass.callbacks.isEmpty || pass.cutEdge ? .remark : .retain)
+                    continue
+                }
+                let (id, object, callback) = pass.callbacks[pass.cursor]
+                pass.cursor += 1
+                // A Lua invocation is indivisible. Charge one default
+                // collectgarbage("step",1) quantum for each callback.
+                remaining -= 16
+                finalizedUserdata.insert(id)
+                sample.lastSliceFinalizers += 1
+                do {
+                    try invokeFinalizer(callback, for: object, in: state)
+                } catch {
+                    if pass.firstError == nil { pass.firstError = error }
+                }
+
+            case .retain:
+                // Weak cleanup or a finalizer can unlink another userdata.
+                // Preserve its callback and captures until next cycle, along
+                // with the one-cycle grace graph of finalized userdata.
+                if pass.dependencies.table != nil || !pass.dependencies.work.isEmpty {
+                    sample.lastSliceRetainedSlots += traceGraph(pass.dependencies,
+                        marks: &pass.marks, budget: &remaining)
+                    continue
+                }
+                if pass.cursor == 0 { pass.retentionLimit = heapOrder.count }
+                guard pass.cursor < pass.retentionLimit else {
+                    pass.move(to: .sweep)
+                    continue
+                }
+                let id = heapOrder[pass.cursor]
+                let newborn = pass.cursor >= pass.limit
+                pass.cursor += 1
+                remaining -= 1
+                if newborn {
+                    // Keep the older dependencies of post-snapshot objects
+                    // even if __gc did not publish the objects themselves.
+                    if let table = tables[id] {
+                        pass.storage = saturatingAdd(pass.storage, table.gcContainerBytes)
+                    }
+                    if !pass.marks.objects.contains(id), let object = value(for: id) {
+                        pass.dependencies.work.append(.value(object))
+                    }
+                    continue
+                }
+                guard !pass.marks.objects.contains(id), let userdata = userdatas[id] else { continue }
+                if pass.pending.contains(id) || (!finalizedUserdata.contains(id) &&
+                    userdata.metatable?.rawValue(forString: "__gc").isNilValue == false) {
+                    pass.dependencies.work.append(.value(.userdata(userdata)))
+                }
+
+            case .sweep:
+                if let table = pass.releasing {
+                    let released = table.gcReleaseSlots(upTo: remaining)
+                    sample.lastSliceReleasedSlots += released
+                    remaining -= released
+                    if table.gcSlotCount == 0 { pass.releasing = nil }
+                    continue
+                }
+                guard pass.cursor < pass.limit else {
+                    finishCycle(pass)
+                    if let error = pass.firstError { throw error }
+                    return true
+                }
+                let id = heapOrder[pass.cursor]
+                if pass.marks.objects.contains(id) || pass.marks.environments.contains(id) {
+                    if let table = tables[id] {
+                        pass.storage = saturatingAdd(pass.storage, table.gcContainerBytes)
+                    }
+                    heapOrder[pass.kept] = id
+                    pass.kept += 1
+                } else {
+                    if let table = tables[id], table.gcSlotCount > 0 {
+                        if table.gcSlotCount >= remaining {
+                            pass.releasing = table.gcDetachStorage()
+                        } else {
+                            sample.lastSliceReleasedSlots += table.gcSlotCount
+                            remaining -= table.gcSlotCount
+                        }
+                    }
+                    reclaim(id)
+                }
+                pass.cursor += 1
+                remaining -= 1
+                sample.lastSliceSweptObjects += 1
+            }
+        }
+        return false
+    }
+
+    private func finishCycle(_ pass: Cycle) {
+        // Compact in registration order and preserve all post-snapshot
+        // allocations. No dictionary iterator survives a mutator call.
+        heapOrder.removeSubrange(pass.kept..<pass.limit)
+        stringAllocationDebtBytes = max(0, stringAllocationDebtBytes - pass.stringDebt)
+        cycle = nil
+        lastTableStorageBytes = pass.storage
         let live = saturatingAdd(estimatedLiveBytes, lastTableStorageBytes)
         collectionThresholdBytes = max(Self.minimumAutomaticThresholdBytes,
                                        saturatingMultiply(live, max(1, pause)) / 100)
         sample.completedCycles &+= 1
-        sample.lastFinalizers = finalizers
-        sample.lastReclaimedObjects = max(0, previousCount - trackedCount)
+        sample.lastFinalizers = pass.callbacks.count
+        sample.lastReclaimedObjects = pass.limit - pass.kept
         sample.lastEstimatedHeapBytes = live
     }
 
+    private final class MarkQueue {
+        var work: [MarkWork] = []
+        var table: LuaTable?
+        var slot = 0
+        var limit = 0
+    }
+
     private func mark(values: [LuaValue], environments: [LuaEnvironment], marks: inout Marks) {
-        // Lua programs routinely build graphs much deeper than the host call
-        // stack (official gc.lua uses a 200,000-node linked list). Marking must
-        // therefore be iterative, not recursive Swift calls.
-        var work = values.map(MarkWork.value) + environments.map(MarkWork.environment)
-        while let item = work.popLast() {
+        let queue = MarkQueue()
+        queue.work = values.map(MarkWork.value) + environments.map(MarkWork.environment)
+        var budget = Int.max
+        _ = traceGraph(queue, marks: &marks, budget: &budget)
+    }
+
+    // Keep the current table cursor separate from the DFS stack so a
+    // single finalizer's captured graph cannot exhaust the host call stack
+    // or force an unbounded retention pass. Root commits use the same walk.
+    private func traceGraph(_ queue: MarkQueue, marks: inout Marks, budget: inout Int) -> Int {
+        var visited = 0
+        while budget > 0 {
+            if let table = queue.table {
+                let mode = table.weakMode
+                let keys = !mode.contains("k"), values = !mode.contains("v")
+                let end = queue.slot + min(queue.limit - queue.slot, budget)
+                table.gcVisitPairs(from: queue.slot, until: end) { key, element in
+                    if keys, key.collectableObjectIdentifier != nil { queue.work.append(.value(key)) }
+                    if values, element.collectableObjectIdentifier != nil { queue.work.append(.value(element)) }
+                }
+                visited += end - queue.slot
+                budget -= end - queue.slot
+                queue.slot = end
+                if end == queue.limit { queue.table = nil }
+                continue
+            }
+            guard let item = queue.work.popLast() else { break }
+            budget -= 1
             switch item {
             case let .environment(environment):
                 let identifier = ObjectIdentifier(environment)
                 guard marks.environments.insert(identifier).inserted else { continue }
                 let references = environment.gcReferences()
-                work.append(.value(.table(references.globalTable)))
-                if let parent = references.parent { work.append(.environment(parent)) }
-                work.append(contentsOf: references.values.map(MarkWork.value))
+                queue.work.append(.value(.table(references.globalTable)))
+                if let parent = references.parent { queue.work.append(.environment(parent)) }
+                queue.work.append(contentsOf: references.values.map(MarkWork.value))
 
             case let .value(value):
                 guard let identifier = value.collectableObjectIdentifier,
                       marks.objects.insert(identifier).inserted else { continue }
                 switch value {
                 case let .table(table):
-                    if let metatable = table.metatable { work.append(.value(.table(metatable))) }
-                    let mode = table.weakMode
-                    let keys = !mode.contains("k"), values = !mode.contains("v")
-                    table.gcVisitPairs { key, element in
-                        if keys, key.collectableObjectIdentifier != nil { work.append(.value(key)) }
-                        if values, element.collectableObjectIdentifier != nil { work.append(.value(element)) }
+                    if let metatable = table.metatable { queue.work.append(.value(.table(metatable))) }
+                    if table.gcSlotCount > 0 {
+                        queue.table = table
+                        queue.limit = table.gcSlotCount
+                        queue.slot = 0
                     }
                 case let .luaFunction(function):
-                    work.append(.value(.table(function.environmentTable)))
-                    work.append(.environment(function.closure))
+                    queue.work.append(.value(.table(function.environmentTable)))
+                    queue.work.append(.environment(function.closure))
                 case let .nativeFunction(function):
-                    if let environment = function.environment { work.append(.value(.table(environment))) }
-                    work.append(contentsOf: function.gcReferences().map(MarkWork.value))
+                    if let environment = function.environment { queue.work.append(.value(.table(environment))) }
+                    queue.work.append(contentsOf: function.gcReferences().map(MarkWork.value))
                 case let .userdata(userdata):
-                    if let metatable = userdata.metatable { work.append(.value(.table(metatable))) }
-                    if let environment = userdata.environment { work.append(.value(.table(environment))) }
+                    if let metatable = userdata.metatable { queue.work.append(.value(.table(metatable))) }
+                    if let environment = userdata.environment { queue.work.append(.value(.table(environment))) }
                 case let .thread(thread):
                     let references = thread.gcReferences()
-                    work.append(contentsOf: references.values.map(MarkWork.value))
-                    work.append(contentsOf: references.environments.map(MarkWork.environment))
+                    queue.work.append(contentsOf: references.values.map(MarkWork.value))
+                    queue.work.append(contentsOf: references.environments.map(MarkWork.environment))
                 case .nilValue, .boolean, .number, .string:
                     break
                 }
             }
         }
+        return visited
     }
 
-    private func sweep(retaining marked: Set<ObjectIdentifier>, retainedEnvironments: Set<ObjectIdentifier>) {
-        for (identifier, table) in tables where !marked.contains(identifier) {
+    private func reclaim(_ id: ObjectIdentifier) {
+        if let table = tables.removeValue(forKey: id) {
+            table.gcOwner = nil
             table.clear()
             table.metatable = nil
-            tables.removeValue(forKey: identifier)
-        }
-        for identifier in functions.keys where !marked.contains(identifier) {
-            functions.removeValue(forKey: identifier)
-        }
-        for (identifier, function) in nativeFunctions where !marked.contains(identifier) {
+        } else if let function = nativeFunctions.removeValue(forKey: id) {
             function.environment = nil
-            nativeFunctions.removeValue(forKey: identifier)
-        }
-        for (identifier, userdata) in userdatas where !marked.contains(identifier) {
+        } else if let userdata = userdatas.removeValue(forKey: id) {
+            userdata.gcOwner = nil
             userdata.gcClearReferences()
-            userdatas.removeValue(forKey: identifier)
-            userdataSerial.removeValue(forKey: identifier)
-            finalizedUserdata.remove(identifier)
-            finalizerGrace.remove(identifier)
-        }
-        for (identifier, thread) in threads where !marked.contains(identifier) {
+            userdataSerial.removeValue(forKey: id)
+            finalizedUserdata.remove(id)
+        } else if let thread = threads.removeValue(forKey: id) {
             retiredThreads.append(thread)
-            threads.removeValue(forKey: identifier)
-        }
-        for (identifier, environment) in environments where !retainedEnvironments.contains(identifier) {
+        } else if let environment = environments.removeValue(forKey: id) {
             environment.gcClearValues()
-            environments.removeValue(forKey: identifier)
+        } else {
+            functions.removeValue(forKey: id)
         }
     }
 

@@ -68,8 +68,17 @@ public final class LuaTable: @unchecked Sendable {
     private var densePrefix = 0
     private var hasWeakValues = false
 
+    // Weak reads can promote a white value into a local between two
+    // collector slices. The heap owns the table, never the reverse.
+    weak var gcOwner: LuaGarbageCollector?
+    private var stringBytes = 0
+
     public var metatable: LuaTable? {
-        didSet { gcRevision &+= 1; reconfigureWeakStorage() }
+        didSet {
+            gcRevision &+= 1
+            reconfigureWeakStorage()
+            gcOwner?.tableModeChanged(self, isMetatable: false)
+        }
     }
 
     public init() {}
@@ -86,6 +95,7 @@ public final class LuaTable: @unchecked Sendable {
             removeEntry(for: tableKey)
             return .nilValue
         }
+        if metatable != nil { gcOwner?.observeRead(value) }
         return value
     }
 
@@ -105,6 +115,7 @@ public final class LuaTable: @unchecked Sendable {
             removeEntry(for: tableKey)
             return .nilValue
         }
+        if metatable != nil { gcOwner?.observeRead(value) }
         return value
     }
 
@@ -123,6 +134,7 @@ public final class LuaTable: @unchecked Sendable {
             removeEntry(for: tableKey)
             return .nilValue
         }
+        if metatable != nil { gcOwner?.observeRead(value) }
         return value
     }
 
@@ -165,6 +177,10 @@ public final class LuaTable: @unchecked Sendable {
             index += 1
             guard let stored = storage[tableKey] else { continue }
             if let original = originalKeys[tableKey]?.value, let value = stored.value {
+                if metatable != nil {
+                    gcOwner?.observeRead(original)
+                    gcOwner?.observeRead(value)
+                }
                 return (original, value)
             }
             removeEntry(for: tableKey)
@@ -176,6 +192,10 @@ public final class LuaTable: @unchecked Sendable {
         cleanupDeadWeakEntriesIfNeeded()
         return keyOrder.compactMap { key in
             guard let original = originalKeys[key]?.value, let value = storage[key]?.value else { return nil }
+            if metatable != nil {
+                gcOwner?.observeRead(original)
+                gcOwner?.observeRead(value)
+            }
             return (original, value)
         }
     }
@@ -188,6 +208,7 @@ public final class LuaTable: @unchecked Sendable {
         keyPositions.removeAll(keepingCapacity: false)
         densePrefix = 0
         hasWeakValues = false
+        stringBytes = 0
     }
 
     private static let modeKey = LuaString("__mode")
@@ -200,6 +221,9 @@ public final class LuaTable: @unchecked Sendable {
 
     private func set(_ value: LuaValue, for key: LuaTableKey, originalKey: LuaValue) {
         gcRevision &+= 1
+        if case let .string(name) = key, name == Self.modeKey {
+            gcOwner?.tableModeChanged(self, isMetatable: true)
+        }
         if isNil(value) {
             // The traversal position alone is sufficient to resume next().
             // Holding the original object here would keep dead panel keys alive.
@@ -207,14 +231,18 @@ public final class LuaTable: @unchecked Sendable {
             return
         }
 
-        if storage[key] == nil {
+        if let previous = storage[key] {
+            if case let .string(text)? = previous.value { stringBytes -= text.estimatedHeapByteCount }
+        } else {
+            if case let .string(name) = key { stringBytes += name.estimatedHeapByteCount }
             // Reuse a tombstone left by deletion/weak collection. keyOrder is
             // the table's traversal history; appending the same key twice can
             // make next()/pairs() yield duplicate entries after reinsertion.
             if keyPositions[key] == nil {
                 // Compact only when introducing a new key. Deletion alone
                 // must preserve all resume positions during pairs()/next().
-                if keyOrder.count >= 64, keyOrder.count / 2 > storage.count {
+                if keyOrder.count >= 64, keyOrder.count / 2 > storage.count,
+                   gcOwner?.hasActiveCursor(in: self) != true {
                     keyOrder = keyOrder.filter { storage[$0] != nil }
                     keyPositions.removeAll(keepingCapacity: true)
                     for (position, liveKey) in keyOrder.enumerated() {
@@ -227,7 +255,10 @@ public final class LuaTable: @unchecked Sendable {
         }
         let mode = weakMode
         let weakValues = mode.contains("v")
+        if case let .string(text) = value { stringBytes += text.estimatedHeapByteCount }
         if weakValues { hasWeakValues = true }
+        if !weakValues { gcOwner?.protect(value) }
+        if !mode.contains("k") { gcOwner?.protect(originalKey) }
         originalKeys[key] = LuaStoredValue(originalKey, weak: mode.contains("k"))
         storage[key] = LuaStoredValue(value, weak: weakValues)
     }
@@ -274,6 +305,8 @@ public final class LuaTable: @unchecked Sendable {
            let index = Int(exactly: n) {
             densePrefix = index - 1
         }
+        if case let .string(text)? = storage[key]?.value { stringBytes -= text.estimatedHeapByteCount }
+        if case let .string(name) = key { stringBytes -= name.estimatedHeapByteCount }
         storage.removeValue(forKey: key)
         originalKeys.removeValue(forKey: key)
         // keyPositions/keyOrder intentionally keep a tombstone. Lua permits
@@ -302,21 +335,36 @@ public final class LuaTable: @unchecked Sendable {
 
     /// Approximate container storage, excluding pointed-to objects. A string
     /// occurring in more than one slot can share bytes, so this is an estimate.
-    private var sizeRevision: UInt64?
-    private var sizeEstimate = 0
     var gcContainerBytes: Int {
-        if sizeRevision == gcRevision { return sizeEstimate }
         let pair = MemoryLayout<LuaTableKey>.stride + MemoryLayout<LuaStoredValue>.stride
         let positions = MemoryLayout<LuaTableKey>.stride + MemoryLayout<Int>.stride
-        var bytes = (storage.capacity + originalKeys.capacity) * pair +
+        return (storage.capacity + originalKeys.capacity) * pair + stringBytes +
             keyPositions.capacity * positions + keyOrder.capacity * MemoryLayout<LuaTableKey>.stride
-        gcVisitPairs { key, value in
-            if case let .string(text) = key { bytes += text.estimatedHeapByteCount }
-            if case let .string(text) = value { bytes += text.estimatedHeapByteCount }
+    }
+
+    /// Publish an empty table atomically at the point of reclamation. A
+    /// host which later adopts that table cannot see partially cleared data.
+    func gcDetachStorage() -> LuaTable {
+        let detached = LuaTable()
+        swap(&storage, &detached.storage)
+        swap(&keyOrder, &detached.keyOrder)
+        swap(&keyPositions, &detached.keyPositions)
+        swap(&originalKeys, &detached.originalKeys)
+        swap(&stringBytes, &detached.stringBytes)
+        clear()
+        return detached
+    }
+
+    /// Only used after the collector has committed to reclaiming a dead
+    /// table. Limit ARC releases even when one table owns thousands of slots.
+    func gcReleaseSlots(upTo limit: Int) -> Int {
+        let count = min(limit, keyOrder.count)
+        for _ in 0..<count {
+            let key = keyOrder.removeLast()
+            removeEntry(for: key)
+            keyPositions.removeValue(forKey: key)
         }
-        sizeRevision = gcRevision
-        sizeEstimate = bytes
-        return bytes
+        return count
     }
 
     func gcVisitPairs(from start: Int = 0, until end: Int = .max,
@@ -338,6 +386,10 @@ public final class LuaTable: @unchecked Sendable {
         keyOrder.compactMap { key in
             guard let original = originalKeys[key]?.value,
                   let value = storage[key]?.value else { return nil }
+            if metatable != nil {
+                gcOwner?.observeRead(original)
+                gcOwner?.observeRead(value)
+            }
             return (original, value)
         }
     }
@@ -350,13 +402,16 @@ public final class LuaTable: @unchecked Sendable {
     @discardableResult
     func gcSweepWeakEntries(
         marked: Set<ObjectIdentifier>,
-        preservingFinalizingKeys: Set<ObjectIdentifier>
+        preservingFinalizingKeys: Set<ObjectIdentifier>,
+        from start: Int, until end: Int
     ) -> Bool {
         let mode = weakMode
         let weakKeys = mode.contains("k"), weakValues = mode.contains("v")
         guard weakKeys || weakValues else { return false }
         var cutStrongEdge = false
-        for key in keyOrder {
+        guard start < min(end, keyOrder.count) else { return false }
+        for index in start..<min(end, keyOrder.count) {
+            let key = keyOrder[index]
             guard let stored = storage[key] else { continue }
             guard let original = originalKeys[key]?.value, let value = stored.value else {
                 // ARC might already have cleared one side. Be conservative.

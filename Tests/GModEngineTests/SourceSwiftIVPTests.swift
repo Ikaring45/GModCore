@@ -1233,6 +1233,121 @@ final class SourceSwiftIVPTests: XCTestCase {
         XCTAssertNil(vertex.basis(.identity,.identity,V(0,1,0)))
     }
 
+    func testSweptBeamHitsBothEndsWithoutCenterTravel() throws {
+        typealias V = SourceVector3
+        let world = World(useNativeIVP:true)
+        let bar = try crate(at:.zero,angular:V(0,0,4500),gravity:false,drag:false,number:10,
+                            extent:V(32,2,2),inertia:V(0.33,3,3))
+        let upper = try crate(at:V(20,20,0),gravity:false,drag:false,number:11)
+        let lower = try crate(at:V(-20,-20,0),gravity:false,drag:false,number:12)
+        let missed = try crate(at:V(-20,20,0),gravity:false,drag:false,number:13)
+        let frame = try world.execute(.init(commands:[
+            .init(sequence:1,payload:.createBody(bar)), .init(sequence:2,payload:.createBody(upper)),
+            .init(sequence:3,payload:.createBody(lower)), .init(sequence:4,payload:.createBody(missed)),
+            .init(sequence:5,payload:.mutateBody(try .init(bodyID:missed.bodyID,mutation:.sleep))),
+            .init(sequence:6,payload:.simulate(.init(simulationTick:1)))
+        ]))
+        let a = try XCTUnwrap(frame.bodies.first { $0.bodyID == upper.bodyID })
+        let b = try XCTUnwrap(frame.bodies.first { $0.bodyID == lower.bodyID })
+        let untouched = try XCTUnwrap(frame.bodies.first { $0.bodyID == missed.bodyID })
+        XCTAssertGreaterThan(a.linearVelocity.y,0)
+        XCTAssertLessThan(b.linearVelocity.y,0)
+        XCTAssertTrue(untouched.isSleeping)
+        XCTAssertEqual(untouched.transform,missed.transform)
+        XCTAssertLessThan(frame.bodies.reduce(V.zero) { $0 + $1.linearVelocity }.length,0.005)
+    }
+
+    func testSweptArrivalPropagatesThroughRetainedPair() throws {
+        typealias V = SourceVector3
+        let world = World(useNativeIVP:true)
+        let center = try crate(at:.zero,velocity:V(10,0,0),gravity:false,drag:false,number:10)
+        let far = try crate(at:V(16.31,0,0),gravity:false,drag:false,number:11)
+        let incoming = try crate(at:V(-28,0,0),velocity:V(1600,0,0),gravity:false,drag:false,number:12)
+        _ = try world.execute(.init(commands:[
+            .init(sequence:1,payload:.createBody(center)), .init(sequence:2,payload:.createBody(far)),
+            .init(sequence:3,payload:.simulate(.init(simulationTick:1)))
+        ]))
+        XCTAssertFalse(world.latestContacts.isEmpty)
+        let frame = try world.execute(.init(commands:[
+            .init(sequence:4,payload:.createBody(incoming)),
+            .init(sequence:5,payload:.simulate(.init(simulationTick:2)))
+        ]))
+        let middle = try XCTUnwrap(frame.bodies.first { $0.bodyID == center.bodyID })
+        let last = try XCTUnwrap(frame.bodies.first { $0.bodyID == far.bodyID })
+        // A positional correction alone would leave the struck pair closing.
+        XCTAssertGreaterThan(last.linearVelocity.x,middle.linearVelocity.x)
+        XCTAssertGreaterThan(last.transform.origin.x-middle.transform.origin.x,16)
+        let sum = frame.bodies.reduce(V.zero) { $0 + $1.linearVelocity }
+        XCTAssertLessThan((sum - V(1610,0,0)).length,0.005)
+    }
+
+    func testDeferredPairImpactSurvivesRollbackAndCannotTunnel() throws {
+        typealias V = SourceVector3
+        for speed in [Float(3000),15000] {
+            let world = World(useNativeIVP:true)
+            let first = try crate(at:.zero,velocity:V(speed,0,0),gravity:false,drag:false,number:10)
+            // First touch at 99.5% of this PSI, after the visible 99% sample.
+            let x = 16 + SourceSwiftDynamics.tolerance + speed*0.015*0.995
+            let second = try crate(at:V(x,0,0),gravity:false,drag:false,number:11)
+            let shown = try world.execute(.init(commands:[
+                .init(sequence:1,payload:.createBody(first)), .init(sequence:2,payload:.createBody(second)),
+                .init(sequence:3,payload:.simulate(.init(simulationTick:1)))
+            ]))
+            XCTAssertTrue(world.latestContacts.isEmpty)
+            let initial = try XCTUnwrap(shown.bodies.first { $0.bodyID == second.bodyID })
+            XCTAssertEqual(initial.linearVelocity,.zero)
+            XCTAssertEqual(initial.transform,second.transform)
+            XCTAssertThrowsError(try world.execute(.init(commands:[
+                .init(sequence:4,payload:.simulate(.init(simulationTick:2))),
+                .init(sequence:5,payload:.createBody(first))
+            ])))
+            XCTAssertTrue(world.latestContacts.isEmpty)
+            for tick: UInt64 in 2...3 {
+                let frame = try world.execute(.init(commands:[
+                    .init(sequence:tick+2,payload:.simulate(.init(simulationTick:tick)))
+                ]))
+                let a = try XCTUnwrap(frame.bodies.first { $0.bodyID == first.bodyID })
+                let b = try XCTUnwrap(frame.bodies.first { $0.bodyID == second.bodyID })
+                XCTAssertGreaterThan(b.transform.origin.x-a.transform.origin.x,16)
+                XCTAssertGreaterThan(b.linearVelocity.x,a.linearVelocity.x)
+                XCTAssertLessThan((a.linearVelocity+b.linearVelocity-V(speed,0,0)).length,0.01)
+            }
+        }
+    }
+
+    func testCoupledSleepingEndpointsWakeOnNewWeldOrStretchedRope() throws {
+        for weld in [false,true] {
+            let world = World(useNativeIVP:true)
+            let a = try crate(at:.zero,gravity:false,collide:false,drag:false,number:10)
+            let b = try crate(at:.init(32,0,0),gravity:false,collide:false,drag:false,number:11)
+            let command: SourcePhysicsCommandPayload
+            if weld {
+                command = .createFixedConstraint(try .init(constraintID:.init(rawValue:1),
+                    referenceBodyID:a.bodyID,attachedBodyID:b.bodyID))
+            } else {
+                command = .createLengthConstraint(try .init(constraintID:.init(rawValue:1),
+                    reference:.init(bodyID:a.bodyID,kind:.body,localAnchor:.zero),
+                    attached:.init(bodyID:b.bodyID,kind:.body,localAnchor:.zero),
+                    minimumLength:0,maximumLength:24))
+            }
+            let asleep = try world.execute(.init(commands:[
+                .init(sequence:1,payload:.createBody(a)), .init(sequence:2,payload:.createBody(b)),
+                .init(sequence:3,payload:.mutateBody(try .init(bodyID:a.bodyID,mutation:.sleep))),
+                .init(sequence:4,payload:.mutateBody(try .init(bodyID:b.bodyID,mutation:.sleep)))
+            ]))
+            XCTAssertTrue(asleep.bodies.allSatisfy { $0.isSleeping })
+            let frame = try world.execute(.init(commands:[
+                .init(sequence:5,payload:command), .init(sequence:6,payload:.simulate(.init(simulationTick:1)))
+            ]))
+            XCTAssertFalse(frame.bodies.contains { $0.isSleeping })
+            let first = try XCTUnwrap(frame.bodies.first { $0.bodyID == a.bodyID })
+            let second = try XCTUnwrap(frame.bodies.first { $0.bodyID == b.bodyID })
+            if weld { XCTAssertEqual(first.linearVelocity,.zero) }
+            else { XCTAssertGreaterThan(first.linearVelocity.x,0) }
+            XCTAssertLessThan((first.linearVelocity+second.linearVelocity).length,0.001)
+        }
+    }
+
     func testFastBodiesCannotSwapSidesInOneTick() throws {
         let env = World(useNativeIVP: true)
         let left = try crate(at: .init(-32,0,0),velocity: .init(4000,0,0),gravity:false,drag:false,number:10)

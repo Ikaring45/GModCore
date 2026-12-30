@@ -952,7 +952,7 @@ extension SourceSwiftDynamics {
 
     static func pairStep(previousA: Body, previousB: Body, a: inout Body, b: inout Body, sector: inout PairSector?,
                          dt: Float, material: SourcePhysicsContactMaterialCoefficients, gravity: Float,
-                         prepared: PairFriction? = nil, freeFlight: Bool = true) throws -> [PairFeature] {
+                         prepared: PairFriction? = nil, freeFlight: Bool = true) throws -> (time: Float, contacts: [PairFeature])? {
         func initial(_ old: Body) -> (V,Q) {
             if let p = old.ivpPhase, p.sampled == old.transform { return (p.center,p.orientation) }
             return (old.worldMassCenter,Q(old.transform.angles))
@@ -1057,6 +1057,17 @@ extension SourceSwiftDynamics {
             if length >= high { v.spin *= 0.9 * high / length }
             if v.velocity.length >= 2000 { v.velocity *= 1980 / v.velocity.length }
         }
+        // The displayed pose precedes the PSI boundary. Keep processing
+        // collisions in the remaining interval so that a thin or fast pair
+        // cannot enter the next sweep already overlapping and miss the hit.
+        var visible: (Body,Body,[PairFeature])?
+        var firstTime: Float? = result.isEmpty ? nil : 0
+        func sampledPose(_ path: Trajectory, _ body: Body) -> SourceEntityTransform {
+            let fraction = max(0,1-dt*(1-sample)/left)
+            let q = path.orientation(fraction)
+            return .init(origin:path.center + path.delta*fraction - q.rotate(body.massProperties.massCenterLocal),
+                         angles:q.sourceAngles)
+        }
         for _ in 0..<8 {
             var event: (Float,PairFeature)?
             for x in shapeA {
@@ -1066,7 +1077,7 @@ extension SourceSwiftDynamics {
                     }
                 }
             }
-            guard let (u,candidate) = event, left * (1-u) >= dt*(1-sample) else { break }
+            guard let (u,candidate) = event else { break }
             let hit = sector?.promote(candidate,fa,fb) ?? candidate
             sector = nil
             let elapsed = Double(left*u)
@@ -1104,6 +1115,15 @@ extension SourceSwiftDynamics {
             }
             let rescue = 2 * (uncertainty(first,second) + max(0,tolerance-hit.gap) * inch) / dt
             guard primary.collide(&first,&second,rescue:rescue,probeRestitution:freeFlight) else { break }
+            if firstTime == nil { firstTime = u }
+            if visible == nil && left*(1-u) < dt*(1-sample) {
+                var shownA = a, shownB = b
+                if changed {
+                    shownA.transform = sampledPose(fa,a)
+                    shownB.transform = sampledPose(fb,b)
+                }
+                visible = (shownA,shownB,result)
+            }
             x = nextA
             y = nextB
             clip(&first)
@@ -1218,27 +1238,30 @@ extension SourceSwiftDynamics {
             fa = try Trajectory(ca,va,duration:left,inertia:ia)
             fb = try Trajectory(cb,vb,duration:left,inertia:ib)
         }
-        guard !result.isEmpty else { return [] }
+        guard let firstTime, !result.isEmpty else { return nil }
         let link = PairLink(first:a.bodyID,second:b.bodyID,anchors:anchors)
         a.ivpPair = link
         b.ivpPair = link
-        guard changed else { return result }
-        func finish(_ b: inout Body, _ path: Trajectory, _ origin: D, _ velocity: V) {
-            let fraction = max(0,1-dt*(1-sample)/left)
-            let orientation = path.orientation(fraction)
-            b.transform.angles = orientation.sourceAngles
-            b.transform.origin = path.center + path.delta*fraction - orientation.rotate(b.massProperties.massCenterLocal)
+        guard changed else { return (firstTime,result) }
+        func finish(_ b: inout Body, _ path: Trajectory, _ origin: D, _ velocity: V, _ shown: Body?) {
+            b.transform = shown?.transform ?? sampledPose(path,b)
             let next = freeFlight ? (origin+wide(velocity)*Double(left))/Double(inch) : wide(path.center+path.delta)
             b.ivpPhase = .init(sampled:b.transform,exactCenter:next,
                                orientation:path.endPose)
+            if let shown {
+                b.ivpPhase?.pending = .init(linearChange:b.linearVelocity-shown.linearVelocity,
+                    angularChange:b.angularVelocity-shown.angularVelocity,anchors:b.ivpAnchors,friction:[:])
+                b.linearVelocity = shown.linearVelocity
+                b.angularVelocity = shown.angularVelocity
+            }
             b.isSleeping = false
             b.ivpCalm = nil
         }
-        finish(&a,fa,x,va.velocity)
-        finish(&b,fb,y,vb.velocity)
+        finish(&a,fa,x,va.velocity,visible?.0)
+        finish(&b,fb,y,vb.velocity,visible?.1)
         // Contact rows are newest first. The broad phase orders pairs by
         // their first event, so report these in chronological order.
-        return Array(result.reversed())
+        return (firstTime,Array((visible?.2 ?? result).reversed()))
     }
 }
 #endif

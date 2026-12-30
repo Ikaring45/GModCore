@@ -3,6 +3,77 @@ import XCTest
 @testable import GModEngine
 
 final class GMLuaSystemTimeTests: XCTestCase {
+    func testFrameTimesSeparateRealAndSimulationDeltas() throws {
+        let clock = SequenceSystemTimeSource([9, 9.03125, 10, 8])
+        let runtime = GMLuaRuntime(realm: .client, logger: { _ in }, systemTimeSource: clock)
+        defer { _ = runtime.close() }
+        let timer = try XCTUnwrap(runtime.timerScheduler)
+        try runtime.updateRealTimeSnapshot()
+        try runtime.execute("""
+            assert(RealFrameTime()==0 and FrameTime()==0)
+            timer.Simple(0, function() duringTick=FrameTime() end)
+            """)
+        XCTAssertTrue(try timer.advance(by: 0.0625).isEmpty)
+        try runtime.updateRealTimeSnapshot()
+        try runtime.execute("""
+            assert(RealFrameTime()==0.03125 and RealFrameTime()==0.03125)
+            assert(duringTick==0.0625 and FrameTime()==0.0625)
+            """)
+        XCTAssertTrue(try timer.advance(to: 0.25).isEmpty)
+        try runtime.updateRealTimeSnapshot()
+        try runtime.execute("assert(RealFrameTime()==0.1 and FrameTime()==0.1875)")
+        try runtime.updateRealTimeSnapshot()
+        try runtime.execute("assert(RealFrameTime()==0 and CurTime()==0.25)")
+    }
+
+    func testConsoleColorsAndSurfaceStateAreCopiedPerCall() throws {
+        for realm in [GMLuaRealm.client, .menu] {
+            var lines: [String] = []
+            let runtime = GMLuaRuntime(realm: realm, logger: { lines.append($0) })
+            defer { _ = runtime.close() }
+            var output: [GMLuaChatArgumentSnapshot] = []
+            runtime.coloredConsoleSink = { output = $0 }
+            try runtime.execute("""
+                local meta={}
+                RegisterMetaTable("Color",meta)
+                surface.SetDrawColor(12,34,56,78)
+                surface.SetTextColor(91,92,93,94)
+                surface.SetAlphaMultiplier(0.5)
+                assert(surface.GetAlphaMultiplier()==0.5)
+                local a,b=surface.GetDrawColor(),surface.GetTextColor()
+                assert(getmetatable(a)==meta and b.a==94 and b.g==92)
+                MsgC(a,"ok",42)
+                a.r=200
+                b.g=200
+                collectgarbage()
+                assert(surface.GetDrawColor().r==12 and surface.GetTextColor().g==92)
+                assert(ServerLog==nil)
+                """)
+            XCTAssertEqual(output, [.color(.init(r: 12, g: 34, b: 56, a: 78)), .text("ok"), .text("42")])
+            runtime.coloredConsoleSink = nil
+            try runtime.execute("MsgC(surface.GetDrawColor(),'colorless log')")
+            XCTAssertEqual(lines.last, "[\(realm.rawValue)][Lua] colorless log")
+        }
+    }
+
+    func testServerLogHonoursEchoWithoutDroppingHostRecord() throws {
+        let catalog = try GMLuaEngineConVarCatalog(descriptors: [
+            .init(name: "sv_logecho", defaultValue: "0")
+        ])
+        var console: [String] = [], records: [String] = []
+        let runtime = GMLuaRuntime(realm: .server, logger: { console.append($0) }, engineConVarCatalog: catalog)
+        defer { _ = runtime.close() }
+        runtime.serverLogSink = { records.append($0) }
+        console.removeAll()
+        try runtime.execute("ServerLog('quiet'); assert(not pcall(ServerLog, {}))")
+        XCTAssertEqual(records, ["ServerLog: quiet"])
+        XCTAssertTrue(console.isEmpty)
+        XCTAssertTrue(catalog.setCurrentValue("1", for: "sv_logecho"))
+        try runtime.execute("ServerLog('visible')")
+        XCTAssertEqual(records.last, "ServerLog: visible")
+        XCTAssertEqual(console.last, "[SERVER][Lua] ServerLog: visible")
+    }
+
     func testRealTimeIsStableWithinFrameAndIndependentOfCurTime() throws {
         let source = SequenceSystemTimeSource([12.5, 13.25])
         let runtime = GMLuaRuntime(realm: .client, logger: { _ in }, systemTimeSource: source)

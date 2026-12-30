@@ -55,6 +55,51 @@ final class GModMetalStudioSurfaceTests: XCTestCase {
         ).attachingStudioSurfaces(from: reader, budget: &budget)
     }
 
+    func testPBRPatchBindsLinearMRAOAndSRGBEmissionAndSpecularOnlyWhenResident() throws {
+        let data: [String:Data] = [
+            "materials/models/metal.vmt":Data(#"""
+                PBR {
+                    "$basetexture" "models/base" "$bumpmap" "models/wrong"
+                    "$normaltexture" "models/normal" "$mraotexture" "models/mrao"
+                    "$emissiontexture" "models/glow" "$speculartexture" "models/f0"
+                    "$detail" "models/wrong" "$phong" "1" "$selfillum" "1"
+                    "$alphatest" "1" "$color" "[.25 .5 1]" "$parallax" "1"
+                }
+                """#.utf8),
+            "materials/models/variant.vmt":Data(#"""
+                Patch { include "materials/models/metal.vmt"
+                    insert { "$parallaxdepth" ".02" "$parallaxcenter" ".75" "$useenvambient" "1" }
+                }
+                """#.utf8),
+            "materials/models/base.vtf":texture(10), "materials/models/normal.vtf":texture(20),
+            "materials/models/mrao.vtf":texture(30), "materials/models/glow.vtf":texture(40),
+            "materials/models/f0.vtf":texture(50), "materials/models/wrong.vtf":texture(60)
+        ]
+        let reader = GModMetalSurfaceSourceMaterialResolver { data[$0] }
+        var budget = GModMetalWorldBitmapRetentionBudget(maximumByteCount:4096)
+        let range = try resource(reader,candidate:"materials/models/variant.vmt",budget:&budget).drawRanges[0]
+        let surface = try XCTUnwrap(range.studioSurface)
+        XCTAssertEqual(surface.maps.map(\.slot),[.normal,.exponent,.emission,.detail])
+        XCTAssertEqual(surface.maps.map(\.isSRGB),[false,false,true,true])
+        XCTAssertEqual(surface.maps.compactMap { $0.bitmap.premultipliedRGBA8.first },[20,30,40,50])
+        XCTAssertFalse(surface.effects.phong)
+        XCTAssertNil(surface.effects.emissionTint)
+        XCTAssertEqual(surface.effects.alphaTest,0.5)
+        XCTAssertEqual(surface.effects.pbr?.environment,"env_cubemap")
+        func params(_ bits: UInt32) -> GModMetalStudioRig.Parameters {
+            .init(range:range,resident:bits,eye:.zero,modulation:.init(repeating:1),alpha:1)
+        }
+        XCTAssertEqual(params(0).detailTint,.init(0,0,1,6))
+        XCTAssertEqual(params(0).detailParams,.init(0,0.75,0,0))
+        XCTAssertEqual(params(0).phong.w,0)
+        let all = params(0b1100110)
+        XCTAssertEqual(all.detailTint,.init(1,1,1,6))
+        XCTAssertEqual(all.detailParams,.init(0.02,0.75,0,0))
+        XCTAssertEqual(all.phong.w,1)
+        XCTAssertEqual(all.tint,.init(0.25,0.5,1,0))
+        XCTAssertEqual(MemoryLayout<GModMetalStudioRig.Parameters>.stride,288)
+    }
+
     func testPlayerWeaponColorDrivesOnlyThePhysgunEmissionMask() throws {
         let data: [String: Data] = [
             "materials/models/shell.vmt": Data(#"""

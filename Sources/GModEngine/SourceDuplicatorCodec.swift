@@ -86,6 +86,33 @@ struct SourceDuplicatorCodec {
         return try vector(copying ? anchor.inverseTransformPointToLocal(point) : anchor.transformPointFromLocal(point))
     }
 
+    // Transfer only the two fields used by the mounted PhysProp tool.
+    // Keep the copy independent of mutable entity tables. Neither native
+    // handles nor arbitrary Lua functions should cross a JSON round trip.
+    private func physicsModifier(in entity: LuaTable) throws -> LuaTable? {
+        guard case let .table(bones) = try get(entity,"BoneMods"),
+              case let .table(first) = try state.rawTableValue(for: .number(0), in: bones),
+              case let .table(data) = try get(first,"physprops") else { return nil }
+        let result = LuaTable()
+        var present = false
+        let gravity = try get(data, "GravityToggle")
+        switch gravity {
+        case .nilValue: break
+        case .boolean:
+            try set(result, "GravityToggle", gravity)
+            present = true
+        default: throw LuaError.runtime("duplicator: invalid gravity flag")
+        }
+        switch try get(data, "Material") {
+        case .nilValue: break
+        case let .string(name) where !name.bytes.isEmpty && name.bytes.count <= 128 && !name.bytes.contains(0):
+            try set(result, "Material", .string(name))
+            present = true
+        default: throw LuaError.runtime("duplicator: invalid physics material")
+        }
+        return present ? result : nil
+    }
+
     func encode(_ copy: SourceCanonicalDuplicatorCopy) throws -> LuaTable {
         let root = LuaTable(), entities = LuaTable(), constraints = LuaTable()
         try set(root, "Entities", .table(entities))
@@ -117,6 +144,14 @@ struct SourceDuplicatorCodec {
             try set(body, "Sleep", .boolean(item.physics.wasSleeping))
             try state.setRawTableValue(.table(body), for: .number(0), in: physics)
             try set(ent, "PhysicsObjects", .table(physics))
+            let handle = registry.entity(at: item.sourceIdentity.entryIndex)
+            if registry.canonicalIdentity(for: handle) == item.sourceIdentity,
+               let table = registry.luaTable(for: handle), let modifier = try physicsModifier(in: table) {
+                let mods = LuaTable(), first = LuaTable()
+                try set(first,"physprops",.table(modifier))
+                try state.setRawTableValue(.table(first), for: .number(0), in: mods)
+                try set(ent,"BoneMods",.table(mods))
+            }
         }
         var live: [UInt64: LuaTable] = [:]
         for helper in registry.canonicalEntitySnapshots where helper.kind == .physicsConstraint && helper.lifecycle == .active {
@@ -125,7 +160,23 @@ struct SourceDuplicatorCodec {
             live[id] = t
         }
         let copied = Set(copy.entities.map(\.sourceIdentity))
+        // A fixed actuator owns an extra slider. Its factory restores
+        // that edge on paste. Only omit the guide owned by a copied
+        // actuator. Independent sliders must survive the round trip.
+        var ownedGuides = Set<UInt64>()
         for item in copy.unsupportedConstraints {
+            guard let parent = live[item.sourceRecord.identifier],
+                  let kind = try string(get(parent, "Type")), kind == "Hydraulic" || kind == "Muscle",
+                  let guide = try registry.luaTable(for: get(parent, "slider")),
+                  let raw = try number(get(guide, "ConstraintID")), let id = UInt64(exactly: raw),
+                  live[id] === guide, case .nilValue = try get(guide, "Type"),
+                  let a = try registry.canonicalIdentity(for: get(guide, "Ent1")),
+                  let b = try registry.canonicalIdentity(for: get(guide, "Ent2")),
+                  Set([a,b]) == Set(item.sourceRecord.entities) else { continue }
+            ownedGuides.insert(id)
+        }
+        for item in copy.unsupportedConstraints {
+            if ownedGuides.contains(item.sourceRecord.identifier) { continue }
             let record = item.sourceRecord, t = LuaTable()
             try state.setRawTableValue(.table(t), for: .number(Double(record.identifier)), in: constraints)
             if let src = live[record.identifier], let type = string(try get(src, "Type")),
@@ -203,7 +254,14 @@ struct SourceDuplicatorCodec {
                anchor: SourceEntityTransform, bridge: SourceCanonicalDuplicatorGLuaBridge,
                host: any SourceCanonicalDuplicatorHost)
         throws -> (paste: SourceCanonicalDuplicatorPasteResult, entities: LuaTable, constraints: LuaTable) {
-        let props = try state.rawTablePairs(in: entities).map { try decodeEntity($0.0, $0.1) }
+        var modifiers = [Int: LuaTable]()
+        let props = try state.rawTablePairs(in: entities).map { key, value in
+                let prop = try decodeEntity(key, value)
+                if case let .table(table) = value, let modifier = try physicsModifier(in: table) {
+                    modifiers[prop.sourceIdentity.entryIndex] = modifier
+                }
+                return prop
+            }
             .sorted { $0.sourceIdentity.entryIndex < $1.sourceIdentity.entryIndex }
         var unknown: [SourceCanonicalDuplicatorUnsupportedConstraint] = []
         var jobs: [(UInt64, String, Int, Int, [LuaValue])] = []
@@ -246,6 +304,13 @@ struct SourceDuplicatorCodec {
                     try host.enqueueCanonicalPhysicsObjectMutation(.init(bodyID: body.bodyID, mutation: .wake))
                 }
                 let value = registry.entity(at: entry.pasted.identity.entryIndex)
+                if let modifier = modifiers[entry.sourceIdentity.entryIndex] {
+                    guard case let .table(construct) = state.getGlobal("construct") else {
+                        throw LuaError.runtime("duplicator: physics modifiers unavailable")
+                    }
+                    _ = try state.call(get(construct, "SetPhysProp"),
+                                       arguments: [player,value,.number(0),.nilValue,.table(modifier)])
+                }
                 remap[entry.sourceIdentity.entryIndex] = value
                 try state.setRawTableValue(value, for: .number(Double(entry.sourceIdentity.entryIndex)), in: out)
             }

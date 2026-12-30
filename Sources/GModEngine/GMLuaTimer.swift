@@ -35,6 +35,13 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
     private var positions: [LuaString: Int] = [:]
     private var deferredRemoval: Set<LuaString> = []
     private var currentTimeStorage: Double = 0
+    private var frameTimeStorage: Double = 0
+
+    fileprivate var frameTime: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return frameTimeStorage
+    }
     private var nextGeneration: UInt64 = 1
     private var nextSimpleIdentifier: UInt64 = 1
 
@@ -70,6 +77,7 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
             lock.unlock()
             throw LuaError.runtime("timer advance target must be finite")
         }
+        frameTimeStorage = targetTime - currentTimeStorage
         currentTimeStorage = targetTime
         finishDeferredRemovalsLocked()
         lock.unlock()
@@ -92,6 +100,7 @@ public final class GMLuaTimerScheduler: @unchecked Sendable {
             lock.unlock()
             throw LuaError.runtime("timer absolute time cannot move backwards")
         }
+        frameTimeStorage = targetTime - currentTimeStorage
         currentTimeStorage = targetTime
         finishDeferredRemovalsLocked()
         lock.unlock()
@@ -532,6 +541,9 @@ public enum GMLuaTimer {
         try set("Check") { _ in [] }
 
         state.setGlobal("timer", value: .table(timerTable))
+        // Publish the actual CurTime increment before dispatching callbacks.
+        // The combat bridge can still supply its authoritative fixed tick.
+        state.register("FrameTime") { [scheduler] _ in [.number(scheduler.frameTime)] }
         state.setGlobal(
             "CurTime",
             value: .nativeFunction(

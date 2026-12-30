@@ -23,8 +23,13 @@ public final class LuaNativeFunctionBox: @unchecked Sendable {
 
 public final class LuaUserdata: @unchecked Sendable {
     public let payload: Any?
-    public var metatable: LuaTable?
-    public var environment: LuaTable?
+    weak var gcOwner: LuaGarbageCollector?
+    public var metatable: LuaTable? {
+        didSet { if let metatable { gcOwner?.protect(.table(metatable)) } }
+    }
+    public var environment: LuaTable? {
+        didSet { if let environment { gcOwner?.protect(.table(environment)) } }
+    }
 
     public init(payload: Any? = nil) {
         self.payload = payload

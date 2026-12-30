@@ -3302,6 +3302,9 @@ public struct GModMetalView:
                         isSRGB: true
                     )] = bitmap
                 }
+                range.terrainMaterial?.pbr?.visit { bitmap, srgb in
+                    required[Self.worldTextureKey(for: bitmap, isSRGB: srgb)] = bitmap
+                }
                 range.terrainMaterial?.forEachLinearAuxiliaryBitmap { bitmap in
                     required[Self.worldTextureKey(for: bitmap, isSRGB: false)] = bitmap
                 }
@@ -5176,7 +5179,7 @@ public struct GModMetalView:
                     texturedRangeCount += 1
                     continue
                 }
-                if range.terrainMaterial?.lighting?.translucent == true, range.bitmap != nil {
+                if range.terrainMaterial?.translucent == true, range.bitmap != nil {
                     if appliesWorldVisibility && !moving {
                         for index in firstVisibleDrawSpan..<visibleDrawSpanCursor {
                             let span = worldVisibilityWorkspace.visibleDrawSpans[index]
@@ -5265,7 +5268,7 @@ public struct GModMetalView:
             if drawsDynamicEntities, let shadowPipelines, bindShadows(encoder) {
                 encoder.setRenderPipelineState(shadowPipelines.receiver)
                 for range in ranges where activeDynamics.brushes.isMoving(range.movingModel) && range.renderLayer == .world &&
-                    range.waterSurface == nil && !isGlass(range) && range.terrainMaterial?.lighting?.translucent != true {
+                    range.waterSurface == nil && !isGlass(range) && range.terrainMaterial?.translucent != true {
                     bindBrush(encoder,model:range.movingModel)
                     draw(range)
                     bindBrush(encoder)
@@ -5273,12 +5276,12 @@ public struct GModMetalView:
                 if appliesWorldVisibility {
                     for span in worldVisibilityWorkspace.visibleDrawSpans {
                         let range = ranges[span.materialRangeIndex]
-                        if !activeDynamics.brushes.isMoving(range.movingModel) && range.renderLayer == .world && range.waterSurface == nil && !isGlass(range) && range.terrainMaterial?.lighting?.translucent != true {
+                        if !activeDynamics.brushes.isMoving(range.movingModel) && range.renderLayer == .world && range.waterSurface == nil && !isGlass(range) && range.terrainMaterial?.translucent != true {
                             draw(firstIndex:span.firstIndex,indexCount:span.indexCount)
                         }
                     }
                 } else {
-                    for range in ranges where !activeDynamics.brushes.isMoving(range.movingModel) && range.renderLayer == .world && range.waterSurface == nil && !isGlass(range) && range.terrainMaterial?.lighting?.translucent != true {
+                    for range in ranges where !activeDynamics.brushes.isMoving(range.movingModel) && range.renderLayer == .world && range.waterSurface == nil && !isGlass(range) && range.terrainMaterial?.translucent != true {
                         draw(range)
                     }
                 }
@@ -6164,7 +6167,7 @@ public struct GModMetalView:
                 draw(0,mesh.indexCount)
             }
             for range in pair.scene.materialRanges where range.renderLayer == .world && range.waterSurface == nil {
-                if range.terrainMaterial?.lighting?.translucent == true &&
+                if range.terrainMaterial?.translucent == true &&
                     range.terrainMaterial?.lighting?.alphaTest == nil { continue }
                 if range.terrainMaterial?.lighting?.alphaTest != nil, let bitmap = range.bitmap,
                    let texture = worldTexture(for:bitmap,device:device,uploadBudget:&budget) {
@@ -6462,7 +6465,7 @@ public struct GModMetalView:
                     }
                     var emission = base, detail = base
                     if let image = m.effects.emissionMask {
-                        guard let value = texture(image, srgb: false) else { return nil }
+                        guard let value = texture(image, srgb: m.effects.pbr != nil) else { return nil }
                         emission = value
                     }
                     if let image = m.effects.detail {
@@ -7887,8 +7890,8 @@ public struct GModMetalView:
             var hasDetail = false
             var hasBlendModulate = false
 
-            if let bitmap = range.terrainMaterial?.vertexTransition?
-                .baseTexture2Bitmap,
+            let pbrMaps = range.terrainMaterial?.pbr
+            if let bitmap = pbrMaps?.emission?.bitmap ?? range.terrainMaterial?.vertexTransition?.baseTexture2Bitmap,
                let texture = worldTexture(
                     for: bitmap,
                     device: device,
@@ -7906,12 +7909,12 @@ public struct GModMetalView:
                     device: device
                 ) ?? defaultSampler
             }
-            if let bitmap = range.terrainMaterial?.detail?.bitmap,
+            if let bitmap = pbrMaps?.specular?.bitmap ?? range.terrainMaterial?.detail?.bitmap,
                let texture = worldTexture(
                     for: bitmap,
                     device: device,
                     uploadBudget: &uploadBudget,
-                    isSRGB: range.terrainMaterial?.detail?.samplesAsSRGB == true
+                    isSRGB: pbrMaps != nil || range.terrainMaterial?.detail?.samplesAsSRGB == true
                ) {
                 detailTexture = texture
                 hasDetail = true
@@ -7978,7 +7981,7 @@ public struct GModMetalView:
             }
             let bump = bindNormal(layer?.bump,5)
             // ENVMAPMASK and BUMPMAP2 are mutually exclusive in the DX9 shader.
-            let aux = bindNormal(layer?.bump2 ?? layer?.mask,6)
+            let aux = bindNormal(pbrMaps?.mrao ?? layer?.bump2 ?? layer?.mask,6)
             let bump2: Float = layer?.bump2 != nil ? aux : 0
             let cube = worldCubeTexture(layer?.probe, device:device)
             encoder.setFragmentTexture(cube?.texture ?? emptyWorldCube?.texture,index:7)
@@ -7995,8 +7998,8 @@ public struct GModMetalView:
                 controls: SIMD4<Float>(
                     range.terrainMaterial?.detail?.blendFactor ?? 0,
                     Float(range.terrainMaterial?.detail?.blendMode ?? 0),
-                    hasDetail ? 1 : 0,
-                    hasBase2 ? 1 : 0
+                    hasDetail && pbrMaps == nil ? 1 : 0,
+                    hasBase2 && pbrMaps == nil ? 1 : 0
                 ),
                 flags: SIMD4<Float>(
                     hasBlendModulate ? (layer?.lighting?.maskedBlending == true ? 2 : 1) : 0,
@@ -8015,7 +8018,7 @@ public struct GModMetalView:
                 uniforms.outlineLimits = fx.outlineLimits
                 uniforms.outlineColor = fx.outlineColor
                 uniforms.edge = fx.edge
-                uniforms.detailTint = .init(fx.detailTint,fx.translucent ? 1 : 0)
+                uniforms.detailTint = .init(fx.detailTint,layer?.translucent == true ? 1 : 0)
                 uniforms.base0 = .init(uv.base.row0,0)
                 uniforms.base1 = .init(uv.base.row1,0)
                 uniforms.second0 = .init(uv.second.row0,0)
@@ -8032,6 +8035,21 @@ public struct GModMetalView:
                 if cube != nil && (mask != 3 || aux != 0) && (mask != 1 || bump != 0) {
                     uniforms.envTint = .init(fx.envTint.x,fx.envTint.y,fx.envTint.z,1)
                     uniforms.envParams = .init(fx.contrast,fx.saturation,fx.fresnel,mask)
+                }
+                if fx.layerShader == .shatteredGlass {
+                    uniforms.mapping.y = fx.unlitFactor
+                    uniforms.mapping.z = fx.baseAlphaMask ? 1 : 0
+                    if cube != nil && fx.mask != nil && aux > 0 {
+                        uniforms.envParams.w = fx.baseAlphaMask ? 5 : 3
+                    }
+                }
+                if let pbr = fx.pbr {
+                    // PBR skips the generic layer/outline code. Keep controls
+                    // zero for the shadow pass and reuse the spare registers.
+                    uniforms.mapping = .init(0,0,0,3)
+                    uniforms.envParams = .init(bump > 0 ? pbr.parallaxDepth : 0,pbr.parallaxCenter,
+                                               pbr.useEnvironmentAmbient ? 1 : 0,cube == nil ? 0 : 1)
+                    uniforms.outlineColor = .init(aux,hasBase2 ? 1 : 0,hasDetail ? 1 : 0,0)
                 }
             }
             withUnsafeBytes(of: &uniforms) { bytes in
@@ -9310,7 +9328,8 @@ public struct GModMetalView:
 
         inline float3 padLayerAlbedo(float3 base, float4 layer, int shader)
         {
-            if (shader == 1) return base * layer.rgb;
+            if (shader == 1 || shader == 4 || shader == 6) return base * layer.rgb;
+            if (shader == 5) return 2.0f * base * layer.rgb;
             if (shader == 3) {
                 float3 mask = saturate(saturate(2.0f * base) * layer.a + (1.0f - layer.a));
                 return layer.rgb * mask;
@@ -9433,6 +9452,10 @@ public struct GModMetalView:
                     detailUV,
                     usesDisplacementLOD
                 );
+                if (layerShader == 4 || layerShader == 6) {
+                    float a = layerShader == 4 && terrain.mapping.z>0.5f ? 1.0f : baseAlpha;
+                    return float4(padLayerAlbedo(baseColor.rgb,detailColor,layerShader),a*detailColor.a);
+                }
                 if (layerShader >= 2)
                     return float4(padLayerAlbedo(baseColor.rgb,detailColor,layerShader),baseAlpha);
                 if (projectedPass) {
@@ -9473,6 +9496,19 @@ public struct GModMetalView:
         {
             float textureAlpha = terrain.alphaOptions.x > 0.5f ? baseAlpha : 1.0f;
             return saturate(textureAlpha * terrain.modulation.a);
+        }
+
+        inline float4 padCloudColor(WorldVertexOutput input, constant WorldUniforms &uniforms,
+                                    float4 color, bool additive) {
+            // Cloud uses the remaining linear visibility for opacity only.
+            float visibility = 1.0f;
+            if (uniforms.fogColorAndEnabled.w>0.5f) {
+                float distanceZ = dot(input.worldPosition-uniforms.fogCameraEye.xyz,uniforms.fogCameraForward.xyz);
+                float3 fog = uniforms.fogStartEndDensityRadial.xyz;
+                visibility = max(1.0f-fog.z,(fog.y-distanceZ)/max(fog.y-fog.x,0.0001f));
+            }
+            color.a = additive ? 1.0f : saturate(color.a*2.0f*smoothstep(0.3f,0.6f,visibility));
+            return color;
         }
 
         inline float4 padWorldSurfaceOutput(WorldVertexOutput input, constant WorldUniforms &uniforms,
@@ -9619,6 +9655,132 @@ public struct GModMetalView:
             return true;
         }
 
+        // PBR shares one BRDF across rigid, skinned and BSP fragments.
+        // The normal map's alpha is height. Only the albedo supplies opacity.
+        struct PADPBRPixel {
+            float3 albedo, f0, normal, localNormal, view, emission;
+            float metal, rough, ao, alpha;
+        };
+
+        inline float3 padPBRFresnel(float3 f0, float cosine) {
+            float x = 1.0f - saturate(cosine);
+            return f0 + (1.0f-f0) * (x*x*x*x*x);
+        }
+
+        inline float3 padPBRDirect(PADPBRPixel p, float3 light) {
+            float nl = saturate(dot(p.normal,light));
+            if (nl <= 0.0f) return float3(0);
+            float nv = saturate(dot(p.normal,p.view));
+            float3 halfway = padStudioUnit(light+p.view);
+            float nh = saturate(dot(p.normal,halfway));
+            float3 f = padPBRFresnel(p.f0,dot(halfway,p.view));
+            float a = max(0.0025f,p.rough*p.rough);
+            float d = (1.0f-nh*nh) + nh*nh*a*a;
+            float ggx = (a*a) / (3.14159265f*d*d);
+            float k = (p.rough+1.0f)*(p.rough+1.0f)*0.125f;
+            float geometry = (nl/(nl*(1.0f-k)+k))*(nv/(nv*(1.0f-k)+k));
+            float3 spec = f * (ggx * geometry / max(0.00001f,4.0f*nl*nv));
+            return nl * (spec + (1.0f-f)*(1.0f-p.metal)*p.albedo);
+        }
+
+        inline float2 padPBRHeightUV(float2 uv, float3 ray, float2 height,
+                                     texture2d<float> normalMap, sampler normalFilter) {
+            float2 dx = dfdx(uv), dy = dfdy(uv);
+            if (height.x == 0.0f || abs(ray.z) < 0.0001f) return uv;
+            float2 travel = ray.xy * (height.x / ray.z);
+            float last = 0.0f;
+            for (int j=1; j<=20; ++j) {
+                float depth = float(j)*0.05f;
+                float h = normalMap.sample(normalFilter,uv-travel*depth,gradient2d(dx,dy)).a;
+                float gap = (1.0f-depth) - (height.y+h);
+                if (gap < 0.0f) {
+                    float fraction = last / max(0.000001f,last-gap);
+                    return uv - travel * (depth-0.05f + fraction*0.05f);
+                }
+                last = gap;
+            }
+            return uv-travel;
+        }
+
+        inline PADPBRPixel padPBRRead(WorldVertexOutput input, float2 uv, float3 eye,
+            float3 tint, float2 height, bool hasNormal, float3 maps,
+            texture2d<float> albedo, texture2d<float> normals, texture2d<float> packedMap,
+            texture2d<float> glow, texture2d<float> specular,
+            sampler baseFilter, sampler normalFilter, sampler packedFilter, sampler glowFilter, sampler specFilter) {
+            PADPBRPixel p;
+            p.view = padStudioUnit(eye-input.worldPosition);
+            p.normal = padStudioUnit(input.normal);
+            p.localNormal = float3(0,0,1);
+            input.uv = uv;
+            float3 t,b;
+            if (hasNormal && padTangentFrame(input,p.normal,t,b)) {
+                float3 ray = float3(dot(t,p.view),dot(b,p.view),dot(p.normal,p.view));
+                uv = padPBRHeightUV(uv,ray,height,normals,normalFilter);
+                float3 ts = normals.sample(normalFilter,uv).xyz*2.0f-1.0f;
+                if (dot(ts,ts)>1.0e-10f) {
+                    p.localNormal = normalize(ts);
+                    p.normal = padStudioUnit(t*ts.x + b*ts.y + p.normal*ts.z);
+                }
+            }
+            float4 base = albedo.sample(baseFilter,uv);
+            p.albedo = base.rgb*tint;
+            p.alpha = base.a;
+            float3 mrao = maps.x > 0.5f ? packedMap.sample(packedFilter,uv).rgb : float3(1);
+            p.rough = mrao.g;
+            p.ao = mrao.b;
+            p.emission = maps.y > 0.5f ? glow.sample(glowFilter,uv).rgb : float3(0);
+            // A supplied F0 map selects the specular workflow, ignoring metalness.
+            p.metal = maps.z > 0.5f ? 0.0f : mrao.r;
+            p.f0 = maps.z > 0.5f ? specular.sample(specFilter,uv).rgb
+                                : mix(float3(0.04f),p.albedo,p.metal);
+            return p;
+        }
+
+        inline float3 padPBRProbeAmbient(float3 dir, texturecube<float> probe) {
+            constexpr sampler probeFilter(coord::normalized,address::clamp_to_edge,filter::linear,mip_filter::linear);
+            float3 v = float3(-dir.z,-dir.x,dir.y);
+            float3 side = select(float3(-1),float3(1),v>=0.0f);
+            return v.x*v.x*probe.sample(probeFilter,float3(side.x,0,0),level(12.0f)).rgb
+                 + v.y*v.y*probe.sample(probeFilter,float3(0,side.y,0),level(12.0f)).rgb
+                 + v.z*v.z*probe.sample(probeFilter,float3(0,0,side.z),level(12.0f)).rgb;
+        }
+
+        inline float3 padPBRLighting(PADPBRPixel p, float3 position, bool world, bool baked,
+            float3 ambient, float3 reflectedAmbient, bool useEnvAmbient, bool hasProbe, texturecube<float> probe,
+            constant WorldUniforms &uniforms, constant PADProjectors &projector,
+            array<texture2d<float>,4> cookies, array<depth2d<float>,4> depths) {
+            constexpr sampler filterCube(coord::normalized,address::clamp_to_edge,filter::linear,mip_filter::linear);
+            float nv = saturate(dot(p.normal,p.view));
+            float3 r = 2.0f*nv*p.normal-p.view;
+            float3 high = float3(0);
+            if (hasProbe) {
+                float lod = p.rough*clamp(float(probe.get_num_mip_levels())-1.0f,4.0f,12.0f);
+                high = probe.sample(filterCube,float3(-r.z,-r.x,r.y),level(lod)).rgb;
+                if (useEnvAmbient) {
+                    if (!baked) ambient = padPBRProbeAmbient(p.normal,probe);
+                    reflectedAmbient = padPBRProbeAmbient(r,probe);
+                }
+            }
+            // Integrated GGX environment BRDF approximation.
+            float4 coeff = float4(1,0.0425f,1.04f,-0.04f) +
+                           p.rough * float4(-1,-0.0275f,-0.572f,0.022f);
+            float curve = min(coeff.x*coeff.x,exp2(-9.28f*nv))*coeff.x+coeff.y;
+            float2 ab = coeff.zw + float2(-1.04f,1.04f)*curve;
+            float3 spec = mix(high,reflectedAmbient,p.rough*p.rough) * (p.f0*ab.x+ab.y);
+            float3 kd = (1.0f-padPBRFresnel(p.f0,nv))*(1.0f-p.metal);
+            float3 color = (ambient*p.albedo*kd + spec)*p.ao + p.emission;
+            if (!baked && uniforms.lightDirection.w > 0.5f)
+                color += padPBRDirect(p,padStudioUnit(uniforms.lightDirection.xyz))*uniforms.directLinearRGB.xyz;
+            for (int i=0;i<4;++i) {
+                if (projector.lights[i].options.x == 0.0f) break;
+                if (world && projector.lights[i].tintAndWorld.w < 0.5f) continue;
+                float3 incident = padProjectedLight(position,p.normal,1.0f,projector.lights[i],cookies[i],depths[i]);
+                float3 l = padStudioUnit(projector.lights[i].originAndFar.xyz-position);
+                color += padPBRDirect(p,l)*incident;
+            }
+            return color;
+        }
+
         inline float4 padWorldNormalSample(WorldVertexOutput input, constant WorldTerrainUniforms &terrain,
             float blendFactor, texture2d<float> bumpMap, texture2d<float> bumpMap2, sampler s1, sampler s2,
             texture2d<float> third, sampler s3)
@@ -9662,8 +9824,8 @@ public struct GModMetalView:
             }
             float3 factor = float3(1.0f);
             if (terrain.envParams.w == 1.0f || terrain.envParams.w == 4.0f) factor *= raw.a;
-            if (terrain.envParams.w == 2.0f) factor *= 1.0f-alpha;
-            if (terrain.envParams.w == 3.0f)
+            if (terrain.envParams.w == 2.0f || terrain.envParams.w == 5.0f) factor *= 1.0f-alpha;
+            if (terrain.envParams.w == 3.0f || terrain.envParams.w == 5.0f)
                 factor *= padMappedTexture(input,0.0f,terrain.aux0,terrain.aux1,maskTexture,state,terrain.flags.y>0.5f).rgb;
             constexpr sampler probeFilter(coord::normalized,address::clamp_to_edge,filter::linear,mip_filter::linear);
             float3 view = eye-input.worldPosition;
@@ -9902,6 +10064,20 @@ public struct GModMetalView:
         )
         {
             gmodApplyWorldClip(input, uniforms);
+            if (terrain.mapping.w == 3.0f) {
+                float2 uv = gmodTerrainUV(input.uv,terrain.base0,terrain.base1);
+                PADPBRPixel p = padPBRRead(input,uv,uniforms.fogCameraEye.xyz,terrain.modulation.rgb,
+                    terrain.envParams.xy,terrain.bump.x>0.5f,terrain.outlineColor.xyz,
+                    baseTexture,bumpMap,bumpMap2,baseTexture2,detailTexture,
+                    baseSampler,normalSampler,normalSampler2,baseSampler2,detailSampler);
+                float opacity = padWorldOpacity(p.alpha,terrain);
+                if (opacity < terrain.flags.z) discard_fragment();
+                float3 ambient = uniforms.lightDirection.w>0.5f ? uniforms.ambientLinearRGB.rgb : float3(1);
+                float3 color = padPBRLighting(p,input.worldPosition,true,false,ambient,float3(0),
+                    terrain.envParams.z>0.5f,terrain.envParams.w>0.5f,worldProbe,
+                    uniforms,projector,flashCookie,flashDepth);
+                return padWorldSurfaceOutput(input,uniforms,terrain,color,opacity);
+            }
             float blendFactor, reflectionAlpha;
             bool worldPass = projector.lights[0].options.x > 0.5f &&
                              terrain.flags.w < 0.5f && terrain.alphaOptions.w == 0.0f;
@@ -9919,6 +10095,8 @@ public struct GModMetalView:
                 detailSampler,
                 blendModulateSampler, blendFactor, reflectionAlpha, worldPass, projectedAlbedo
             );
+            if (terrain.alphaOptions.w == 6.0f)
+                return padCloudColor(input,uniforms,sample,terrain.alphaOptions.y>0.5f);
             if (padWorldOpacity(sample.a,terrain) < terrain.flags.z) discard_fragment();
             bool hasBump = terrain.bump.x > 0.5f;
             bool ssbump = terrain.bump.z > 0.5f;
@@ -9939,6 +10117,7 @@ public struct GModMetalView:
             }
             float3 irradiance = terrain.flags.w > 0.5f ? float3(1.0f) :
                 gmodWorldEnvironmentLight(input.normal, uniforms) + (worldPass ? float3(0.0f) : projected);
+            if (terrain.alphaOptions.w == 4.0f) irradiance = mix(irradiance,float3(1),terrain.mapping.y);
             float3 litColor = sample.rgb * terrain.modulation.rgb * irradiance;
             if (terrain.emission.w > 0.5f)
                 litColor = mix(litColor,terrain.emission.rgb * sample.rgb *
@@ -10028,6 +10207,30 @@ public struct GModMetalView:
         )
         {
             gmodApplyWorldClip(input, uniforms);
+            if (terrain.mapping.w == 3.0f) {
+                float2 uv = gmodTerrainUV(input.uv,terrain.base0,terrain.base1);
+                PADPBRPixel p = padPBRRead(input,uv,uniforms.fogCameraEye.xyz,terrain.modulation.rgb,
+                    terrain.envParams.xy,terrain.bump.x>0.5f,terrain.outlineColor.xyz,
+                    baseTexture,bumpMap,bumpMap2,baseTexture2,detailTexture,
+                    baseSampler,normalSampler,normalSampler2,baseSampler2,detailSampler);
+                float opacity = padWorldOpacity(p.alpha,terrain);
+                if (opacity < terrain.flags.z) discard_fragment();
+                float4 lm = lightmapTexture.sample(lightmapSampler,input.lightmapUV);
+                float3 ambient = lm.rgb;
+                #ifdef PAD_SOURCE_COMMON
+                if (lm.a>0.0f && lm.a<0.5f) {
+                    float2 offset = float2(lm.a,0);
+                    float3 a = lightmapTexture.sample(lightmapSampler,input.lightmapUV+offset,level(0.0f)).rgb;
+                    float3 b = lightmapTexture.sample(lightmapSampler,input.lightmapUV+offset*2.0f,level(0.0f)).rgb;
+                    float3 c = lightmapTexture.sample(lightmapSampler,input.lightmapUV+offset*3.0f,level(0.0f)).rgb;
+                    ambient = PADBumpedLight(p.localNormal,false,a,b,c,float3(1),false);
+                }
+                #endif
+                float3 color = padPBRLighting(p,input.worldPosition,true,true,ambient,float3(0),
+                    terrain.envParams.z>0.5f,terrain.envParams.w>0.5f,worldProbe,
+                    uniforms,projector,flashCookie,flashDepth);
+                return padWorldSurfaceOutput(input,uniforms,terrain,color,opacity);
+            }
             float blendFactor, reflectionAlpha;
             bool worldPass = projector.lights[0].options.x > 0.5f &&
                              terrain.flags.w < 0.5f && terrain.alphaOptions.w == 0.0f;
@@ -10045,6 +10248,8 @@ public struct GModMetalView:
                 detailSampler,
                 blendModulateSampler, blendFactor, reflectionAlpha, worldPass, projectedAlbedo
             );
+            if (terrain.alphaOptions.w == 6.0f)
+                return padCloudColor(input,uniforms,base,terrain.alphaOptions.y>0.5f);
             if (padWorldOpacity(base.a,terrain) < terrain.flags.z) discard_fragment();
             float4 atlas = lightmapTexture.sample(lightmapSampler,input.lightmapUV);
             float3 bakedLight = atlas.rgb;
@@ -10093,6 +10298,7 @@ public struct GModMetalView:
             }
             float3 irradiance = terrain.flags.w > 0.5f ? float3(1.0f) :
                 bakedLight + (worldPass ? float3(0.0f) : projected);
+            if (terrain.alphaOptions.w == 4.0f) irradiance = mix(irradiance,float3(1),terrain.mapping.y);
             float3 litColor = base.rgb * terrain.modulation.rgb * irradiance;
             if (terrain.emission.w > 0.5f)
                 litColor = mix(litColor,terrain.emission.rgb * base.rgb *
@@ -10308,6 +10514,34 @@ public struct GModMetalView:
             input.displacementAlpha = 0;
             gmodApplyWorldClip(input,uniforms);
             float2 baseUV = padStudioUV(studio.uv, params.coordinates.base0, params.coordinates.base1);
+            if (params.detailTint.w == 6.0f) {
+                float3 tint = params.tint.rgb * gmodDecodeDisplaySRGB(appearance.displayRGBAndAlpha.rgb);
+                float3 maps = float3(params.phong.w,params.detailTint.y,params.detailTint.x);
+                PADPBRPixel p = padPBRRead(input,baseUV,params.eyeAndAlpha.xyz,tint,params.detailParams.xy,
+                    params.phong.z>0.5f,maps,albedo,bump,gloss,selfIllumMap,detailMap,
+                    surface,surface,surface,surface,surface);
+                if (p.alpha < params.surfaceFlags.x) discard_fragment();
+                float3 ambient = uniforms.lightDirection.w>0.5f ? uniforms.ambientLinearRGB.rgb : float3(1);
+                float3 reflected = ambient;
+                #ifdef PAD_SOURCE_COMMON
+                if (appearance.flags.x > 0.5f) {
+                    float3 n = p.normal;
+                    float3 r = reflect(-p.view,n);
+                    ambient = PADStudioAmbient(float3(-n.z,-n.x,n.y),
+                        appearance.positiveX.xyz,appearance.negativeX.xyz,appearance.positiveY.xyz,
+                        appearance.negativeY.xyz,appearance.positiveZ.xyz,appearance.negativeZ.xyz);
+                    reflected = PADStudioAmbient(float3(-r.z,-r.x,r.y),
+                        appearance.positiveX.xyz,appearance.negativeX.xyz,appearance.positiveY.xyz,
+                        appearance.negativeY.xyz,appearance.positiveZ.xyz,appearance.negativeZ.xyz);
+                }
+                #endif
+                float3 color = padPBRLighting(p,input.worldPosition,false,false,ambient,reflected,
+                    params.detailTint.z>0.5f,any(params.environment.rgb>0.0f),envCube,
+                    uniforms,projector,flashCookie,flashDepth);
+                float alpha = params.surfaceFlags.y * (params.eyeAndAlpha.w>0.5f ? p.alpha : 1.0f);
+                if (params.coordinates.base1.w>0.5f) return float4(color,alpha);
+                return gmodWorldFogOutput(input,uniforms,color,alpha);
+            }
             float4 base = albedo.sample(surface,baseUV);
             // unlittwotexture_ps2x multiplies both sRGB-decoded samples and
             // diffuse modulation. Its output alpha is one on DX9.

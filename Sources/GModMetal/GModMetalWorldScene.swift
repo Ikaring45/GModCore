@@ -853,6 +853,9 @@ enum GModMetalWorldTextureCacheContract {
             if let bitmap = range.bitmap {
                 keys.insert(key(for: bitmap, isSRGB: true))
             }
+            range.terrainMaterial?.pbr?.visit { bitmap, srgb in
+                keys.insert(key(for: bitmap, isSRGB: srgb))
+            }
             range.terrainMaterial?.forEachLinearAuxiliaryBitmap { bitmap in
                 keys.insert(key(for: bitmap, isSRGB: false))
             }
@@ -1384,12 +1387,38 @@ public struct GModMetalWorldVertexTransitionMaterial: Sendable, Equatable {
     }
 }
 
+/// PBR exclusively owns the secondary colour and mask slots. Keep these
+/// maps distinct from transition/detail textures during budget admission.
+public struct GModMetalWorldPBRMaps: Sendable, Equatable {
+    public let mrao: GModMetalWorldMaterialResolution
+    public let emission, specular: GModMetalWorldMaterialResolution?
+
+    public func retaining(_ admit: (GModMetalWorldMaterialResolution) -> GModMetalWorldMaterialResolution) -> Self {
+        .init(mrao:admit(mrao),emission:emission.map(admit),specular:specular.map(admit))
+    }
+
+    func visit(_ body: (GModMetalSurfaceBitmap, Bool) -> Void) {
+        if let map = mrao.bitmap { body(map,false) }
+        if let map = emission?.bitmap { body(map,true) }
+        if let map = specular?.bitmap { body(map,true) }
+    }
+}
+
 public struct GModMetalWorldTerrainMaterial: Sendable, Equatable {
     public let lighting: GMLuaSourceSurfaceLighting?
     public let bump, bump2: GModMetalWorldMaterialResolution?
     public let mask, bumpMaskOrWarp: GModMetalWorldMaterialResolution?
+    public let pbr: GModMetalWorldPBRMaps?
     public let probe: SourceStudioCube?
     public let baseUV, secondUV, bumpUV, auxiliaryUV: GModMetalWorldUVTransform
+
+    /// The glass shader also selects blending from its detail texture.
+    var translucent: Bool {
+        if lighting?.translucent == true { return true }
+        guard lighting?.layerShader == .shatteredGlass,
+              let flags = detail?.bitmap?.sourceTextureFlags else { return false }
+        return !flags.intersection([.oneBitAlpha,.eightBitAlpha]).isEmpty
+    }
 
     /// Resolve immutable proxy declarations against the current simulation
     /// tick. Reflections and alpha-tested shadow casters use the same clock.
@@ -1408,7 +1437,7 @@ public struct GModMetalWorldTerrainMaterial: Sendable, Equatable {
             case "$basetexturetransform":
                 rows.base = transform
                 if lighting.layerShader != .unlitMultiply && lighting.baseTransform2 == nil { rows.second = transform }
-                if detail != nil {
+                if detail != nil && !lighting.layerShader.separateDetailUV {
                     rows.detail = .init(row0: transform.row0 * lighting.detailScale,
                                         row1: transform.row1 * lighting.detailScale)
                 }
@@ -1418,9 +1447,21 @@ public struct GModMetalWorldTerrainMaterial: Sendable, Equatable {
             case "$bumptransform2" where lighting.bump2 != nil: rows.aux = transform
             case "$envmapmasktransform" where lighting.mask != nil: rows.aux = transform
             case "$blendmasktransform": rows.blend = transform
-            case "$detailtexturetransform" where !lighting.layerShader.usesDetailAlpha: rows.detail = transform
+            case "$detailtexturetransform" where !lighting.layerShader.usesDetailAlpha && !lighting.layerShader.fixedDetail: rows.detail = transform
             default: break
             }
+        }
+        switch lighting.layerShader {
+        case .shatteredGlass:
+            rows.aux = rows.detail
+        case .lightmappedTwoTexture:
+            rows.aux = .init(row0:.init(lighting.maskScale.x,0,0),row1:.init(0,lighting.maskScale.y,0))
+        case .cloud:
+            let c = lighting.cloudScale, m = lighting.maskScale
+            rows.base = .init(row0:rows.base.row0 * SIMD3<Float>(c.x,c.y,c.x),
+                              row1:rows.base.row1 * SIMD3<Float>(c.x,c.y,c.y))
+            rows.detail = .init(row0:.init(m.x,0,0),row1:.init(0,m.y,0))
+        default: break
         }
         if detail != nil { rows.normal = lighting.layerShader.usesDetailAlpha ? rows.detail : rows.base }
         return rows
@@ -1429,6 +1470,8 @@ public struct GModMetalWorldTerrainMaterial: Sendable, Equatable {
     public let vertexTransition: GModMetalWorldVertexTransitionMaterial?
 
     fileprivate var exceededRetentionBudget: Bool {
+        if pbr?.mrao.exceededRetentionBudget == true || pbr?.emission?.exceededRetentionBudget == true ||
+            pbr?.specular?.exceededRetentionBudget == true { return true }
         if detail?.textureResolution.exceededRetentionBudget == true ||
             vertexTransition?.baseTexture2Resolution.exceededRetentionBudget == true ||
             vertexTransition?.blendModulateResolution?.exceededRetentionBudget == true {
@@ -1452,6 +1495,7 @@ public struct GModMetalWorldTerrainMaterial: Sendable, Equatable {
         bump2: GModMetalWorldMaterialResolution? = nil,
         mask: GModMetalWorldMaterialResolution? = nil,
         bumpMaskOrWarp: GModMetalWorldMaterialResolution? = nil,
+        pbr: GModMetalWorldPBRMaps? = nil,
         probe: SourceStudioCube? = nil,
         detail: GModMetalWorldDetailMaterial? = nil,
         vertexTransition: GModMetalWorldVertexTransitionMaterial? = nil
@@ -1461,6 +1505,7 @@ public struct GModMetalWorldTerrainMaterial: Sendable, Equatable {
         self.bump2 = bump2
         self.mask = mask
         self.bumpMaskOrWarp = bumpMaskOrWarp
+        self.pbr = pbr
         self.probe = probe
         func transform(_ matrix: SourceVMTMatrix?) -> GModMetalWorldUVTransform {
             GModMetalSurfaceSourceMaterialResolver.makeUVTransform(matrix,scale:1) ?? .identity
@@ -1790,7 +1835,7 @@ struct GModMetalSky3DDrawBatch {
                 guard first < cursor else { continue }
                 visible = first..<cursor
             }
-            guard let lighting = range.terrainMaterial?.lighting, lighting.translucent else {
+            guard let material = range.terrainMaterial, material.translucent, let lighting = material.lighting else {
                 opaque.append(Self(materialRangeIndex: index, visibleSpans: visible, blend: .opaque))
                 continue
             }

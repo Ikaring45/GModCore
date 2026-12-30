@@ -3,10 +3,10 @@ AccumBuff4Sample.cpp,accumbuff4sample,,,unclassified
 AccumBuff4Sample_ps2x.fxc,,CONVERT_TO_SRGB,,unclassified
 accumbuff5sample.cpp,accumbuff5sample,,,unclassified
 accumbuff5sample_ps2x.fxc,,CONVERT_TO_SRGB,,unclassified
-aftershock.cpp,Aftershock_dx9,,,unclassified
-aftershock_helper.cpp,,,,unclassified
-aftershock_ps2x.fxc,,CONVERT_TO_SRGB,,unclassified
-aftershock_vs20.fxc,,COMPRESSED_VERTS|SKINNING,,unclassified
+aftershock.cpp,Aftershock_dx9,,padStudioRefractFragmentMain,related path only
+aftershock_helper.cpp,,,padStudioRefractFragmentMain,related path only
+aftershock_ps2x.fxc,,CONVERT_TO_SRGB,padStudioRefractFragmentMain,related path only
+aftershock_vs20.fxc,,COMPRESSED_VERTS|SKINNING,padStudioRefractFragmentMain,related path only
 alphadist_ps11.fxc,,,,unclassified
 appchooser360movie_ps2x.fxc,,,,unclassified
 BaseVSShader.cpp,,,,unclassified
@@ -45,11 +45,11 @@ cloak_blended_pass_vs20.fxc,,BUMPMAP|COMPRESSED_VERTS|MORPHING|SKINNING,,unclass
 cloak_dx9_helper.cpp,,,,unclassified
 cloak_ps2x.fxc,,CONVERT_TO_SRGB|LIGHTWARPTEXTURE|NUM_LIGHTS|PIXELFOGTYPE|WRITEWATERFOGTODESTALPHA,,unclassified
 cloak_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|MODEL|MORPHING|NUM_LIGHTS|SKINNING|USE_STATIC_CONTROL_FLOW,,unclassified
-cloud.cpp,Cloud,,,unclassified
+cloud.cpp,Cloud,,"padLayerAlbedo,padCloudColor",related path only
 cloud_dx8.cpp,Cloud_dx8,,,unclassified
-cloud_dx9.cpp,Cloud_dx9,,,unclassified
-cloud_ps20.fxc,,,,unclassified
-cloud_vs20.fxc,,,,unclassified
+cloud_dx9.cpp,Cloud_dx9,,"padLayerAlbedo,padCloudColor",related path only
+cloud_ps20.fxc,,,"padLayerAlbedo,padCloudColor",related path only
+cloud_vs20.fxc,,,"padLayerAlbedo,padCloudColor",related path only
 color_projection.cpp,color_projection,,,unclassified
 color_projection_ps2x.fxc,,NEED_ANOMYLIZE|NEED_BLINDMK|NEED_MONOCHROME,,unclassified
 color_projection_vs20.fxc,,,,unclassified
@@ -61,12 +61,12 @@ compositor_ps2x.fxc,,COMBINE_MODE|DEBUG_MODE,,unclassified
 compositor_vs20.fxc,,,,unclassified
 constant_color_ps2x.fxc,,CONVERT_TO_SRGB,,unclassified
 copy_fp_rt_ps2x.fxc,,CONVERT_TO_SRGB,,unclassified
-core_dx7.cpp,Core_DX70,,,unclassified
-core_dx8.cpp,Core_DX80,,,unclassified
-core_dx9.cpp,Core_DX90,,,unclassified
-core_ps2x.fxc,,CONVERT_TO_SRGB|CORECOLORTEXTURE|CUBEMAP|FLOWMAP|PIXELFOGTYPE|REFRACT,,unclassified
-core_vs11.fxc,,SKINNING,,unclassified
-core_vs20.fxc,,COMPRESSED_VERTS|MODEL|SKINNING,,unclassified
+core_dx7.cpp,Core_DX70,,padStudioRefractFragmentMain,related path only
+core_dx8.cpp,Core_DX80,,padStudioRefractFragmentMain,related path only
+core_dx9.cpp,Core_DX90,,padStudioRefractFragmentMain,related path only
+core_ps2x.fxc,,CONVERT_TO_SRGB|CORECOLORTEXTURE|CUBEMAP|FLOWMAP|PIXELFOGTYPE|REFRACT,padStudioRefractFragmentMain,related path only
+core_vs11.fxc,,SKINNING,padStudioRefractFragmentMain,related path only
+core_vs20.fxc,,COMPRESSED_VERTS|MODEL|SKINNING,padStudioRefractFragmentMain,related path only
 debugdepth.cpp,DebugDepth,,,unclassified
 DebugDrawDepth_ps2x.fxc,,CONVERT_TO_SRGB,,unclassified
 DebugDrawDepth_vs20.fxc,,COMPRESSED_VERTS|SKINNING,,unclassified
@@ -115,19 +115,19 @@ Downsample_vs11.fxc,,,"padExposureMeter,padBloomBlur,worldSceneCopyFragmentMain"
 Downsample_vs20.fxc,,,"padExposureMeter,padBloomBlur,worldSceneCopyFragmentMain",related path only
 dx8fallbacks.cpp,,,,unclassified
 emissive_scroll_blended_pass_dx8_helper.cpp,,,,unclassified
-emissive_scroll_blended_pass_helper.cpp,,,,unclassified
-emissive_scroll_blended_pass_ps2x.fxc,,CONVERT_TO_SRGB,,unclassified
-emissive_scroll_blended_pass_vs20.fxc,,COMPRESSED_VERTS|MORPHING|SKINNING,,unclassified
+emissive_scroll_blended_pass_helper.cpp,,,"padEmissiveScroll,padRigidEmissiveMain,padRigEmissiveMain",related path only
+emissive_scroll_blended_pass_ps2x.fxc,,CONVERT_TO_SRGB,"padEmissiveScroll,padRigidEmissiveMain,padRigEmissiveMain",related path only
+emissive_scroll_blended_pass_vs20.fxc,,COMPRESSED_VERTS|MORPHING|SKINNING,"padEmissiveScroll,padRigidEmissiveMain,padRigEmissiveMain",related path only
 Engine_Post_dx9.cpp,Engine_Post_dx9,,,unclassified
 Engine_Post_ps2x.fxc,,AA_ENABLE|AA_QUALITY_MODE|AA_REDUCE_ONE_PIXEL_LINE_BLUR|COL_CORRECT_NUM_LOOKUPS|CONVERT_TO_SRGB|LINEAR_INPUT|LINEAR_OUTPUT,,unclassified
 example_model_dx9.cpp,Mod_Example_Model_DX9|Example_Model_DX9,,,unclassified
 example_model_dx9_helper.cpp,,,,unclassified
 example_model_ps20b.fxc,,CONVERT_TO_SRGB|FLASHLIGHT|FLASHLIGHTDEPTHFILTERMODE|FLASHLIGHTSHADOWS|NUM_LIGHTS|PIXELFOGTYPE|WRITEWATERFOGTODESTALPHA|WRITE_DEPTH_TO_DESTALPHA,,unclassified
 example_model_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|LIGHTING_PREVIEW|NUM_LIGHTS|SKINNING,,unclassified
-eye_refract.cpp,EyeRefract_dx9,,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-eye_refract_helper.cpp,,,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-eye_refract_ps2x.fxc,,FLASHLIGHT|FLASHLIGHTDEPTHFILTERMODE|FLASHLIGHTSHADOWS|LIGHTWARPTEXTURE|NUM_LIGHTS|RAYTRACESPHERE|SPHERETEXKILLCOMBO,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-eye_refract_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|DYNAMIC_LIGHT|FLASHLIGHT|HALFLAMBERT|INTRO|LIGHTWARPTEXTURE|MORPHING|NUM_LIGHTS|SKINNING|STATIC_LIGHT,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
+eye_refract.cpp,EyeRefract_dx9,,"padShadeStudio,padPupilUV,padIrisResponse",related path only
+eye_refract_helper.cpp,,,"padShadeStudio,padPupilUV,padIrisResponse",related path only
+eye_refract_ps2x.fxc,,FLASHLIGHT|FLASHLIGHTDEPTHFILTERMODE|FLASHLIGHTSHADOWS|LIGHTWARPTEXTURE|NUM_LIGHTS|RAYTRACESPHERE|SPHERETEXKILLCOMBO,"padShadeStudio,padPupilUV,padIrisResponse",related path only
+eye_refract_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|DYNAMIC_LIGHT|FLASHLIGHT|HALFLAMBERT|INTRO|LIGHTWARPTEXTURE|MORPHING|NUM_LIGHTS|SKINNING|STATIC_LIGHT,"padShadeStudio,padPupilUV,padIrisResponse",related path only
 eyeball.cpp,Eyeball,,,unclassified
 eyeglint_dx9.cpp,EyeGlint_dx9,,,unclassified
 eyeglint_ps2x.fxc,,,,unclassified
@@ -135,13 +135,13 @@ eyeglint_vs20.fxc,,,,unclassified
 eyes.cpp,Eyes_dx8,,,unclassified
 eyes_dx6.cpp,Eyes_dx6,,,unclassified
 eyes_dx8_dx9_helper.cpp,,,,unclassified
-eyes_dx9.cpp,Eyes_dx9,,,unclassified
+eyes_dx9.cpp,Eyes_dx9,,"padShadeStudio,padPupilUV,padIrisResponse",related path only
 eyes_flashlight_inc.fxc,,,padProjectedLight,related path only
 eyes_flashlight_ps11.fxc,,,padProjectedLight,related path only
 eyes_flashlight_ps2x.fxc,,FLASHLIGHTDEPTHFILTERMODE|FLASHLIGHTSHADOWS|PIXELFOGTYPE,padProjectedLight,related path only
 eyes_flashlight_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|MORPHING|SKINNING,padProjectedLight,related path only
-eyes_ps2x.fxc,,PIXELFOGTYPE|WRITE_DEPTH_TO_DESTALPHA,,unclassified
-Eyes_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|DYNAMIC_LIGHT|HALFLAMBERT|INTRO|MORPHING|NUM_LIGHTS|SKINNING|STATIC_LIGHT|USE_STATIC_CONTROL_FLOW,,unclassified
+eyes_ps2x.fxc,,PIXELFOGTYPE|WRITE_DEPTH_TO_DESTALPHA,"padShadeStudio,padPupilUV,padIrisResponse",related path only
+Eyes_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|DYNAMIC_LIGHT|HALFLAMBERT|INTRO|MORPHING|NUM_LIGHTS|SKINNING|STATIC_LIGHT|USE_STATIC_CONTROL_FLOW,"padShadeStudio,padPupilUV,padIrisResponse",related path only
 fillrate.cpp,Fillrate,,,unclassified
 fillrate_ps11.fxc,,,,unclassified
 fillrate_ps2x.fxc,,CONVERT_TO_SRGB,,unclassified
@@ -157,15 +157,15 @@ filmgrain_ps11.fxc,,,,unclassified
 filmgrain_ps20.fxc,,,,unclassified
 filmgrain_vs20.fxc,,,,unclassified
 flashlight_ps11.fxc,,NOCULL|NORMALMAP,padProjectedLight,related path only
-flashlight_ps2x.fxc,,DETAILTEXTURE|DETAIL_BLEND_MODE|FLASHLIGHTDEPTHFILTERMODE|FLASHLIGHTSHADOWS|NORMALMAP|NORMALMAP2|PIXELFOGTYPE|SEAMLESS|WORLDVERTEXTRANSITION,padProjectedLight,related path only
+flashlight_ps2x.fxc,,DETAILTEXTURE|DETAIL_BLEND_MODE|FLASHLIGHTDEPTHFILTERMODE|FLASHLIGHTSHADOWS|NORMALMAP|NORMALMAP2|PIXELFOGTYPE|SEAMLESS|WORLDVERTEXTRANSITION,"padWorldFlashAttenuation,padTerrainFlashlight,padFlashAlbedo",related path only
 flesh_interior_blended_pass_dx8_helper.cpp,,,,unclassified
 flesh_interior_blended_pass_helper.cpp,,,,unclassified
 flesh_interior_blended_pass_ps2x.fxc,,CONVERT_TO_SRGB,,unclassified
 flesh_interior_blended_pass_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|DYNAMIC_LIGHT|HALFLAMBERT|NUM_LIGHTS|SKINNING|STATIC_LIGHT|USE_STATIC_CONTROL_FLOW,,unclassified
-floatcombine.cpp,floatcombine,,"padExposureMeter,padBloomBlur,worldSceneCopyFragmentMain",related path only
-floatcombine_autoexpose.cpp,floatcombine_autoexpose,,"padExposureMeter,padBloomBlur,worldSceneCopyFragmentMain",related path only
-floatcombine_autoexpose_ps2x.fxc,,CONVERT_TO_SRGB,"padExposureMeter,padBloomBlur,worldSceneCopyFragmentMain",related path only
-floatcombine_ps2x.fxc,,CONVERT_TO_SRGB,"padExposureMeter,padBloomBlur,worldSceneCopyFragmentMain",related path only
+floatcombine.cpp,floatcombine,,padFloatCombine,related path only
+floatcombine_autoexpose.cpp,floatcombine_autoexpose,,padFloatCombine,related path only
+floatcombine_autoexpose_ps2x.fxc,,CONVERT_TO_SRGB,padFloatCombine,related path only
+floatcombine_ps2x.fxc,,CONVERT_TO_SRGB,padFloatCombine,related path only
 floattoscreen.cpp,floattoscreen,,"padExposureMeter,padBloomBlur,worldSceneCopyFragmentMain",related path only
 floattoscreen_notonemap_ps2x.fxc,,CONVERT_TO_SRGB,"padExposureMeter,padBloomBlur,worldSceneCopyFragmentMain",related path only
 floattoscreen_ps2x.fxc,,CONVERT_TO_SRGB,"padExposureMeter,padBloomBlur,worldSceneCopyFragmentMain",related path only
@@ -202,7 +202,7 @@ lightmappedgeneric_dx8.cpp,LightmappedGeneric_DX8,,worldTexturedLightmappedFragm
 lightmappedgeneric_dx9.cpp,LightmappedGeneric,,worldTexturedLightmappedFragmentMain,related path only
 lightmappedgeneric_dx9_helper.cpp,,,worldTexturedLightmappedFragmentMain,related path only
 lightmappedgeneric_flashlight_vs11.fxc,,DOWATERFOG|NORMALMAP|VERTEXCOLOR|WORLDVERTEXTRANSITION,worldTexturedLightmappedFragmentMain,related path only
-lightmappedgeneric_flashlight_vs20.fxc,,DETAIL|DOWATERFOG|NORMALMAP|SEAMLESS|WORLDVERTEXTRANSITION,worldTexturedLightmappedFragmentMain,related path only
+lightmappedgeneric_flashlight_vs20.fxc,,DETAIL|DOWATERFOG|NORMALMAP|SEAMLESS|WORLDVERTEXTRANSITION,"padWorldFlashAttenuation,padTerrainFlashlight,padFlashAlbedo",related path only
 lightmappedgeneric_lightingonly_overbright2_ps11.fxc,,,worldTexturedLightmappedFragmentMain,related path only
 lightmappedgeneric_lightingonly_vs11.fxc,,DOWATERFOG,worldTexturedLightmappedFragmentMain,related path only
 lightmappedgeneric_ps11.fxc,,BASEALPHAENVMAPMASK|BASETEXTURE|ENVMAP|ENVMAPMASK|SELFILLUM,worldTexturedLightmappedFragmentMain,related path only
@@ -211,17 +211,17 @@ lightmappedgeneric_vs20.fxc,,BUMPMAP|BUMPMASK|DIFFUSEBUMPMAP|DOWATERFOG|ENVMAP_M
 lightmappedreflective.cpp,LightmappedReflective_DX90,,worldTexturedLightmappedFragmentMain,related path only
 lightmappedreflective_ps2x.fxc,,BASETEXTURE|CONVERT_TO_SRGB|ENVMAPMASK|PIXELFOGTYPE|REFLECT|REFRACT|WRITE_DEPTH_TO_DESTALPHA,worldTexturedLightmappedFragmentMain,related path only
 lightmappedreflective_vs20.fxc,,BASETEXTURE,worldTexturedLightmappedFragmentMain,related path only
-lightmappedtwotexture.cpp,LightmappedTwoTexture,,,unclassified
+lightmappedtwotexture.cpp,LightmappedTwoTexture,,"padLayerAlbedo,worldTexturedLightmappedFragmentMain",related path only
 lpreview1_ps2x.fxc,,CONVERT_TO_SRGB,,unclassified
 lpreview_output_ps2x.fxc,,CONVERT_TO_SRGB,,unclassified
 luminance_compare_ps2x.fxc,,CONVERT_TO_SRGB,"padExposureMeter,padBloomBlur,worldSceneCopyFragmentMain",related path only
 modulate_dx6.cpp,Modulate_DX6,,,unclassified
-modulate_dx8.cpp,Modulate_DX8,,,unclassified
-modulate_dx9.cpp,Modulate_DX9,,,unclassified
-modulate_ps2x.fxc,,CONVERT_TO_SRGB|PIXELFOGTYPE|WRITE_DEPTH_TO_DESTALPHA,,unclassified
-MonitorScreen_dx8.cpp,MonitorScreen_DX8,,,unclassified
-MonitorScreen_dx9.cpp,MonitorScreen_DX9,,,unclassified
-monitorscreen_ps2x.fxc,,CONVERT_TO_SRGB|PIXELFOGTYPE|TEXTURE2|WRITE_DEPTH_TO_DESTALPHA,,unclassified
+modulate_dx8.cpp,Modulate_DX8,,padModulateColor,related path only
+modulate_dx9.cpp,Modulate_DX9,,padModulateColor,related path only
+modulate_ps2x.fxc,,CONVERT_TO_SRGB|PIXELFOGTYPE|WRITE_DEPTH_TO_DESTALPHA,padModulateColor,related path only
+MonitorScreen_dx8.cpp,MonitorScreen_DX8,,padStudioRefractFragmentMain,related path only
+MonitorScreen_dx9.cpp,MonitorScreen_DX9,,padStudioRefractFragmentMain,related path only
+monitorscreen_ps2x.fxc,,CONVERT_TO_SRGB|PIXELFOGTYPE|TEXTURE2|WRITE_DEPTH_TO_DESTALPHA,padStudioRefractFragmentMain,related path only
 morphaccumulate_dx9.cpp,MorphAccumulate_DX9,,,unclassified
 morphaccumulate_ps30.fxc,,CONSTANTBASEDMORPH,,unclassified
 morphaccumulate_vs30.fxc,,CONSTANTBASEDMORPH,,unclassified
@@ -242,24 +242,24 @@ particlesphere_ps11.fxc,,,,unclassified
 particlesphere_ps2x.fxc,,CONVERT_TO_SRGB|DEPTHBLEND|PIXELFOGTYPE,,unclassified
 particlesphere_vs11.fxc,,FOGTYPE,,unclassified
 particlesphere_vs20.fxc,,FOGTYPE,,unclassified
-pbr_dx9.cpp,PBR,,,unclassified
-pbr_ps20b.fxc,,EMISSIVE|FLASHLIGHT|FLASHLIGHTDEPTHFILTERMODE|FLASHLIGHTSHADOWS|LIGHTMAPPED|NUM_LIGHTS|PIXELFOGTYPE|SPECULAR|WRITEWATERFOGTODESTALPHA|WRITE_DEPTH_TO_DESTALPHA,,unclassified
-pbr_ps30.fxc,,EMISSIVE|FLASHLIGHT|FLASHLIGHTDEPTHFILTERMODE|FLASHLIGHTSHADOWS|LIGHTMAPPED|NUM_LIGHTS|PARALLAXOCCLUSION|PIXELFOGTYPE|SPECULAR|USEENVAMBIENT|WRITEWATERFOGTODESTALPHA|WRITE_DEPTH_TO_DESTALPHA,,unclassified
-pbr_vs20b.fxc,,COMPRESSED_VERTS|DOWATERFOG|LIGHTING_PREVIEW|NUM_LIGHTS|SKINNING,,unclassified
-pbr_vs30.fxc,,COMPRESSED_VERTS|DOWATERFOG|LIGHTING_PREVIEW|NUM_LIGHTS|SKINNING,,unclassified
+pbr_dx9.cpp,PBR,,"padPBRRead,padPBRLighting,padPBRDirect",related path only
+pbr_ps20b.fxc,,EMISSIVE|FLASHLIGHT|FLASHLIGHTDEPTHFILTERMODE|FLASHLIGHTSHADOWS|LIGHTMAPPED|NUM_LIGHTS|PIXELFOGTYPE|SPECULAR|WRITEWATERFOGTODESTALPHA|WRITE_DEPTH_TO_DESTALPHA,"padPBRRead,padPBRLighting,padPBRDirect",related path only
+pbr_ps30.fxc,,EMISSIVE|FLASHLIGHT|FLASHLIGHTDEPTHFILTERMODE|FLASHLIGHTSHADOWS|LIGHTMAPPED|NUM_LIGHTS|PARALLAXOCCLUSION|PIXELFOGTYPE|SPECULAR|USEENVAMBIENT|WRITEWATERFOGTODESTALPHA|WRITE_DEPTH_TO_DESTALPHA,"padPBRRead,padPBRLighting,padPBRDirect",related path only
+pbr_vs20b.fxc,,COMPRESSED_VERTS|DOWATERFOG|LIGHTING_PREVIEW|NUM_LIGHTS|SKINNING,"padPBRRead,padPBRLighting,padPBRDirect",related path only
+pbr_vs30.fxc,,COMPRESSED_VERTS|DOWATERFOG|LIGHTING_PREVIEW|NUM_LIGHTS|SKINNING,"padPBRRead,padPBRLighting,padPBRDirect",related path only
 portal.cpp,Portal_DX90,,,unclassified
 portal_dx60.cpp,Portal_DX60,,,unclassified
 portal_dx80.cpp,Portal_DX80,,,unclassified
 portal_ps11.fxc,,ADDSTATIC|HASALPHAMASK|HASSTATICTEXTURE|MAXTEXTURESTAGES|PIXELFOGTYPE,,unclassified
 portal_ps2x.fxc,,ADDSTATIC|CONVERT_TO_SRGB|HASALPHAMASK|HASSTATICTEXTURE|HDRENABLED|PIXELFOGTYPE,,unclassified
-portal_refract.cpp,PortalRefract_dx9,,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-portal_refract_dx8.cpp,PortalRefract_dx8,,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-portal_refract_dx8_helper.cpp,,,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-portal_refract_helper.cpp,,,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-portal_refract_ps11.fxc,,STAGE,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-portal_refract_ps2x.fxc,,CONVERT_TO_SRGB|PIXELFOGTYPE|SHADER_SRGB_READ|STAGE,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-portal_refract_vs11.fxc,,STAGE,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-portal_refract_vs20.fxc,,STAGE,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
+portal_refract.cpp,PortalRefract_dx9,,,unclassified
+portal_refract_dx8.cpp,PortalRefract_dx8,,,unclassified
+portal_refract_dx8_helper.cpp,,,,unclassified
+portal_refract_helper.cpp,,,,unclassified
+portal_refract_ps11.fxc,,STAGE,,unclassified
+portal_refract_ps2x.fxc,,CONVERT_TO_SRGB|PIXELFOGTYPE|SHADER_SRGB_READ|STAGE,,unclassified
+portal_refract_vs11.fxc,,STAGE,,unclassified
+portal_refract_vs20.fxc,,STAGE,,unclassified
 portal_vs11.fxc,,ADDSTATIC|HASALPHAMASK|HASSTATICTEXTURE|MAXTEXTURESTAGES|SKINNING|USEALTERNATEVIEW,,unclassified
 portal_vs20.fxc,,ADDSTATIC|HASALPHAMASK|HASSTATICTEXTURE|SKINNING|USEALTERNATEVIEW,,unclassified
 portalstaticoverlay.cpp,PortalStaticOverlay,,,unclassified
@@ -273,17 +273,17 @@ predator.cpp,Predator_DX80,,,unclassified
 pyro_vision.cpp,pyro_vision,,,unclassified
 pyro_vision_ps2x.fxc,,BASETEXTURE2|COLOR_BAR|EFFECT|FANCY_BLENDING|HEATHAZE|PIXELFOGTYPE|SELFILLUM|STRIPES|STRIPES_USE_NORMAL2|VERTEX_LIT|VISUALIZE_DOF,,unclassified
 pyro_vision_vs20.fxc,,BASETEXTURE2|COMPRESSED_VERTS|DYNAMIC_LIGHT|EFFECT|FULLBRIGHT|HALFLAMBERT|NUM_LIGHTS|SKINNING|STATIC_LIGHT|STRIPES|STRIPES_USE_NORMAL2|USE_STATIC_CONTROL_FLOW|VERTEXCOLOR|VERTEX_LIT,,unclassified
-refract.cpp,Refract_DX90,,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-refract_dx60.cpp,,,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-refract_dx80.cpp,Refract_DX80,,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-refract_dx9_helper.cpp,,,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-refract_ps2x.fxc,,BLUR|COLORMODULATE|CONVERT_TO_SRGB|CUBEMAP|FADEOUTONSILHOUETTE|MASKED|NORMAL_DECODE_MODE|PIXELFOGTYPE|REFRACTTINTTEXTURE|SECONDARY_NORMAL|SHADER_SRGB_READ|WRITE_DEPTH_TO_DESTALPHA,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-Refract_vs20.fxc,,COLORMODULATE|COMPRESSED_VERTS|MODEL|SKINNING,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
+refract.cpp,Refract_DX90,,padStudioRefractFragmentMain,related path only
+refract_dx60.cpp,,,padStudioRefractFragmentMain,related path only
+refract_dx80.cpp,Refract_DX80,,padStudioRefractFragmentMain,related path only
+refract_dx9_helper.cpp,,,padStudioRefractFragmentMain,related path only
+refract_ps2x.fxc,,BLUR|COLORMODULATE|CONVERT_TO_SRGB|CUBEMAP|FADEOUTONSILHOUETTE|MASKED|NORMAL_DECODE_MODE|PIXELFOGTYPE|REFRACTTINTTEXTURE|SECONDARY_NORMAL|SHADER_SRGB_READ|WRITE_DEPTH_TO_DESTALPHA,padStudioRefractFragmentMain,related path only
+Refract_vs20.fxc,,COLORMODULATE|COMPRESSED_VERTS|MODEL|SKINNING,padStudioRefractFragmentMain,related path only
 rendertargetblit_ps2x.fxc,,,,unclassified
 rendertargetblit_vs20.fxc,,,,unclassified
 rendertargetblit_x360.cpp,RenderTargetBlit_X360,,,unclassified
-rift_dx6.cpp,Rift_DX6,,,unclassified
-rift_dx8.cpp,Rift_DX8,,,unclassified
+rift_dx6.cpp,Rift_DX6,,padStudioRefractFragmentMain,related path only
+rift_dx8.cpp,Rift_DX8,,padStudioRefractFragmentMain,related path only
 sample4x4.cpp,Sample4x4,,,unclassified
 sample4x4_blend.cpp,Sample4x4_Blend,,,unclassified
 sample4x4_blend_ps2x.fxc,,CONVERT_TO_SRGB,,unclassified
@@ -315,11 +315,11 @@ shadowmodel_dx8.cpp,ShadowModel_DX8,,padShadowReceiver,related path only
 shadowmodel_dx9.cpp,ShadowModel_DX9|ShadowModel_DX9,,padShadowReceiver,related path only
 shadowmodel_ps20.fxc,,,padShadowReceiver,related path only
 shadowmodel_vs20.fxc,,DOWATERFOG|SKINNING,padShadowReceiver,related path only
-shatteredglass.cpp,ShatteredGlass,,,unclassified
+shatteredglass.cpp,ShatteredGlass,,"gmodSampleTerrainBase,padWorldProbe",related path only
 shatteredglass_dx7.cpp,ShatteredGlass_DX7,,,unclassified
 shatteredglass_dx8.cpp,ShatteredGlass_DX8,,,unclassified
-ShatteredGlass_ps2x.fxc,,BASEALPHAENVMAPMASK|CONVERT_TO_SRGB|CUBEMAP|ENVMAPMASK|HDRENABLED|HDRTYPE|PIXELFOGTYPE|VERTEXCOLOR,,unclassified
-ShatteredGlass_vs20.fxc,,DOWATERFOG|ENVMAP_MASK,,unclassified
+ShatteredGlass_ps2x.fxc,,BASEALPHAENVMAPMASK|CONVERT_TO_SRGB|CUBEMAP|ENVMAPMASK|HDRENABLED|HDRTYPE|PIXELFOGTYPE|VERTEXCOLOR,"gmodSampleTerrainBase,padWorldProbe",related path only
+ShatteredGlass_vs20.fxc,,DOWATERFOG|ENVMAP_MASK,"gmodSampleTerrainBase,padWorldProbe",related path only
 showz.cpp,showz,,,unclassified
 showz_ps2x.fxc,,CONVERT_TO_SRGB|DEPTH_IN_ALPHA,,unclassified
 showz_vs20.fxc,,,,unclassified
@@ -343,15 +343,15 @@ spritecard.cpp,Spritecard|Spritecard_DX8,,,unclassified
 spritecard_ps11.fxc,,ADDBASETEXTURE2|ADDSELF|USEALPHAASRGB,,unclassified
 spritecard_ps2x.fxc,,ADDBASETEXTURE2|ADDSELF|ANIMBLEND|COLORRAMP|CONVERT_TO_SRGB|DEPTHBLEND|DUALSEQUENCE|EXTRACTGREENALPHA|MAXLUMFRAMEBLEND1|MAXLUMFRAMEBLEND2|SEQUENCE_BLEND_MODE,,unclassified
 spritecard_vsxx.fxc,,DUALSEQUENCE|EXTRACTGREENALPHA|ORIENTATION|USE_INSTANCING|ZOOM_ANIMATE_SEQ2,,unclassified
-teeth.cpp,Teeth_DX9,,,unclassified
-teeth_bump_ps2x.fxc,,AMBIENT_LIGHT|CONVERT_TO_SRGB|NUM_LIGHTS|PIXELFOGTYPE|WRITE_DEPTH_TO_DESTALPHA,,unclassified
-teeth_bump_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|INTRO|MORPHING|NUM_LIGHTS|SKINNING|STATIC_LIGHT|USE_STATIC_CONTROL_FLOW,,unclassified
+teeth.cpp,Teeth_DX9,,"padShadeStudio,padTeethAttenuation,padTeethExponent",related path only
+teeth_bump_ps2x.fxc,,AMBIENT_LIGHT|CONVERT_TO_SRGB|NUM_LIGHTS|PIXELFOGTYPE|WRITE_DEPTH_TO_DESTALPHA,"padShadeStudio,padTeethAttenuation,padTeethExponent",related path only
+teeth_bump_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|INTRO|MORPHING|NUM_LIGHTS|SKINNING|STATIC_LIGHT|USE_STATIC_CONTROL_FLOW,"padShadeStudio,padTeethAttenuation,padTeethExponent",related path only
 teeth_dx6.cpp,Teeth_DX6,,,unclassified
 teeth_dx8.cpp,Teeth_DX8,,,unclassified
-teeth_flashlight_ps2x.fxc,,CONVERT_TO_SRGB|FLASHLIGHTDEPTHFILTERMODE|FLASHLIGHTSHADOWS|PIXELFOGTYPE,padProjectedLight,related path only
-teeth_flashlight_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|INTRO|MORPHING|SKINNING,padProjectedLight,related path only
-teeth_ps2x.fxc,,CONVERT_TO_SRGB|PIXELFOGTYPE|WRITE_DEPTH_TO_DESTALPHA,,unclassified
-teeth_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|DYNAMIC_LIGHT|INTRO|MORPHING|NUM_LIGHTS|SKINNING|STATIC_LIGHT|USE_STATIC_CONTROL_FLOW,,unclassified
+teeth_flashlight_ps2x.fxc,,CONVERT_TO_SRGB|FLASHLIGHTDEPTHFILTERMODE|FLASHLIGHTSHADOWS|PIXELFOGTYPE,"padShadeStudio,padTeethAttenuation,padTeethExponent",related path only
+teeth_flashlight_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|INTRO|MORPHING|SKINNING,"padShadeStudio,padTeethAttenuation,padTeethExponent",related path only
+teeth_ps2x.fxc,,CONVERT_TO_SRGB|PIXELFOGTYPE|WRITE_DEPTH_TO_DESTALPHA,"padShadeStudio,padTeethAttenuation,padTeethExponent",related path only
+teeth_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|DYNAMIC_LIGHT|INTRO|MORPHING|NUM_LIGHTS|SKINNING|STATIC_LIGHT|USE_STATIC_CONTROL_FLOW,"padShadeStudio,padTeethAttenuation,padTeethExponent",related path only
 TreeLeaf.cpp,TreeLeaf,,,unclassified
 TreeLeaf_ps2x.fxc,,CONVERT_TO_SRGB,,unclassified
 TreeLeaf_vs20.fxc,,DYNAMIC_LIGHT|HALFLAMBERT|NUM_LIGHTS|STATIC_LIGHT|USE_STATIC_CONTROL_FLOW,,unclassified
@@ -367,9 +367,9 @@ unlitgeneric_ps2x.fxc,,CONVERT_TO_SRGB,surfaceTexturedFragmentMain,related path 
 unlitgeneric_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|SKINNING|VERTEXCOLOR,surfaceTexturedFragmentMain,related path only
 unlittwotexture_dx6.cpp,UnlitTwoTexture_DX6,,,unclassified
 unlittwotexture_dx8.cpp,UnlitTwoTexture_DX8,,,unclassified
-unlittwotexture_dx9.cpp,UnlitTwoTexture_DX9,,,unclassified
-unlittwotexture_ps2x.fxc,,CONVERT_TO_SRGB|LIGHTING_PREVIEW|PIXELFOGTYPE|WRITE_DEPTH_TO_DESTALPHA,,unclassified
-unlittwotexture_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|SKINNING,,unclassified
+unlittwotexture_dx9.cpp,UnlitTwoTexture_DX9,,"padLayerAlbedo,padShadeStudio",related path only
+unlittwotexture_ps2x.fxc,,CONVERT_TO_SRGB|LIGHTING_PREVIEW|PIXELFOGTYPE|WRITE_DEPTH_TO_DESTALPHA,"padLayerAlbedo,padShadeStudio",related path only
+unlittwotexture_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|SKINNING,"padLayerAlbedo,padShadeStudio",related path only
 vertexlit_and_unlit_generic_bump_ps2x.fxc,,AMBIENT_LIGHT|BLENDTINTBYBASEALPHA|CUBEMAP|DETAILTEXTURE|DETAIL_BLEND_MODE|DIFFUSELIGHTING|FLASHLIGHT|FLASHLIGHTDEPTHFILTERMODE|FLASHLIGHTSHADOWS|HALFLAMBERT|LIGHTWARPTEXTURE|NORMALMAPALPHAENVMAPMASK|NUM_LIGHTS|PIXELFOGTYPE|SELFILLUM|SELFILLUMFRESNEL|WRITEWATERFOGTODESTALPHA,padStudioFragmentMain,related path only
 vertexlit_and_unlit_generic_bump_vs20.fxc,,COMPRESSED_VERTS|DECAL|DOWATERFOG|FLASHLIGHT|HALFLAMBERT|MORPHING|NUM_LIGHTS|SKINNING|USE_STATIC_CONTROL_FLOW|USE_WITH_2B,padStudioFragmentMain,related path only
 vertexlit_and_unlit_generic_ps2x.fxc,,BASEALPHAENVMAPMASK|BLENDTINTBYBASEALPHA|CUBEMAP|CUBEMAP_SPHERE_LEGACY|DEPTHBLEND|DETAILTEXTURE|DETAIL_BLEND_MODE|DIFFUSELIGHTING|DISTANCEALPHA|DISTANCEALPHAFROMDETAIL|ENVMAPMASK|FLASHLIGHT|FLASHLIGHTDEPTHFILTERMODE|FLASHLIGHTSHADOWS|LIGHTING_PREVIEW|OUTER_GLOW|OUTLINE|PIXELFOGTYPE|SEAMLESS_BASE|SEAMLESS_DETAIL|SELFILLUM|SELFILLUM_ENVMAPMASK_ALPHA|SOFT_MASK|SRGB_INPUT_ADAPTER|VERTEXCOLOR,padStudioFragmentMain,related path only
@@ -390,9 +390,9 @@ volume_clouds_vs20.fxc,,COMPRESSED_VERTS|SKINNING,,unclassified
 volumetricfog.cpp,VolumetricFog,,,unclassified
 vortwarp_dx7.cpp,VortWarp_DX7,,,unclassified
 vortwarp_dx8.cpp,VortWarp_dx8,,,unclassified
-vortwarp_dx9.cpp,VortWarp_DX9,,,unclassified
-vortwarp_ps2x.fxc,,AMBIENT_LIGHT|BASETEXTURE|CONVERT_TO_SRGB|CUBEMAP|DIFFUSELIGHTING|FLASHLIGHT|HALFLAMBERT|NORMALMAPALPHAENVMAPMASK|NUM_LIGHTS|PIXELFOGTYPE|TRANSLUCENT|WARPINGIN|WRITEWATERFOGTODESTALPHA,,unclassified
-vortwarp_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|HALFLAMBERT|MORPHING|NUM_LIGHTS|SKINNING|USE_STATIC_CONTROL_FLOW,,unclassified
+vortwarp_dx9.cpp,VortWarp_DX9,,"padVortWarp,padEmissiveScroll",related path only
+vortwarp_ps2x.fxc,,AMBIENT_LIGHT|BASETEXTURE|CONVERT_TO_SRGB|CUBEMAP|DIFFUSELIGHTING|FLASHLIGHT|HALFLAMBERT|NORMALMAPALPHAENVMAPMASK|NUM_LIGHTS|PIXELFOGTYPE|TRANSLUCENT|WARPINGIN|WRITEWATERFOGTODESTALPHA,"padVortWarp,padEmissiveScroll",related path only
+vortwarp_vs20.fxc,,COMPRESSED_VERTS|DOWATERFOG|HALFLAMBERT|MORPHING|NUM_LIGHTS|SKINNING|USE_STATIC_CONTROL_FLOW,"padVortWarp,padEmissiveScroll",related path only
 vr_distort_hud.cpp,vr_distort_hud,,,unclassified
 vr_distort_hud_ps2x.fxc,,CMBO_HUDUNDISTORT,,unclassified
 vr_distort_hud_vs20.fxc,,,,unclassified
@@ -402,15 +402,15 @@ vr_distort_texture_vs20.fxc,,,,unclassified
 warp.cpp,warp,,,unclassified
 warp_ps2x.fxc,,DISTORT_TYPE,,unclassified
 warp_vs20.fxc,,,,unclassified
-water.cpp,Water_DX90,,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-water_dudv.cpp,Water_DuDv,,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-water_dx60.cpp,,,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-water_dx80.cpp,Water_DX80,,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-water_dx81.cpp,Water_DX81,,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-water_ps2x.fxc,,ABOVEWATER|BASETEXTURE|BLURRY_REFRACT|CONVERT_TO_SRGB|MULTITEXTURE|NORMAL_DECODE_MODE|PIXELFOGTYPE|REFLECT|REFRACT|WRITE_DEPTH_TO_DESTALPHA,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-Water_vs20.fxc,,BASETEXTURE|MULTITEXTURE,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-WaterCheap_ps2x.fxc,,BLEND|CONVERT_TO_SRGB|FRESNEL|HDRENABLED|HDRTYPE|MULTITEXTURE|NORMAL_DECODE_MODE|PIXELFOGTYPE|REFRACTALPHA,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
-WaterCheap_vs20.fxc,,BLEND,"worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
+water.cpp,Water_DX90,,"worldWaterVertexMain,worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
+water_dudv.cpp,Water_DuDv,,"worldWaterVertexMain,worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
+water_dx60.cpp,,,"worldWaterVertexMain,worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
+water_dx80.cpp,Water_DX80,,"worldWaterVertexMain,worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
+water_dx81.cpp,Water_DX81,,"worldWaterVertexMain,worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
+water_ps2x.fxc,,ABOVEWATER|BASETEXTURE|BLURRY_REFRACT|CONVERT_TO_SRGB|MULTITEXTURE|NORMAL_DECODE_MODE|PIXELFOGTYPE|REFLECT|REFRACT|WRITE_DEPTH_TO_DESTALPHA,"worldWaterVertexMain,worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
+Water_vs20.fxc,,BASETEXTURE|MULTITEXTURE,"worldWaterVertexMain,worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
+WaterCheap_ps2x.fxc,,BLEND|CONVERT_TO_SRGB|FRESNEL|HDRENABLED|HDRTYPE|MULTITEXTURE|NORMAL_DECODE_MODE|PIXELFOGTYPE|REFRACTALPHA,"worldWaterVertexMain,worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
+WaterCheap_vs20.fxc,,BLEND,"worldWaterVertexMain,worldWaterCompositeNormalFragmentMain,worldSceneCopyFragmentMain",related path only
 weapon_sheen_pass_helper.cpp,,,,unclassified
 weapon_sheen_pass_ps2x.fxc,,BUMPMAP|CONVERT_TO_SRGB,,unclassified
 weapon_sheen_pass_vs20.fxc,,BUMPMAP|COMPRESSED_VERTS|MORPHING|SKINNING,,unclassified

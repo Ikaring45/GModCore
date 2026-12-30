@@ -374,6 +374,142 @@ final class GModSandboxPursuitTests: XCTestCase {
             """)
     }
 
+    func testMountedScheduleControlAidAndSpecialAttacks() throws {
+        guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
+            throw XCTSkip("Requires the mounted playable ZIP")
+        }
+        let session = try GModPlayableSession(configuration:.init(map:.flatgrass,contentPackURL:URL(fileURLWithPath:path)), logger:{_,_ in})
+        defer { _ = try? session.close() }
+        func step(_ n:Int) throws {
+            for _ in 0..<n {
+                let f = try session.runFixedTick(movementInput:.init(viewAngles:.init(pitch:0,yaw:0)))
+                XCTAssertEqual(f.actionFailures,[])
+            }
+        }
+        func run(_ code:String) throws {
+            do { try session.serverRuntime.execute(code, sourceName:"=(NPC schedules and class actions)") }
+            catch { XCTFail(GMLuaRuntime.describe(error)); throw error }
+        }
+        try step(3)
+        try run("""
+            actorPlayer=player.GetAll()[1]
+            function actorSpawn(name,offset,flags)
+                local e=ents.Create(name)
+                assert(IsValid(e),name)
+                e:SetPos(actorPlayer:GetPos()+offset)
+                e:SetAngles(Angle(0,180,0))
+                if flags then e:SetKeyValue("spawnflags",flags) end
+                e:Spawn()
+                e:Activate()
+                e:SetHealth(100)
+                return e
+            end
+            function actorDecision(e)
+                e.SandboxDecision=0
+                __padAdvanceSandboxActors()
+                assert(not e.SandboxError,e.SandboxError)
+            end
+            local p=actorPlayer
+            local e=actorSpawn("npc_citizen",Vector(90,0,16),SF_CITIZEN_MEDIC)
+            assert(e:GetSpawnFlags()==SF_CITIZEN_MEDIC and e:HasSpawnFlags(SF_CITIZEN_MEDIC))
+            e:AddSpawnFlags(SF_NPC_GAG)
+            e:RemoveSpawnFlags(SF_CITIZEN_MEDIC)
+            assert(not e:HasSpawnFlags(SF_CITIZEN_MEDIC) and e:HasSpawnFlags(SF_NPC_GAG))
+            e:SetSpawnFlags(SF_CITIZEN_MEDIC)
+            assert(not e:HasSpawnFlags(SF_NPC_GAG))
+            p:SetHealth(40)
+            e:SetSchedule(SCHED_NPC_FREEZE)
+            actorDecision(e)
+            assert(e:IsCurrentSchedule(73) and not e.SandboxHeading and p:Health()==40)
+            e:ClearSchedule()
+            actorDecision(e)
+            assert(e:IsCurrentSchedule(SCHED_NONE) and p:Health()==65,"medic "..p:Health())
+            p:SetHealth(35)
+            actorDecision(e)
+            assert(p:Health()==35,"medic bypassed cooldown")
+            local dest=e:GetPos()+Vector(160,0,0)
+            e:SetLastPosition(dest)
+            dest.x=dest.x+100
+            assert(math.abs(e:GetLastPosition().x-e:GetPos().x-160)<0.01)
+            e:SetSchedule(SCHED_FORCED_GO_RUN)
+            actorDecision(e)
+            assert(e.SandboxHeading and e.SandboxSpeed==215)
+            actorMedic=e
+            actorStart=e:GetPos()
+            """)
+        try step(10)
+        try run("""
+            local e=actorMedic
+            assert(not e.SandboxError,e.SandboxError)
+            assert(e:GetPos().x>actorStart.x+4,"forced run did not move the body")
+            e:SetTarget(actorPlayer)
+            assert(e:GetTarget()==actorPlayer)
+            e:SetSchedule(SCHED_TARGET_CHASE)
+            actorDecision(e)
+            assert(e.SandboxHeading and e.SandboxHeading.x<e:GetPos().x,"target chase")
+            e:SetTarget(NULL)
+            actorDecision(e)
+            assert(not e:GetTarget() and e:IsCurrentSchedule(SCHED_NONE) and not e.SandboxHeading)
+            e:Remove()
+            actorPlayer:SetHealth(100)
+            """)
+        try step(2)
+        try run("""
+            local p=actorPlayer
+            local e=actorSpawn("npc_hunter",Vector(430,0,16))
+            e:UpdateEnemyMemory(p,p:GetPos(),p)
+            assert(e:GetEnemyLastTimeSeen()==-1 and e:GetEnemyLastKnownPos()==p:GetPos())
+            actorDecision(e)
+            assert(e:GetEnemyFirstTimeSeen()>=0 and e:GetEnemyLastTimeSeen()==CurTime())
+            assert(e:GetEnemyLastSeenPos()==p:GetPos() and e:GetTimeEnemyLastReacquired()==CurTime())
+            assert(e.SandboxVolley and e.SandboxVolley.left==8 and p:Health()==100,"hunter windup")
+            e.SandboxAttack=0
+            actorDecision(e)
+            local dart=assert(ents.FindByClass("hunter_flechette")[1],"no dart")
+            assert(dart:GetOwner()==e and dart:GetVelocity():Length()>1900)
+            assert(e.SandboxVolley.left==7 and p:Health()==100,"instant damage")
+            e:AddEntityRelationship(p,D_LI,10)
+            actorDecision(e)
+            assert(not e.SandboxVolley and not IsValid(e:GetEnemy()),"truce")
+            e:Remove()
+            dart:Remove()
+            """)
+        try step(2)
+        try run("""
+            local p=actorPlayer
+            local e=actorSpawn("npc_antlionguard",Vector(500,0,16))
+            actorDecision(e)
+            assert(e.SandboxCharge and e.SandboxSpeed==480,"charge")
+            local hp=p:Health()
+            local hull=util.TraceHull
+            util.TraceHull=function(t) return {Hit=true,HitWorld=true,HitPos=t.start} end
+            actorDecision(e)
+            util.TraceHull=hull
+            assert(not e.SandboxCharge and not e.SandboxSpeed and p:Health()==hp,"wall")
+            e:Remove()
+            """)
+        try step(2)
+        try run("""
+            local e=actorSpawn("npc_vortigaunt",Vector(240,0,16))
+            e:AddEntityRelationship(actorPlayer,D_HT,10)
+            local hp=actorPlayer:Health()
+            actorDecision(e)
+            assert(e.SandboxZap==actorPlayer and actorPlayer:Health()==hp,"zap windup")
+            e.SandboxAttack=0
+            actorDecision(e)
+            assert(not e.SandboxZap and actorPlayer:Health()<hp,"zap")
+            e:Remove()
+            """)
+        try step(2)
+        try run("""
+            local e=actorSpawn("npc_fastzombie",Vector(250,0,16))
+            actorDecision(e)
+            actorDecision(e)
+            assert(e.SandboxJump and e.SandboxJump.fast,"running leap")
+            e:Remove()
+            """)
+    }
+
     func testMountedZombieSwat() throws {
         guard let path = ProcessInfo.processInfo.environment["GMOD_CONTENT_PACK_DIAGNOSTIC_PATH"] else {
             throw XCTSkip("Requires the mounted playable ZIP")

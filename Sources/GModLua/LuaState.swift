@@ -74,6 +74,7 @@ final class LuaEnvironment {
     }
 
     func define(_ name: String, value: LuaValue) {
+        if value.collectableObjectIdentifier != nil { globalTable.gcOwner?.protect(value) }
         visible[name] = slots.count
         slots.append((name, .direct(value)))
     }
@@ -122,6 +123,7 @@ final class LuaEnvironment {
         for environment in chain.reversed() {
             if remaining <= environment.slots.count {
                 guard remaining >= 1 else { return nil }
+                environment.globalTable.gcOwner?.protect(value)
                 environment.slots[remaining - 1].binding.value = value
                 return environment.slots[remaining - 1].name
             }
@@ -169,6 +171,7 @@ final class LuaEnvironment {
     @discardableResult
     func assignExisting(_ name: String, value: LuaValue) -> Bool {
         guard let (owner, index) = findSlot(name) else { return false }
+        if value.collectableObjectIdentifier != nil { owner.globalTable.gcOwner?.protect(value) }
         owner.slots[index].binding.value = value
         return true
     }
@@ -326,6 +329,7 @@ public final class LuaState {
     var currentThreadEnvironmentTable: LuaTable {
         get { LuaThread.current?.environmentTable ?? threadEnvironmentTable }
         set {
+            garbageCollector.protect(.table(newValue))
             if let thread = LuaThread.current { thread.environmentTable = newValue }
             else { threadEnvironmentTable = newValue }
         }
@@ -461,7 +465,7 @@ public final class LuaState {
     ) throws -> [LuaValue] {
         try ensureOpen()
         garbageCollector.adopt(callable: callable, arguments: arguments)
-        return try callValue(callable, arguments: arguments)
+        return try callValue(callable, arguments: arguments, returningToHost: true)
     }
 
     public func execute(_ source: String, sourceName: String = "=(chunk)") throws {
@@ -486,7 +490,7 @@ public final class LuaState {
            let callerEnvironment = currentLuaEnvironment(level: callerLevel) {
             setEnvironment(callerEnvironment.globalTable, for: chunkFunction)
         }
-        return try callValue(.luaFunction(chunkFunction), arguments: [])
+        return try callValue(.luaFunction(chunkFunction), arguments: [], returningToHost: true)
     }
 
     /// Returns the source name of an active Lua caller. Native integration
@@ -1540,7 +1544,8 @@ public final class LuaState {
         _ callable: LuaValue,
         arguments: [LuaValue],
         callName: String? = nil,
-        callNameWhat: String = ""
+        callNameWhat: String = "",
+        returningToHost: Bool = false
     ) throws -> [LuaValue] {
         let stack = currentCallStack()
         if stack.isDiscarding { throw LuaThreadDiscarded() }
@@ -1569,7 +1574,7 @@ public final class LuaState {
             // A native protected call, including pcall/load, might have
             // caught the unwind. End it before results or hooks can run.
             if stack.isDiscarding { throw LuaThreadDiscarded() }
-            garbageCollector.adopt(results)
+            garbageCollector.adopt(results, temporaryResult: !returningToHost)
             try traceReturnHook(preserving: results)
             return results
 
@@ -1581,7 +1586,7 @@ public final class LuaState {
                 callName: callName,
                 callNameWhat: callNameWhat
             )
-            garbageCollector.adopt(results)
+            garbageCollector.adopt(results, temporaryResult: !returningToHost)
             return results
 
         default:
@@ -1592,7 +1597,8 @@ public final class LuaState {
                         callMeta,
                         arguments: [callable] + arguments,
                         callName: callName,
-                        callNameWhat: callNameWhat
+                        callNameWhat: callNameWhat,
+                        returningToHost: returningToHost
                     )
                 }
             }
@@ -2100,7 +2106,7 @@ public final class LuaState {
         return (values, environments)
     }
 
-    private func externalGarbageCollectionRoots() -> [LuaValue] {
+    func externalGarbageCollectionRoots() -> [LuaValue] {
         garbageCollectionRootProviderLock.lock()
         let providers = garbageCollectionRootProviders
         garbageCollectionRootProviderLock.unlock()
@@ -2157,6 +2163,9 @@ public final class LuaState {
     }
 
     func setEnvironment(_ table: LuaTable, for function: LuaFunction) {
+        // An already marked function will not be traversed again when
+        // setfenv returns it. Publish its new edge before the next GC slice.
+        garbageCollector.protect(.table(table))
         function.environmentTable = table
         let stack = currentCallStack()
         for frame in stack.frames {

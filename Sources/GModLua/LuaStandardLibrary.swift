@@ -1599,8 +1599,12 @@ extension LuaState {
             switch args[0] {
             case let .luaFunction(function): self.setEnvironment(env, for: function)
             case let .userdata(userdata): userdata.environment = env
-            case let .nativeFunction(function): function.environment = env
-            case let .thread(thread): thread.environmentTable = env
+            case let .nativeFunction(function):
+                self.garbageCollector.protect(.table(env))
+                function.environment = env
+            case let .thread(thread):
+                self.garbageCollector.protect(.table(env))
+                thread.environmentTable = env
             default: throw LuaError.runtime("cannot change environment")
             }
             return [args[0]]

@@ -76,11 +76,106 @@ public enum GMLuaNPCEnums {
         "NPC_STATE_DEAD": 7
     ]
 
+    /// Server identifiers. Exposing an identifier does not grant a
+    /// particular actor the corresponding animation or behaviour.
+    /// https://wiki.facepunch.com/gmod/Enums/SCHED
+    public static let scheduleConstants: [String: Int] = [
+        "SCHED_NONE": 0,
+        "SCHED_IDLE_STAND": 1,
+        "SCHED_IDLE_WALK": 2,
+        "SCHED_IDLE_WANDER": 3,
+        "SCHED_WAKE_ANGRY": 4,
+        "SCHED_ALERT_FACE": 5,
+        "SCHED_ALERT_FACE_BESTSOUND": 6,
+        "SCHED_ALERT_REACT_TO_COMBAT_SOUND": 7,
+        "SCHED_ALERT_SCAN": 8,
+        "SCHED_ALERT_STAND": 9,
+        "SCHED_ALERT_WALK": 10,
+        "SCHED_INVESTIGATE_SOUND": 11,
+        "SCHED_COMBAT_FACE": 12,
+        "SCHED_COMBAT_SWEEP": 13,
+        "SCHED_FEAR_FACE": 14,
+        "SCHED_COMBAT_STAND": 15,
+        "SCHED_COMBAT_WALK": 16,
+        "SCHED_CHASE_ENEMY": 17,
+        "SCHED_CHASE_ENEMY_FAILED": 18,
+        "SCHED_VICTORY_DANCE": 19,
+        "SCHED_TARGET_FACE": 20,
+        "SCHED_TARGET_CHASE": 21,
+        "SCHED_SMALL_FLINCH": 22,
+        "SCHED_BIG_FLINCH": 23,
+        "SCHED_BACK_AWAY_FROM_ENEMY": 24,
+        "SCHED_MOVE_AWAY_FROM_ENEMY": 25,
+        "SCHED_BACK_AWAY_FROM_SAVE_POSITION": 26,
+        "SCHED_TAKE_COVER_FROM_ENEMY": 27,
+        "SCHED_TAKE_COVER_FROM_BEST_SOUND": 28,
+        "SCHED_FLEE_FROM_BEST_SOUND": 29,
+        "SCHED_TAKE_COVER_FROM_ORIGIN": 30,
+        "SCHED_FAIL_TAKE_COVER": 31,
+        "SCHED_RUN_FROM_ENEMY": 32,
+        "SCHED_RUN_FROM_ENEMY_FALLBACK": 33,
+        "SCHED_MOVE_TO_WEAPON_RANGE": 34,
+        "SCHED_ESTABLISH_LINE_OF_FIRE": 35,
+        "SCHED_ESTABLISH_LINE_OF_FIRE_FALLBACK": 36,
+        "SCHED_PRE_FAIL_ESTABLISH_LINE_OF_FIRE": 37,
+        "SCHED_FAIL_ESTABLISH_LINE_OF_FIRE": 38,
+        "SCHED_SHOOT_ENEMY_COVER": 39,
+        "SCHED_COWER": 40,
+        "SCHED_MELEE_ATTACK1": 41,
+        "SCHED_MELEE_ATTACK2": 42,
+        "SCHED_RANGE_ATTACK1": 43,
+        "SCHED_RANGE_ATTACK2": 44,
+        "SCHED_SPECIAL_ATTACK1": 45,
+        "SCHED_SPECIAL_ATTACK2": 46,
+        "SCHED_STANDOFF": 47,
+        "SCHED_ARM_WEAPON": 48,
+        "SCHED_DISARM_WEAPON": 49,
+        "SCHED_HIDE_AND_RELOAD": 50,
+        "SCHED_RELOAD": 51,
+        "SCHED_AMBUSH": 52,
+        "SCHED_DIE": 53,
+        "SCHED_DIE_RAGDOLL": 54,
+        "SCHED_WAIT_FOR_SCRIPT": 55,
+        "SCHED_AISCRIPT": 56,
+        "SCHED_SCRIPTED_WALK": 57,
+        "SCHED_SCRIPTED_RUN": 58,
+        "SCHED_SCRIPTED_CUSTOM_MOVE": 59,
+        "SCHED_SCRIPTED_WAIT": 60,
+        "SCHED_SCRIPTED_FACE": 61,
+        "SCHED_SCENE_GENERIC": 62,
+        "SCHED_NEW_WEAPON": 63,
+        "SCHED_NEW_WEAPON_CHEAT": 64,
+        "SCHED_SWITCH_TO_PENDING_WEAPON": 65,
+        "SCHED_GET_HEALTHKIT": 66,
+        "SCHED_WAIT_FOR_SPEAK_FINISH": 67,
+        "SCHED_MOVE_AWAY": 68,
+        "SCHED_MOVE_AWAY_FAIL": 69,
+        "SCHED_MOVE_AWAY_END": 70,
+        "SCHED_FORCED_GO": 71,
+        "SCHED_FORCED_GO_RUN": 72,
+        "SCHED_NPC_FREEZE": 73,
+        "SCHED_PATROL_WALK": 74,
+        "SCHED_COMBAT_PATROL": 75,
+        "SCHED_PATROL_RUN": 76,
+        "SCHED_RUN_RANDOM": 77,
+        "SCHED_FALL_TO_GROUND": 78,
+        "SCHED_DROPSHIP_DUSTOFF": 79,
+        "SCHED_FLINCH_PHYSICS": 80,
+        "SCHED_FAIL": 81,
+        "SCHED_FAIL_NOSTOP": 82,
+        "SCHED_RUN_FROM_ENEMY_MOB": 83,
+        "SCHED_DUCK_DODGE": 84,
+        "SCHED_INTERACTION_MOVE_TO_PARTNER": 85,
+        "SCHED_INTERACTION_WAIT_FOR_PARTNER": 86,
+        "SCHED_SLEEP": 87,
+    ]
+
     public static var allServerConstants: [String: Int] {
         sharedSpawnFlagConstants
             .merging(serverSpawnFlagConstants) { _, rhs in rhs }
             .merging(citizenTypeConstants) { _, rhs in rhs }
             .merging(npcStateConstants) { _, rhs in rhs }
+            .merging(scheduleConstants) { _, rhs in rhs }
     }
 
     public static func install(into state: LuaState, realm: GMLuaRealm) {
@@ -89,7 +184,7 @@ public enum GMLuaNPCEnums {
         }
 
         guard realm == .server else { return }
-        for constants in [serverSpawnFlagConstants, citizenTypeConstants, npcStateConstants] {
+        for constants in [serverSpawnFlagConstants, citizenTypeConstants, npcStateConstants, scheduleConstants] {
             for (name, value) in constants {
                 state.setGlobal(name, value: .number(Double(value)))
             }

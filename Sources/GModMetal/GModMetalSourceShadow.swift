@@ -131,8 +131,14 @@ extension GModMetalStudioRig {
 
         // Eyes and Teeth reuse the two generic detail registers, preserving
         // the original 288-byte block for rigid and skinned surfaces.
-        private static func faceRegisters(_ effects: SourceStudioEffects?, cornea: Bool, layer: Bool)
+        private static func materialRegisters(_ effects: SourceStudioEffects?, cornea: Bool, layer: Bool, emission: Bool)
             -> (SIMD4<Float>, SIMD4<Float>)? {
+            if let pbr = effects?.pbr {
+                // The exponent slot carries linear MRAO. Emission and
+                // specular F0 reuse the sRGB colour samplers.
+                return (.init(layer ? 1 : 0,emission ? 1 : 0,pbr.useEnvironmentAmbient ? 1 : 0,6),
+                        .init(cornea ? pbr.parallaxDepth : 0,pbr.parallaxCenter,0,0))
+            }
             if let effects, let mode = effects.modulationBlend {
                 return (.init(0,0,0,5),.init(Float(mode.rawValue),effects.noFog ? 1 : 0,0,0))
             }
@@ -153,7 +159,7 @@ extension GModMetalStudioRig {
             let product = SIMD3<Float>(c.x,c.y,c.z) * color2
             // Modulate_DX9 uploads the product directly through
             // SetModulationVertexShaderDynamicState, including values > 1.
-            if e?.modulationBlend != nil { return product }
+            if e?.modulationBlend != nil || e?.pbr != nil { return product }
             func channel(_ v: Float) -> Float { v > 1 ? v : pow(max(v,0),2.2) }
             return .init(channel(product.x), channel(product.y), channel(product.z))
         }
@@ -196,7 +202,7 @@ extension GModMetalStudioRig {
             else { mode = has(.emission) ? 2 : 1 }
             emission = .init(glowTint.x, glowTint.y, glowTint.z, mode)
             let d = e?.detailTint ?? .init(1,1,1)
-            let face = Self.faceRegisters(e,cornea:has(.normal),layer:has(.detail))
+            let face = Self.materialRegisters(e,cornea:has(.normal),layer:has(.detail),emission:has(.emission))
             detailTint = face?.0 ?? .init(d.x,d.y,d.z,0)
             let v = e?.emissionFresnel ?? .zero
             let bias = v.y == 0 ? 0 : v.x / v.y
@@ -230,7 +236,7 @@ extension GModMetalStudioRig {
             let mode: Float = e.emissionTint == nil ? 0 : (e.emissionFresnel != nil ? 3 : (e.emissionMask != nil ? 2 : 1))
             let maskAlpha = e.emissionFromEnvironmentAlpha && m.environmentMask != nil
             emission = .init(c.x,c.y,c.z,maskAlpha ? 4 : mode)
-            let face = Self.faceRegisters(e,cornea:m.bump != nil,layer:e.detail != nil)
+            let face = Self.materialRegisters(e,cornea:m.bump != nil,layer:e.detail != nil,emission:e.emissionMask != nil)
             detailTint = face?.0 ?? .init(e.detailTint.x,e.detailTint.y,e.detailTint.z,0)
             let v = e.emissionFresnel ?? .zero
             let bias = v.y == 0 ? 0 : v.x / v.y

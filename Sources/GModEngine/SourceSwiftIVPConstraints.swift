@@ -430,7 +430,7 @@ extension SourceSwiftDynamics {
                      joints: inout [CID:Host.JointConstraintState], dt: Float) throws -> [CID] {
         var broken = [CID]()
         let world = host.staticCollisionScene?.transform ?? .init(origin:.zero)
-        func run(_ i: ID, _ j: ID, preserveSI: Bool = false, _ solve: (inout Endpoint,inout Endpoint) throws -> Void) throws {
+        func run(_ i: ID, _ j: ID, preserveSI: Bool, _ solve: (inout Endpoint,inout Endpoint) throws -> Void) throws {
             let first = bodies[i], second = bodies[j]
             guard first?.isDynamic == true || second?.isDynamic == true else { return }
             guard first?.isSleeping == false || second?.isSleeping == false else { return }
@@ -491,7 +491,10 @@ extension SourceSwiftDynamics {
         func last(_ c: Link) -> Int { max(position[c.a] ?? -1, position[c.b] ?? -1) }
         for c in links.sorted(by:{ last($0) < last($1) }) {
             if let state = fixed[c.id] {
-                try run(c.a,c.b) { a,b in
+                // Preserve the SI velocity between controllers and through
+                // integration. Breakable wrappers retain the public-unit
+                // round trip used for their per-iteration impulse checks.
+                try run(c.a,c.b,preserveSI:!state.creation.hasBreakLimit) { a,b in
                     if try Self.weld(&a,&b,state,dt:dt) { broken.append(c.id) }
                 }
             } else if var state = joints[c.id] {
@@ -505,7 +508,7 @@ extension SourceSwiftDynamics {
                 }
                 joints[c.id] = state
             } else if let state = length[c.id] {
-                try run(c.a,c.b) { a,b in
+                try run(c.a,c.b,preserveSI:!state.creation.hasBreakLimit) { a,b in
                     if Self.rope(&a,&b,state.creation,dt:dt) { broken.append(c.id) }
                 }
             }

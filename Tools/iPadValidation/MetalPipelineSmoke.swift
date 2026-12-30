@@ -99,6 +99,17 @@ enum MetalPipelineSmoke {
                                     padModulateColor(float4(0),float4(1),1,false).x);
                 pixels[16] = float4(padVortWarp(float3(5,0,6),float3(1,9,2),1),
                                     padVortWarp(float3(8,36,7),float3(0),1).x);
+                PADPBRPixel p = {};
+                p.normal = z;
+                p.view = z;
+                p.albedo = base;
+                p.rough = 1.0f;
+                p.f0 = float3(0.04f);
+                pixels[17] = float4(padPBRDirect(p,z),padPBRDirect(p,-z).x);
+                p.metal = 1.0f;
+                p.f0 = base;
+                pixels[18] = float4(padPBRDirect(p,z),padPBRFresnel(p.f0,0.0f).z);
+                pixels[19] = float4(padLayerAlbedo(base,layer,5),padLayerAlbedo(base,layer,4).r);
             }
             """
             let library = try device.makeLibrary(source: shaderSource + "\n" + probeVertex, options: nil)
@@ -534,7 +545,9 @@ enum MetalPipelineSmoke {
             .init(0.53125,0.75,0.25,0.03125), .init(0,0.03125,0.25,1),
             .init(0.4375,0.28125,0.9375,0.25), .init(0.6875,0.5,1.125,0.21875),
             .init(-0.0625,-0.03125,0.56875,0.5), .init(0.36875,0.5,0.5,0),
-            .init(0.375,0,75.5,100), .init(0.3,0.5,0.7,1), .init(1,5,2,3)
+            .init(0.375,0,75.5,100), .init(0.3,0.5,0.7,1), .init(1,5,2,3),
+            .init(0.2431831,0.4831831,0.8431831,0), .init(0.0198944,0.0397887,0.0696303,1),
+            .init(0.4,0.4,0.35,0.2)
         ]
         let kernel = try function(named:"probeWorldMath",in:library)
         let pipeline = try device.makeComputePipelineState(function:kernel)

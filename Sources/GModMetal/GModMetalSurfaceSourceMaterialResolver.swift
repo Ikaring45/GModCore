@@ -175,15 +175,17 @@ public final class GModMetalSurfaceSourceMaterialResolver:
         if let parameters = resolved.detailParameters {
             let scale = parameters.scale ?? 4
             let blendFactor = parameters.blendFactor ?? 1
-            let resolution = textureResolution(parameters.textureName,frame:lighting?.detailFrame ?? 0,variable:"$detailframe")
+            let layer = lighting?.layerShader ?? .standard
+            let resolution = textureResolution(parameters.textureName,frame:lighting?.detailFrame ?? 0,
+                variable:layer == .lightmappedTwoTexture ? "$frame" : "$detailframe")
             // LightmappedGeneric_DX9 selects these combos from the VTF,
             // overriding the VMT's ordinary detail combine mode.
-            let ssbump = resolved.surfaceLighting?.layerShader.usesDetailAlpha != true &&
+            let ssbump = !layer.fixedDetail && !layer.usesDetailAlpha &&
                 resolution.bitmap?.sourceTextureFlags?.contains(.selfShadowedBump) == true
             let blendMode = ssbump ? (resolved.surfaceLighting?.bump == nil ? 11 : 10) : (parameters.blendMode ?? 0)
             guard scale.isFinite, blendFactor.isFinite,
                   let transform = Self.makeUVTransform(
-                    parameters.textureTransform ?? resolved.surfaceLighting?.baseTransform,
+                    layer.separateDetailUV ? nil : parameters.textureTransform ?? lighting?.baseTransform,
                     scale: scale
                   ) else {
                 throw GModMetalWorldTerrainMaterialError
@@ -235,6 +237,10 @@ public final class GModMetalSurfaceSourceMaterialResolver:
             bump2: lighting?.bump2.map { textureResolution($0,frame:lighting?.bumpFrame2 ?? 0,variable:"$bumpframe2") },
             mask: lighting?.mask.map { textureResolution($0,frame:lighting?.maskFrame ?? 0,variable:"$envmapmaskframe") },
             bumpMaskOrWarp: (lighting?.bumpMask ?? lighting?.warp).map { textureResolution($0) },
+            pbr: lighting?.pbr.map { pbr in
+                .init(mrao:textureResolution(pbr.mrao),emission:pbr.emission.map { textureResolution($0) },
+                      specular:pbr.specular.map { textureResolution($0) })
+            },
             detail: detail,
             vertexTransition: vertexTransition
         )

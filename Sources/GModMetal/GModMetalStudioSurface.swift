@@ -312,8 +312,8 @@ public struct GModMetalStudioSurface: Sendable, Equatable {
         if !legacySphere {
             attach(.environmentMask, shader.environmentMask, frameVariable:"$envmapmaskframe")
         }
-        attach(.emission, shader.emissionMask)
-        attach(.detail, shader.detail, srgb: e.detailIsSRGB, frameVariable:shader.detailFrameVariable)
+        attach(.emission, shader.emissionMask, srgb:e.pbr != nil)
+        attach(.detail, shader.detail, srgb: e.detailIsSRGB, frameVariable:e.pbr == nil ? shader.detailFrameVariable : nil)
         attach(.diffuseRamp, shader.lightWarp)
         attach(.specularRamp, shader.phongWarp)
         emissiveBlend = shader.emissiveBlend
