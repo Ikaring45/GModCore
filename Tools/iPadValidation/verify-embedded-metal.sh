@@ -236,7 +236,7 @@ required_pipeline_contract = {
     "GModMetalSky3DFogContract.uniforms(",
     "float3 gmodApplyWorldFog(",
     "GModMetalSurfaceTextureUploadContract.mipmapLevelCount",
-    "$0.renderLayer == .sky3D && $0.waterSurface != nil",
+    "for index in scene.passIndices.sky3DWater { let range = scene.materialRanges[index] guard let surface = range.waterSurface,",
     "private let dynamicEntityScene: GModMetalDynamicEntityScene?",
     "case clear",
     "static let maximumGeometryByteCount = 128 * 1_024 * 1_024",
@@ -295,6 +295,17 @@ required_pipeline_contract = {
     "firstIndex: span.firstIndex",
     "indexCount: span.indexCount",
 }
+# The renderer precomputes these indices once when the world is loaded.
+# Check the selection at its source as well as the draw loop above.
+world_source = source_path.with_name("GModMetalWorldScene.swift").read_text(encoding="utf-8")
+world = re.sub(r"\s+", " ", world_source)
+if not all(phrase in world for phrase in (
+    "for (index, range) in materialRanges.enumerated() { switch range.renderLayer {",
+    "case .sky3D: if range.waterSurface != nil { passes.sky3DWater.append(index) }",
+    "self.passIndices = passes",
+)):
+    raise SystemExit("World pass index construction no longer selects 3D sky water surfaces")
+
 missing_contract = sorted(
     phrase for phrase in required_pipeline_contract if phrase not in normalized_swift
 )
