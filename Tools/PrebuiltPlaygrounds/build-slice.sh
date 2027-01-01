@@ -15,7 +15,13 @@ derived="$dir/derived-$sdk"
 products="$derived/Build/Products/Release-$sdk"
 here="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$dir/$sdk"
+settings=()
+if [[ "${PAD_QUICK:-0}" == 1 ]]; then
+    # Link through the public umbrella frameworks supported by Playgrounds.
+    settings+=('OTHER_SWIFT_FLAGS=$(inherited) -Xfrontend -disable-autolink-framework -Xfrontend UIUtilities -Xfrontend -disable-autolink-framework -Xfrontend CoreAudioTypes -Xfrontend -disable-autolink-framework -Xfrontend SwiftUICore')
+fi
 xcodebuild build -quiet -project Apps/GarrysPAD/GarrysPAD.xcodeproj \
+  "${settings[@]+"${settings[@]}"}" \
   -scheme GarrysPAD -configuration Release -destination "$dest" \
   -derivedDataPath "$derived" ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
   IPHONEOS_DEPLOYMENT_TARGET=16.0 CODE_SIGNING_ALLOWED=NO \

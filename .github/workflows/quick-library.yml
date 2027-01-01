@@ -1,7 +1,7 @@
 name: Build Quick static Swift library
 on:
   push:
-    branches: ["codex/ipad-validation-0.2.7-build"]
+    branches: ["codex/ipad-validation-0.2.7-build", "codex/quick-link-027"]
     paths:
       - "Package.swift"
       - "Sources/**"
@@ -40,6 +40,11 @@ jobs:
           cp "$SDK/libPADRuntime.a" Quick/libGarrysPAD.a
           xcrun nm -gU Quick/libGarrysPAD.a > symbols.txt
           grep ' _GarrysPADQuickRoot$' symbols.txt
+          xcrun nm -u Quick/libGarrysPAD.a > imports.txt
+          if grep -F 'SwiftUI14_TaskModifier2' imports.txt; then
+            echo 'Swift Playgrounds cannot resolve this SwiftUI task modifier'
+            exit 1
+          fi
           for bundle in GModApp GModGameAssets GModEngine; do
             src="derived-$SDK/Build/Products/Release-$SDK/GarrysPAD.app/GModCore_$bundle.bundle"
             cp -R "$src" Quick/Resources/

@@ -889,6 +889,7 @@ struct GModDermaMenuSurface: View {
     let preferredFramesPerSecond: Int
     let onActions: ([GMLuaMenuAction]) -> Void
     @State private var rendererStats = "MENU Derma"
+    @State private var presentationTask: Task<Void, Never>?
 
     var body: some View {
         GeometryReader { geometry in
@@ -930,6 +931,20 @@ struct GModDermaMenuSurface: View {
                     width: Double(geometry.size.width),
                     height: Double(geometry.size.height)
                 )
+                // Newer SwiftUI SDKs emit _TaskModifier2 for View.task, which
+                // the Playgrounds linker on older SDKs cannot resolve.
+                presentationTask?.cancel()
+                presentationTask = Task { @MainActor [weak model] in
+                    while !Task.isCancelled, model != nil {
+                        model?.advancePresentationFrame()
+                        do { try await Task.sleep(nanoseconds: 33_333_333) }
+                        catch { return }
+                    }
+                }
+            }
+            .onDisappear {
+                presentationTask?.cancel()
+                presentationTask = nil
             }
             .onReceive(model.$deferredActions) { actions in
                 guard !actions.isEmpty else { return }
@@ -941,15 +956,6 @@ struct GModDermaMenuSurface: View {
                     width: Double(size.width),
                     height: Double(size.height)
                 )
-            }
-            .task {
-                // Derma cross-fades and timers must advance without another
-                // touch. Stop with the utility view, and keep this capture
-                // cadence separate from Metal's display refresh rate.
-                while !Task.isCancelled {
-                    model.advancePresentationFrame()
-                    try? await Task.sleep(nanoseconds: 33_333_333)
-                }
             }
         }
         .accessibilityIdentifier("garryspad.derma-menu")
