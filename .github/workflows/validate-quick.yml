@@ -6,7 +6,7 @@ on:
         description: Successful Quick static Swift library run
         required: true
   push:
-    branches: ["codex/ipad-validation-0.2.7"]
+    branches: ["codex/ipad-validation-0.2.7", "codex/quick-link-027-package"]
     paths:
       - "Tools/LowMemoryPlaygrounds/quick.py"
       - "Tools/ReadyURL/starter.py"
