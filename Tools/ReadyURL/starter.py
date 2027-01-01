@@ -12,9 +12,9 @@ ROOT = "Garry's PAD.swiftpm/"
 URL = "https://github.com/Ikaring45/GModCore"
 BASE_HASH = "cb1f7f156dece1af2ca30e2cb3fb0ed7ff4b2ba94640cdf42a716a9e4c70091d"
 CACHE = ROOT + ".swiftpm/playgrounds/CachedManifest.plist"
-VERSION = "0.2.7"
+VERSION = "0.2.8"
 UPPER = "0.3.0"
-BUILD = "207"
+BUILD = "208"
 REPO = Path(__file__).resolve().parents[2]
 
 

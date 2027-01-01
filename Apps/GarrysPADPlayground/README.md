@@ -1,13 +1,13 @@
 # Garry's PAD in Swift Playgrounds
 
-## Swift Playgrounds on iPad · [0.2.7](https://github.com/Ikaring45/GModCore/releases/tag/0.2.7)
+## Swift Playgrounds on iPad · [0.2.8](https://github.com/Ikaring45/GModCore/releases/tag/0.2.8)
 
-**Upgrading an existing project?** Update GModCore to **0.2.7**, select **GModApp** and keep the existing `GModMainView()` call. Quick and the URL package use the same precompiled game library.
+**Upgrading an existing project?** Update GModCore to **0.2.8**, select **GModApp** and keep the existing `GModMainView()` call. Quick and the URL package use the same precompiled game library.
 
 | Download for iPad | When to choose it |
 | --- | --- |
-| [Quick](https://github.com/Ikaring45/GModCore/releases/download/0.2.7/GarrysPAD-0.2.7-Quick.swiftpm.zip) | Open a standalone document with the library included. No package download is needed. |
-| [URL starter](https://github.com/Ikaring45/GModCore/releases/download/0.2.7/GarrysPAD-0.2.7-Playgrounds.swiftpm.zip) | Open a small project linked to this release. Connect to GitHub on the first run. |
+| [Quick](https://github.com/Ikaring45/GModCore/releases/download/0.2.8/GarrysPAD-0.2.8-Quick.swiftpm.zip) | Open a standalone document with the library included. No package download is needed. |
+| [URL starter](https://github.com/Ikaring45/GModCore/releases/download/0.2.8/GarrysPAD-0.2.8-Playgrounds.swiftpm.zip) | Open a small project linked to this release. Connect to GitHub on the first run. |
 
 Both documents target iPadOS 26 or later and need the content ZIP from your own installation. Keep your previous document and saves until you have tested this release.
 
@@ -25,7 +25,7 @@ Both documents target iPadOS 26 or later and need the content ZIP from your own 
 https://github.com/Ikaring45/GModCore
 ~~~
 
-2. Select **0.2.7** and add **GModApp**. Keep `MyApp.swift` unchanged.
+2. Select **0.2.8** and add **GModApp**. Keep `MyApp.swift` unchanged.
 3. Replace the entire default `ContentView.swift` with the following code. Keep only one copy of the view.
 
 ```swift
@@ -39,7 +39,7 @@ struct ContentView: View {
 
 4. Tap **Run**. At **Choose ZIP from Files**, select your existing **Playable** or **CompleteBase** game content ZIP. Keep it compressed. The content pack comes from your own installation.
 
-[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.2.7/Apps/GarrysPADPlayground/ContentView.swift) · [Apple’s package instructions](https://developer.apple.com/documentation/swift-playgrounds/add-a-swift-package)
+[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.2.8/Apps/GarrysPADPlayground/ContentView.swift) · [Apple’s package instructions](https://developer.apple.com/documentation/swift-playgrounds/add-a-swift-package)
 
 ### What to expect on the first run
 

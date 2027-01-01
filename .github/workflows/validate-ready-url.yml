@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: ["codex/ipad-validation-0.2.7", "codex/quick-link-027-package"]
-    tags: ["0.2.7"]
+    tags: ["0.2.7", "0.2.8"]
     paths:
       - "Package.swift"
       - "Sources/**/*.swift"
