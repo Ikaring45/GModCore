@@ -2,14 +2,14 @@
 
 Garry's PAD is an experimental Swift and Metal runtime for playing Sandbox on iPad with Lua scripts and assets from your own Garry's Mod installation. It runs local MENU, CLIENT, and SERVER scripts and reads Source content directly.
 
-## Swift Playgrounds on iPad · [0.2.7](https://github.com/Ikaring45/GModCore/releases/tag/0.2.7)
+## Swift Playgrounds on iPad · [0.2.8](https://github.com/Ikaring45/GModCore/releases/tag/0.2.8)
 
-**Upgrading an existing project?** Update GModCore to **0.2.7**, select **GModApp** and keep the existing `GModMainView()` call. Quick and the URL package use the same precompiled game library.
+**Upgrading an existing project?** Update GModCore to **0.2.8**, select **GModApp** and keep the existing `GModMainView()` call. Quick and the URL package use the same precompiled game library.
 
 | Download for iPad | When to choose it |
 | --- | --- |
-| [Quick](https://github.com/Ikaring45/GModCore/releases/download/0.2.7/GarrysPAD-0.2.7-Quick.swiftpm.zip) | Open a standalone document with the library included. No package download is needed. |
-| [URL starter](https://github.com/Ikaring45/GModCore/releases/download/0.2.7/GarrysPAD-0.2.7-Playgrounds.swiftpm.zip) | Open a small project linked to this release. Connect to GitHub on the first run. |
+| [Quick](https://github.com/Ikaring45/GModCore/releases/download/0.2.8/GarrysPAD-0.2.8-Quick.swiftpm.zip) | Open a standalone document with the library included. No package download is needed. |
+| [URL starter](https://github.com/Ikaring45/GModCore/releases/download/0.2.8/GarrysPAD-0.2.8-Playgrounds.swiftpm.zip) | Open a small project linked to this release. Connect to GitHub on the first run. |
 
 Both documents target iPadOS 26 or later and need the content ZIP from your own installation. Keep your previous document and saves until you have tested this release.
 
@@ -27,7 +27,7 @@ Both documents target iPadOS 26 or later and need the content ZIP from your own 
 https://github.com/Ikaring45/GModCore
 ~~~
 
-2. Select **0.2.7** and add **GModApp**. Keep `MyApp.swift` unchanged.
+2. Select **0.2.8** and add **GModApp**. Keep `MyApp.swift` unchanged.
 3. Replace the entire default `ContentView.swift` with the following code. Keep only one copy of the view.
 
 ```swift
@@ -41,7 +41,7 @@ struct ContentView: View {
 
 4. Tap **Run**. At **Choose ZIP from Files**, select your existing **Playable** or **CompleteBase** game content ZIP. Keep it compressed. The content pack comes from your own installation.
 
-[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.2.7/Apps/GarrysPADPlayground/ContentView.swift) · [Apple’s package instructions](https://developer.apple.com/documentation/swift-playgrounds/add-a-swift-package)
+[ContentView.swift](https://github.com/Ikaring45/GModCore/blob/0.2.8/Apps/GarrysPADPlayground/ContentView.swift) · [Apple’s package instructions](https://developer.apple.com/documentation/swift-playgrounds/add-a-swift-package)
 
 ### What to expect on the first run
 
@@ -102,7 +102,7 @@ Open **Q** to select a weapon or spawn a vehicle seat.
 
 ## Build your content pack on Windows
 
-Download and extract the [0.2.7 source tree](https://github.com/Ikaring45/GModCore/archive/refs/tags/0.2.7.zip). Open PowerShell 7 in its root folder. Replace the paths with your Steam library and destination. Add `-PlanOnly` to preview the files before building.
+Download and extract the [0.2.8 source tree](https://github.com/Ikaring45/GModCore/archive/refs/tags/0.2.8.zip). Open PowerShell 7 in its root folder. Replace the paths with your Steam library and destination. Add `-PlanOnly` to preview the files before building.
 
 ~~~powershell
 pwsh -NoProfile -File .\Tools\ContentPack\New-GarrysPADContentPack.ps1 -GModInstallRoot 'D:\SteamLibrary\steamapps\common\GarrysMod' -OutputPath 'D:\GarrysPAD_Content_Playable.zip' -Profile Playable
@@ -127,7 +127,7 @@ Use the left stick to move and the right pad to aim. **Q** opens the spawn menu.
 | Paint and trails | Set options in Q. Paint with FIRE or ALT, or use RELOAD to clear a prop's decals. Attach a trail with FIRE and remove it with ALT. |
 | Take a picture | Select Camera. Hold ALT and drag vertically for zoom or horizontally for roll. RELOAD resets the view. FIRE saves a Metal frame as JPEG under `Documents/screenshots` without the SwiftUI touch controls. |
 
-[Duplication and local saves](https://github.com/Ikaring45/GModCore/blob/0.2.7/Docs/SandboxSaves.md)
+[Duplication and local saves](https://github.com/Ikaring45/GModCore/blob/0.2.8/Docs/SandboxSaves.md)
 
 ### Testing the changes on iPad
 
@@ -145,6 +145,10 @@ Use the left stick to move and the right pad to aim. **Q** opens the spawn menu.
 
 The importer can fetch public files when Steam supplies a direct download URL. Review the source and items first. Collections are limited to 256 IDs, eight levels and 256 MiB of expanded selections. The OS can evict cached downloads. Some items require Steam client delivery, additional dependencies, or native modules. The optional author repositories for [Wiremod](https://github.com/wiremod/wire) and [PAC3](https://github.com/CapsAdmin/pac3) can differ from their Workshop releases.
 
+## Changes in 0.2.8
+
+The Derma menu now starts its refresh loop on appearance and cancels it on disappearance. Both packages use rebuilt libraries without the SwiftUI `_TaskModifier2` references that caused link failures in Swift Playgrounds.
+
 ## Changes in 0.2.7
 
 ### Sandbox, scripting and rendering
@@ -152,7 +156,7 @@ The importer can fetch public files when Steam supplies a direct download URL. R
 - Local add-on selection shows a preview and requires explicit consent before running scripts. GLua improvements cover scripted entities, weapon ammunition, model filters, input fields, HUD drawing and effects registration.
 - Combine soldiers and Metro Police can reload a partially filled magazine or take cover first. New orders also handle standoffs and retreat from a remembered threat. Some schedule IDs still use regular combat decisions.
 
-- PBR materials use metalness, roughness and ambient occlusion on models and world surfaces. The terrain path now handles ShatteredGlass, Cloud and LightmappedTwoTexture. A missing MRAO map defaults to a nonmetallic surface so a missing texture cannot turn a lightmapped wall black. Studio cloak effects use a copy of the scene behind the model. [Source shader inventory](https://github.com/Ikaring45/GModCore/blob/0.2.7/Docs/Source82/shaders.csv) records related entry points. The inventory does not measure visual parity.
+- PBR materials use metalness, roughness and ambient occlusion on models and world surfaces. The terrain path now handles ShatteredGlass, Cloud and LightmappedTwoTexture. A missing MRAO map defaults to a nonmetallic surface so a missing texture cannot turn a lightmapped wall black. Studio cloak effects use a copy of the scene behind the model. [Source shader inventory](https://github.com/Ikaring45/GModCore/blob/0.2.8/Docs/Source82/shaders.csv) records related entry points. The inventory does not measure visual parity.
 - Rotating objects can hit more than one body in a single step. The solver carries a late collision across a tick boundary, refreshes existing contact pairs after another impact and wakes sleeping bodies for new constraints.
 - The Toolgun duplicator keeps hydraulic limits, speed, keys and the physics material and gravity of a prop. Fixed hydraulics and muscles each restore their own guide. Removing one leaves separate sliders in place. The duplicator reads both stock and older PAD hydraulic fields and clears auxiliary constraints and key bindings on a failed paste.
 - Server scripts can direct an NPC toward a position or target, query its last sighting, clear a schedule or freeze the NPC. Only a subset of the 88 schedule identifiers has a specific handler. Examples include a medic citizen healing allies, a Hunter firing volleys, an Antlion Guard charging, a Vortigaunt winding up an electrical attack a fast zombie leaping and a poison zombie throwing a headcrab.
@@ -182,7 +186,7 @@ The importer can fetch public files when Steam supplies a direct download URL. R
 - Buttons release held devices when removed or reassigned. Releasing one control keeps the output active while another control still holds it.
 - For an iPad Simulator build from a Mac checkout, run `python3 Tools/ReadyURL/manifest.py simulator` first. Restore the device selection with `python3 Tools/ReadyURL/manifest.py public`.
 
-[Release notes](https://github.com/Ikaring45/GModCore/blob/0.2.7/RELEASE_NOTES_0.2.7.md) · [All releases](https://github.com/Ikaring45/GModCore/releases)
+[Release notes](https://github.com/Ikaring45/GModCore/blob/0.2.8/RELEASE_NOTES_0.2.8.md) · [All releases](https://github.com/Ikaring45/GModCore/releases)
 
 ## Compatibility and diagnostics
 
@@ -194,7 +198,7 @@ The importer can fetch public files when Steam supplies a direct download URL. R
 
 ## Development
 
-Use the [0.2.7 tag](https://github.com/Ikaring45/GModCore/tree/0.2.7) for the code described here. On macOS, run `python3 Tools/ReadyURL/manifest.py developer` to include tests and the Lua diagnostic executable. Run `python3 Tools/ReadyURL/manifest.py public` before committing. Windows and Linux select the portable developer targets automatically. See the [package validation guide](https://github.com/Ikaring45/GModCore/blob/0.2.7/Tools/ReadyURL/README.md).
+Use the [0.2.8 tag](https://github.com/Ikaring45/GModCore/tree/0.2.8) for the code described here. On macOS, run `python3 Tools/ReadyURL/manifest.py developer` to include tests and the Lua diagnostic executable. Run `python3 Tools/ReadyURL/manifest.py public` before committing. Windows and Linux select the portable developer targets automatically. See the [package validation guide](https://github.com/Ikaring45/GModCore/blob/0.2.8/Tools/ReadyURL/README.md).
 
 | Module | Role |
 | --- | --- |
@@ -214,9 +218,9 @@ swift run GModLuaConformance --eval 'print(table.getn({10, 20, 30}))'
 swift run GModLuaConformance --trace-file .\path\to\test.lua
 ~~~
 
-See the [iPadOS workflow](https://github.com/Ikaring45/GModCore/blob/0.2.7/.github/workflows/validate-ipados.yml), [Xcode host](https://github.com/Ikaring45/GModCore/blob/0.2.7/Apps/GarrysPAD/README.md) and [validation runs](https://github.com/Ikaring45/GModCore/actions). The Xcode host requires a development team and signing for device installation.
+See the [iPadOS workflow](https://github.com/Ikaring45/GModCore/blob/0.2.8/.github/workflows/validate-ipados.yml), [Xcode host](https://github.com/Ikaring45/GModCore/blob/0.2.8/Apps/GarrysPAD/README.md) and [validation runs](https://github.com/Ikaring45/GModCore/actions). The Xcode host requires a development team and signing for device installation.
 
-[Boot sequence](https://github.com/Ikaring45/GModCore/blob/0.2.7/GMOD_BOOT_SEQUENCE.md) · [GameUI resources](https://github.com/Ikaring45/GModCore/blob/0.2.7/GAMEUI_PARITY_2026-10-16.md) · [VGUI stability](https://github.com/Ikaring45/GModCore/blob/0.2.7/VGUI_RUNTIME_STABILITY_20261017.md) · [Lua conformance](https://github.com/Ikaring45/GModCore/blob/0.2.7/LUA51_CONFORMANCE_STATUS.md) · [GLua analysis](https://github.com/Ikaring45/GModCore/blob/0.2.7/Docs/GLuaAnalysis/01_BOOTSTRAP_MODULES.md) · [Local test corpus](https://github.com/Ikaring45/GModCore/blob/0.2.7/Tests/GModCorpus/README.md)
+[Boot sequence](https://github.com/Ikaring45/GModCore/blob/0.2.8/GMOD_BOOT_SEQUENCE.md) · [GameUI resources](https://github.com/Ikaring45/GModCore/blob/0.2.8/GAMEUI_PARITY_2026-10-16.md) · [VGUI stability](https://github.com/Ikaring45/GModCore/blob/0.2.8/VGUI_RUNTIME_STABILITY_20261017.md) · [Lua conformance](https://github.com/Ikaring45/GModCore/blob/0.2.8/LUA51_CONFORMANCE_STATUS.md) · [GLua analysis](https://github.com/Ikaring45/GModCore/blob/0.2.8/Docs/GLuaAnalysis/01_BOOTSTRAP_MODULES.md) · [Local test corpus](https://github.com/Ikaring45/GModCore/blob/0.2.8/Tests/GModCorpus/README.md)
 
 ## Rights
 
